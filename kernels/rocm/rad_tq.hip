@@ -1564,6 +1564,96 @@ __global__ void rad_llm_tq_dequant_kv_f16_k(
     else *reinterpret_cast<uint32_t*>(vdst) = *reinterpret_cast<const uint32_t*>(vh_out);
 }
 
+template <int DL, int BITS>
+__launch_bounds__(128, 4)
+__global__ void rad_llm_tq_dequant_kv_fp8_k(
+    const uint32_t* __restrict__ k_tq,
+    const uint32_t* __restrict__ v_tq,
+    uint8_t* __restrict__ k_fp8,
+    uint8_t* __restrict__ v_fp8,
+    int k_start, int end_all, int n_head_kv, int dh
+) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int pos = k_start + blockIdx.x * 4 + wid;
+    int kh = blockIdx.y;
+    if (pos >= end_all || kh >= n_head_kv) return;
+    int kw = 1 + DL * BITS + DL;
+    int vw = 1 + DL * BITS;
+    float inv_sqrt_d = rsqrtf((float)dh);
+    uint32_t lmask = 1u << lane;
+
+    const uint32_t* kp = k_tq + ((size_t)pos * n_head_kv + kh) * kw;
+    uint32_t raw0 = (lane < kw) ? kp[lane] : 0u;
+    uint32_t raw1 = (lane + 32 < kw) ? kp[lane + 32] : 0u;
+    uint32_t kh_u = __shfl(raw0, 0, 32);
+    __half2 kh2 = *reinterpret_cast<const __half2*>(&kh_u);
+    float sk = __half2float(__low2half(kh2));
+    float sr = __half2float(__high2half(kh2));
+    float km[DL];
+    float kr[DL];
+#pragma unroll
+    for (int i = 0; i < DL; ++i) {
+        int b0 = 1 + i * BITS;
+        uint32_t w0 = (b0 < 32) ? __shfl(raw0, b0, 32) : __shfl(raw1, b0 - 32, 32);
+        uint32_t w1 = (b0 + 1 < 32) ? __shfl(raw0, b0 + 1, 32) : __shfl(raw1, b0 - 31, 32);
+        uint32_t w2 = (b0 + 2 < 32) ? __shfl(raw0, b0 + 2, 32) : __shfl(raw1, b0 - 30, 32);
+        float cv = (BITS == 3)
+            ? tq3_decode_bits(w0, w1, w2, lmask)
+            : tq4_decode_bits(w0, w1, w2, (b0 + 3 < 32) ? __shfl(raw0, b0 + 3, 32) : __shfl(raw1, b0 - 29, 32), lmask);
+        km[i] = sk * cv;
+        int ridx = 1 + DL * BITS + i;
+        uint32_t qs = (ridx < 32) ? __shfl(raw0, ridx, 32) : __shfl(raw1, ridx - 32, 32);
+        kr[i] = (qs & lmask) ? sr : -sr;
+    }
+    tq_fwht_warp<DL>(kr, lane, inv_sqrt_d);
+#pragma unroll
+    for (int i = 0; i < DL; ++i) km[i] += kr[i] * tq_sign(lane * DL + i, 0xa3f19b27u);
+    tq_fwht_warp<DL>(km, lane, inv_sqrt_d);
+    size_t out_off = ((size_t)pos * n_head_kv + kh) * (size_t)dh;
+    uint8_t* kdst = k_fp8 + out_off + lane * DL;
+    float ko[DL];
+#pragma unroll
+    for (int i = 0; i < DL; ++i) ko[i] = fminf(fmaxf(km[i] * tq_sign(lane * DL + i, 0x51a7c3d9u), -448.0f), 448.0f);
+    if constexpr (DL == 8) {
+        *reinterpret_cast<uint2*>(kdst) = make_uint2(
+            (uint32_t)rad_pack4_fp8(ko[0], ko[1], ko[2], ko[3]),
+            (uint32_t)rad_pack4_fp8(ko[4], ko[5], ko[6], ko[7]));
+    } else if constexpr (DL == 4) {
+        *reinterpret_cast<uint32_t*>(kdst) = (uint32_t)rad_pack4_fp8(ko[0], ko[1], ko[2], ko[3]);
+    }
+
+    const uint32_t* vp = v_tq + ((size_t)pos * n_head_kv + kh) * vw;
+    uint32_t vr0 = (lane < vw) ? vp[lane] : 0u;
+    uint32_t vr1 = (lane + 32 < vw) ? vp[lane + 32] : 0u;
+    uint32_t vh_u = __shfl(vr0, 0, 32);
+    float sv = __half2float(__low2half(*reinterpret_cast<const __half2*>(&vh_u)));
+    float vm[DL];
+#pragma unroll
+    for (int i = 0; i < DL; ++i) {
+        int b0 = 1 + i * BITS;
+        uint32_t w0 = (b0 < 32) ? __shfl(vr0, b0, 32) : __shfl(vr1, b0 - 32, 32);
+        uint32_t w1 = (b0 + 1 < 32) ? __shfl(vr0, b0 + 1, 32) : __shfl(vr1, b0 - 31, 32);
+        uint32_t w2 = (b0 + 2 < 32) ? __shfl(vr0, b0 + 2, 32) : __shfl(vr1, b0 - 30, 32);
+        float cv = (BITS == 3)
+            ? tq3_decode_bits(w0, w1, w2, lmask)
+            : tq4_decode_bits(w0, w1, w2, (b0 + 3 < 32) ? __shfl(vr0, b0 + 3, 32) : __shfl(vr1, b0 - 29, 32), lmask);
+        vm[i] = sv * cv;
+    }
+    tq_fwht_warp<DL>(vm, lane, inv_sqrt_d);
+    uint8_t* vdst = v_fp8 + out_off + lane * DL;
+    float vo[DL];
+#pragma unroll
+    for (int i = 0; i < DL; ++i) vo[i] = fminf(fmaxf(vm[i] * tq_sign(lane * DL + i, 0x51a7c3d9u), -448.0f), 448.0f);
+    if constexpr (DL == 8) {
+        *reinterpret_cast<uint2*>(vdst) = make_uint2(
+            (uint32_t)rad_pack4_fp8(vo[0], vo[1], vo[2], vo[3]),
+            (uint32_t)rad_pack4_fp8(vo[4], vo[5], vo[6], vo[7]));
+    } else if constexpr (DL == 4) {
+        *reinterpret_cast<uint32_t*>(vdst) = (uint32_t)rad_pack4_fp8(vo[0], vo[1], vo[2], vo[3]);
+    }
+}
+
 static uint16_t* g_tq_dq_k = nullptr;
 static uint16_t* g_tq_dq_v = nullptr;
 static size_t g_tq_dq_cap = 0;
@@ -1595,6 +1685,32 @@ static bool ensure_tq_dequant_f16(hipStream_t s, size_t need_elems) {
 }
 
 extern "C" {
+
+int rad_rocm_tq_dequant_kv_fp8_buf(
+    hipStream_t s, const uint32_t* k_tq, const uint32_t* v_tq,
+    int k_start, int end_all, int n_head_kv, int dh, int bits,
+    const uint8_t** out_k, const uint8_t** out_v
+) {
+    if (!rad_rocm_device_is_gfx12()) return 1;
+    if (end_all <= 0 || end_all > 131072 || k_start < 0 || k_start >= end_all || dh != 256 || (bits != 3 && bits != 4)) return 1;
+    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(s, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone) return 1;
+    size_t need_bytes = (size_t)end_all * (size_t)n_head_kv * (size_t)dh;
+    size_t need_u16 = (need_bytes + 1u) >> 1;
+    if (!ensure_tq_dequant_f16(s, need_u16)) return 1;
+    int n_tok = end_all - k_start;
+    dim3 gd((n_tok + 3) / 4, n_head_kv);
+    uint8_t* kp8 = reinterpret_cast<uint8_t*>(g_tq_dq_k);
+    uint8_t* vp8 = reinterpret_cast<uint8_t*>(g_tq_dq_v);
+    if (bits == 3) {
+        rad_llm_tq_dequant_kv_fp8_k<8, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, kp8, vp8, k_start, end_all, n_head_kv, dh);
+    } else {
+        rad_llm_tq_dequant_kv_fp8_k<8, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, kp8, vp8, k_start, end_all, n_head_kv, dh);
+    }
+    *out_k = kp8;
+    *out_v = vp8;
+    return 0;
+}
 
 int rad_rocm_tq_dequant_kv_f16_buf(
     hipStream_t s, const uint32_t* k_tq, const uint32_t* v_tq,

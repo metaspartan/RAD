@@ -231,4 +231,28 @@ __device__ __forceinline__ int32_t rad_pack4_fp8(float a, float b, float c, floa
 __device__ __forceinline__ wmma_f8_v rad_wmma_f32_16x16x16_fp8(wmma_i2_v a, wmma_i2_v b, wmma_f8_v c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
 }
+#else
+__device__ __forceinline__ int32_t rad_pack4_fp8(float, float, float, float) {
+    return 0;
+}
+
+__device__ __forceinline__ wmma_f8_v rad_wmma_f32_16x16x16_fp8(wmma_i2_v, wmma_i2_v, wmma_f8_v c) {
+    return c;
+}
 #endif
+
+static inline bool rad_rocm_device_is_gfx12() {
+    static int cached = -1;
+    if (cached < 0) {
+        int dev = 0;
+        hipDeviceProp_t prop{};
+        if (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+            cached = (prop.gcnArchName[0] == 'g' && prop.gcnArchName[1] == 'f' &&
+                      prop.gcnArchName[2] == 'x' && prop.gcnArchName[3] == '1' &&
+                      prop.gcnArchName[4] == '2') ? 1 : 0;
+        } else {
+            cached = 0;
+        }
+    }
+    return cached == 1;
+}

@@ -14,6 +14,17 @@ extern "C" int rad_qsa_build_union2(
     hipStream_t s, const int* top_blocks, const int* n_sel,
     int b, int top_k_blocks, const uint32_t** out_u, const int** out_ucnt
 );
+extern "C" int rad_rocm_tq_dequant_kv_fp8_buf(
+    hipStream_t s, const uint32_t* k_tq, const uint32_t* v_tq,
+    int k_start, int end_all, int n_head_kv, int dh, int bits,
+    const uint8_t** out_k, const uint8_t** out_v
+);
+extern "C" int rad_llm_gqa_qsa_fp8(
+    hipStream_t s, const float* q, const uint8_t* kc, const uint8_t* vc,
+    const uint64_t* d_tree_anc, const int* top_blocks, const int* n_sel, float* out,
+    const int* d_pos0, int pos0_imm, int b, int n_head, int n_head_kv, int dh,
+    int max_ctx, int kpool, int top_k_blocks, float softcap, int is_tree
+);
 extern "C" int rad_rocm_tq_dequant_kv_f16_buf(
     hipStream_t s, const uint32_t* k_tq, const uint32_t* v_tq,
     int k_start, int end_all, int n_head_kv, int dh, int bits,
@@ -1489,9 +1500,18 @@ extern "C" int rad_llm_gqa_qsa_tq(
     const int* grp_ucnt = nullptr;
     if (gqa == 8 && top_k_blocks <= 512) {
         if (is_tree == 0 && d_pos0 == nullptr && b > 128 && (pos0_imm + b) > 512 && (pos0_imm + b) <= 131072) {
+            int end_all = pos0_imm + b;
+            const uint8_t* dq_k8 = nullptr;
+            const uint8_t* dq_v8 = nullptr;
+            if (rad_rocm_tq_dequant_kv_fp8_buf(s, k_tq, v_tq, 0, end_all, n_head_kv, dh, bits, &dq_k8, &dq_v8) == 0) {
+                if (rad_llm_gqa_qsa_fp8(
+                        s, q, dq_k8, dq_v8, d_tree_anc, top_blocks, n_sel, out,
+                        nullptr, pos0_imm, b, n_head, n_head_kv, dh, end_all, kpool, top_k_blocks, softcap, 0) == 0) {
+                    return 0;
+                }
+            }
             const uint16_t* dq_k = nullptr;
             const uint16_t* dq_v = nullptr;
-            int end_all = pos0_imm + b;
             if (rad_rocm_tq_dequant_kv_f16_buf(s, k_tq, v_tq, 0, end_all, n_head_kv, dh, bits, &dq_k, &dq_v) == 0) {
                 if (rad_llm_gqa_qsa_f16(
                         s, q, dq_k, dq_v, d_tree_anc, top_blocks, n_sel, out,
