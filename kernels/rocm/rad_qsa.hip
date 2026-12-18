@@ -20,6 +20,8 @@ static int qsa_score_batch_for(int max_pools) {
 
 static uint16_t* g_qsa_scores = nullptr;
 static size_t g_qsa_scores_cap = 0;
+static uint16_t* g_qsa_cap_scores = nullptr;
+static size_t g_qsa_cap_scores_cap = 0;
 static uint32_t* g_qsa_hist = nullptr;
 static uint32_t* g_qsa_meta = nullptr;
 static uint32_t* g_qsa_cand = nullptr;
@@ -27,16 +29,35 @@ static size_t g_qsa_cand_cap = 0;
 static uint32_t* g_qsa_union = nullptr;
 static int* g_qsa_union_cnt = nullptr;
 static size_t g_qsa_union_grps = 0;
+static uint32_t* g_qsa_cap_union = nullptr;
+static int* g_qsa_cap_union_cnt = nullptr;
 static float* g_qsa_sk_m = nullptr;
 static float* g_qsa_sk_l = nullptr;
 static float* g_qsa_sk_o = nullptr;
 static size_t g_qsa_sk_cap_ml = 0;
 static size_t g_qsa_sk_cap_o = 0;
 
+static bool qsa_ensure_cap_union(hipStream_t s) {
+    if (g_qsa_cap_union && g_qsa_cap_union_cnt) return true;
+    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(s, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone) return false;
+    if (hipMalloc(&g_qsa_cap_union, 16u * 4096u * sizeof(uint32_t)) != hipSuccess) {
+        g_qsa_cap_union = nullptr; return false;
+    }
+    if (hipMalloc(&g_qsa_cap_union_cnt, 16u * 4u * sizeof(int)) != hipSuccess) {
+        (void)hipFree(g_qsa_cap_union);
+        g_qsa_cap_union = nullptr; g_qsa_cap_union_cnt = nullptr; return false;
+    }
+    return true;
+}
+
 static bool qsa_ensure_scores(hipStream_t s, size_t need_elems, size_t max_pools) {
+    size_t min_pools = max_pools < 131104u ? 131104u : max_pools;
+    size_t cap_sc_need = (size_t)QSA_MAX_PAR_B * min_pools;
     bool ok_s = (g_qsa_scores && g_qsa_scores_cap >= need_elems);
+    bool ok_cs = (g_qsa_cap_scores && g_qsa_cap_scores_cap >= (size_t)QSA_MAX_PAR_B * max_pools);
     bool ok_c = (g_qsa_hist && g_qsa_meta && g_qsa_cand && g_qsa_cand_cap >= (size_t)QSA_MAX_PAR_B * max_pools);
-    if (ok_s && ok_c) return true;
+    if (ok_s && ok_cs && ok_c) return true;
     hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
     if (hipStreamIsCapturing(s, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone) return false;
     if (!ok_s) {
@@ -47,6 +68,13 @@ static bool qsa_ensure_scores(hipStream_t s, size_t need_elems, size_t max_pools
         }
         g_qsa_scores_cap = alloc_n;
     }
+    if (!ok_cs) {
+        if (g_qsa_cap_scores) (void)hipFree(g_qsa_cap_scores);
+        if (hipMalloc(&g_qsa_cap_scores, cap_sc_need * sizeof(uint16_t)) != hipSuccess) {
+            g_qsa_cap_scores = nullptr; g_qsa_cap_scores_cap = 0; return false;
+        }
+        g_qsa_cap_scores_cap = cap_sc_need;
+    }
     if (!g_qsa_hist) {
         if (hipMalloc(&g_qsa_hist, (size_t)QSA_MAX_PAR_B * 256u * sizeof(uint32_t)) != hipSuccess) return false;
         (void)hipMemsetAsync(g_qsa_hist, 0, (size_t)QSA_MAX_PAR_B * 256u * sizeof(uint32_t), s);
@@ -54,7 +82,7 @@ static bool qsa_ensure_scores(hipStream_t s, size_t need_elems, size_t max_pools
     if (!g_qsa_meta) {
         if (hipMalloc(&g_qsa_meta, (size_t)QSA_MAX_PAR_B * 8u * sizeof(uint32_t)) != hipSuccess) return false;
     }
-    size_t need_c = (size_t)QSA_MAX_PAR_B * (max_pools < 32784u ? 32784u : max_pools);
+    size_t need_c = (size_t)QSA_MAX_PAR_B * min_pools;
     if (!g_qsa_cand || g_qsa_cand_cap < need_c) {
         if (g_qsa_cand) (void)hipFree(g_qsa_cand);
         if (hipMalloc(&g_qsa_cand, need_c * sizeof(uint32_t)) != hipSuccess) {
@@ -72,7 +100,7 @@ static bool qsa_ensure_union(hipStream_t s, size_t n_grps) {
     (void)hipStreamSynchronize(s);
     if (g_qsa_union) (void)hipFree(g_qsa_union);
     if (g_qsa_union_cnt) (void)hipFree(g_qsa_union_cnt);
-    size_t ag = n_grps < 256u ? 256u : n_grps;
+    size_t ag = n_grps < 512u ? 512u : n_grps;
     if (hipMalloc(&g_qsa_union, ag * 4096u * sizeof(uint32_t)) != hipSuccess) {
         g_qsa_union = nullptr; g_qsa_union_cnt = nullptr; g_qsa_union_grps = 0; return false;
     }
@@ -1924,11 +1952,22 @@ extern "C" int rad_qsa_build_union8(
     int b, int top_k_blocks, const uint32_t** out_u, const int** out_ucnt
 ) {
     int n_grps = (b + 7) / 8;
-    if (n_grps <= 0 || top_k_blocks > 512 || !qsa_ensure_union(s, (size_t)n_grps)) return 1;
+    if (n_grps <= 0 || top_k_blocks > 512) return 1;
+    uint32_t* u_ptr = nullptr;
+    int* uc_ptr = nullptr;
+    if (n_grps <= 16) {
+        if (!qsa_ensure_cap_union(s)) return 1;
+        u_ptr = g_qsa_cap_union;
+        uc_ptr = g_qsa_cap_union_cnt;
+    } else {
+        if (!qsa_ensure_union(s, (size_t)n_grps)) return 1;
+        u_ptr = g_qsa_union;
+        uc_ptr = g_qsa_union_cnt;
+    }
     rad_qsa_group_union8_k<<<dim3(n_grps), dim3(256), 0, s>>>(
-        top_blocks, n_sel, g_qsa_union, g_qsa_union_cnt, b, top_k_blocks);
-    *out_u = g_qsa_union;
-    *out_ucnt = g_qsa_union_cnt;
+        top_blocks, n_sel, u_ptr, uc_ptr, b, top_k_blocks);
+    *out_u = u_ptr;
+    *out_ucnt = uc_ptr;
     return 0;
 }
 
@@ -1959,7 +1998,8 @@ extern "C" int rad_llm_qsa_prep(
     int max_pools = (pool_cap + 7) & ~7;
     int sb_lim = qsa_score_batch_for(max_pools);
     (void)qsa_ensure_scores(s, (size_t)sb_lim * (size_t)max_pools, (size_t)max_pools);
-    (void)qsa_ensure_union(s, 256u);
+    (void)qsa_ensure_cap_union(s);
+    (void)qsa_ensure_union(s, 512u);
     (void)qsa_ensure_splitk(s, 16384u, 16384u * 256u);
     int8_t* kp_q = reinterpret_cast<int8_t*>(k_pool_cache);
     float* kp_s = reinterpret_cast<float*>(kp_q + (size_t)pool_cap * 128u);
@@ -2002,19 +2042,19 @@ extern "C" int rad_llm_qsa_select_top(
             int b1_sp = (max_pools > 32768) ? 256 : 64;
             rad_qsa_score_b1_hist_k<<<dim3(b1_sp), dim3(128), 0, s>>>(
                 q_q, q_s, kp_q, kp_s,
-                g_qsa_scores, g_qsa_hist, out_n_sel, d_pos0, pos0_imm, kpool, top_k_blocks, is_tree, b1_sp);
+                g_qsa_cap_scores, g_qsa_hist, out_n_sel, d_pos0, pos0_imm, kpool, top_k_blocks, is_tree, b1_sp);
         } else {
             int bm_sp = (max_pools > 32768) ? 128 : 64;
             rad_qsa_score_wmma_i8_k<true><<<dim3(1, bm_sp), dim3(128), 0, s>>>(
                 q_q, q_s, kp_q, kp_s,
-                g_qsa_scores, g_qsa_hist, d_pos0, pos0_imm, b, 0, b,
+                g_qsa_cap_scores, g_qsa_hist, d_pos0, pos0_imm, b, 0, b,
                 kpool, top_k_blocks, is_tree, max_pools, bm_sp);
         }
         rad_qsa_hist_thr_k<<<dim3(b), dim3(32), 0, s>>>(
             g_qsa_hist, g_qsa_meta, out_n_sel, d_pos0, pos0_imm, b, kpool, top_k_blocks, is_tree);
         int f_sp = (b == 1) ? ((max_pools > 32768) ? 64 : 32) : ((b <= 4) ? 16 : 8);
         rad_qsa_filter_par_k<<<dim3(b, f_sp), dim3(256), 0, s>>>(
-            g_qsa_scores, g_qsa_meta, g_qsa_cand, out_top_blocks,
+            g_qsa_cap_scores, g_qsa_meta, g_qsa_cand, out_top_blocks,
             d_pos0, pos0_imm, kpool, top_k_blocks, is_tree, max_pools, f_sp);
         rad_qsa_cand_finish_k<<<dim3(b), dim3(256), 0, s>>>(
             g_qsa_cand, g_qsa_meta, out_top_blocks, out_n_sel, b, top_k_blocks, max_pools);
@@ -2378,16 +2418,16 @@ extern "C" int rad_llm_gqa_qsa_f16(
         }
     }
     int n_grps = (b + 7) / 8;
-    if (gqa == 8 && top_k_blocks <= 512 && qsa_ensure_union(s, (size_t)n_grps)) {
-        rad_qsa_group_union8_k<<<dim3(n_grps), dim3(256), 0, s>>>(
-            top_blocks, n_sel, g_qsa_union, g_qsa_union_cnt, b, top_k_blocks);
+    const uint32_t* grp_u8 = nullptr;
+    const int* grp_uc8 = nullptr;
+    if (gqa == 8 && top_k_blocks <= 512 && rad_qsa_build_union8(s, top_blocks, n_sel, b, top_k_blocks, &grp_u8, &grp_uc8) == 0) {
         if (b <= 128) {
             int n_splits = (b <= 16) ? 32 : ((b <= 32) ? 16 : 8);
             size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
             if (!qsa_ensure_splitk(s, need_ml, need_ml * 256u)) return 1;
             rad_qsa_gqa_f16_union8_dh256_k<true><<<dim3(n_head_kv, n_grps, n_splits), dim3(256), 0, s>>>(
                 q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
-                d_tree_anc, g_qsa_union, g_qsa_union_cnt,
+                d_tree_anc, grp_u8, grp_uc8,
                 g_qsa_sk_m, g_qsa_sk_l, g_qsa_sk_o, out,
                 d_pos0, pos0_imm, b, n_head, n_head_kv, max_ctx, kpool, softcap, is_tree, n_splits);
             rad_qsa_gqa_reduce_dh256_k<<<dim3(n_head, b), dim3(256), 0, s>>>(
@@ -2396,7 +2436,7 @@ extern "C" int rad_llm_gqa_qsa_f16(
         }
         rad_qsa_gqa_f16_union8_dh256_k<false><<<dim3(n_head_kv, n_grps, 1), dim3(256), 0, s>>>(
             q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
-            d_tree_anc, g_qsa_union, g_qsa_union_cnt,
+            d_tree_anc, grp_u8, grp_uc8,
             nullptr, nullptr, nullptr, out,
             d_pos0, pos0_imm, b, n_head, n_head_kv, max_ctx, kpool, softcap, is_tree, 1);
         return 0;
