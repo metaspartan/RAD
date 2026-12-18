@@ -2085,17 +2085,20 @@ extern "C" __global__ void rad_llm_gdn_recur_k(
     if (row0 + 3 < head_dim) st4(h_off + (size_t)r3 * (size_t)head_dim, sr3);
 }
 
-extern "C" __global__ void rad_llm_gdn_norm_gate_k(float* __restrict__ out, const float* __restrict__ z, const float* __restrict__ ssm_norm, int n_v_heads, int head_dim, int b_cnt, float eps) {
-    int hv = blockIdx.x, t = blockIdx.y, lane = threadIdx.x;
+extern "C" __global__ __launch_bounds__(256, 4) void rad_llm_gdn_norm_gate_k(float* __restrict__ out, const float* __restrict__ z, const float* __restrict__ ssm_norm, int n_v_heads, int head_dim, int b_cnt, float eps) {
+    int hv = blockIdx.x * 8 + (threadIdx.x >> 5);
+    int t = blockIdx.y;
+    int lane = threadIdx.x & 31;
     if (hv >= n_v_heads || t >= b_cnt) return;
     size_t base = ((size_t)t * (size_t)n_v_heads + (size_t)hv) * (size_t)head_dim;
     float4* o4 = reinterpret_cast<float4*>(out + base);
     float4 yv = o4[lane], zv = reinterpret_cast<const float4*>(z + base)[lane], wv = reinterpret_cast<const float4*>(ssm_norm)[lane];
     float ss = yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w;
+#pragma unroll
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off, 32);
     float inv = rsqrtf(ss / (float)head_dim + fabsf(eps));
     float m0 = (eps < 0.0f) ? 1.0f : zv.x, m1 = (eps < 0.0f) ? 1.0f : zv.y, m2 = (eps < 0.0f) ? 1.0f : zv.z, m3 = (eps < 0.0f) ? 1.0f : zv.w;
-    o4[lane] = make_float4(yv.x * inv * wv.x * (m0 / (1.0f + expf(-zv.x))), yv.y * inv * wv.y * (m1 / (1.0f + expf(-zv.y))), yv.z * inv * wv.z * (m2 / (1.0f + expf(-zv.z))), yv.w * inv * wv.w * (m3 / (1.0f + expf(-zv.w))));
+    o4[lane] = make_float4(yv.x * inv * wv.x * (m0 / (1.0f + __expf(-zv.x))), yv.y * inv * wv.y * (m1 / (1.0f + __expf(-zv.y))), yv.z * inv * wv.z * (m2 / (1.0f + __expf(-zv.z))), yv.w * inv * wv.w * (m3 / (1.0f + __expf(-zv.w))));
 }
 
 int rad_llm_fwht(hipStream_t s, const float* x, const float* signs, float* y, int dim, int b, int block_size, int inverse, int perm_hd, int perm_nk, int perm_rep) {
@@ -2121,6 +2124,6 @@ int rad_llm_gdn_recur_norm_gate(hipStream_t s, const float* qkv_conv, const floa
     if (b == 1 && head_dim == 128) { rad_rocm_gdn_recur_norm_gate_b1_128(s, qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_state, out, n_k_heads, n_v_heads, eps); return 0; }
     int hd_arg = (head_dim == 128 && rad_rocm_gdn_state_f16_flag()) ? -128 : head_dim;
     if (!rad_rocm_gdn_recur_chunk32(s, qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, eps)) rad_llm_gdn_recur_k<<<dim3((head_dim + 15) / 16, n_v_heads), dim3(128), 0, s>>>(qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, hd_arg, b, fabsf(eps));
-    rad_llm_gdn_norm_gate_k<<<dim3(n_v_heads, b), dim3(32), 0, s>>>(out, z, ssm_norm, n_v_heads, head_dim, b, eps); return 0;
+    rad_llm_gdn_norm_gate_k<<<dim3((n_v_heads + 7) / 8, b), dim3(256), 0, s>>>(out, z, ssm_norm, n_v_heads, head_dim, b, eps); return 0;
 }
 }
