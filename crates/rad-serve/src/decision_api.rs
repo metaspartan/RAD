@@ -365,16 +365,23 @@ struct LayaEngine {
 unsafe impl Send for LayaEngine {}
 unsafe impl Sync for LayaEngine {}
 
+fn shared_decision_stream() -> HipStream {
+    static STREAM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let ptr = *STREAM.get_or_init(|| {
+        let mut s: HipStream = std::ptr::null_mut();
+        unsafe {
+            let _ = rad_hip::hipStreamCreate(&mut s);
+        }
+        s as usize
+    });
+    ptr as HipStream
+}
+
 impl Drop for LayaEngine {
     fn drop(&mut self) {
-        extern "C" {
-            fn hipStreamDestroy(s: HipStream) -> i32;
-        }
         unsafe {
             if !self.stream.is_null() {
                 let _ = rad_hip::hipStreamSynchronize(self.stream);
-                let _ = hipStreamDestroy(self.stream);
-                self.stream = std::ptr::null_mut();
             }
         }
         rad_core::clear_gpu_caches();
@@ -1285,11 +1292,7 @@ impl DecisionEngineHandle {
     pub(crate) fn load(path: PathBuf) -> Result<Arc<Self>, String> {
         let arch = DecisionArch::detect(&path)
             .ok_or_else(|| format!("unrecognized decision model directory: {}", path.display()))?;
-        extern "C" {
-            fn hipStreamCreate(s: *mut HipStream) -> i32;
-        }
-        let mut stream: HipStream = std::ptr::null_mut();
-        unsafe { hipStreamCreate(&mut stream) };
+        let stream = shared_decision_stream();
         let backend = match arch {
             DecisionArch::Laya => LoadedDecisionBackend::Laya(LayaEngine::load(&path, stream)?),
             DecisionArch::Needle3 => LoadedDecisionBackend::Needle3(Needle3Engine::load(&path)?),
