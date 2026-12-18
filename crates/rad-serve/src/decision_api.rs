@@ -384,6 +384,7 @@ impl Drop for LayaEngine {
                 let _ = rad_hip::hipStreamSynchronize(self.stream);
             }
         }
+        #[cfg(not(target_os = "macos"))]
         rad_core::clear_gpu_caches();
     }
 }
@@ -693,7 +694,11 @@ impl LayaEngine {
         let hd = dim / nh;
         let half_hd = hd / 2;
         let scale = 1.0 / (hd as f32).sqrt();
-        let n_threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(8).min(n.max(1));
+        let n_threads = if n >= 256 {
+            std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(8)
+        } else {
+            1
+        };
         let mut scratch = self.scratch.lock().map_err(|_| "laya scratch poisoned".to_string())?;
         let mut x_in = vec![0.0f32; n * dim];
         let mut qkv = Vec::with_capacity(n * 3 * dim);
@@ -702,6 +707,7 @@ impl LayaEngine {
         let mut wi_out = Vec::with_capacity(n * dim * 6);
         let mut act = Vec::with_capacity(n * dim * 3);
         let mut mlp_out = Vec::with_capacity(n * dim);
+        let mut scores_buf = vec![0.0f32; n];
 
         for layer in &self.layers {
             if let Some(ref an) = layer.attn_norm {
@@ -730,53 +736,92 @@ impl LayaEngine {
             aout.fill(0.0);
             let is_global = layer.is_global;
             let qkv_ref = &qkv[..];
-            let chunk_t = (n + n_threads - 1) / n_threads;
-            std::thread::scope(|sc| {
-                for (ci, out_chunk) in aout.chunks_mut(chunk_t * dim).enumerate() {
-                    let t_start = ci * chunk_t;
-                    let t_cnt = out_chunk.len() / dim;
-                    sc.spawn(move || {
-                        let mut scores = vec![0.0f32; n];
-                        for lt in 0..t_cnt {
-                            let t = t_start + lt;
-                            let q_row = &qkv_ref[t * stride3..t * stride3 + dim];
-                            let o_row = &mut out_chunk[lt * dim..(lt + 1) * dim];
-                            let j0 = if is_global { 0 } else { t.saturating_sub(64) };
-                            let j1 = if is_global { n } else { (t + 65).min(n) };
-                            let win = j1 - j0;
-                            for head in 0..nh {
-                                let h0 = head * hd;
-                                let mut mx = f32::NEG_INFINITY;
-                                for j in j0..j1 {
-                                    let k_row = &qkv_ref[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
-                                    let mut d = 0.0f32;
-                                    for kk in 0..hd {
-                                        d += q_row[h0 + kk] * k_row[kk];
+            if n_threads <= 1 {
+                for t in 0..n {
+                    let q_row = &qkv_ref[t * stride3..t * stride3 + dim];
+                    let o_row = &mut aout[t * dim..(t + 1) * dim];
+                    let j0 = if is_global { 0 } else { t.saturating_sub(64) };
+                    let j1 = if is_global { n } else { (t + 65).min(n) };
+                    let win = j1 - j0;
+                    for head in 0..nh {
+                        let h0 = head * hd;
+                        let mut mx = f32::NEG_INFINITY;
+                        for j in j0..j1 {
+                            let k_row = &qkv_ref[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
+                            let mut d = 0.0f32;
+                            for kk in 0..hd {
+                                d += q_row[h0 + kk] * k_row[kk];
+                            }
+                            let sv = d * scale;
+                            scores_buf[j - j0] = sv;
+                            if sv > mx {
+                                mx = sv;
+                            }
+                        }
+                        let mut sum = 0.0f32;
+                        for sv in &mut scores_buf[..win] {
+                            *sv = (*sv - mx).exp();
+                            sum += *sv;
+                        }
+                        let inv = 1.0 / sum.max(1e-9);
+                        for j in j0..j1 {
+                            let w = scores_buf[j - j0] * inv;
+                            let v_row = &qkv_ref[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
+                            for kk in 0..hd {
+                                o_row[h0 + kk] += w * v_row[kk];
+                            }
+                        }
+                    }
+                }
+            } else {
+                let chunk_t = (n + n_threads - 1) / n_threads;
+                std::thread::scope(|sc| {
+                    for (ci, out_chunk) in aout.chunks_mut(chunk_t * dim).enumerate() {
+                        let t_start = ci * chunk_t;
+                        let t_cnt = out_chunk.len() / dim;
+                        sc.spawn(move || {
+                            let mut scores = vec![0.0f32; n];
+                            for lt in 0..t_cnt {
+                                let t = t_start + lt;
+                                let q_row = &qkv_ref[t * stride3..t * stride3 + dim];
+                                let o_row = &mut out_chunk[lt * dim..(lt + 1) * dim];
+                                let j0 = if is_global { 0 } else { t.saturating_sub(64) };
+                                let j1 = if is_global { n } else { (t + 65).min(n) };
+                                let win = j1 - j0;
+                                for head in 0..nh {
+                                    let h0 = head * hd;
+                                    let mut mx = f32::NEG_INFINITY;
+                                    for j in j0..j1 {
+                                        let k_row = &qkv_ref[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
+                                        let mut d = 0.0f32;
+                                        for kk in 0..hd {
+                                            d += q_row[h0 + kk] * k_row[kk];
+                                        }
+                                        let sv = d * scale;
+                                        scores[j - j0] = sv;
+                                        if sv > mx {
+                                            mx = sv;
+                                        }
                                     }
-                                    let sv = d * scale;
-                                    scores[j - j0] = sv;
-                                    if sv > mx {
-                                        mx = sv;
+                                    let mut sum = 0.0f32;
+                                    for sv in &mut scores[..win] {
+                                        *sv = (*sv - mx).exp();
+                                        sum += *sv;
                                     }
-                                }
-                                let mut sum = 0.0f32;
-                                for sv in &mut scores[..win] {
-                                    *sv = (*sv - mx).exp();
-                                    sum += *sv;
-                                }
-                                let inv = 1.0 / sum.max(1e-9);
-                                for j in j0..j1 {
-                                    let w = scores[j - j0] * inv;
-                                    let v_row = &qkv_ref[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
-                                    for kk in 0..hd {
-                                        o_row[h0 + kk] += w * v_row[kk];
+                                    let inv = 1.0 / sum.max(1e-9);
+                                    for j in j0..j1 {
+                                        let w = scores[j - j0] * inv;
+                                        let v_row = &qkv_ref[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
+                                        for kk in 0..hd {
+                                            o_row[h0 + kk] += w * v_row[kk];
+                                        }
                                     }
                                 }
                             }
-                        }
-                    });
-                }
-            });
+                        });
+                    }
+                });
+            }
             run_gpu_linear_batch(&layer.wo, self.stream, &mut scratch, &aout, n, &mut proj)?;
             for i in 0..h.len() {
                 h[i] += proj[i];
@@ -821,50 +866,86 @@ impl LayaEngine {
             let stride3 = 3 * dim;
             aout.fill(0.0);
             let qkv_ref = &qkv[..];
-            let chunk_t = (n + n_threads - 1) / n_threads;
-            std::thread::scope(|sc| {
-                for (ci, out_chunk) in aout.chunks_mut(chunk_t * dim).enumerate() {
-                    let t_start = ci * chunk_t;
-                    let t_cnt = out_chunk.len() / dim;
-                    sc.spawn(move || {
-                        let mut scores = vec![0.0f32; n];
-                        for lt in 0..t_cnt {
-                            let t = t_start + lt;
-                            let q_row = &qkv_ref[t * stride3..t * stride3 + dim];
-                            let o_row = &mut out_chunk[lt * dim..(lt + 1) * dim];
-                            for head in 0..nh {
-                                let h0 = head * hd;
-                                let mut mx = f32::NEG_INFINITY;
-                                for j in 0..n {
-                                    let k_row = &qkv_ref[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
-                                    let mut d = 0.0f32;
-                                    for kk in 0..hd {
-                                        d += q_row[h0 + kk] * k_row[kk];
+            if n_threads <= 1 {
+                for t in 0..n {
+                    let q_row = &qkv_ref[t * stride3..t * stride3 + dim];
+                    let o_row = &mut aout[t * dim..(t + 1) * dim];
+                    for head in 0..nh {
+                        let h0 = head * hd;
+                        let mut mx = f32::NEG_INFINITY;
+                        for j in 0..n {
+                            let k_row = &qkv_ref[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
+                            let mut d = 0.0f32;
+                            for kk in 0..hd {
+                                d += q_row[h0 + kk] * k_row[kk];
+                            }
+                            let sv = d * scale;
+                            scores_buf[j] = sv;
+                            if sv > mx {
+                                mx = sv;
+                            }
+                        }
+                        let mut sum = 0.0f32;
+                        for sv in &mut scores_buf[..n] {
+                            *sv = (*sv - mx).exp();
+                            sum += *sv;
+                        }
+                        let inv = 1.0 / sum.max(1e-9);
+                        for j in 0..n {
+                            let w = scores_buf[j] * inv;
+                            let v_row = &qkv_ref[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
+                            for kk in 0..hd {
+                                o_row[h0 + kk] += w * v_row[kk];
+                            }
+                        }
+                    }
+                }
+            } else {
+                let chunk_t = (n + n_threads - 1) / n_threads;
+                std::thread::scope(|sc| {
+                    for (ci, out_chunk) in aout.chunks_mut(chunk_t * dim).enumerate() {
+                        let t_start = ci * chunk_t;
+                        let t_cnt = out_chunk.len() / dim;
+                        sc.spawn(move || {
+                            let mut scores = vec![0.0f32; n];
+                            for lt in 0..t_cnt {
+                                let t = t_start + lt;
+                                let q_row = &qkv_ref[t * stride3..t * stride3 + dim];
+                                let o_row = &mut out_chunk[lt * dim..(lt + 1) * dim];
+                                for head in 0..nh {
+                                    let h0 = head * hd;
+                                    let mut mx = f32::NEG_INFINITY;
+                                    for j in 0..n {
+                                        let k_row = &qkv_ref[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
+                                        let mut d = 0.0f32;
+                                        for kk in 0..hd {
+                                            d += q_row[h0 + kk] * k_row[kk];
+                                        }
+                                        let sv = d * scale;
+                                        scores[j] = sv;
+                                        if sv > mx {
+                                            mx = sv;
+                                        }
                                     }
-                                    let sv = d * scale;
-                                    scores[j] = sv;
-                                    if sv > mx {
-                                        mx = sv;
+                                    let mut sum = 0.0f32;
+                                    for sv in &mut scores {
+                                        *sv = (*sv - mx).exp();
+                                        sum += *sv;
                                     }
-                                }
-                                let mut sum = 0.0f32;
-                                for sv in &mut scores {
-                                    *sv = (*sv - mx).exp();
-                                    sum += *sv;
-                                }
-                                let inv = 1.0 / sum.max(1e-9);
-                                for j in 0..n {
-                                    let w = scores[j] * inv;
-                                    let v_row = &qkv_ref[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
-                                    for kk in 0..hd {
-                                        o_row[h0 + kk] += w * v_row[kk];
+                                    let inv = 1.0 / sum.max(1e-9);
+                                    for j in 0..n {
+                                        let w = scores[j] * inv;
+                                        let v_row = &qkv_ref[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
+                                        for kk in 0..hd {
+                                            o_row[h0 + kk] += w * v_row[kk];
+                                        }
                                     }
                                 }
                             }
-                        }
-                    });
-                }
-            });
+                        });
+                    }
+                });
+            }
             run_gpu_linear_batch(&hl.out_proj, self.stream, &mut scratch, &aout, n, &mut proj)?;
             for i in 0..h.len() {
                 h[i] += proj[i];
@@ -2088,14 +2169,19 @@ async fn resolve_decision_engine(st: &Arc<AppState>, want_model: &str) -> Option
     let generic = is_generic_decision_alias(want_model);
     let loaded = st.get_decision_engine();
     if let Some(ref d) = loaded {
-        if generic
-            || d.model_id.to_ascii_lowercase().contains(want_model)
-            || d.arch.id() == want_model
+        if !generic
+            && (d.model_id.to_ascii_lowercase().contains(want_model)
+                || d.arch.id() == want_model)
         {
             return Some(d.clone());
         }
     }
     if let Some(path) = find_local_decision_model_path(st, want_model) {
+        if let Some(ref d) = loaded {
+            if d.path == path {
+                return Some(d.clone());
+            }
+        }
         let _guard = st.switch_lock.lock().await;
         st.set_decision_engine(None);
         if let Ok(Ok(handle)) = tokio::task::spawn_blocking(move || DecisionEngineHandle::load(path)).await {
