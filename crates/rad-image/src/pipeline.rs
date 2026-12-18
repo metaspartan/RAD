@@ -259,15 +259,22 @@ impl Flux3Pipeline {
             let src = WeightSource::open(dit_path)?;
             Flux3Config::from_source(&src)?.arch
         };
+        let mut init_free_b: usize = 0;
+        let mut init_tot_b: usize = 0;
+        let has_init_mem = unsafe { rad_hip::hipMemGetInfo(&mut init_free_b, &mut init_tot_b) } == rad_hip::HIP_SUCCESS;
+        let dit_q4 = prefer_q4
+            || (has_init_mem
+                && init_tot_b <= 36 * 1024 * 1024 * 1024
+                && matches!(arch, FluxArch::QwenImage21 | FluxArch::Ideogram46 | FluxArch::Flux2));
         let dit = match arch {
-            FluxArch::ZImage => DiTModel::ZImage(ZImageDiT::load_with_lora(dit_path, prefer_q4, lora_spec)?),
-            FluxArch::QwenImage21 => DiTModel::Qwen21(Qwen21DiT::load_with_lora(dit_path, prefer_q4, lora_spec)?),
-            FluxArch::Krea2 => DiTModel::Krea2(Krea2DiT::load(dit_path, prefer_q4, lora_spec)?),
-            FluxArch::MiniMaxH3Image => DiTModel::MiniMaxH3Image(MiniMaxH3ImageDiT::load(dit_path, prefer_q4, lora_spec)?),
-            FluxArch::MossImage => DiTModel::MossImage(MossImageDiT::load(dit_path, prefer_q4, lora_spec)?),
-            FluxArch::SenseNovaMot => DiTModel::SenseNovaMot(SenseNovaMotDiT::load(dit_path, prefer_q4, lora_spec)?),
-            FluxArch::Ideogram46 => DiTModel::Ideogram46(Ideogram46DiT::load(dit_path, prefer_q4, lora_spec)?),
-            FluxArch::Flux2 | FluxArch::Flux3 => DiTModel::Flux(Flux3DiT::load_with_lora(dit_path, prefer_q4, lora_spec)?),
+            FluxArch::ZImage => DiTModel::ZImage(ZImageDiT::load_with_lora(dit_path, dit_q4, lora_spec)?),
+            FluxArch::QwenImage21 => DiTModel::Qwen21(Qwen21DiT::load_with_lora(dit_path, dit_q4, lora_spec)?),
+            FluxArch::Krea2 => DiTModel::Krea2(Krea2DiT::load(dit_path, dit_q4, lora_spec)?),
+            FluxArch::MiniMaxH3Image => DiTModel::MiniMaxH3Image(MiniMaxH3ImageDiT::load(dit_path, dit_q4, lora_spec)?),
+            FluxArch::MossImage => DiTModel::MossImage(MossImageDiT::load(dit_path, dit_q4, lora_spec)?),
+            FluxArch::SenseNovaMot => DiTModel::SenseNovaMot(SenseNovaMotDiT::load(dit_path, dit_q4, lora_spec)?),
+            FluxArch::Ideogram46 => DiTModel::Ideogram46(Ideogram46DiT::load(dit_path, dit_q4, lora_spec)?),
+            FluxArch::Flux2 | FluxArch::Flux3 => DiTModel::Flux(Flux3DiT::load_with_lora(dit_path, dit_q4, lora_spec)?),
         };
         let vae = match arch {
             FluxArch::QwenImage21 | FluxArch::Krea2 => VaeModel::Qwen21(Qwen21Vae::load(vae_path)?),
@@ -283,9 +290,9 @@ impl Flux3Pipeline {
         let offload_te = cfg.arch == FluxArch::SenseNovaMot
             || force_offload
             || (has_mem_info && match cfg.arch {
-                FluxArch::Flux2 if cfg.joint_attention_dim >= 15360 => free_b < 16 * 1024 * 1024 * 1024,
-                FluxArch::QwenImage21 | FluxArch::Krea2 | FluxArch::MiniMaxH3Image => free_b < 10 * 1024 * 1024 * 1024,
-                FluxArch::ZImage | FluxArch::MossImage => free_b < 6 * 1024 * 1024 * 1024,
+                FluxArch::Flux2 if cfg.joint_attention_dim >= 15360 => free_b < 18 * 1024 * 1024 * 1024,
+                FluxArch::QwenImage21 | FluxArch::Krea2 | FluxArch::MiniMaxH3Image | FluxArch::Ideogram46 => free_b < 14 * 1024 * 1024 * 1024,
+                FluxArch::ZImage | FluxArch::MossImage => free_b < 8 * 1024 * 1024 * 1024,
                 _ => false,
             });
         let raw_tokenizer = if cfg.arch == FluxArch::SenseNovaMot {
