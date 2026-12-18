@@ -227,7 +227,7 @@ __global__ void rad_rocm_gqa_prefill_dh256_gqa_wmma_k(
     }
 }
 
-#if !RAD_ROCM_IS_GFX11
+#if defined(RAD_GFX12)
 __launch_bounds__(512, 2)
 __global__ void rad_rocm_gqa_prefill_dh256_gqa_fp8_wmma_k(
     const float* __restrict__ q,
@@ -237,6 +237,7 @@ __global__ void rad_rocm_gqa_prefill_dh256_gqa_fp8_wmma_k(
     float* __restrict__ out,
     int pos0, int b_cnt, int n_head, int n_head_kv, int swa_window, float softcap, int use_mask
 ) {
+#if RAD_ROCM_IS_GFX12
     int gqa = n_head / n_head_kv;
     int qtok_per_blk = 128 / gqa;
     int kh = blockIdx.x;
@@ -426,6 +427,7 @@ __global__ void rad_rocm_gqa_prefill_dh256_gqa_fp8_wmma_k(
             for (int i = 0; i < 8; ++i) oh[d_off + db * 16 + half * 8 + i] = o_acc[db][i] * inv_l;
         }
     }
+#endif
 }
 #endif
 
@@ -1062,7 +1064,7 @@ extern "C" int rad_rocm_gqa_prefill_dh256_fast(
     if (n_head_kv <= 0 || (n_head % n_head_kv) != 0) return 1;
     int gqa = n_head / n_head_kv;
     if (gqa != 2 && gqa != 4 && gqa != 8) return 1;
-#if !RAD_ROCM_IS_GFX11
+#if defined(RAD_GFX12)
     if (b_cnt >= 16) {
         int qtok_fp8 = 128 / gqa;
         dim3 gr_fp8(n_head_kv, (b_cnt + qtok_fp8 - 1) / qtok_fp8);
