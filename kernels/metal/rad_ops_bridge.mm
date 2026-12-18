@@ -2165,8 +2165,10 @@ int rad_kv_conv_qkvr_store_ex(hipStream_t s, float* q, const float* k_raw, const
 int rad_attn_uni_ex(hipStream_t s, const float* q, const float* r, const float* sinks, const float* rel_bias, const void* kc, const void* vc, const uint16_t* ks, const uint16_t* vs, const float* gate, const int* d_pos0, const int* d_seq_ids, void* out_buf, int n_head, int n_head_kv, int dh, int d_rel, int rel_extent, int swa_window, int is_swa, int max_ctx, int b, int is_q8kv, int out_q8, int is_multi) {
     return dispatch_attn_uni(s, q, r, sinks, rel_bias, kc, vc, ks, vs, gate, d_pos0, d_seq_ids, out_buf, n_head, n_head_kv, dh, d_rel, rel_extent, swa_window, is_swa, max_ctx, b, is_q8kv, out_q8, is_multi);
 }
+static std::mutex g_bridge_evict_mtx;
 void rad_bridge_evict_ptr(const void* ptr) {
     if (!ptr) return;
+    std::lock_guard<std::mutex> lk(g_bridge_evict_mtx);
     auto it_q4 = g_q4_to_i8_cache.find(ptr);
     if (it_q4 != g_q4_to_i8_cache.end()) {
         Q4I8Entry e = it_q4->second;

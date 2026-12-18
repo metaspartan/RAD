@@ -513,7 +513,7 @@ impl LlmConfig {
     }
 
     fn from_hf(src: &WeightSource, st: &crate::safetensors::ShardedSafetensors, root_cfg: &serde_json::Value) -> Result<Self> {
-        let tc = root_cfg.get("text_config").unwrap_or(root_cfg);
+        let tc = root_cfg.get("text_config").or_else(|| root_cfg.get("lm")).unwrap_or(root_cfg);
         let is_mistral_params = tc.get("n_layers").is_some() && tc.get("dim").is_some();
         let is_nemochonk = is_mistral_params
             && (tc.get("hybrid_layer_pattern").is_some()
@@ -608,6 +608,8 @@ impl LlmConfig {
             "language_model.".to_string()
         } else if src.has_tensor("model.embed_tokens.weight") {
             "model.".to_string()
+        } else if src.has_tensor("lm.embed_tokens.weight") {
+            "lm.".to_string()
         } else {
             String::new()
         };
@@ -623,6 +625,7 @@ impl LlmConfig {
         let norm_weight_offset = if src.jang_norm_plus1_applied() {
             0.0
         } else if matches!(arch, ArchKind::Gemma | ArchKind::Qwen4 | ArchKind::Qwen4Moe)
+            || matches!(mt, "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text")
             || tc.get("use_gemma_norm").and_then(|v| v.as_bool()).unwrap_or(false)
             || tc.get("layernorm_zero_centered_gamma").and_then(|v| v.as_bool()).unwrap_or(false)
         {

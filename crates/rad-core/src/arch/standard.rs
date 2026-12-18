@@ -2979,6 +2979,34 @@ impl StandardLlm {
     pub fn step(&mut self, tok: i32) -> Result<i32> {
         self.step_fast(tok)
     }
+    pub fn step_hidden_in(&mut self, hidden_in: &[f32]) -> Result<Vec<f32>> {
+        let pos = self.pos;
+        if pos >= self.max_ctx {
+            self.reset();
+        }
+        let cur_pos = self.pos;
+        self.forward_chunk_ext(None, Some(hidden_in), &[cur_pos as i32], cur_pos, None, None, None)?;
+        self.pos = cur_pos + 1;
+        let s = self.stream;
+        let n_embd = self.cfg.n_embd;
+        unsafe {
+            ops_ext::rad_llm_rmsnorm(
+                s,
+                self.cur.ptr as *const f32,
+                self.out_norm.ptr as *const f32,
+                self.norm_buf.ptr as *mut f32,
+                n_embd as i32,
+                1,
+                self.cfg.rms_eps,
+                self.cfg.norm_weight_offset,
+            );
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut out = vec![0.0f32; n_embd];
+        let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n_embd * 4) };
+        dev_copy_to_host(&self.norm_buf, raw)?;
+        Ok(out)
+    }
     pub fn copy_logits(&mut self) -> Result<Vec<f32>> {
         self.materialize_logits_if_screened()?;
         let mut out = vec![0.0f32; self.cfg.vocab_size];

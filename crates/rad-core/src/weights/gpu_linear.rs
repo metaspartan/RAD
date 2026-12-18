@@ -66,6 +66,30 @@ unsafe fn gemm_f32_safe(
 }
 
 impl GpuLinear {
+    pub fn from_f32_rows(w_f32: &[f32], n_out: usize, n_in: usize) -> Result<Self> {
+        if w_f32.len() < n_out * n_in {
+            anyhow::bail!("from_f32_rows buffer too small: {} < {}", w_f32.len(), n_out * n_in);
+        }
+        if (n_in & 31) == 0 && n_in >= 64 {
+            let n_blk = n_in / 32;
+            let mut q8 = vec![0u8; n_out * n_blk * 34];
+            for r in 0..n_out {
+                let row = &w_f32[r * n_in..(r + 1) * n_in];
+                for b in 0..n_blk {
+                    let mut arr = [0.0f32; 32];
+                    arr.copy_from_slice(&row[b * 32..(b + 1) * 32]);
+                    let off = (r * n_blk + b) * 34;
+                    crate::weights::dequant::quantize_32_to_q8_0(&arr, &mut q8[off..off + 34]);
+                }
+            }
+            let mut w = dev_alloc(q8.len())?;
+            crate::weights::dev_copy_from(&mut w, &q8, None)?;
+            return Ok(Self { w, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() });
+        }
+        let w = crate::weights::upload_f32(&w_f32[..n_out * n_in])?;
+        Ok(Self { w, bias: None, fmt: LinearFormat::F32, n_out, n_in, lora: Vec::new() })
+    }
+
     pub fn with_lora(mut self, lora: Vec<GpuLoraAdapter>) -> Self {
         self.lora = lora;
         self
