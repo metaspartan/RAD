@@ -557,7 +557,15 @@ impl FishRealtime1Engine {
         let Some(ref tk) = self.tokenizer else {
             return Ok(text_hint.unwrap_or("").to_string());
         };
-        let mut prompt_ids: Vec<i32> = Vec::with_capacity(64 + n_audio_tok);
+        let mut prompt_ids: Vec<i32> = Vec::with_capacity(96 + n_audio_tok);
+        prompt_ids.push(FISH_RT1_IM_START_ID);
+        if let Ok(enc) = tk.encode("system\nYou are a helpful voice assistant. Listen to the user audio and answer concisely in English.", false) {
+            prompt_ids.extend(enc.get_ids().iter().map(|&id| id as i32));
+        }
+        prompt_ids.push(FISH_RT1_EOS_ID);
+        if let Ok(enc) = tk.encode("\n", false) {
+            prompt_ids.extend(enc.get_ids().iter().map(|&id| id as i32));
+        }
         prompt_ids.push(FISH_RT1_IM_START_ID);
         if let Ok(enc) = tk.encode("user\n", false) {
             prompt_ids.extend(enc.get_ids().iter().map(|&id| id as i32));
