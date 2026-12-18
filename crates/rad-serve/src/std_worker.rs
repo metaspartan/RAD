@@ -634,6 +634,7 @@ pub(crate) fn run_standard_worker(
     let mut suffix_corpus: Option<SuffixCorpus> = SuffixCorpus::from_env();
     let mut suffix_stats = AdaptiveSuffixStats::new();
     let mut last_active = Instant::now();
+    let mut last_multi_at: Option<Instant> = None;
 
     loop {
         if ui.take_clear_cache() {
@@ -683,6 +684,7 @@ pub(crate) fn run_standard_worker(
         }
         if active.is_empty() && prefilling.is_empty() && pending.is_empty() {
             metrics.requests_prefilling.store(0, Ordering::Relaxed);
+            let mut idle_ticks: u32 = 0;
             loop {
                 match rx.try_recv() {
                     Ok(job) => {
@@ -704,75 +706,81 @@ pub(crate) fn run_standard_worker(
                     }
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
                 }
-                if ui.take_clear_cache() {
-                    sys_snaps.clear();
-                    last_snap = None;
-                    if let Some(ref mut b) = loaded {
-                        b.engine.clear_gpu_in_place_snap();
-                    }
-                    if let Some(ref mf) = mflash {
-                        mf.clear();
-                        crate::mflash_hook::mflash_sync_telemetry(Some(mf), &metrics, &ui);
-                    }
-                    ui.set_prefix_cache_stats(0, 0);
-                }
-                let rt = ui.get_settings();
-                let should_unload = tp_ref.is_none() && (ui.take_llm_unload()
-                    || (loaded.is_some()
-                        && rt.smart_unload_enabled
-                        && last_active.elapsed().as_secs() >= rt.idle_unload_secs.max(15)));
-                if should_unload {
-                    if let Some(b) = loaded.take() {
-                        if let Some(ls) = last_snap.take() {
-                            if ls.target.kv_in_place {
-                                crate::mflash_hook::mflash_spill_in_place(
-                                    mflash.as_ref(),
-                                    &b.engine,
-                                    b.ubtree.as_ref(),
-                                    b.mtp.as_ref(),
-                                    ls,
-                                    &metrics,
-                                    &ui,
-                                );
-                            }
+                if loaded.is_none() || (idle_ticks % 50) == 0 {
+                    if ui.take_clear_cache() {
+                        sys_snaps.clear();
+                        last_snap = None;
+                        if let Some(ref mut b) = loaded {
+                            b.engine.clear_gpu_in_place_snap();
                         }
                         if let Some(ref mf) = mflash {
-                            mf.flush();
+                            mf.clear();
                             crate::mflash_hook::mflash_sync_telemetry(Some(mf), &metrics, &ui);
                         }
-                        sys_snaps.clear();
-                        drop(b);
-                        rad_core::clear_gpu_caches();
                         ui.set_prefix_cache_stats(0, 0);
-                        ui.set_llm_resident(false);
-                        ui.release_vram_owner(1);
-                        ui.push_log("info", "memory", format!("{model_name} unloaded to standby"));
                     }
-                }
-                if ui.take_llm_load() && loaded.is_none() {
-                    ui.set_llm_loading(true);
-                    if ui.acquire_vram_owner(1, 300_000) {
-                        let t0 = Instant::now();
-                        match load_std_engine_bundle(&reload_spec, want_seqs) {
-                            Ok(b) => {
-                                free_seqs = (0..b.max_seqs).rev().collect();
-                                loaded = Some(b);
-                                last_active = Instant::now();
-                                ui.set_llm_resident(true);
-                                ui.push_log("info", "memory", format!("{model_name} loaded in {:.2}s", t0.elapsed().as_secs_f64()));
+                    let rt = ui.get_settings();
+                    let should_unload = tp_ref.is_none() && (ui.take_llm_unload()
+                        || (loaded.is_some()
+                            && rt.smart_unload_enabled
+                            && last_active.elapsed().as_secs() >= rt.idle_unload_secs.max(15)));
+                    if should_unload {
+                        if let Some(b) = loaded.take() {
+                            if let Some(ls) = last_snap.take() {
+                                if ls.target.kv_in_place {
+                                    crate::mflash_hook::mflash_spill_in_place(
+                                        mflash.as_ref(),
+                                        &b.engine,
+                                        b.ubtree.as_ref(),
+                                        b.mtp.as_ref(),
+                                        ls,
+                                        &metrics,
+                                        &ui,
+                                    );
+                                }
                             }
-                            Err(e) => {
-                                ui.set_llm_loading(false);
-                                ui.release_vram_owner(1);
-                                ui.push_log("error", "memory", format!("{model_name} load failed: {e}"));
+                            if let Some(ref mf) = mflash {
+                                mf.flush();
+                                crate::mflash_hook::mflash_sync_telemetry(Some(mf), &metrics, &ui);
                             }
+                            sys_snaps.clear();
+                            drop(b);
+                            rad_core::clear_gpu_caches();
+                            ui.set_prefix_cache_stats(0, 0);
+                            ui.set_llm_resident(false);
+                            ui.release_vram_owner(1);
+                            ui.push_log("info", "memory", format!("{model_name} unloaded to standby"));
                         }
-                    } else {
-                        ui.set_llm_loading(false);
+                    }
+                    if ui.take_llm_load() && loaded.is_none() {
+                        ui.set_llm_loading(true);
+                        if ui.acquire_vram_owner(1, 300_000) {
+                            let t0 = Instant::now();
+                            match load_std_engine_bundle(&reload_spec, want_seqs) {
+                                Ok(b) => {
+                                    free_seqs = (0..b.max_seqs).rev().collect();
+                                    loaded = Some(b);
+                                    last_active = Instant::now();
+                                    ui.set_llm_resident(true);
+                                    ui.push_log("info", "memory", format!("{model_name} loaded in {:.2}s", t0.elapsed().as_secs_f64()));
+                                }
+                                Err(e) => {
+                                    ui.set_llm_loading(false);
+                                    ui.release_vram_owner(1);
+                                    ui.push_log("error", "memory", format!("{model_name} load failed: {e}"));
+                                }
+                            }
+                        } else {
+                            ui.set_llm_loading(false);
+                        }
                     }
                 }
-                let sleep_ms = if loaded.is_some() { 25 } else { 200 };
-                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                idle_ticks = idle_ticks.wrapping_add(1);
+                if loaded.is_some() {
+                    std::thread::sleep(std::time::Duration::from_micros(500));
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
             }
         }
         while let Ok(job) = rx.try_recv() {
@@ -839,15 +847,20 @@ pub(crate) fn run_standard_worker(
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(256);
 
+        if active.len() >= 2 || pending.len() >= 2 {
+            last_multi_at = Some(Instant::now());
+        }
         if prefilling.is_empty() && !pending.is_empty() && free_seqs.len() >= 2 && engine.supports_multi_spec() {
-            if active.is_empty() && pending[0].prompt_ids.len() <= 2048 && !pending[0].echo_logprobs && !pending[0].json_grammar {
+            let recent_multi = last_multi_at.map(|t| t.elapsed() < std::time::Duration::from_secs(2)).unwrap_or(false);
+            if active.is_empty() && (pending.len() >= 2 || recent_multi) && pending[0].prompt_ids.len() <= 2048 && !pending[0].echo_logprobs && !pending[0].json_grammar {
                 let max_polls = if free_seqs.len() >= 32 { 60 } else { 10 };
                 let quiet_lim = if free_seqs.len() >= 32 { 5u8 } else { 2u8 };
                 let mut quiet = 0u8;
                 for _ in 0..max_polls {
                     let before = pending.len();
-                    std::thread::sleep(std::time::Duration::from_millis(if before == 1 { 3 } else { 4 }));
+                    std::thread::sleep(std::time::Duration::from_millis(if before == 1 { 2 } else { 3 }));
                     while let Ok(job) = rx.try_recv() { pending.push(job); }
+                    if pending.len() >= 2 { last_multi_at = Some(Instant::now()); }
                     if pending.len() == before { quiet += 1; if before == 1 || quiet >= quiet_lim { break; } } else { quiet = 0; }
                 }
             }
@@ -1691,7 +1704,8 @@ pub(crate) fn run_standard_worker(
                             .and_then(|dr| dr.swa_keep_tail())
                             .map(|w| start_pos + w < prompt_n)
                             .unwrap_or(false));
-                if !active.is_empty() && rem > chunk_lim {
+                let active_chunk_lim = if prefill_chunk_size > 0 { chunk_lim } else { 512.min(chunk_lim) };
+                if !active.is_empty() && rem > active_chunk_lim {
                     prefilling.push(StdPrefillSlot {
                         seq,
                         job,
@@ -2014,7 +2028,7 @@ pub(crate) fn run_standard_worker(
             continue;
         }
 
-        if active.len() == 1 && active[0].seq == 0 && active[0].ubtree_synced && ubtree.is_some() && pending.is_empty() {
+        if active.len() == 1 && active[0].seq == 0 && active[0].ubtree_synced && ubtree.is_some() && (pending.is_empty() || free_seqs.is_empty()) {
             let dr = ubtree.as_mut().unwrap();
             let slot = &mut active[0];
             let base_nodes = if ubtree_nodes >= 2 { ubtree_nodes } else { dr.default_tree_nodes };
@@ -2042,7 +2056,7 @@ pub(crate) fn run_standard_worker(
                 };
                 let step_res = (|| -> anyhow::Result<(Vec<i32>, Vec<i32>, i32)> {
                     let mut used_suffix = false;
-                    let suf_max = std::env::var("RAD_SUFFIX_CAP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
+                    let suf_max = std::env::var("RAD_SUFFIX_CAP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16);
                     let suf_cap = eff_nodes
                         .max(suf_max)
                         .min(avail_ctx)
@@ -2436,7 +2450,7 @@ pub(crate) fn run_standard_worker(
         let is_long_multi = active.len() >= 3 && active.iter().any(|slot| engine.seq_pos(slot.seq) >= 4096);
         let want_multi_ubt = runtime_spec_enabled
             && engine.supports_multi_spec()
-            && pending.is_empty()
+            && (pending.is_empty() || free_seqs.is_empty())
             && active.len() <= max_multi_spec_users
             && !(is_long_multi && long_k < 2)
             && (active.len() >= 2 || (active.len() == 1 && active[0].seq != 0))

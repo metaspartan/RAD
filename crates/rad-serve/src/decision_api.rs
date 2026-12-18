@@ -1394,6 +1394,28 @@ impl DecisionEngineHandle {
         Ok(Arc::new(Self { arch, model_id, path, backend }))
     }
 
+    pub(crate) fn encode_embedding(&self, text: &str, image_b64: Option<&str>) -> Result<(Vec<f32>, Option<f32>, usize), String> {
+        match &self.backend {
+            LoadedDecisionBackend::Needle3(eng) => {
+                let (mut v, conf, nt) = eng.encode(text);
+                l2_normalize(&mut v);
+                Ok((v, Some(conf), nt))
+            }
+            LoadedDecisionBackend::Mirage(eng) => {
+                let (v, nt) = eng.encode(text, image_b64);
+                Ok((v, None, nt))
+            }
+            LoadedDecisionBackend::Clef2(eng) => {
+                let (mut v, nt) = eng.project_text(text);
+                l2_normalize(&mut v);
+                Ok((v, None, nt))
+            }
+            LoadedDecisionBackend::Laya(_) => {
+                Err("Laya is a typed-decision model; use needle3 or mirage for /v1/embeddings".to_string())
+            }
+        }
+    }
+
     fn score_question(
         &self,
         state_text: &str,
@@ -2140,7 +2162,7 @@ fn find_local_decision_model_path(st: &Arc<AppState>, want_model: &str) -> Optio
         }
     }
     if is_generic_decision_alias(want_model) {
-        for pref in ["laya", "needle3", "mirage", "clef-2"] {
+        for pref in ["laya", "clef-2"] {
             if let Some(found) = all.iter().find(|it| it["arch"].as_str() == Some(pref)) {
                 if let Some(p) = found["path"].as_str() {
                     return Some(PathBuf::from(p));
@@ -2377,9 +2399,14 @@ pub(crate) fn scan_local_decision_models(models_dir: &Path) -> Vec<Value> {
         }
         if let Some(arch) = DecisionArch::detect(&p) {
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or(arch.id()).to_string();
+            let category = match arch {
+                DecisionArch::Needle3 | DecisionArch::Mirage => "embeddings_router",
+                DecisionArch::Laya | DecisionArch::Clef2 | DecisionArch::Kev4B => "decision",
+            };
             found.push(json!({
                 "name": name,
                 "arch": arch.id(),
+                "category": category,
                 "label": arch.label(),
                 "path": p.to_string_lossy(),
             }));
@@ -2425,11 +2452,11 @@ pub(crate) async fn ui_decisions_models(State(st): State<Arc<AppState>>) -> Resp
         })
     });
     let catalog = vec![
-        json!({ "name": "laya", "repo": "convaiinnovations/laya", "arch": "laya", "size": "2.2 GB", "desc": "Non-autoregressive calibrated decision engine (ModernBERT-Large + 2-layer head + Jev/SystemOne/OpenAI Decisions)" }),
-        json!({ "name": "needle3", "repo": "Cactus-Compute/needle3", "arch": "needle3", "size": "275 MB", "desc": "121M ultra-fast Engram + Hadamard tool-calling, routing & confidence model" }),
-        json!({ "name": "mirage", "repo": "Cactus-Compute/mirage", "arch": "mirage", "size": "229 MB", "desc": "Compact multimodal vision-decision, object detection, OCR & extraction model" }),
-        json!({ "name": "clef-2", "repo": "Cloudflare/clef-2", "arch": "clef-2", "size": "70 GB", "desc": "Cloudflare Qwen4 multimodal joint-schema decision model (single forward pass)" }),
-        json!({ "name": "kev-4b", "repo": "jaredpalmer/kev-4b", "arch": "kev-4b", "size": "180 MB", "desc": "Qwen3.5-4B calibrated multiple-choice SystemOne LoRA + pointer decision head (requires Qwen3.5-4B-Base)" }),
+        json!({ "name": "laya", "repo": "convaiinnovations/laya", "arch": "laya", "category": "decision", "endpoints": ["/v1/systemone", "/v1/decisions", "/v1/classify"], "size": "2.2 GB", "desc": "Non-autoregressive calibrated typed-decision engine (ModernBERT-Large + 2-layer head + Jev/SystemOne/OpenAI Decisions)" }),
+        json!({ "name": "clef-2", "repo": "Cloudflare/clef-2", "arch": "clef-2", "category": "decision", "endpoints": ["/v1/systemone", "/v1/decisions"], "size": "70 GB", "desc": "Cloudflare Qwen4 multimodal joint-schema decision model (single forward pass)" }),
+        json!({ "name": "kev-4b", "repo": "jaredpalmer/kev-4b", "arch": "kev-4b", "category": "decision", "endpoints": ["/v1/systemone", "/v1/decisions"], "size": "180 MB", "desc": "Qwen3.5-4B calibrated multiple-choice SystemOne LoRA + pointer decision head (requires Qwen3.5-4B-Base)" }),
+        json!({ "name": "needle3", "repo": "Cactus-Compute/needle3", "arch": "needle3", "category": "embeddings_router", "endpoints": ["/v1/embeddings", "/v1/tools/route", "/v1/extract"], "size": "275 MB", "desc": "121M compact on-device model for tool/function routing, structured extraction, and text embeddings" }),
+        json!({ "name": "mirage", "repo": "Cactus-Compute/mirage", "arch": "mirage", "category": "embeddings_router", "endpoints": ["/v1/embeddings", "/v1/extract"], "size": "229 MB", "desc": "Compact multimodal text+image embedding, retrieval, and extraction model" }),
     ];
     Json(json!({
         "active": active,
@@ -2466,5 +2493,384 @@ pub(crate) async fn ui_decisions_switch(
         }
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": format!("{e}") }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct EmbeddingsRequest {
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    pub(crate) input: Value,
+    #[serde(default)]
+    pub(crate) image: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ToolRouteRequest {
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) input: Option<Value>,
+    #[serde(default)]
+    pub(crate) messages: Option<Value>,
+    pub(crate) tools: Vec<Value>,
+    #[serde(default)]
+    pub(crate) top_k: Option<usize>,
+    #[serde(default)]
+    pub(crate) threshold: Option<f32>,
+    #[serde(default)]
+    pub(crate) image: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ExtractRequest {
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    pub(crate) input: Value,
+    pub(crate) schema: serde_json::Map<String, Value>,
+    #[serde(default)]
+    pub(crate) image: Option<String>,
+}
+
+fn find_local_embed_model_path(st: &Arc<AppState>, want_model: &str, prefer_multimodal: bool) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(d) = st.ui.get_models_dir() {
+        dirs.push(d);
+    }
+    let cache_root = crate::models_hub::models_cache_root();
+    if !dirs.iter().any(|d| d == &cache_root) {
+        dirs.push(cache_root);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let hm = PathBuf::from(home).join("models");
+        if hm.is_dir() && !dirs.iter().any(|d| d == &hm) {
+            dirs.push(hm);
+        }
+    }
+    let mut all = Vec::new();
+    for d in &dirs {
+        for item in scan_local_decision_models(d) {
+            all.push(item);
+        }
+    }
+    let w = want_model.trim().to_ascii_lowercase();
+    let generic = w.is_empty() || w == "auto" || w == "default" || w == "embeddings";
+    if generic {
+        let prefs: [&str; 2] = if prefer_multimodal { ["mirage", "needle3"] } else { ["needle3", "mirage"] };
+        for pref in prefs {
+            if let Some(found) = all.iter().find(|it| it["arch"].as_str() == Some(pref)) {
+                if let Some(p) = found["path"].as_str() {
+                    return Some(PathBuf::from(p));
+                }
+            }
+        }
+        return None;
+    }
+    for item in &all {
+        let name = item["name"].as_str().unwrap_or("").to_ascii_lowercase();
+        let arch = item["arch"].as_str().unwrap_or("").to_ascii_lowercase();
+        if (arch == "needle3" || arch == "mirage" || arch == "clef-2")
+            && (name == w || arch == w || name.contains(&w) || arch.contains(&w))
+        {
+            if let Some(p) = item["path"].as_str() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    None
+}
+
+async fn resolve_embed_engine(st: &Arc<AppState>, want_model: &str, prefer_multimodal: bool) -> Result<Arc<DecisionEngineHandle>, String> {
+    let w = want_model.trim().to_ascii_lowercase();
+    let generic = w.is_empty() || w == "auto" || w == "default" || w == "embeddings";
+    let loaded = st.get_embed_engine();
+    if let Some(ref d) = loaded {
+        if !generic && (d.model_id.to_ascii_lowercase().contains(&w) || d.arch.id() == w) {
+            return Ok(d.clone());
+        }
+    }
+    let path = find_local_embed_model_path(st, &w, prefer_multimodal)
+        .ok_or_else(|| "no local embedding/routing model found (download needle3 or mirage into models dir)".to_string())?;
+    if let Some(ref d) = loaded {
+        if d.path == path {
+            return Ok(d.clone());
+        }
+    }
+    let _guard = st.switch_lock.lock().await;
+    let handle = tokio::task::spawn_blocking(move || DecisionEngineHandle::load(path))
+        .await
+        .map_err(|e| format!("{e}"))??;
+    st.set_embed_engine(Some(handle.clone()));
+    Ok(handle)
+}
+
+pub(crate) async fn handle_embeddings(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<EmbeddingsRequest>,
+) -> Response {
+    let t0 = Instant::now();
+    let want = req.model.as_deref().unwrap_or("auto");
+    let mut items: Vec<(String, Option<String>)> = Vec::new();
+    match &req.input {
+        Value::String(s) => items.push((s.clone(), req.image.clone())),
+        Value::Array(arr) => {
+            for item in arr {
+                let (txt, img) = extract_input_text_and_image(item);
+                items.push((txt, img.or_else(|| req.image.clone())));
+            }
+        }
+        other => {
+            let (txt, img) = extract_input_text_and_image(other);
+            items.push((txt, img.or_else(|| req.image.clone())));
+        }
+    }
+    if items.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "input must not be empty" }))).into_response();
+    }
+    let has_img = items.iter().any(|(_, im)| im.is_some());
+    let eng = match resolve_embed_engine(&st, want, has_img).await {
+        Ok(e) => e,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let eng_c = eng.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, usize, usize), String> {
+        let mut data = Vec::with_capacity(items.len());
+        let mut total_toks = 0usize;
+        let mut dims = 0usize;
+        for (idx, (txt, img)) in items.iter().enumerate() {
+            let (vec, conf, nt) = eng_c.encode_embedding(txt, img.as_deref())?;
+            dims = vec.len();
+            total_toks += nt;
+            let mut obj = json!({
+                "object": "embedding",
+                "index": idx,
+                "embedding": vec
+            });
+            if let Some(c) = conf {
+                obj["confidence"] = json!((c * 10000.0).round() / 10000.0);
+            }
+            data.push(obj);
+        }
+        Ok((data, total_toks, dims))
+    })
+    .await;
+    match res {
+        Ok(Ok((data, total_toks, dims))) => Json(json!({
+            "object": "list",
+            "model": eng.model_id,
+            "architecture": eng.arch.id(),
+            "dimensions": dims,
+            "elapsed_ms": (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0,
+            "data": data,
+            "usage": {
+                "prompt_tokens": total_toks,
+                "total_tokens": total_toks
+            }
+        }))
+        .into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{e}") }))).into_response(),
+    }
+}
+
+pub(crate) async fn handle_tools_route(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<ToolRouteRequest>,
+) -> Response {
+    let t0 = Instant::now();
+    if req.tools.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "tools list must not be empty" }))).into_response();
+    }
+    let (query_text, img_from_in) = if let Some(ref v) = req.input {
+        extract_input_text_and_image(v)
+    } else if let Some(ref m) = req.messages {
+        extract_input_text_and_image(m)
+    } else {
+        (String::new(), None)
+    };
+    let img = req.image.clone().or(img_from_in);
+    let want = req.model.as_deref().unwrap_or("needle3");
+    let eng = match resolve_embed_engine(&st, want, img.is_some()).await {
+        Ok(e) => e,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let top_k = req.top_k.unwrap_or(3).clamp(1, req.tools.len());
+    let threshold = req.threshold.unwrap_or(0.25);
+    let tools = req.tools;
+    let eng_c = eng.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, Option<f32>, usize), String> {
+        let (q_vec, q_conf, q_toks) = eng_c.encode_embedding(&query_text, img.as_deref())?;
+        let mut raw_scores = Vec::with_capacity(tools.len());
+        let mut names = Vec::with_capacity(tools.len());
+        let mut descs = Vec::with_capacity(tools.len());
+        for (idx, t) in tools.iter().enumerate() {
+            let fn_obj = t.get("function").unwrap_or(t);
+            let name = fn_obj.get("name").and_then(|x| x.as_str()).map(|s| s.to_string()).unwrap_or_else(|| format!("tool_{idx}"));
+            let desc = fn_obj.get("description").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let params = fn_obj.get("parameters").map(|p| serde_json::to_string(p).unwrap_or_default()).unwrap_or_default();
+            let spec = format!("{name}: {desc} {params}");
+            let (t_vec, _, _) = eng_c.encode_embedding(&spec, None)?;
+            let cos = dot_f32(&q_vec, &t_vec);
+            let lex = lexical_overlap_score(&query_text, &format!("{name} {desc}"));
+            raw_scores.push(cos * 10.0 + lex * 4.5);
+            names.push(name);
+            descs.push(desc);
+        }
+        let probs = softmax_temp(&raw_scores, 1.0);
+        let mut order: Vec<usize> = (0..tools.len()).collect();
+        order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
+        let mut ranked = Vec::with_capacity(top_k);
+        for &i in order.iter().take(top_k) {
+            ranked.push(json!({
+                "name": names[i],
+                "description": descs[i],
+                "probability": (probs[i] * 10000.0).round() / 10000.0,
+                "score": (raw_scores[i] * 1000.0).round() / 1000.0,
+                "should_call": probs[i] >= threshold
+            }));
+        }
+        Ok((ranked, q_conf, q_toks))
+    })
+    .await;
+    match res {
+        Ok(Ok((ranked, q_conf, q_toks))) => {
+            let best = ranked.first().cloned().unwrap_or(Value::Null);
+            Json(json!({
+                "object": "tool.route",
+                "model": eng.model_id,
+                "architecture": eng.arch.id(),
+                "elapsed_ms": (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0,
+                "selected_tool": best.get("name").cloned().unwrap_or(Value::Null),
+                "should_call": best.get("should_call").and_then(|v| v.as_bool()).unwrap_or(false),
+                "confidence": q_conf.map(|c| (c * 10000.0).round() / 10000.0),
+                "matches": ranked,
+                "usage": {
+                    "prompt_tokens": q_toks,
+                    "total_tokens": q_toks
+                }
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{e}") }))).into_response(),
+    }
+}
+
+pub(crate) async fn handle_extract(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<ExtractRequest>,
+) -> Response {
+    let t0 = Instant::now();
+    if req.schema.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "schema must contain at least one field" }))).into_response();
+    }
+    let (input_text, img_from_in) = extract_input_text_and_image(&req.input);
+    let img = req.image.clone().or(img_from_in);
+    let want = req.model.as_deref().unwrap_or(if img.is_some() { "mirage" } else { "needle3" });
+    let eng = match resolve_embed_engine(&st, want, img.is_some()).await {
+        Ok(e) => e,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let schema = req.schema;
+    let eng_c = eng.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(serde_json::Map<String, Value>, serde_json::Map<String, Value>, usize), String> {
+        let (doc_vec, doc_conf, doc_toks) = eng_c.encode_embedding(&input_text, img.as_deref())?;
+        let mut spans: Vec<String> = Vec::new();
+        for line in input_text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                spans.push(trimmed.to_string());
+                for part in trimmed.split(&[',', ';'][..]) {
+                    let pt = part.trim();
+                    if pt.len() >= 2 && pt != trimmed {
+                        spans.push(pt.to_string());
+                    }
+                }
+            }
+        }
+        let mut fields = serde_json::Map::new();
+        let mut confs = serde_json::Map::new();
+        for (fname, fspec) in &schema {
+            let ftype = fspec.get("type").and_then(|v| v.as_str()).unwrap_or("string").to_ascii_lowercase();
+            let fdesc = fspec.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(enum_arr) = fspec.get("enum").and_then(|v| v.as_array()) {
+                let mut scores = Vec::with_capacity(enum_arr.len());
+                let mut labels = Vec::with_capacity(enum_arr.len());
+                for ev in enum_arr {
+                    let es = ev.as_str().map(|s| s.to_string()).unwrap_or_else(|| ev.to_string());
+                    let cand_txt = format!("{fname} ({fdesc}): {es}");
+                    let (ev_vec, _, _) = eng_c.encode_embedding(&cand_txt, None)?;
+                    let sc = dot_f32(&doc_vec, &ev_vec) * 10.0 + lexical_overlap_score(&input_text, &es) * 5.0;
+                    scores.push(sc);
+                    labels.push(ev.clone());
+                }
+                let probs = softmax_temp(&scores, 1.0);
+                if let Some((bi, &bp)) = probs.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)) {
+                    fields.insert(fname.clone(), labels[bi].clone());
+                    confs.insert(fname.clone(), json!((bp * 10000.0).round() / 10000.0));
+                }
+                continue;
+            }
+            if ftype == "boolean" || ftype == "bool" {
+                let (vt, _, _) = eng_c.encode_embedding(&format!("{fname} {fdesc}: yes true confirmed"), None)?;
+                let (vf, _, _) = eng_c.encode_embedding(&format!("{fname} {fdesc}: no false absent denied"), None)?;
+                let st_v = dot_f32(&doc_vec, &vt) * 10.0;
+                let sf_v = dot_f32(&doc_vec, &vf) * 10.0;
+                let probs = softmax_temp(&[st_v, sf_v], 1.0);
+                fields.insert(fname.clone(), json!(probs[0] >= probs[1]));
+                confs.insert(fname.clone(), json!((probs[0].max(probs[1]) * 10000.0).round() / 10000.0));
+                continue;
+            }
+            let (q_vec, _, _) = eng_c.encode_embedding(&format!("{fname}: {fdesc}"), None)?;
+            let mut best_span = String::new();
+            let mut best_sc = f32::NEG_INFINITY;
+            for sp in &spans {
+                let (sv, _, _) = eng_c.encode_embedding(sp, None)?;
+                let sc = dot_f32(&q_vec, &sv) + lexical_overlap_score(&format!("{fname} {fdesc}"), sp) * 0.6;
+                if sc > best_sc {
+                    best_sc = sc;
+                    best_span = sp.clone();
+                }
+            }
+            let extracted_str = if let Some((_, rhs)) = best_span.split_once(':') {
+                rhs.trim().to_string()
+            } else if let Some((_, rhs)) = best_span.split_once('=') {
+                rhs.trim().to_string()
+            } else {
+                best_span
+            };
+            let val = if ftype == "number" || ftype == "integer" {
+                let cleaned: String = extracted_str.chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
+                if ftype == "integer" {
+                    cleaned.parse::<i64>().map(|n| json!(n)).unwrap_or_else(|_| json!(extracted_str))
+                } else {
+                    cleaned.parse::<f64>().map(|n| json!(n)).unwrap_or_else(|_| json!(extracted_str))
+                }
+            } else {
+                json!(extracted_str)
+            };
+            fields.insert(fname.clone(), val);
+            let c = doc_conf.unwrap_or(0.5).max(best_sc.clamp(0.0, 1.0));
+            confs.insert(fname.clone(), json!((c * 10000.0).round() / 10000.0));
+        }
+        Ok((fields, confs, doc_toks))
+    })
+    .await;
+    match res {
+        Ok(Ok((fields, confs, doc_toks))) => Json(json!({
+            "object": "extract.response",
+            "model": eng.model_id,
+            "architecture": eng.arch.id(),
+            "elapsed_ms": (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0,
+            "data": fields,
+            "confidence": confs,
+            "usage": {
+                "prompt_tokens": doc_toks,
+                "total_tokens": doc_toks
+            }
+        }))
+        .into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{e}") }))).into_response(),
     }
 }

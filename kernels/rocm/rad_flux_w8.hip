@@ -1213,7 +1213,14 @@ static int rocm_w8_disabled() {
     if (dis < 0) {
         const char* no_w8 = getenv("RAD_NO_W8A8");
         const char* en_w8 = getenv("RAD_FLUX_W8A8");
-        dis = (no_w8 && no_w8[0] != '0') ? 1 : ((en_w8 && en_w8[0] != '0') ? 0 : 1);
+#if RAD_ROCM_IS_GFX11
+        int def_dis = 1;
+#else
+        int def_dis = 0;
+#endif
+        if (no_w8 && no_w8[0] != '0') dis = 1;
+        else if (en_w8) dis = (en_w8[0] != '0') ? 0 : 1;
+        else dis = def_dis;
     }
     return dis;
 }

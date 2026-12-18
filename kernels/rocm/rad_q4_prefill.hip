@@ -77,7 +77,9 @@ __global__ void rad_rocm_moe_gu_act_grouped_wmma_k(
     const uint4* uq_r = reinterpret_cast<const uint4*>(wu + (size_t)r_g * rbytes);
     const __half* ud_r = reinterpret_cast<const __half*>(wu + (size_t)r_g * rbytes + (size_t)nblk * 16u);
 
-    for (int cur = p0; cur < p1; cur += 32) {
+    int z_id = blockIdx.z;
+    int z_cnt = gridDim.z;
+    for (int cur = p0 + z_id * 32; cur < p1; cur += z_cnt * 32) {
         int cnt = min(32, p1 - cur);
         if (tid < 32) {
             int pr = (tid < cnt) ? d_exp_pairs[cur + tid] : d_exp_pairs[cur];
@@ -263,7 +265,9 @@ __global__ void rad_rocm_moe_dn_grouped_wmma_k(
     int t_c = tid >> 2;
     int kb_x = tid & 1;
 
-    for (int cur = p0; cur < p1; cur += 32) {
+    int z_id = blockIdx.z;
+    int z_cnt = gridDim.z;
+    for (int cur = p0 + z_id * 32; cur < p1; cur += z_cnt * 32) {
         int cnt = min(32, p1 - cur);
         if (tid < 32) {
             int pr = (tid < cnt) ? d_exp_pairs[cur + tid] : d_exp_pairs[cur];
@@ -554,7 +558,8 @@ extern "C" int rad_rocm_moe_gu_act_grouped_wmma(
     void* act_q8, int n_ff, int k_dim, int topk, int n_exp, int total_pairs, int act_kind)
 {
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
-    rad_rocm_moe_gu_act_grouped_wmma_k<<<dim3((n_ff + 31) / 32, gy), dim3(128), 0, s>>>(
+    int gz = (total_pairs >= 4096) ? 4 : ((total_pairs >= 1024) ? 2 : 1);
+    rad_rocm_moe_gu_act_grouped_wmma_k<<<dim3((n_ff + 31) / 32, gy, gz), dim3(128), 0, s>>>(
         w_gate_exps, w_up_exps, reinterpret_cast<const w_q8_1_blk*>(xq),
         d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act,
         reinterpret_cast<w_q8_1_blk*>(act_q8), n_ff, k_dim, topk, act_kind);
@@ -571,7 +576,8 @@ extern "C" int rad_rocm_moe_dn_grouped_wmma(
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
     int b_tok = (topk > 0) ? (total_pairs / topk) : total_pairs;
     if (use_wmma) {
-        rad_rocm_moe_dn_grouped_wmma_k<<<dim3((n_embd + 63) / 64, gy), dim3(128), 0, s>>>(
+        int gz = (total_pairs >= 4096) ? 4 : ((total_pairs >= 1024) ? 2 : 1);
+        rad_rocm_moe_dn_grouped_wmma_k<<<dim3((n_embd + 63) / 64, gy, gz), dim3(128), 0, s>>>(
             w_down_exps, reinterpret_cast<const w_q8_1_blk*>(act_q8), d_wtop,
             d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, slots, n_embd, n_ff);
     } else {

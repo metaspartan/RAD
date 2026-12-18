@@ -818,7 +818,7 @@ impl StandardLlm {
                     let mut c_buf = dev_alloc(c_bytes)?;
                     dev_copy_from(&mut c_buf, &vec![0u8; c_bytes], None)?;
                     conv_states.push(Some(c_buf));
-                    let gdn_f16 = cfg!(target_os = "macos") && gdn.head_dim == 128 && std::env::var("RAD_GDN_STATE_F16").map(|v| v != "0").unwrap_or(true);
+                    let gdn_f16 = gdn.head_dim == 128 && std::env::var("RAD_GDN_STATE_F16").map(|v| v != "0").unwrap_or(true);
                     let s_bytes = gdn.n_v_heads * gdn.head_dim * gdn.head_dim * if gdn_f16 { 2 } else { 4 };
                     let mut s_buf = dev_alloc(s_bytes)?;
                     dev_copy_from(&mut s_buf, &vec![0u8; s_bytes], None)?;

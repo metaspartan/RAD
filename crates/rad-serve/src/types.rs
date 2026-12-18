@@ -352,6 +352,7 @@ pub(crate) struct AppState {
     pub(crate) mesh3d_worker: std::sync::RwLock<Option<crate::mesh3d_api::Mesh3DWorkerHandle>>,
     pub(crate) audio_worker: std::sync::RwLock<Option<crate::audio_api::AudioWorkerHandle>>,
     pub(crate) decision_engine: std::sync::RwLock<Option<Arc<crate::decision_api::DecisionEngineHandle>>>,
+    pub(crate) embed_engine: std::sync::RwLock<Option<Arc<crate::decision_api::DecisionEngineHandle>>>,
     pub(crate) prefer_q4: bool,
     pub(crate) use_spec: bool,
     pub(crate) ubtree_nodes: usize,
@@ -447,6 +448,16 @@ impl AppState {
 
     pub(crate) fn set_decision_engine(&self, d: Option<Arc<crate::decision_api::DecisionEngineHandle>>) {
         if let Ok(mut g) = self.decision_engine.write() {
+            *g = d;
+        }
+    }
+
+    pub(crate) fn get_embed_engine(&self) -> Option<Arc<crate::decision_api::DecisionEngineHandle>> {
+        self.embed_engine.read().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) fn set_embed_engine(&self, d: Option<Arc<crate::decision_api::DecisionEngineHandle>>) {
+        if let Ok(mut g) = self.embed_engine.write() {
             *g = d;
         }
     }

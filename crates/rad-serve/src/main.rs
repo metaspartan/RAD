@@ -2541,6 +2541,7 @@ async fn async_main() -> anyhow::Result<()> {
         mesh3d_worker: std::sync::RwLock::new(mesh3d_worker),
         audio_worker: std::sync::RwLock::new(audio_worker),
         decision_engine: std::sync::RwLock::new(None),
+        embed_engine: std::sync::RwLock::new(None),
         prefer_q4: opts.prefer_q4,
         use_spec: opts.use_spec,
         ubtree_nodes: opts.ubtree_nodes,
@@ -2605,6 +2606,9 @@ async fn async_main() -> anyhow::Result<()> {
         .route("/v1/systemone", post(decision_api::handle_systemone))
         .route("/v1/decisions", post(decision_api::handle_openai_decisions))
         .route("/v1/classify", post(decision_api::handle_classify))
+        .route("/v1/embeddings", post(decision_api::handle_embeddings))
+        .route("/v1/tools/route", post(decision_api::handle_tools_route))
+        .route("/v1/extract", post(decision_api::handle_extract))
         .route("/v1/responses", post(responses_http).get(responses_ws))
         .route("/v1/messages", post(anthropic_messages)).route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/images/generations", post(openai_images_generations)).route("/v1/images/edits", post(openai_images_edits))

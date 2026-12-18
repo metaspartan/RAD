@@ -1553,7 +1553,7 @@ impl UBTreeDrafter {
     pub(crate) fn ensure_draft_vocab(&mut self, target: &StandardLlm) -> (i32, usize) {
         if !self.draft_vocab_init {
             self.draft_vocab_init = true;
-            let def_pref = if cfg!(target_os = "macos") && target.cfg.vocab_size == 248_320 { 49152 } else { 0 };
+            let def_pref = if target.cfg.vocab_size == 248_320 { 49152 } else { 0 };
             let pref = std::env::var("RAD_DFLASH_HOT_VOCAB")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
