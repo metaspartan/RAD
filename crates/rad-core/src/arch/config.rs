@@ -163,7 +163,7 @@ impl LlmConfig {
             "inkling2_loop" | "inkling2" => ArchKind::Inkling2,
             "qwen4_moe" | "qwen4moe" | "qwen4_next" | "qwen4_vl_moe" | "qwen4exp" | "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe_text" => ArchKind::Qwen4Moe,
             "qwen4" | "qwen4_text" | "qwen4_vl" | "qwen4vl" | "qwen4_dense" => ArchKind::Qwen4,
-            "qwen3moe" | "qwen3_moe" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen35moe" | "qwen3_8_moe" | "qwen3_8_next" | "qwen3_8_flash_next" | "ornith" | "ornith_moe" => ArchKind::Qwen3Moe,
+            "qwen3moe" | "qwen3_moe" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen35moe" | "qwen3_8_moe" | "qwen3_8_next" | "qwen3_8_flash_next" | "ornith" | "ornith_moe" | "fish_omni" | "fish_omni_text" => ArchKind::Qwen3Moe,
             "qwen3" | "qwen3vl" | "qwen3_vl" | "qwen3_vl_text" | "qwen35" | "qwen3_5" | "qwen3_5_text" | "qwen3_8" | "qwen3_8_text" | "qwen38" | "prism_hadamard_qwen35" => ArchKind::Qwen3,
             "qwen2" | "qwen2vl" | "qwen2_vl" | "qwen2_5_vl" => ArchKind::Qwen2,
             "gemma" | "gemma2" | "gemma3" | "gemma3_text" | "gemma3n" | "gemma4" | "gemma4_text" | "gemma4_moe" => ArchKind::Gemma,
@@ -624,6 +624,7 @@ impl LlmConfig {
             0.0
         } else if matches!(arch, ArchKind::Gemma | ArchKind::Qwen4 | ArchKind::Qwen4Moe)
             || tc.get("use_gemma_norm").and_then(|v| v.as_bool()).unwrap_or(false)
+            || tc.get("layernorm_zero_centered_gamma").and_then(|v| v.as_bool()).unwrap_or(false)
         {
             1.0
         } else {

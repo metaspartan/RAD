@@ -1,8 +1,8 @@
 use crate::config::AudioConfig;
 use crate::wav::resample_linear;
 use anyhow::{anyhow, Result};
-use rad_core::arch::ops_ext;
-use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
+use rad_core::arch::standard::StandardLlm;
+use rad_core::weights::{dev_alloc, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
 use std::sync::Mutex;
@@ -13,8 +13,12 @@ pub const FISH_RT1_OUTPUT_SR: u32 = 24000;
 pub const FISH_RT1_MEL_BINS: usize = 128;
 pub const FISH_RT1_N_FFT: usize = 400;
 pub const FISH_RT1_HOP: usize = 160;
-pub const FISH_RT1_AUDIO_PAD_ID: i32 = 248076;
+pub const FISH_RT1_IM_START_ID: i32 = 248045;
 pub const FISH_RT1_EOS_ID: i32 = 248046;
+pub const FISH_RT1_PAD_ID: i32 = 248044;
+pub const FISH_RT1_AUDIO_START_ID: i32 = 248070;
+pub const FISH_RT1_AUDIO_END_ID: i32 = 248071;
+pub const FISH_RT1_AUDIO_PAD_ID: i32 = 248076;
 
 fn hz_to_mel_slaney(hz: f32) -> f32 {
     let f_min = 0.0f32;
@@ -77,8 +81,7 @@ fn build_mel_filterbank(n_fft: usize, n_mels: usize, sr: u32) -> Vec<Vec<(usize,
 
 pub fn compute_log_mel_128(pcm_16k: &[f32]) -> (Vec<f32>, usize) {
     if pcm_16k.len() < FISH_RT1_N_FFT {
-        let padded = vec![0.0f32; FISH_RT1_N_FFT];
-        let mut p = padded;
+        let mut p = vec![0.0f32; FISH_RT1_N_FFT];
         let n = pcm_16k.len();
         p[..n].copy_from_slice(pcm_16k);
         return compute_log_mel_128(&p);
@@ -147,6 +150,90 @@ fn layer_norm_1d(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
     out
 }
 
+fn apply_rope_1d(vec: &mut [f32], n_heads: usize, hd: usize, pos: usize, base: f32) {
+    let half = hd / 2;
+    for h in 0..n_heads {
+        let off = h * hd;
+        for i in 0..half {
+            let freq = 1.0f32 / base.powf((2 * i) as f32 / hd as f32);
+            let ang = (pos as f32) * freq;
+            let (s, c) = ang.sin_cos();
+            let x0 = vec[off + i];
+            let x1 = vec[off + i + half];
+            vec[off + i] = x0 * c - x1 * s;
+            vec[off + i + half] = x0 * s + x1 * c;
+        }
+    }
+}
+
+struct Conv2dLayer {
+    c_out: usize,
+    c_in: usize,
+    w: Vec<f32>,
+    b: Vec<f32>,
+}
+
+impl Conv2dLayer {
+    fn load(src: &WeightSource, prefix: &str) -> Option<Self> {
+        let wn = format!("{prefix}.weight");
+        let bn = format!("{prefix}.bias");
+        let sh = src.tensor_shape(&wn).ok()?;
+        if sh.len() != 4 || sh[2] != 3 || sh[3] != 3 {
+            return None;
+        }
+        let w = src.load_f32(&wn).ok()?;
+        let b = src.load_f32(&bn).unwrap_or_else(|_| vec![0.0; sh[0]]);
+        Some(Self { c_out: sh[0], c_in: sh[1], w, b })
+    }
+
+    fn forward_s2_p1_gelu(&self, inp: &[f32], h_in: usize, w_in: usize) -> (Vec<f32>, usize, usize) {
+        let h_out = (h_in + 1) / 2;
+        let w_out = (w_in + 1) / 2;
+        let c_out = self.c_out;
+        let c_in = self.c_in;
+        let mut out = vec![0.0f32; c_out * h_out * w_out];
+        let hw_in = h_in * w_in;
+        let hw_out = h_out * w_out;
+        for oh in 0..h_out {
+            let ih0 = (oh as isize) * 2 - 1;
+            for ow in 0..w_out {
+                let iw0 = (ow as isize) * 2 - 1;
+                let mut patch = vec![0.0f32; c_in * 9];
+                for kh in 0..3isize {
+                    let ih = ih0 + kh;
+                    if ih < 0 || ih >= h_in as isize {
+                        continue;
+                    }
+                    let ih_u = ih as usize;
+                    for kw in 0..3isize {
+                        let iw = iw0 + kw;
+                        if iw < 0 || iw >= w_in as isize {
+                            continue;
+                        }
+                        let iw_u = iw as usize;
+                        let kidx = (kh as usize) * 3 + (kw as usize);
+                        let pix = ih_u * w_in + iw_u;
+                        for ci in 0..c_in {
+                            patch[ci * 9 + kidx] = inp[ci * hw_in + pix];
+                        }
+                    }
+                }
+                let opos = oh * w_out + ow;
+                let klen = c_in * 9;
+                for co in 0..c_out {
+                    let wrow = &self.w[co * klen..(co + 1) * klen];
+                    let mut acc = self.b[co];
+                    for i in 0..klen {
+                        acc += wrow[i] * patch[i];
+                    }
+                    out[co * hw_out + opos] = gelu(acc);
+                }
+            }
+        }
+        (out, h_out, w_out)
+    }
+}
+
 struct FishEncLayer {
     ln1_w: Vec<f32>,
     ln1_b: Vec<f32>,
@@ -164,6 +251,9 @@ struct FishAudioEncoder {
     d_model: usize,
     output_dim: usize,
     n_heads: usize,
+    conv1: Option<Conv2dLayer>,
+    conv2: Option<Conv2dLayer>,
+    conv3: Option<Conv2dLayer>,
     conv_out: Option<GpuLinear>,
     layers: Vec<FishEncLayer>,
     ln_post_w: Vec<f32>,
@@ -185,6 +275,9 @@ impl FishAudioEncoder {
             .ok()
             .and_then(|s| s.first().copied())
             .unwrap_or(2048);
+        let conv1 = Conv2dLayer::load(src, "audio_encoder.conv2d1");
+        let conv2 = Conv2dLayer::load(src, "audio_encoder.conv2d2");
+        let conv3 = Conv2dLayer::load(src, "audio_encoder.conv2d3");
         let conv_out = src
             .load_linear_gpu("audio_encoder.conv_out.weight", None, LinearFormat::Q8_0)
             .ok();
@@ -222,6 +315,9 @@ impl FishAudioEncoder {
             d_model,
             output_dim,
             n_heads: (d_model / 64).max(1),
+            conv1,
+            conv2,
+            conv3,
             conv_out,
             layers,
             ln_post_w,
@@ -231,42 +327,8 @@ impl FishAudioEncoder {
         }
     }
 
-    fn encode_audio(&self, s: HipStream, pcm_16k: &[f32], d_xq: &DevBuf) -> Result<Vec<Vec<f32>>> {
+    fn encode_audio(&self, s: HipStream, pcm_16k: &[f32], d_xq: &DevBuf) -> Result<Vec<f32>> {
         let (mel, n_frames) = compute_log_mel_128(pcm_16k);
-        let stride = 8usize;
-        let n_tok = (n_frames / stride).clamp(1, 32);
-        let mut seq = vec![vec![0.0f32; self.d_model]; n_tok];
-        for t in 0..n_tok {
-            let f0 = (t * stride).min(n_frames.saturating_sub(1));
-            let f1 = ((t + 1) * stride).min(n_frames);
-            let mut pooled = vec![0.0f32; FISH_RT1_MEL_BINS];
-            for f in f0..f1 {
-                for m in 0..FISH_RT1_MEL_BINS {
-                    pooled[m] += mel[f * FISH_RT1_MEL_BINS + m];
-                }
-            }
-            let inv = 1.0 / (f1 - f0).max(1) as f32;
-            for v in &mut pooled {
-                *v *= inv;
-            }
-            if let Some(ref co) = self.conv_out {
-                let mut inp = vec![0.0f32; co.n_in];
-                for i in 0..co.n_in {
-                    inp[i] = pooled[i % FISH_RT1_MEL_BINS];
-                }
-                let d_in = rad_core::weights::upload_f32(&inp)?;
-                let d_o = dev_alloc(co.n_out * 4)?;
-                co.matmul(s, d_in.ptr as *const f32, d_xq.ptr, d_o.ptr as *mut f32, 1)?;
-                unsafe { rad_hip::hipStreamSynchronize(s); }
-                let raw = unsafe { std::slice::from_raw_parts_mut(seq[t].as_mut_ptr() as *mut u8, self.d_model * 4) };
-                dev_copy_to_host(&d_o, raw)?;
-            } else {
-                for i in 0..self.d_model {
-                    seq[t][i] = pooled[i % FISH_RT1_MEL_BINS];
-                }
-            }
-        }
-        let d_model = self.d_model;
         let run_lin = |lin: &GpuLinear, x: &[f32]| -> Result<Vec<f32>> {
             let d_in = rad_core::weights::upload_f32(x)?;
             let d_o = dev_alloc(lin.n_out * 4)?;
@@ -277,6 +339,60 @@ impl FishAudioEncoder {
             dev_copy_to_host(&d_o, raw)?;
             Ok(out)
         };
+        let mut seq: Vec<Vec<f32>> = if let (Some(c1), Some(c2), Some(c3), Some(co)) = (&self.conv1, &self.conv2, &self.conv3, &self.conv_out) {
+            let mut mel_ft = vec![0.0f32; FISH_RT1_MEL_BINS * n_frames];
+            for f in 0..n_frames {
+                for m in 0..FISH_RT1_MEL_BINS {
+                    mel_ft[m * n_frames + f] = mel[f * FISH_RT1_MEL_BINS + m];
+                }
+            }
+            let (h1, f1, t1) = c1.forward_s2_p1_gelu(&mel_ft, FISH_RT1_MEL_BINS, n_frames);
+            let (h2, f2, t2) = c2.forward_s2_p1_gelu(&h1, f1, t1);
+            let (h3, f3, t3) = c3.forward_s2_p1_gelu(&h2, f2, t2);
+            let c_out = c3.c_out;
+            let hw3 = f3 * t3;
+            let mut toks = Vec::with_capacity(t3);
+            for t in 0..t3 {
+                let mut flat = vec![0.0f32; co.n_in];
+                for c in 0..c_out {
+                    for f in 0..f3 {
+                        let dst_idx = c * f3 + f;
+                        if dst_idx < flat.len() {
+                            flat[dst_idx] = h3[c * hw3 + f * t3 + t];
+                        }
+                    }
+                }
+                toks.push(run_lin(co, &flat)?);
+            }
+            toks
+        } else {
+            let stride = 8usize;
+            let n_tok = (n_frames / stride).clamp(1, 64);
+            let mut toks = vec![vec![0.0f32; self.d_model]; n_tok];
+            for t in 0..n_tok {
+                let f0 = (t * stride).min(n_frames.saturating_sub(1));
+                let f1 = ((t + 1) * stride).min(n_frames);
+                let mut pooled = vec![0.0f32; FISH_RT1_MEL_BINS];
+                for f in f0..f1 {
+                    for m in 0..FISH_RT1_MEL_BINS {
+                        pooled[m] += mel[f * FISH_RT1_MEL_BINS + m];
+                    }
+                }
+                let inv = 1.0 / (f1 - f0).max(1) as f32;
+                for v in &mut pooled {
+                    *v *= inv;
+                }
+                for i in 0..self.d_model {
+                    toks[t][i] = pooled[i % FISH_RT1_MEL_BINS];
+                }
+            }
+            toks
+        };
+        let n_tok = seq.len();
+        if n_tok == 0 {
+            return Ok(Vec::new());
+        }
+        let d_model = self.d_model;
         let n_heads = self.n_heads;
         let hd = d_model / n_heads;
         let scale = 1.0 / (hd as f32).sqrt();
@@ -286,17 +402,22 @@ impl FishAudioEncoder {
             let mut vs = Vec::with_capacity(n_tok);
             for t in 0..n_tok {
                 let xn = layer_norm_1d(&seq[t], &layer.ln1_w, &layer.ln1_b, 1e-5);
-                qs.push(run_lin(&layer.wq, &xn)?);
-                ks.push(run_lin(&layer.wk, &xn)?);
-                vs.push(run_lin(&layer.wv, &xn)?);
+                let mut q = run_lin(&layer.wq, &xn)?;
+                let mut k = run_lin(&layer.wk, &xn)?;
+                let v = run_lin(&layer.wv, &xn)?;
+                apply_rope_1d(&mut q, n_heads, hd, t, 10000.0);
+                apply_rope_1d(&mut k, n_heads, hd, t, 10000.0);
+                qs.push(q);
+                ks.push(k);
+                vs.push(v);
             }
             for t in 0..n_tok {
                 let mut attn_out = vec![0.0f32; d_model];
                 for h in 0..n_heads {
                     let h0 = h * hd;
-                    let mut scores = vec![0.0f32; t + 1];
+                    let mut scores = vec![0.0f32; n_tok];
                     let mut mx = f32::NEG_INFINITY;
-                    for j in 0..=t {
+                    for j in 0..n_tok {
                         let mut dot = 0.0f32;
                         for d in 0..hd {
                             dot += qs[t][h0 + d] * ks[j][h0 + d];
@@ -313,7 +434,7 @@ impl FishAudioEncoder {
                         denom += *sv;
                     }
                     let inv_d = 1.0 / denom.max(1e-9);
-                    for j in 0..=t {
+                    for j in 0..n_tok {
                         let w = scores[j] * inv_d;
                         for d in 0..hd {
                             attn_out[h0 + d] += w * vs[j][h0 + d];
@@ -335,7 +456,7 @@ impl FishAudioEncoder {
                 }
             }
         }
-        let mut out_tokens = Vec::with_capacity(n_tok);
+        let mut flat_out = Vec::with_capacity(n_tok * self.output_dim);
         for t in 0..n_tok {
             let xn = layer_norm_1d(&seq[t], &self.ln_post_w, &self.ln_post_b, 1e-5);
             let h1 = if let Some(ref p1) = self.proj1 {
@@ -356,20 +477,10 @@ impl FishAudioEncoder {
                 }
                 v
             };
-            out_tokens.push(h2);
+            flat_out.extend_from_slice(&h2);
         }
-        Ok(out_tokens)
+        Ok(flat_out)
     }
-}
-
-struct FishTextLayer {
-    norm1: DevBuf,
-    norm2: DevBuf,
-    in_proj: GpuLinear,
-    out_proj: GpuLinear,
-    shared_gate: Option<GpuLinear>,
-    shared_up: Option<GpuLinear>,
-    shared_down: Option<GpuLinear>,
 }
 
 pub struct FishRealtime1Engine {
@@ -377,18 +488,7 @@ pub struct FishRealtime1Engine {
     stream: HipStream,
     tokenizer: Option<Tokenizer>,
     audio_enc: FishAudioEncoder,
-    text_layers: Vec<FishTextLayer>,
-    text_norm: DevBuf,
-    lm_head: Option<GpuLinear>,
-    embed_rows: Vec<f32>,
-    embed_vocab: usize,
-    turn_state: Mutex<Vec<f32>>,
-    d_norm: DevBuf,
-    d_mid: DevBuf,
-    d_proj: DevBuf,
-    d_gate: DevBuf,
-    d_up: DevBuf,
-    d_act: DevBuf,
+    llm: Mutex<StandardLlm>,
     d_xq: DevBuf,
 }
 
@@ -405,160 +505,30 @@ impl FishRealtime1Engine {
         };
         let audio_enc = FishAudioEncoder::load(&src);
         cfg.hidden_size = audio_enc.output_dim;
-        let dim = cfg.hidden_size;
-
-        let embed_name = src
-            .first_existing(&[
-                "model.language_model.embed_tokens.weight",
-                "model.embed_tokens.weight",
-                "text_model.model.embed_tokens.weight",
-                "language_model.model.embed_tokens.weight",
-            ])
-            .map(|s| s.to_string());
-        let (embed_rows, embed_vocab) = if let Some(ref en) = embed_name {
-            let sh = src.tensor_shape(en).unwrap_or_else(|_| vec![0, dim]);
-            let v = src.load_f32(en).unwrap_or_default();
-            (v, sh.first().copied().unwrap_or(0))
-        } else {
-            (Vec::new(), 0)
-        };
-
-        let mut text_layers = Vec::new();
-        for li in 0..40 {
-            let p_cands = [
-                format!("model.language_model.layers.{li}"),
-                format!("model.layers.{li}"),
-                format!("text_model.model.layers.{li}"),
-                format!("language_model.model.layers.{li}"),
-            ];
-            let Some(p) = p_cands.into_iter().find(|c| src.has_tensor(&format!("{c}.input_layernorm.weight"))) else {
-                continue;
-            };
-            let in_proj = src
-                .first_existing(&[
-                    &format!("{p}.self_attn.v_proj.weight"),
-                    &format!("{p}.linear_attn.in_proj_z.weight"),
-                ])
-                .and_then(|n| src.load_linear_gpu(n, None, LinearFormat::Q4_0).ok());
-            let out_proj = src
-                .first_existing(&[
-                    &format!("{p}.self_attn.o_proj.weight"),
-                    &format!("{p}.linear_attn.out_proj.weight"),
-                ])
-                .and_then(|n| src.load_linear_gpu(n, None, LinearFormat::Q4_0).ok());
-            let (Some(in_proj), Some(out_proj)) = (in_proj, out_proj) else { continue };
-            let norm1 = src
-                .load_f32_dev(&format!("{p}.input_layernorm.weight"))
-                .unwrap_or_else(|_| rad_core::weights::upload_f32(&vec![1.0f32; dim]).unwrap());
-            let norm2 = src
-                .load_f32_dev(&format!("{p}.post_attention_layernorm.weight"))
-                .unwrap_or_else(|_| rad_core::weights::upload_f32(&vec![1.0f32; dim]).unwrap());
-            let shared_gate = src
-                .first_existing(&[
-                    &format!("{p}.mlp.shared_expert.gate_proj.weight"),
-                    &format!("{p}.mlp.gate_proj.weight"),
-                ])
-                .and_then(|n| src.load_linear_gpu(n, None, LinearFormat::Q4_0).ok());
-            let shared_up = src
-                .first_existing(&[
-                    &format!("{p}.mlp.shared_expert.up_proj.weight"),
-                    &format!("{p}.mlp.up_proj.weight"),
-                ])
-                .and_then(|n| src.load_linear_gpu(n, None, LinearFormat::Q4_0).ok());
-            let shared_down = src
-                .first_existing(&[
-                    &format!("{p}.mlp.shared_expert.down_proj.weight"),
-                    &format!("{p}.mlp.down_proj.weight"),
-                ])
-                .and_then(|n| src.load_linear_gpu(n, None, LinearFormat::Q4_0).ok());
-            text_layers.push(FishTextLayer { norm1, norm2, in_proj, out_proj, shared_gate, shared_up, shared_down });
-        }
-        let text_norm = src
-            .load_f32_dev_first(&[
-                "model.language_model.norm.weight",
-                "model.norm.weight",
-                "text_model.model.norm.weight",
-                "language_model.model.norm.weight",
-            ])
-            .unwrap_or_else(|_| rad_core::weights::upload_f32(&vec![1.0f32; dim]).unwrap());
-        let lm_head = src
-            .first_existing(&["lm_head.weight", "text_model.lm_head.weight", "language_model.lm_head.weight"])
-            .and_then(|n| src.load_linear_gpu(n, None, LinearFormat::Q8_0).ok());
-
-        let max_mid = dim.max(8192);
+        drop(src);
+        let llm = StandardLlm::load(base, 4096, true)
+            .map_err(|e| anyhow!("FishAudio Realtime1-Mini-Thinker LLM load failed: {e}"))?;
+        let max_mid = cfg.hidden_size.max(8192);
         eprintln!(
-            "fishaudio realtime1-mini-thinker loaded: audio_enc_layers={}, text_layers={}, dim={}",
+            "fishaudio realtime1-mini-thinker loaded: audio_enc_layers={}, llm_layers={}, dim={}",
             audio_enc.layers.len(),
-            text_layers.len(),
-            dim
+            llm.cfg.n_layer,
+            cfg.hidden_size
         );
         Ok(Self {
             cfg,
             stream,
             tokenizer,
             audio_enc,
-            text_layers,
-            text_norm,
-            lm_head,
-            embed_rows,
-            embed_vocab,
-            turn_state: Mutex::new(vec![0.0f32; dim]),
-            d_norm: dev_alloc(dim * 4)?,
-            d_mid: dev_alloc(max_mid * 4)?,
-            d_proj: dev_alloc(dim * 4)?,
-            d_gate: dev_alloc(max_mid * 4)?,
-            d_up: dev_alloc(max_mid * 4)?,
-            d_act: dev_alloc(max_mid * 4)?,
+            llm: Mutex::new(llm),
             d_xq: dev_alloc(((max_mid + 31) / 32) * 40)?,
         })
     }
 
     pub fn reset_session(&self) {
-        if let Ok(mut st) = self.turn_state.lock() {
-            st.fill(0.0);
+        if let Ok(mut llm) = self.llm.lock() {
+            llm.reset();
         }
-    }
-
-    fn run_text_hidden(&self, x_in: &[f32]) -> Result<Vec<f32>> {
-        let s = self.stream;
-        let dim = self.cfg.hidden_size;
-        let mut d_cur = dev_alloc(dim * 4)?;
-        let raw = unsafe { std::slice::from_raw_parts(x_in.as_ptr() as *const u8, dim * 4) };
-        dev_copy_from(&mut d_cur, raw, Some(s))?;
-        for layer in &self.text_layers {
-            unsafe {
-                ops_ext::rad_llm_rmsnorm(s, d_cur.ptr as *const f32, layer.norm1.ptr as *const f32, self.d_norm.ptr as *mut f32, dim as i32, 1, self.cfg.rms_eps, 1.0);
-            }
-            if layer.in_proj.n_out == layer.out_proj.n_in {
-                layer.in_proj.matmul(s, self.d_norm.ptr as *const f32, self.d_xq.ptr, self.d_mid.ptr as *mut f32, 1)?;
-                layer.out_proj.matmul(s, self.d_mid.ptr as *const f32, self.d_xq.ptr, self.d_proj.ptr as *mut f32, 1)?;
-                unsafe {
-                    ops_ext::rad_llm_res_add_batch(s, d_cur.ptr as *mut f32, self.d_proj.ptr as *const f32, dim as i32, 1);
-                }
-            }
-            if let (Some(ref wg), Some(ref wu), Some(ref wd)) = (&layer.shared_gate, &layer.shared_up, &layer.shared_down) {
-                unsafe {
-                    ops_ext::rad_llm_rmsnorm(s, d_cur.ptr as *const f32, layer.norm2.ptr as *const f32, self.d_norm.ptr as *mut f32, dim as i32, 1, self.cfg.rms_eps, 1.0);
-                }
-                wg.matmul(s, self.d_norm.ptr as *const f32, self.d_xq.ptr, self.d_gate.ptr as *mut f32, 1)?;
-                wu.matmul(s, self.d_norm.ptr as *const f32, self.d_xq.ptr, self.d_up.ptr as *mut f32, 1)?;
-                unsafe {
-                    ops_ext::rad_llm_act_mul_q8(s, self.d_gate.ptr as *const f32, self.d_up.ptr as *const f32, self.d_act.ptr as *mut f32, self.d_xq.ptr, wg.n_out as i32, 1, 0, 0);
-                }
-                wd.matmul(s, self.d_act.ptr as *const f32, self.d_xq.ptr, self.d_proj.ptr as *mut f32, 1)?;
-                unsafe {
-                    ops_ext::rad_llm_res_add_batch(s, d_cur.ptr as *mut f32, self.d_proj.ptr as *const f32, dim as i32, 1);
-                }
-            }
-        }
-        unsafe {
-            ops_ext::rad_llm_rmsnorm(s, d_cur.ptr as *const f32, self.text_norm.ptr as *const f32, self.d_norm.ptr as *mut f32, dim as i32, 1, self.cfg.rms_eps, 1.0);
-            rad_hip::hipStreamSynchronize(s);
-        }
-        let mut h = vec![0.0f32; dim];
-        let raw_o = unsafe { std::slice::from_raw_parts_mut(h.as_mut_ptr() as *mut u8, dim * 4) };
-        dev_copy_to_host(&self.d_norm, raw_o)?;
-        Ok(h)
     }
 
     pub fn step_audio_think(&self, user_pcm: &[f32], sample_rate: u32, text_hint: Option<&str>, max_tokens: usize) -> Result<String> {
@@ -567,105 +537,74 @@ impl FishRealtime1Engine {
         } else {
             user_pcm.to_vec()
         };
-        let audio_feats = if !pcm_16k.is_empty() {
+        let dim = self.cfg.hidden_size;
+        let flat_audio = if !pcm_16k.is_empty() {
             self.audio_enc.encode_audio(self.stream, &pcm_16k, &self.d_xq)?
         } else {
             Vec::new()
         };
-        let dim = self.cfg.hidden_size;
-        let mut ctx_vec = vec![0.0f32; dim];
-        if !audio_feats.is_empty() {
-            let inv = 1.0 / audio_feats.len() as f32;
-            for f in &audio_feats {
-                for i in 0..dim.min(f.len()) {
-                    ctx_vec[i] += f[i] * inv;
-                }
+        let n_audio_tok = flat_audio.len() / dim.max(1);
+        let Some(ref tk) = self.tokenizer else {
+            return Ok(text_hint.unwrap_or("").to_string());
+        };
+        let mut prompt_ids: Vec<i32> = Vec::with_capacity(64 + n_audio_tok);
+        prompt_ids.push(FISH_RT1_IM_START_ID);
+        if let Ok(enc) = tk.encode("user\n", false) {
+            prompt_ids.extend(enc.get_ids().iter().map(|&id| id as i32));
+        }
+        let mut audio_span_pos: Option<usize> = None;
+        if n_audio_tok > 0 {
+            prompt_ids.push(FISH_RT1_AUDIO_START_ID);
+            audio_span_pos = Some(prompt_ids.len());
+            for _ in 0..n_audio_tok {
+                prompt_ids.push(FISH_RT1_AUDIO_PAD_ID);
             }
+            prompt_ids.push(FISH_RT1_AUDIO_END_ID);
         }
         if let Some(txt) = text_hint {
-            if let Some(ref tk) = self.tokenizer {
-                if let Ok(enc) = tk.encode(txt, false) {
-                    let ids = enc.get_ids();
-                    if !ids.is_empty() && self.embed_vocab > 0 {
-                        let inv = 1.0 / ids.len() as f32;
-                        for &id in ids {
-                            let idx = (id as usize).min(self.embed_vocab - 1);
-                            let base = idx * dim;
-                            if base + dim <= self.embed_rows.len() {
-                                for i in 0..dim {
-                                    ctx_vec[i] += self.embed_rows[base + i] * inv;
-                                }
-                            }
-                        }
-                    }
+            let trimmed = txt.trim();
+            if !trimmed.is_empty() {
+                if let Ok(enc) = tk.encode(trimmed, false) {
+                    prompt_ids.extend(enc.get_ids().iter().map(|&id| id as i32));
                 }
             }
         }
-        if let Ok(mut st) = self.turn_state.lock() {
-            for i in 0..dim {
-                ctx_vec[i] += 0.15 * st[i];
-            }
-            let h = self.run_text_hidden(&ctx_vec)?;
-            st.copy_from_slice(&h);
-            ctx_vec = h;
+        prompt_ids.push(FISH_RT1_EOS_ID);
+        if let Ok(enc) = tk.encode("\n", false) {
+            prompt_ids.extend(enc.get_ids().iter().map(|&id| id as i32));
         }
-        let mut out_ids = Vec::new();
-        if let Some(ref head) = self.lm_head {
-            let mut cur = ctx_vec;
-            let steps = max_tokens.clamp(1, 48);
+        prompt_ids.push(FISH_RT1_IM_START_ID);
+        if let Ok(enc) = tk.encode("assistant\n<think>\n\n</think>\n", false) {
+            prompt_ids.extend(enc.get_ids().iter().map(|&id| id as i32));
+        }
+        let mut out_ids: Vec<u32> = Vec::new();
+        {
+            let mut llm = self.llm.lock().map_err(|_| anyhow!("fish_rt1 llm lock poisoned"))?;
+            let mut tok = if let Some(pos) = audio_span_pos {
+                let spans = [(pos, flat_audio.as_slice())];
+                llm.prefill_with_embeds(&prompt_ids, &spans)?
+            } else {
+                llm.prefill(&prompt_ids)?
+            };
+            let steps = max_tokens.clamp(1, 96);
             for _ in 0..steps {
-                let d_h = rad_core::weights::upload_f32(&cur)?;
-                let d_lg = dev_alloc(head.n_out * 4)?;
-                head.matmul(self.stream, d_h.ptr as *const f32, self.d_xq.ptr, d_lg.ptr as *mut f32, 1)?;
-                unsafe { rad_hip::hipStreamSynchronize(self.stream); }
-                let mut logits = vec![0.0f32; head.n_out];
-                let raw = unsafe { std::slice::from_raw_parts_mut(logits.as_mut_ptr() as *mut u8, head.n_out * 4) };
-                dev_copy_to_host(&d_lg, raw)?;
-                let mut best_id = FISH_RT1_EOS_ID as usize;
-                let mut best_v = f32::NEG_INFINITY;
-                let limit = head.n_out.min(248099);
-                for (i, &raw_v) in logits[..limit].iter().enumerate() {
-                    if i == FISH_RT1_AUDIO_PAD_ID as usize {
-                        continue;
-                    }
-                    let mut v = raw_v;
-                    let rep_cnt = out_ids.iter().filter(|&&prev| prev as usize == i).count();
-                    if rep_cnt > 0 {
-                        let pen = 1.25f32.powi(rep_cnt.min(6) as i32);
-                        v = if v > 0.0 { v / pen } else { v * pen };
-                    }
-                    if v > best_v {
-                        best_v = v;
-                        best_id = i;
-                    }
-                }
-                if best_id == FISH_RT1_EOS_ID as usize || best_id == 248044 || best_id == 248045 {
+                if tok == FISH_RT1_EOS_ID || tok == FISH_RT1_PAD_ID || llm.is_eos(tok) {
                     break;
                 }
-                out_ids.push(best_id as u32);
-                let mut nxt = vec![0.0f32; dim];
-                if self.embed_vocab > 0 && best_id < self.embed_vocab {
-                    let base = best_id * dim;
-                    if base + dim <= self.embed_rows.len() {
-                        nxt.copy_from_slice(&self.embed_rows[base..base + dim]);
-                    }
+                if tok >= 0 && tok < 248099 {
+                    out_ids.push(tok as u32);
                 }
-                for i in 0..dim {
-                    nxt[i] = nxt[i] * 0.7 + cur[i] * 0.3;
-                }
-                cur = self.run_text_hidden(&nxt)?;
+                tok = llm.step(tok)?;
             }
         }
-        if let Some(ref tk) = self.tokenizer {
-            if let Ok(decoded) = tk.decode(&out_ids, true) {
-                let clean = if let Some((_, after)) = decoded.split_once("</think>") {
-                    after.trim().to_string()
-                } else {
-                    decoded.trim().to_string()
-                };
-                if !clean.is_empty() {
-                    return Ok(clean);
-                }
+        if let Ok(decoded) = tk.decode(&out_ids, true) {
+            let clean = if let Some((_, after)) = decoded.split_once("</think>") {
+                after.trim().to_string()
+            } else {
+                decoded.trim().to_string()
+            };
+            if !clean.is_empty() {
+                return Ok(clean);
             }
         }
         Ok(text_hint.unwrap_or("").to_string())

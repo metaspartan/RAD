@@ -67,7 +67,7 @@ static bool qfp8_kmx_enabled() {
     return cached != 0;
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
 static __device__ __forceinline__ float qfp8_warp_max(float v) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
@@ -121,7 +121,7 @@ __global__ void cu_qsa_k_f16_to_mxfp8_k(
     uint8_t* __restrict__ K_sf,
     int s0, int n_new, int n_head_kv)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int kh = blockIdx.x;
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -210,7 +210,7 @@ __global__ void cu_qsa_v_f16_to_fp8_k(
     float* __restrict__ V_sc,
     int s0, int n_new, int n_head_kv)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int kh = blockIdx.x;
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -495,7 +495,7 @@ __global__ void cu_qsa_gqa8_fp8_dh256_k(
     int pos0_imm, int b_cnt, int n_head, int n_head_kv, int max_ctx,
     int kpool, float softcap, int is_tree)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     constexpr int QG = 8;
     constexpr int QR = 64;
     constexpr int NTH = 256;
@@ -914,7 +914,7 @@ __global__ void cu_qsa_gqa8_fp8_qg4_dh256_k(
     int pos0_imm, int b_cnt, int n_head, int n_head_kv, int max_ctx,
     int kpool, float softcap, int is_tree)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     constexpr int QG = 4;
     constexpr int QR = 32;
     constexpr int NTH = 256;
@@ -1325,7 +1325,7 @@ __global__ void cu_qsa_gqa8_fp8_qg2_dh256_k(
     int pos0_imm, int b_cnt, int n_head, int n_head_kv, int max_ctx,
     int kpool, float softcap, int is_tree)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     constexpr int QG = 2;
     constexpr int QR = 16;
     constexpr int NTH = 128;
@@ -1807,7 +1807,7 @@ __global__ void cu_qsa_gqa8_fp8_qg4_vfp8_pipe_dh256_k(
     int pos0_imm, int b_cnt, int n_head, int n_head_kv, int max_ctx,
     int kpool, float softcap, int is_tree)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     constexpr int QG = 4;
     constexpr int QR = 32;
     constexpr int NTH = 256;
@@ -2212,7 +2212,7 @@ __global__ void cu_qsa_gqa8_fp8_qg2_vfp8_pipe_dh256_k(
     int pos0_imm, int b_cnt, int n_head, int n_head_kv, int max_ctx,
     int kpool, float softcap, int is_tree)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     constexpr int QG = 2;
     constexpr int QR = 16;
     constexpr int NTH = 128;
@@ -2605,7 +2605,7 @@ __global__ __launch_bounds__(256, 2) void cu_qsa_gqa8_fp8_pool16_vfp8_pipe_dh256
     int pos0, int b_cnt, int n_head, int n_head_kv, int max_ctx,
     int kpool, int top_k_blocks, float softcap)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     constexpr int QG = 8;
     constexpr int QR = 64;
     constexpr int NTH = 256;
@@ -2962,7 +2962,7 @@ __global__ __launch_bounds__(256, 2) void cu_qsa_gqa8_fp8_pool16_kv64_vfp8_pipe_
     int pos0, int b_cnt, int n_head, int n_head_kv, int max_ctx,
     int kpool, int top_k_blocks, float softcap)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     constexpr int QG = 8;
     constexpr int QR = 64;
     constexpr int NTH = 256;
@@ -3413,7 +3413,7 @@ __global__ __launch_bounds__(512, 1) void cu_qsa_gqa8_fp8_pool16_qg16_vfp8_pipe_
     int pos0, int b_cnt, int n_head, int n_head_kv, int max_ctx,
     int kpool, int top_k_blocks, float softcap)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     constexpr int QG = 16;
     constexpr int QR = 128;
     int kh = blockIdx.x;

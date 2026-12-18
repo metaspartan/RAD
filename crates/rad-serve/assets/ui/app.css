@@ -1925,8 +1925,8 @@ textarea:focus, input:focus, select:focus {
 .rt-orb-wrap {
   position: relative;
   flex: 1;
-  min-height: 230px;
-  max-height: 310px;
+  min-height: 190px;
+  max-height: 240px;
   border-radius: 8px;
   background: radial-gradient(circle at 50% 45%, rgba(46, 230, 166, 0.08), rgba(14, 18, 24, 0.96) 68%);
   border: 1px solid var(--line);

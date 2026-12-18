@@ -1267,7 +1267,7 @@ __global__ void cu_gemm_i8_dp4a_b9_16_k(
 static __device__ __forceinline__ void mm_store_mxfp8_warp(
     uint8_t* x8, uint8_t* sx8, int tg, int bi, int n_embd, int k_sf_pad, float v, int lane)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     float am = fabsf(v);
 #pragma unroll
     for (int s = 16; s > 0; s >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, s));

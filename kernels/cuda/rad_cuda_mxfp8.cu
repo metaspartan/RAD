@@ -254,7 +254,7 @@ static __device__ __forceinline__ size_t lt_sf_swizzle_idx(int row, int col_sf, 
     return (size_t)(r_tile * n_c_tiles + c_tile) * 512u + (size_t)r_grp * 16u + (size_t)r_sub * 4u + (size_t)c_in;
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
 static __device__ __forceinline__ uint16_t lt_cvt_e4m3x2(float a, float b) {
     uint16_t r;
     asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(r) : "f"(a), "f"(b));
@@ -312,7 +312,7 @@ __global__ void cu_q8_0_to_mxfp8_swz_k(
     uint8_t* __restrict__ W_sf,
     int n, int k, int k_sf_pad)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int row = blockIdx.x;
     if (row >= n) return;
     int nblk = k >> 5;
@@ -351,7 +351,7 @@ __global__ void cu_q4_soa_to_mxfp8_swz_k(
     uint8_t* __restrict__ W_sf,
     int n, int k, int k_sf_pad)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int row = blockIdx.x;
     if (row >= n) return;
     int nblk = k >> 5;
@@ -389,7 +389,7 @@ __global__ void cu_q4_soa_to_nvfp4_swz_k(
     uint8_t* __restrict__ W_sf,
     int n, int k, int k_sf_pad)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int row = blockIdx.x;
     if (row >= n) return;
     int nblk = k >> 5;
@@ -442,7 +442,7 @@ __global__ void cu_q8_1_to_mxfp8_swz_k(
     uint8_t* __restrict__ X_sf,
     int k, int b_cnt, int k_sf_pad)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int bi = blockIdx.x * 4 + wid;
@@ -475,7 +475,7 @@ __global__ void cu_f32_to_mxfp8_swz_k(
     uint8_t* __restrict__ X_sf,
     int k, int b_cnt, int k_sf_pad)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int bi = blockIdx.x * 4 + wid;
@@ -507,7 +507,7 @@ __global__ void cu_f32_to_nvfp4_swz_k(
     uint8_t* __restrict__ X_sf,
     int k, int b_cnt, int k_sf_pad)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int tok = blockIdx.x;
     if (tok >= b_cnt) return;
     int tid = threadIdx.x, hw = tid >> 4, sub = tid & 15;
@@ -546,7 +546,7 @@ __global__ void cu_q8_0_to_nvfp4_swz_k(
     uint8_t* __restrict__ W_sf,
     int n, int k, int k_sf_pad)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int row = blockIdx.x;
     if (row >= n) return;
     int nblk = k >> 5;
@@ -590,7 +590,7 @@ __global__ void cu_f32_pair_to_mxfp8_swz_k(
     uint8_t* __restrict__ W_fp8, uint8_t* __restrict__ W_sf,
     int n_a, int n_b, int k, int k_sf_pad)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int row = blockIdx.x;
     if (row >= n_a + n_b) return;
     const float* rsrc = (row < n_a) ? (wa + (size_t)row * (size_t)k) : (wb + (size_t)(row - n_a) * (size_t)k);
@@ -640,7 +640,7 @@ __global__ void cu_mxfp8_to_nvfp4_swz_k(
     uint8_t* __restrict__ X_fp4, uint8_t* __restrict__ X4_sf,
     int k, int b_cnt, int k_sf8_pad, int k_sf4_pad)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int tok = blockIdx.x;
     if (tok >= b_cnt) return;
     int tid = threadIdx.x;
@@ -685,7 +685,7 @@ __global__ void cu_q8_1_to_nvfp4_swz_k(
     uint8_t* __restrict__ X_sf,
     int k, int b_cnt, int k_sf_pad)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int tok = blockIdx.x;
     if (tok >= b_cnt) return;
     int nblk = k >> 5;
@@ -949,7 +949,7 @@ __global__ void cu_gdn_norm_gate_bf16z_tile_k(
         yv.y * inv * wv.y * (m1 / (1.0f + __expf(-zf0.y))),
         yv.z * inv * wv.z * (m2 / (1.0f + __expf(-zf1.x))),
         yv.w * inv * wv.w * (m3 / (1.0f + __expf(-zf1.y))));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     if (X_fp8 != nullptr) {
         float am = fmaxf(fmaxf(fabsf(res.x), fabsf(res.y)), fmaxf(fabsf(res.z), fabsf(res.w)));
         am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
@@ -991,7 +991,7 @@ __global__ void cu_gdn_norm_gate_bf16z_k(
         yv.y * inv * wv.y * (m1 / (1.0f + __expf(-zf0.y))),
         yv.z * inv * wv.z * (m2 / (1.0f + __expf(-zf1.x))),
         yv.w * inv * wv.w * (m3 / (1.0f + __expf(-zf1.y))));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     if (X_fp8 != nullptr) {
         float am = fmaxf(fmaxf(fabsf(res.x), fabsf(res.y)), fmaxf(fabsf(res.z), fabsf(res.w)));
         am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
@@ -1015,7 +1015,7 @@ __global__ void cu_elem_gate_mul_mxfp8_k(
     uint8_t* __restrict__ X_fp8, uint8_t* __restrict__ X_sf, int k_sf_pad,
     int n, int b_cnt, int write_f32)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
     int idx4 = blockIdx.x * 128 + tid, t = blockIdx.y;
     if (idx4 * 4 >= n || t >= b_cnt) return;
@@ -1089,7 +1089,7 @@ __global__ void cu_act_mul_q8_bf16_k(
     float a = (act_kind == 1) ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g)))) : (g / (1.0f + __expf(-g)));
     float v = a * u;
     if (out_f32) out_f32[off] = v;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     if (mx_x != nullptr) {
         float am = fabsf(v);
         for (int s = 16; s > 0; s >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, s));
@@ -1452,7 +1452,7 @@ static __device__ __forceinline__ void lt_store4x4_f32(float* base, size_t r4, i
 }
 
 static __device__ __forceinline__ void lt_load4x4_fp8(const uint8_t* fp8_base, const uint8_t* sf_base, size_t r4, size_t r_sf, int tid, float4 out[4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     const uint32_t* p = reinterpret_cast<const uint32_t*>(fp8_base) + r4 + (size_t)tid;
     int g8 = tid >> 3;
 #pragma unroll
@@ -1469,7 +1469,7 @@ static __device__ __forceinline__ void lt_load4x4_fp8(const uint8_t* fp8_base, c
 }
 
 static __device__ __forceinline__ void lt_store4x4_fp8(uint8_t* fp8_base, uint8_t* sf_base, size_t r4, size_t r_sf, int tid, const float4 in[4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     uint32_t* p = reinterpret_cast<uint32_t*>(fp8_base) + r4 + (size_t)tid;
     int g8 = tid >> 3;
     int sub8 = tid & 7;
@@ -1490,7 +1490,7 @@ static __device__ __forceinline__ void lt_store4x4_fp8(uint8_t* fp8_base, uint8_
 }
 
 static __device__ __forceinline__ void lt_load4x4_mxfp8_row(const uint8_t* x_fp8, const uint8_t* x_sf, int t, int k_sf_pad, int tid, float4 out[4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     const uint32_t* p = reinterpret_cast<const uint32_t*>(x_fp8) + (size_t)t * 512u + (size_t)tid;
     int g8 = tid >> 3;
 #pragma unroll
@@ -1584,7 +1584,7 @@ __global__ void cu_precompute_shared_gate_mxfp8_k(
     const uint8_t* __restrict__ norm_mx8, const uint8_t* __restrict__ norm_mxsf, int norm_ksf_pad,
     const float* __restrict__ gate_w, float* __restrict__ gate_out, int b_cnt)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int t = blockIdx.x;
     if (t >= b_cnt) return;
     int tid = threadIdx.x;
@@ -2377,7 +2377,7 @@ static __device__ __forceinline__ void lt_store16_f32_c(float* base, size_t r4, 
 }
 
 static __device__ __forceinline__ void lt_load16_fp8_c(const uint8_t* fp8_base, const uint8_t* sf_base, size_t r4, size_t r_sf, int tid, float4 out[4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     uint4 u4 = reinterpret_cast<const uint4*>(reinterpret_cast<const uint32_t*>(fp8_base) + r4)[tid];
     float sc = __uint_as_float((uint32_t)sf_base[r_sf + (size_t)(tid >> 1)] << 23);
     uint32_t w[4] = {u4.x, u4.y, u4.z, u4.w};
@@ -2393,7 +2393,7 @@ static __device__ __forceinline__ void lt_load16_fp8_c(const uint8_t* fp8_base, 
 }
 
 static __device__ __forceinline__ void lt_store16_fp8_c(uint8_t* fp8_base, uint8_t* sf_base, size_t r4, size_t r_sf, int tid, const float4 in[4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     float am = 0.0f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -2419,7 +2419,7 @@ static __device__ __forceinline__ void lt_store16_fp8_c(uint8_t* fp8_base, uint8
 }
 
 static __device__ __forceinline__ void lt_load16_mxfp8_row_c(const uint8_t* x_fp8, const uint8_t* x_sf, int t, int k_sf_pad, int tid, float4 out[4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     uint4 u4 = reinterpret_cast<const uint4*>(x_fp8 + (size_t)t * 2048u)[tid];
     float sc = __uint_as_float((uint32_t)x_sf[lt_sf_swizzle_idx(t, tid >> 1, k_sf_pad)] << 23);
     uint32_t w[4] = {u4.x, u4.y, u4.z, u4.w};
@@ -2442,7 +2442,7 @@ static __device__ __forceinline__ void lt_hc_inject_norm_mxfp8_body(
     uint8_t* __restrict__ x_fp8, uint8_t* __restrict__ x_fp4, uint8_t* __restrict__ x_sf_swz, uint8_t* __restrict__ x_sf_lin,
     float* sm, int t, int t_loc, int tid, float eps)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int bi_m = tid >> 1;
     int sub2 = tid & 1;
     int wid_b = tid >> 5;
@@ -2721,7 +2721,7 @@ __global__ void cu_hc_bf16_silu_inject_mxfp8_k(
     uint8_t* __restrict__ lr_sf,
     int y_stride, int low_rank, int cur)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int t = blockIdx.x;
     if (t >= cur) return;
     int tid = threadIdx.x;
@@ -2755,7 +2755,7 @@ __global__ void cu_hc_bf16_silu_inject_nvfp4_k(
     uint8_t* __restrict__ lr_sf,
     int y_stride, int low_rank, int cur)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int t = blockIdx.x;
     if (t >= cur) return;
     int tid = threadIdx.x;
@@ -2800,7 +2800,7 @@ __global__ __launch_bounds__(256, 3) void cu_hc_up_collapse_mxfp8_k(
     float* __restrict__ dst, uint8_t* __restrict__ mx_x8, uint8_t* __restrict__ mx_sx8,
     int k_sf_pad, int cur)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int j_base = blockIdx.x * 64;
     int tok_base = blockIdx.y * 64;
     if (j_base >= 2048 || tok_base >= cur) return;
@@ -2985,7 +2985,7 @@ __global__ __launch_bounds__(256, 2) void cu_hc_up_collapse_mxfp8_m128_k(
     uint8_t* __restrict__ mx_x4, uint8_t* __restrict__ mx_sx4,
     int k_sf_pad, int cur)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int j_base = blockIdx.x * 128;
     int tok_base = blockIdx.y * 64;
     if (j_base >= 2048 || tok_base >= cur) return;
@@ -3223,7 +3223,7 @@ __global__ __launch_bounds__(256, 2) void cu_hc_up_collapse_nvfp4_m128_k(
     uint8_t* __restrict__ mx_x4, uint8_t* __restrict__ mx_sx4,
     int k_sf_pad, int cur)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     int j_base = blockIdx.x * 128;
     int tok_base = blockIdx.y * 64;
     if (j_base >= 2048 || tok_base >= cur) return;

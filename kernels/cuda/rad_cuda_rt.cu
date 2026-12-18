@@ -264,7 +264,7 @@ __global__ void cu_hc_bf16_to_f32_k(const __nv_bfloat16* __restrict__ src, float
     reinterpret_cast<float4*>(dst)[i] = make_float4(a.x, a.y, b.x, b.y);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
 static __device__ __forceinline__ uint16_t rt_cvt_e4m3x2(float a, float b) {
     uint16_t r;
     asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(r) : "f"(a), "f"(b));
@@ -292,7 +292,7 @@ static __device__ __forceinline__ void rt_ue8m0_from_amax(float amax, uint8_t& s
 #endif
 
 __global__ void cu_hc_f32_to_fp8_k(const float* __restrict__ src, uint8_t* __restrict__ dst, uint8_t* __restrict__ sf_out, size_t n4) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
     float4 v = reinterpret_cast<const float4*>(src)[i];
@@ -310,7 +310,7 @@ __global__ void cu_hc_f32_to_fp8_k(const float* __restrict__ src, uint8_t* __res
 }
 
 __global__ void cu_hc_fp8_to_f32_k(const uint8_t* __restrict__ src, const uint8_t* __restrict__ sf_in, float* __restrict__ dst, size_t n4) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_SPECIFIC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
     uint32_t u = reinterpret_cast<const uint32_t*>(src)[i];
