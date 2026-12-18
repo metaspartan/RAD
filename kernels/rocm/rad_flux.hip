@@ -1655,16 +1655,18 @@ int rad_vae_conv2d(hipStream_t s, const float* x, const float* weight, const flo
         if (max_rows > hout) max_rows = hout;
         size_t max_pix = (size_t)max_rows * wout;
         _Float16* xh = reinterpret_cast<_Float16*>(grow_rocm_buf(g_rocm_im2col, g_rocm_im2col_cap, max_pix * k_pad * sizeof(_Float16)));
-        for (int y0 = 0; y0 < hout; y0 += max_rows) {
-            int sh = hout - y0;
-            if (sh > max_rows) sh = max_rows;
-            int spix = sh * wout;
-            rad_vae_im2col_f16_k<<<dim3((spix + 15) / 16, (k_pad + 15) / 16), dim3(16, 16), 0, s>>>(
-                x, xh, cin, hin, win, hout, wout, kh, kw, stride, pad, y0, sh, k_raw, k_pad);
-            rad_vae_wmma_gemm_f16_k<<<dim3((spix + 63) / 64, (cout + 63) / 64), dim3(128), 0, s>>>(
-                wh, xh, bias ? bias : y, y, cout, k_pad, spix, hout, wout, y0, bias != nullptr ? 1 : 0);
+        if (wh && xh) {
+            for (int y0 = 0; y0 < hout; y0 += max_rows) {
+                int sh = hout - y0;
+                if (sh > max_rows) sh = max_rows;
+                int spix = sh * wout;
+                rad_vae_im2col_f16_k<<<dim3((spix + 15) / 16, (k_pad + 15) / 16), dim3(16, 16), 0, s>>>(
+                    x, xh, cin, hin, win, hout, wout, kh, kw, stride, pad, y0, sh, k_raw, k_pad);
+                rad_vae_wmma_gemm_f16_k<<<dim3((spix + 63) / 64, (cout + 63) / 64), dim3(128), 0, s>>>(
+                    wh, xh, bias ? bias : y, y, cout, k_pad, spix, hout, wout, y0, bias != nullptr ? 1 : 0);
+            }
+            return 0;
         }
-        return 0;
     }
     rad_vae_conv2d_k<<<dim3((wout + 15) / 16, (hout + 15) / 16, cout), dim3(16, 16), 0, s>>>(x, weight, bias, y, cin, cout, hin, win, hout, wout, kh, kw, stride, pad);
     return 0;

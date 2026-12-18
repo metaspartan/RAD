@@ -303,9 +303,9 @@ impl Flux3Pipeline {
         let offload_te = cfg.arch == FluxArch::SenseNovaMot
             || force_offload
             || (has_mem_info && match cfg.arch {
-                FluxArch::Flux2 if cfg.joint_attention_dim >= 15360 => free_b < 18 * 1024 * 1024 * 1024,
-                FluxArch::QwenImage21 | FluxArch::Krea2 | FluxArch::MiniMaxH3Image | FluxArch::Ideogram46 => free_b < 14 * 1024 * 1024 * 1024,
-                FluxArch::ZImage | FluxArch::MossImage => free_b < 8 * 1024 * 1024 * 1024,
+                FluxArch::Flux2 if cfg.joint_attention_dim >= 15360 => free_b < 24 * 1024 * 1024 * 1024,
+                FluxArch::QwenImage21 | FluxArch::Krea2 | FluxArch::MiniMaxH3Image | FluxArch::Ideogram46 => free_b < 24 * 1024 * 1024 * 1024,
+                FluxArch::ZImage | FluxArch::MossImage => free_b < 14 * 1024 * 1024 * 1024,
                 _ => false,
             });
         let raw_tokenizer = if cfg.arch == FluxArch::SenseNovaMot {
