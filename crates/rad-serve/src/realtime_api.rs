@@ -88,6 +88,54 @@ pub(crate) async fn openai_realtime_ws(
     ws.on_upgrade(move |socket| handle_realtime_socket(state, socket))
 }
 
+fn current_capabilities(state: &AppState) -> (String, Value) {
+    let llm_rt = state.get_llm();
+    let audio_w = state.get_audio_worker();
+    let native_duplex = audio_w
+        .as_ref()
+        .map(|w| matches!(w.arch, AudioArch::Haru4B | AudioArch::SophonRealtime2))
+        .unwrap_or(false);
+    let has_tts = audio_w
+        .as_ref()
+        .map(|w| w.cfg.modality == rad_audio::AudioModality::Speech)
+        .unwrap_or(false);
+    let audio_role = audio_w
+        .as_ref()
+        .map(|w| crate::ui_state::audio_role_for_arch(w.arch, w.cfg.modality));
+    let mut voices: Vec<String> = audio_w
+        .as_ref()
+        .map(|w| {
+            let mut ks: Vec<String> = w.cfg.voices.keys().cloned().collect();
+            ks.sort();
+            ks
+        })
+        .unwrap_or_default();
+    if voices.is_empty() {
+        if let Some(ref w) = audio_w {
+            if matches!(w.arch, AudioArch::Haru4B) {
+                voices = vec!["haru".to_string()];
+            } else if matches!(w.arch, AudioArch::SophonRealtime2) {
+                voices = vec!["sophon".to_string()];
+            }
+        }
+    }
+    let active_model = if native_duplex {
+        audio_w.as_ref().map(|w| w.model_id.clone()).unwrap_or_else(|| llm_rt.model_name.clone())
+    } else {
+        llm_rt.model_name.clone()
+    };
+    let caps = json!({
+        "native_duplex": native_duplex,
+        "audio_model": audio_w.as_ref().map(|w| w.model_id.clone()),
+        "audio_role": audio_role,
+        "audio_resident": state.ui.is_audio_resident(),
+        "tts_available": has_tts,
+        "voices": voices,
+        "llm_model": if llm_rt.workers.is_empty() { None::<String> } else { Some(llm_rt.model_name.clone()) },
+    });
+    (active_model, caps)
+}
+
 async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
@@ -102,28 +150,17 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
     });
 
     let session_id = next_id("sess");
-    let mut voice = "serena".to_string();
+    let mut voice = "default".to_string();
     let mut instructions = "You are RAD Realtime Voice, a concise, helpful, natural conversational AI assistant. Keep spoken replies crisp, vivid, and conversational.".to_string();
     let mut vad_enabled = true;
     let mut input_sr: u32 = 24000;
     let mut pcm_buf: Vec<i16> = Vec::new();
-    let mut history: Vec<(String, String)> = Vec::new();
+    let history = Arc::new(tokio::sync::Mutex::new(Vec::<(String, String)>::new()));
     let mut vad = VadTracker::new();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let mut turn_seed: u64 = 1001;
 
-    let llm_rt = state.get_llm();
-    let audio_info = state.get_audio_worker().map(|w| (w.model_id.clone(), w.arch, w.cfg.sample_rate));
-    let active_model = audio_info
-        .as_ref()
-        .filter(|(_, a, _)| matches!(a, AudioArch::Haru4B | AudioArch::SophonRealtime2 | AudioArch::MagentaRealtime3))
-        .map(|(id, _, _)| id.clone())
-        .unwrap_or_else(|| llm_rt.model_name.clone());
-    let native_duplex = audio_info
-        .as_ref()
-        .map(|(_, a, _)| matches!(a, AudioArch::Haru4B | AudioArch::SophonRealtime2 | AudioArch::MagentaRealtime3))
-        .unwrap_or(false);
-    let has_tts = audio_info.is_some();
+    let (active_model, caps) = current_capabilities(&state);
 
     let _ = out_tx.send(json!({
         "type": "session.created",
@@ -137,12 +174,7 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
             "output_audio_format": "pcm16",
             "sample_rate": input_sr,
             "turn_detection": { "type": "server_vad", "threshold": vad.threshold },
-            "rad_capabilities": {
-                "native_duplex": native_duplex,
-                "audio_model": audio_info.as_ref().map(|(id, _, _)| id.clone()),
-                "tts_available": has_tts,
-                "llm_model": llm_rt.model_name,
-            }
+            "rad_capabilities": caps
         }
     }));
 
@@ -212,15 +244,18 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                         }
                     }
                 }
+                let (active_model, caps) = current_capabilities(&state);
                 let _ = out_tx.send(json!({
                     "type": "session.updated",
                     "event_id": next_id("evt"),
                     "session": {
                         "id": session_id,
+                        "model": active_model,
                         "voice": voice,
                         "instructions": instructions,
                         "sample_rate": input_sr,
-                        "turn_detection": if vad_enabled { json!({ "type": "server_vad", "threshold": vad.threshold }) } else { Value::Null }
+                        "turn_detection": if vad_enabled { json!({ "type": "server_vad", "threshold": vad.threshold }) } else { Value::Null },
+                        "rad_capabilities": caps
                     }
                 }));
             }
@@ -294,9 +329,13 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
             "conversation.item.create" => {
                 if let Some(txt) = extract_item_text(&v) {
                     if !txt.trim().is_empty() {
-                        history.push(("user".to_string(), txt.clone()));
-                        if history.len() > 24 {
-                            history.drain(0..history.len() - 24);
+                        {
+                            let mut h = history.lock().await;
+                            h.push(("user".to_string(), txt.clone()));
+                            if h.len() > 24 {
+                                let drain = h.len() - 24;
+                                h.drain(0..drain);
+                            }
                         }
                         let _ = out_tx.send(json!({
                             "type": "conversation.item.created",
@@ -307,12 +346,16 @@ async fn handle_realtime_socket(state: Arc<AppState>, socket: WebSocket) {
                 }
             }
             "response.create" => {
+                let last_user = {
+                    let h = history.lock().await;
+                    h.last().filter(|(r, _)| r == "user").map(|(_, t)| t.clone())
+                };
                 let explicit_txt = v
                     .get("response")
                     .and_then(|r| r.get("instructions").or_else(|| r.get("input_text")))
                     .and_then(|x| x.as_str())
                     .map(|s| s.to_string())
-                    .or_else(|| history.last().filter(|(r, _)| r == "user").map(|(_, t)| t.clone()));
+                    .or(last_user);
                 let committed = std::mem::take(&mut pcm_buf);
                 turn_seed = turn_seed.wrapping_add(1);
                 spawn_realtime_response(
@@ -369,7 +412,7 @@ fn spawn_realtime_response(
     user_text: Option<String>,
     voice: String,
     instructions: String,
-    history: Vec<(String, String)>,
+    history: Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
     seed: u64,
 ) {
     cancel_flag.store(false, Ordering::SeqCst);
@@ -384,36 +427,45 @@ fn spawn_realtime_response(
         }));
 
         if let Some(aw) = state.get_audio_worker() {
-            if matches!(aw.arch, AudioArch::Haru4B | AudioArch::SophonRealtime2 | AudioArch::MagentaRealtime3) {
+            if matches!(aw.arch, AudioArch::Haru4B | AudioArch::SophonRealtime2) {
                 let (tx, rx) = oneshot::channel();
+                let ch = aw.cfg.channels.max(1);
                 let job = RealtimeAudioJob {
                     pcm_i16: user_pcm.clone(),
                     sample_rate,
                     prompt: user_text.clone(),
-                    voice: Some(voice.clone()),
+                    voice: if voice == "default" { None } else { Some(voice.clone()) },
                     reset: false,
                     seed,
                     tx,
                 };
                 if aw.rt_tx.send(job).is_ok() {
-                    if let Ok(Ok((pcm_out, out_sr, transcript))) = rx.await {
-                        if !cancel_flag.load(Ordering::SeqCst) {
-                            let ttfa_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                            if !transcript.is_empty() {
+                    match rx.await {
+                        Ok(Ok((pcm_out, out_sr, transcript))) => {
+                            if !cancel_flag.load(Ordering::SeqCst) {
+                                let ttfa_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                if !transcript.is_empty() {
+                                    let _ = out_tx.send(json!({
+                                        "type": "response.audio_transcript.delta",
+                                        "response_id": resp_id,
+                                        "item_id": item_id,
+                                        "delta": transcript
+                                    }));
+                                }
+                                emit_pcm_chunks(&out_tx, &cancel_flag, &resp_id, &item_id, &pcm_out, out_sr, ch as usize, ttfa_ms);
                                 let _ = out_tx.send(json!({
-                                    "type": "response.audio_transcript.delta",
-                                    "response_id": resp_id,
-                                    "item_id": item_id,
-                                    "delta": transcript
+                                    "type": "response.done",
+                                    "event_id": next_id("evt"),
+                                    "response": { "id": resp_id, "status": "completed", "ttfa_ms": ttfa_ms, "transcript": transcript }
                                 }));
+                                return;
                             }
-                            emit_pcm_chunks(&out_tx, &cancel_flag, &resp_id, &item_id, &pcm_out, out_sr, ttfa_ms);
-                            let _ = out_tx.send(json!({
-                                "type": "response.done",
-                                "event_id": next_id("evt"),
-                                "response": { "id": resp_id, "status": "completed", "ttfa_ms": ttfa_ms, "transcript": transcript }
-                            }));
-                            return;
+                        }
+                        Ok(Err(e)) => {
+                            let _ = out_tx.send(json!({ "type": "rad.tts_error", "message": e }));
+                        }
+                        Err(_) => {
+                            let _ = out_tx.send(json!({ "type": "rad.tts_error", "message": "realtime voice worker closed" }));
                         }
                     }
                 }
@@ -441,11 +493,12 @@ fn spawn_realtime_response(
             return;
         }
 
+        let hist_snap = { history.lock().await.clone() };
         let mut prompt = format!("<|im_start|>system\n{instructions}<|im_end|>\n");
-        for (role, text) in history.iter().rev().take(6).rev() {
+        for (role, text) in hist_snap.iter().rev().take(6).rev() {
             prompt.push_str(&format!("<|im_start|>{role}\n{text}<|im_end|>\n"));
         }
-        if history.last().map(|(_, t)| t != &prompt_str).unwrap_or(true) {
+        if hist_snap.last().map(|(_, t)| t != &prompt_str).unwrap_or(true) {
             prompt.push_str(&format!("<|im_start|>user\n{prompt_str}<|im_end|>\n"));
         }
         prompt.push_str("<|im_start|>assistant\n<think>\n</think>\n");
@@ -488,6 +541,12 @@ fn spawn_realtime_response(
         let mut token_ids: Vec<u32> = Vec::new();
         let mut prev_decoded_len = 0usize;
 
+        let stream_tts_inline = state.ui.is_audio_resident()
+            && state
+                .get_audio_worker()
+                .map(|w| w.cfg.modality == rad_audio::AudioModality::Speech)
+                .unwrap_or(false);
+
         while let Some(ev) = ev_rx.recv().await {
             if cancel_flag.load(Ordering::SeqCst) {
                 break;
@@ -511,7 +570,10 @@ fn spawn_realtime_response(
                                 "delta": delta
                             }));
                             let trimmed = pending_sentence.trim();
-                            if trimmed.len() >= 24 && (trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?') || trimmed.ends_with('\n')) {
+                            if stream_tts_inline
+                                && trimmed.len() >= 24
+                                && (trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?') || trimmed.ends_with('\n'))
+                            {
                                 let speak = std::mem::take(&mut pending_sentence);
                                 maybe_synth_tts_sentence(&state, &out_tx, &cancel_flag, &resp_id, &item_id, &speak, &voice, seed, t0).await;
                             }
@@ -524,6 +586,14 @@ fn spawn_realtime_response(
         }
         if !cancel_flag.load(Ordering::SeqCst) && !pending_sentence.trim().is_empty() {
             maybe_synth_tts_sentence(&state, &out_tx, &cancel_flag, &resp_id, &item_id, &pending_sentence, &voice, seed.wrapping_add(1), t0).await;
+        }
+        if !full_text.trim().is_empty() {
+            let mut h = history.lock().await;
+            h.push(("assistant".to_string(), full_text.clone()));
+            if h.len() > 24 {
+                let drain = h.len() - 24;
+                h.drain(0..drain);
+            }
         }
         let elapsed_ms = ttfa_ms.unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0);
         let _ = out_tx.send(json!({
@@ -552,28 +622,37 @@ async fn maybe_synth_tts_sentence(
     t0: Instant,
 ) {
     let Some(aw) = state.get_audio_worker() else { return };
-    if matches!(aw.cfg.modality, rad_audio::AudioModality::Music | rad_audio::AudioModality::AudioSfx) {
+    if aw.cfg.modality != rad_audio::AudioModality::Speech {
         return;
     }
     let clean = sentence.trim();
     if clean.is_empty() {
         return;
     }
+    let ch = aw.cfg.channels.max(1);
     let (tx, rx) = oneshot::channel();
     let job = RealtimeAudioJob {
         pcm_i16: Vec::new(),
         sample_rate: 24000,
         prompt: Some(clean.to_string()),
-        voice: Some(voice.to_string()),
+        voice: if voice.is_empty() || voice == "default" { None } else { Some(voice.to_string()) },
         reset: false,
         seed,
         tx,
     };
     if aw.rt_tx.send(job).is_ok() {
-        if let Ok(Ok((pcm, out_sr, _))) = rx.await {
-            if !cancel_flag.load(Ordering::SeqCst) && !pcm.is_empty() {
-                let ttfa_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                emit_pcm_chunks(out_tx, cancel_flag, resp_id, item_id, &pcm, out_sr, ttfa_ms);
+        match rx.await {
+            Ok(Ok((pcm, out_sr, _))) => {
+                if !cancel_flag.load(Ordering::SeqCst) && !pcm.is_empty() {
+                    let ttfa_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    emit_pcm_chunks(out_tx, cancel_flag, resp_id, item_id, &pcm, out_sr, ch as usize, ttfa_ms);
+                }
+            }
+            Ok(Err(e)) => {
+                let _ = out_tx.send(json!({ "type": "rad.tts_error", "message": e }));
+            }
+            Err(_) => {
+                let _ = out_tx.send(json!({ "type": "rad.tts_error", "message": "TTS audio worker disconnected" }));
             }
         }
     }
@@ -586,9 +665,11 @@ fn emit_pcm_chunks(
     item_id: &str,
     pcm: &[i16],
     sample_rate: u32,
+    channels: usize,
     ttfa_ms: f64,
 ) {
-    let chunk_samples = (sample_rate as usize / 10).max(1600);
+    let ch = channels.max(1);
+    let chunk_samples = ((sample_rate as usize / 10).max(1600)) * ch;
     for (ci, chunk) in pcm.chunks(chunk_samples).enumerate() {
         if cancel_flag.load(Ordering::SeqCst) {
             break;
@@ -608,6 +689,7 @@ fn emit_pcm_chunks(
             "item_id": item_id,
             "delta": b64,
             "sample_rate": sample_rate,
+            "channels": ch,
             "rms": rms,
             "ttfa_ms": if ci == 0 { Some(ttfa_ms) } else { None::<f64> }
         }));

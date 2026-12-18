@@ -83,7 +83,7 @@ impl Ideogram46DiT {
     pub fn load(dit_path: &Path, prefer_q4: bool, _lora_spec: Option<&str>) -> Result<Self> {
         let src = WeightSource::open(dit_path)?;
         let cfg = Flux3Config::from_source(&src)?;
-        let fmt = if prefer_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
+        let fmt = if prefer_q4 && !src.is_gguf() { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
         let dim = cfg.inner_dim();
         let mlp_dim = cfg.mlp_inner_dim();
         let adaln_dim = cfg.adaln_dim.max(512);

@@ -297,8 +297,8 @@ extern "C" __global__ void rad_flux_bidir_attn_scalar_k(
     int tid = threadIdx.x;
     float scale = rsqrtf((float)dh);
     int stride_tok = n_head * dh;
-    __shared__ float sm_q[512];
-    __shared__ float sm_o[512];
+    __shared__ float sm_q[2048];
+    __shared__ float sm_o[2048];
     __shared__ float sm_red[128];
     size_t qoff = (size_t)t * stride_tok + (size_t)h * dh;
     for (int d = tid; d < dh; d += 128) {
@@ -867,8 +867,8 @@ extern "C" __global__ void rad_vae_mid_attn_k(
     int tid = threadIdx.x;
     size_t hw_u = (size_t)hw;
     float scale = rsqrtf((float)c);
-    __shared__ float sm_q[512];
-    __shared__ float sm_o[512];
+    __shared__ float sm_q[2048];
+    __shared__ float sm_o[2048];
     __shared__ float sm_red[8];
     for (int d = tid; d < c; d += 256) {
         sm_q[d] = q[(size_t)d * hw_u + (size_t)qi];
@@ -1540,13 +1540,16 @@ int rad_flux_vec_op(hipStream_t s, const float* a, const float* b, float* y, int
     rad_flux_vec_op_k<<<dim3((n + 255) / 256), dim3(256), 0, s>>>(a, b, y, n, op);
     return 0;
 }
+extern "C" void rad_rocm_vae_invalidate_amax(const void* ptr);
 int rad_vae_rmsnorm_silu(hipStream_t s, const float* x, const float* gamma, float* y, int c, int h, int w_sp, int do_silu) {
+    rad_rocm_vae_invalidate_amax(y);
     int hw = h * w_sp;
     int n_thr = ((hw & 3) == 0) ? (hw >> 2) : hw;
     rad_vae_rmsnorm_silu_k<<<dim3((n_thr + 255) / 256), dim3(256), 0, s>>>(x, gamma, y, c, hw, do_silu);
     return 0;
 }
 int rad_vae_dup_up2x_add(hipStream_t s, const float* x, float* y, int c_in, int c_out, int h, int w_sp, int factor_t) {
+    rad_rocm_vae_invalidate_amax(y);
     rad_vae_dup_up2x_add_k<<<dim3((w_sp * 2 + 15) / 16, (h * 2 + 15) / 16, c_out), dim3(16, 16), 0, s>>>(x, y, c_in, c_out, h, w_sp, factor_t);
     return 0;
 }

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
@@ -385,6 +385,8 @@ pub(crate) struct LocalModelEntry {
     pub(crate) path: String,
     pub(crate) kind: String,
     pub(crate) modality: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) audio_role: Option<String>,
     pub(crate) size_bytes: u64,
     pub(crate) active: bool,
 }
@@ -476,6 +478,7 @@ pub(crate) struct UiTelemetry {
     arch_meta: RwLock<ModelArchMeta>,
     pub(crate) max_seqs: usize,
     pub(crate) ui_port: u16,
+    pub(crate) ui_tls_port: AtomicU16,
     #[allow(dead_code)]
     pub(crate) ui_enabled: bool,
     pub(crate) settings: RwLock<UiRuntimeSettings>,
@@ -563,6 +566,7 @@ impl UiTelemetry {
             arch_meta: RwLock::new(arch_meta),
             max_seqs: slot_count,
             ui_port,
+            ui_tls_port: AtomicU16::new(0),
             ui_enabled,
             settings: RwLock::new(settings),
             slots: Mutex::new(slots),
@@ -2314,13 +2318,13 @@ impl UiTelemetry {
                 continue;
             }
             let low = name.to_ascii_lowercase();
-            if p.is_dir() && (low == "3d" || low == "audio" || low == "video" || low == "image") {
+            if p.is_dir() && (low == "3d" || low == "audio" || low == "video" || low == "image" || low == "tts" || low == "voice" || low == "speech") {
                 if let Ok(sub_rd) = std::fs::read_dir(&p) {
                     let mut subs: Vec<PathBuf> = sub_rd.flatten().map(|e| e.path()).collect();
                     subs.sort();
                     let forced = match low.as_str() {
                         "3d" => Some("3d"),
-                        "audio" => Some("audio"),
+                        "audio" | "tts" | "voice" | "speech" => Some("audio"),
                         "video" => Some("video"),
                         "image" => Some("image"),
                         _ => None,
@@ -2396,7 +2400,9 @@ impl UiTelemetry {
                     || lower.contains("sophon")
                     || lower.contains("drama")
                     || lower.contains("vibevoice")
+                    || lower.contains("libra")
                     || p.join("audiovae.pth").is_file()
+                    || p.join("audiovae.safetensors").is_file()
                     || (p.join("thinker").is_dir() && p.join("talker").is_dir())
                 {
                     "audio"
@@ -2453,11 +2459,17 @@ impl UiTelemetry {
                 || active_aud.map(|ap| ap.starts_with(&p) || p.starts_with(ap)).unwrap_or(false)
                 || active_vid.map(|vp| vp.starts_with(&p) || p.starts_with(vp)).unwrap_or(false)
                 || active_3d.map(|mp| mp.starts_with(&p) || p.starts_with(mp)).unwrap_or(false);
+            let audio_role = if modality == "audio" {
+                Some(classify_audio_role(&p, &lower).to_string())
+            } else {
+                None
+            };
             out.push(LocalModelEntry {
                 name,
                 path: p.to_string_lossy().into_owned(),
                 kind,
                 modality,
+                audio_role,
                 size_bytes,
                 active: is_active,
             });
@@ -2556,7 +2568,52 @@ fn dir_weight_size_depth(dir: &Path, depth: u8) -> u64 {
 }
 
 fn dir_weight_size(dir: &Path) -> u64 {
-    dir_weight_size_depth(dir, 2)
+    dir_weight_size_depth(dir, 4)
+}
+
+pub(crate) fn audio_role_for_arch(arch: rad_audio::AudioArch, modality: rad_audio::AudioModality) -> &'static str {
+    match arch {
+        rad_audio::AudioArch::Haru4B | rad_audio::AudioArch::SophonRealtime2 => "duplex",
+        rad_audio::AudioArch::MagentaRealtime3
+        | rad_audio::AudioArch::MagentaRealtime2
+        | rad_audio::AudioArch::StableAudio3
+        | rad_audio::AudioArch::YuE2
+        | rad_audio::AudioArch::MiniMaxMusic3
+        | rad_audio::AudioArch::AceStep15
+        | rad_audio::AudioArch::AceMusicFlash
+        | rad_audio::AudioArch::HeartMuLa
+        | rad_audio::AudioArch::DiffRhythm2 => "music",
+        _ => match modality {
+            rad_audio::AudioModality::Speech => "tts",
+            rad_audio::AudioModality::Music => "music",
+            rad_audio::AudioModality::AudioSfx => "sfx",
+        },
+    }
+}
+
+pub(crate) fn classify_audio_role(path: &Path, name_lower: &str) -> &'static str {
+    if path.is_dir() {
+        if let Ok(cfg) = rad_audio::AudioConfig::detect_from_dir(path) {
+            return audio_role_for_arch(cfg.arch, cfg.modality);
+        }
+    }
+    if name_lower.contains("haru") || name_lower.contains("sophon") {
+        "duplex"
+    } else if name_lower.contains("voxcpm")
+        || name_lower.contains("tts")
+        || name_lower.contains("kokoro")
+        || name_lower.contains("chatterbox")
+        || name_lower.contains("omnivoice")
+        || name_lower.contains("vibevoice")
+        || name_lower.contains("drama")
+        || name_lower.contains("libra")
+    {
+        "tts"
+    } else if name_lower.contains("sfx") {
+        "sfx"
+    } else {
+        "music"
+    }
 }
 
 fn has_ext_in_dir(dir: &Path, ext: &str) -> bool {

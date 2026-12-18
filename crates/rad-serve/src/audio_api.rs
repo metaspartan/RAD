@@ -83,18 +83,34 @@ pub(crate) fn spawn_audio_worker(
     let Some(ref apath) = opts.audio_model else {
         return Ok(None);
     };
-    spawn_audio_worker_from_path(PathBuf::from(apath), ui, start_standby).map(Some)
+    spawn_audio_worker_from_path(PathBuf::from(apath), ui, start_standby, false).map(Some)
+}
+
+fn free_vram_bytes() -> Option<usize> {
+    let mut free_b: usize = 0;
+    let mut tot_b: usize = 0;
+    let rc = unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut tot_b) };
+    if rc == rad_hip::HIP_SUCCESS && tot_b > 0 {
+        Some(free_b)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn spawn_audio_worker_from_path(
     model_path: PathBuf,
     ui: Arc<UiTelemetry>,
     start_standby: bool,
+    coexist_llm: bool,
 ) -> anyhow::Result<AudioWorkerHandle> {
     let cfg = AudioConfig::detect_from_dir(&model_path)?;
     let arch = cfg.arch;
     let model_id = arch.id().to_string();
     let sample_rate = cfg.sample_rate;
+    let allow_coexist = coexist_llm
+        && cfg.modality == rad_audio::AudioModality::Speech
+        && !matches!(arch, AudioArch::SophonRealtime2)
+        && free_vram_bytes().map(|f| f >= 5 * 1024 * 1024 * 1024).unwrap_or(false);
     let (tx, mut rx) = mpsc::unbounded_channel::<AudioJob>();
     let (rt_tx, mut rt_rx) = mpsc::unbounded_channel::<RealtimeAudioJob>();
     let (init_tx, init_rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
@@ -112,7 +128,9 @@ pub(crate) fn spawn_audio_worker_from_path(
             None
         } else {
             ui.set_audio_loading(true);
-            let _ = ui.acquire_vram_owner(3, 180_000);
+            if !allow_coexist {
+                let _ = ui.acquire_vram_owner(3, 180_000);
+            }
             match AudioPipeline::load(&model_path) {
                 Ok(p) => {
                     ui.set_audio_model_id(worker_model_id.clone(), p.cfg.sample_rate);
@@ -122,7 +140,9 @@ pub(crate) fn spawn_audio_worker_from_path(
                 }
                 Err(e) => {
                     ui.set_audio_loading(false);
-                    ui.release_vram_owner(3);
+                    if !allow_coexist {
+                        ui.release_vram_owner(3);
+                    }
                     let _ = init_tx.send(Err(e));
                     return;
                 }
@@ -138,9 +158,13 @@ pub(crate) fn spawn_audio_worker_from_path(
             if let Some(rjob) = rt_job {
                 if pipe.is_none() {
                     ui.set_audio_loading(true);
-                    let was_other = ui.is_llm_resident() || ui.is_image_resident();
-                    if !ui.acquire_vram_owner(3, 180_000) {
+                    let can_coexist_now = cfg.modality == rad_audio::AudioModality::Speech
+                        && !matches!(arch, AudioArch::SophonRealtime2)
+                        && free_vram_bytes().map(|f| f >= 5 * 1024 * 1024 * 1024).unwrap_or(false);
+                    let was_other = !can_coexist_now && (ui.is_llm_resident() || ui.is_image_resident());
+                    if !can_coexist_now && !ui.acquire_vram_owner(3, 180_000) {
                         ui.set_audio_loading(false);
+                        ui.push_log("error", "realtime", format!("Timed out waiting for VRAM to load {worker_model_id}"));
                         let _ = rjob.tx.send(Err("timed out waiting for GPU VRAM".to_string()));
                         continue;
                     }
@@ -155,7 +179,10 @@ pub(crate) fn spawn_audio_worker_from_path(
                         }
                         Err(e) => {
                             ui.set_audio_loading(false);
-                            ui.release_vram_owner(3);
+                            if !can_coexist_now {
+                                ui.release_vram_owner(3);
+                            }
+                            ui.push_log("error", "realtime", format!("Audio load failed for {worker_model_id}: {e:#}"));
                             let _ = rjob.tx.send(Err(format!("{e:#}")));
                             continue;
                         }
@@ -173,7 +200,10 @@ pub(crate) fn spawn_audio_worker_from_path(
                         rjob.voice.as_deref(),
                         rjob.seed,
                     )
-                    .map_err(|e| format!("{e:#}"));
+                    .map_err(|e| {
+                        ui.push_log("error", "realtime", format!("TTS/realtime synthesis failed: {e:#}"));
+                        format!("{e:#}")
+                    });
                 last_active = Instant::now();
                 let _ = rjob.tx.send(res);
                 continue;

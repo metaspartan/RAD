@@ -323,22 +323,29 @@
             <div class="pipe-hdr-ctrls">
               <span class="rt-state-pill rt-standby" id="rtStatePill">Standby</span>
               <span class="sec-sub" id="rtLatencyPill">TTFA -- ms</span>
-              <span class="sec-sub" id="rtEngineBadge">/v1/realtime</span>
               <button class="btn-solid" id="btnRtConnect" type="button">Connect</button>
             </div>
           </div>
-          <div class="model-picker-row">
-            <select id="rtModelSelect" class="inp-sel model-sel" title="Select Haru-4B, Sophon-Realtime-v2, Magenta-RT3, or TTS model"></select>
-            <button class="btn-line" id="btnRtSwitch" type="button">Switch &amp; Load</button>
-            <select id="rtVoiceSelect" class="inp-sel inp-sel-sm" title="Output voice">
-              <option value="serena" selected>Serena</option>
-              <option value="vivian">Vivian</option>
-              <option value="ryan">Ryan</option>
-              <option value="aiden">Aiden</option>
-              <option value="haru">Haru</option>
-              <option value="sophon">Sophon</option>
-            </select>
-            <label class="toggle toggle-sm" title="Enable automatic server VAD barge-in"><input id="rtVadToggle" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Server VAD</span></label>
+          <div class="rt-https-banner hidden" id="rtHttpsBanner">
+            <span class="rt-https-msg">Microphone requires a secure HTTPS context on LAN IPs.</span>
+            <a class="btn-solid btn-xs" id="btnRtOpenHttps" href="#">Open HTTPS for Mic</a>
+          </div>
+          <div class="rt-config-box">
+            <div class="model-picker-row">
+              <label class="lbl-num rt-lbl-grow">Voice / TTS
+                <select id="rtModelSelect" class="inp-sel model-sel" title="Select neural TTS or native full-duplex speech model"></select>
+              </label>
+              <button class="btn-line" id="btnRtSwitch" type="button">Switch &amp; Load</button>
+              <label class="toggle toggle-sm" title="Unload LLM and other pipelines when loading voice model (leave off to keep LLM + TTS co-resident)"><input id="rtAutoUnload" type="checkbox"><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Unload others</span></label>
+            </div>
+            <div class="rt-pipeline-strip">
+              <span class="rt-pipe-chip" id="rtLlmChip">LLM: --</span>
+              <span class="rt-pipe-chip" id="rtTtsChip">Voice: --</span>
+              <label class="lbl-num hidden" id="rtVoiceWrap">Speaker
+                <select id="rtVoiceSelect" class="inp-sel inp-sel-sm" title="Output speaker voice"></select>
+              </label>
+              <label class="toggle toggle-sm" title="Enable automatic server VAD barge-in"><input id="rtVadToggle" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Server VAD</span></label>
+            </div>
           </div>
           <div class="rt-orb-wrap">
             <canvas id="rtOrbCanvas"></canvas>
@@ -362,7 +369,7 @@
           </div>
           <input id="rtInstructions" class="inp-wide" type="text" value="You are RAD Realtime Voice, a fast, helpful, natural conversational assistant." placeholder="System persona / voice instructions...">
           <div class="rt-transcript" id="rtTranscript">
-            <div class="empty">Connect to /v1/realtime to speak live with Haru-4B, Sophon-Realtime-v2, Magenta-RealTime-3, or your loaded LLM + TTS pipeline.</div>
+            <div class="empty">Connect to /v1/realtime to speak live with VoxCPM2, Qwen3-TTS, Haru-4B, Sophon-Realtime-v2, or your loaded LLM.</div>
           </div>
           <div class="compose">
             <textarea id="rtTextInput" rows="2" placeholder="Or type a message to trigger live streaming voice reply..."></textarea>

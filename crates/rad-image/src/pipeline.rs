@@ -262,7 +262,7 @@ impl Flux3Pipeline {
         let mut init_free_b: usize = 0;
         let mut init_tot_b: usize = 0;
         let has_init_mem = unsafe { rad_hip::hipMemGetInfo(&mut init_free_b, &mut init_tot_b) } == rad_hip::HIP_SUCCESS;
-        let is_large_dit = matches!(arch, FluxArch::QwenImage21 | FluxArch::Ideogram46)
+        let is_huge_dit = matches!(arch, FluxArch::Ideogram46)
             || (arch == FluxArch::Flux2 && {
                 WeightSource::open(dit_path)
                     .ok()
@@ -272,9 +272,9 @@ impl Flux3Pipeline {
             });
         let dit_q4 = if has_init_mem && init_tot_b <= 16 * 1024 * 1024 * 1024 {
             true
-        } else if is_large_dit && has_init_mem && init_tot_b <= 36 * 1024 * 1024 * 1024 {
+        } else if is_huge_dit && has_init_mem && init_tot_b <= 26 * 1024 * 1024 * 1024 {
             true
-        } else if is_large_dit {
+        } else if is_huge_dit {
             prefer_q4
         } else {
             false
@@ -334,7 +334,7 @@ impl Flux3Pipeline {
             cfg.has_guidance_embed,
             offload_te,
             cfg.default_steps,
-            prefer_q4,
+            dit_q4,
             lora_spec.unwrap_or("none")
         );
         Ok(Self {
@@ -468,7 +468,7 @@ impl Flux3Pipeline {
         let t_te = Instant::now();
         let (cap_embeds, cap_ori_len) = self.encode_prompt(&req.prompt)?;
         let d_cap = upload_f32(&cap_embeds)?;
-        let use_cfg = guidance > 1.0 + 1e-4;
+        let use_cfg = guidance > 1e-4;
         let neg_pack = if use_cfg {
             let neg_p = req.negative_prompt.as_deref().unwrap_or("");
             let (ne, nl) = self.encode_prompt(neg_p)?;
@@ -557,8 +557,8 @@ impl Flux3Pipeline {
                         d_u,
                     )?;
                     unsafe {
-                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_u.ptr as *const f32, -dt * (1.0 - guidance), lat_elems as i32);
-                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, -dt * guidance, lat_elems as i32);
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_pred.ptr as *const f32, -dt * (1.0 + guidance), lat_elems as i32);
+                        ops_ext::rad_flux_euler_step(stream, d_latents.ptr as *mut f32, d_u.ptr as *const f32, dt * guidance, lat_elems as i32);
                     }
                 }
             } else {

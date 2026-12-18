@@ -1869,6 +1869,59 @@ textarea:focus, input:focus, select:focus {
   border-radius: 6px;
   padding: 14px;
 }
+.rt-https-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: rgba(245, 166, 35, 0.10);
+  border: 1px solid rgba(245, 166, 35, 0.35);
+  font-size: 12px;
+  color: #f6c46d;
+}
+.rt-https-banner .btn-xs {
+  padding: 4px 10px;
+  font-size: 11px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.rt-config-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--bg-0);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.rt-lbl-grow {
+  flex: 1;
+  min-width: 180px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rt-pipeline-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.rt-pipe-chip {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+}
+.rt-pipe-chip.active {
+  color: var(--accent);
+  border-color: rgba(46, 230, 166, 0.35);
+}
 .rt-orb-wrap {
   position: relative;
   flex: 1;

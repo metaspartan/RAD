@@ -50,7 +50,7 @@ pub fn load_tokenizer_from_gguf(gguf_path: &Path) -> Result<Tokenizer> {
         _ => "",
     };
     let pre_regex = match pre_name {
-        "qwen2" | "qwen3" | "qwen4" | "qwen35" | "qwen3_5" => Some(QWEN_PRE_REGEX),
+        "qwen2" | "qwen3" | "qwen3_vl" | "qwen3vl" | "qwen4" | "qwen35" | "qwen3_5" => Some(QWEN_PRE_REGEX),
         "llama-bpe" | "llama3" | "falcon3" | "dbrx" | "smaug-bpe" | "command-r" | "tekken" | "mistral" | "mistral-v7" => Some(LLAMA3_PRE_REGEX),
         "deepseek-llm" | "deepseek-coder" | "deepseek-v3" | "deepseek-r1-qwen" => Some(DEEPSEEK_PRE_REGEX),
         _ => None,
@@ -359,15 +359,11 @@ impl Flux3TextEncoder {
         let max_layer = out_layers.iter().copied().max().unwrap_or(32);
         let te_ctx = if prompt_template == PromptTemplate::Ideogram46 { 2048 } else { 1024 };
         let llm = StandardLlm::load_encoder(model_path, te_ctx, max_layer, false)?;
-        let tokenizer = if tokenizer_path.is_file()
-            && tokenizer_path.extension().and_then(|s| s.to_str()) != Some("gguf")
-        {
-            Tokenizer::from_file(tokenizer_path)
-                .map_err(|e| anyhow::anyhow!("flux tokenizer {}: {e}", tokenizer_path.display()))?
-        } else {
-            let src_gguf = if tokenizer_path.is_file() { tokenizer_path } else { model_path };
-            load_tokenizer_from_gguf(src_gguf)?
-        };
+        let out_layers: Vec<usize> = out_layers
+            .into_iter()
+            .map(|l| l.min(llm.cfg.n_layer))
+            .collect();
+        let tokenizer = load_tokenizer_any(tokenizer_path, model_path)?;
         let pad_token_id = match prompt_template {
             PromptTemplate::Mistral => tokenizer
                 .token_to_id("<pad>")

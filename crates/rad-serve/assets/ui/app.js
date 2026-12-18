@@ -184,7 +184,7 @@
       const target = btn.dataset.tab;
       document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t === btn));
       document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + target));
-      if ((target === 'models' || target === 'studio' || target === 'audio' || target === 'video' || target === '3d') && !state.modelsData) {
+      if ((target === 'models' || target === 'studio' || target === 'realtime' || target === 'audio' || target === 'video' || target === '3d') && !state.modelsData) {
         loadModels();
       }
       if (state.snap) {
@@ -1471,29 +1471,92 @@
     }).join('') : '<tr><td colspan="6" class="empty">No local models match the current filter.</td></tr>';
   }
 
-  function isTtsAudioName(name) {
+  function isTtsAudioName(name, role) {
+    if (role === 'tts' || role === 'duplex') return true;
+    if (role === 'music' || role === 'sfx') return false;
     const low = String(name || '').toLowerCase();
-    return low.includes('kokoro') || low.includes('chatterbox') || low.includes('omnivoice') || low.includes('vibevoice') || low.includes('drama');
+    return low.includes('kokoro') || low.includes('chatterbox') || low.includes('omnivoice') || low.includes('vibevoice') || low.includes('drama') || low.includes('voxcpm') || low.includes('qwen3-tts') || low.includes('libra') || low.includes('tts') || low.includes('haru') || low.includes('sophon');
   }
 
-  function syncAudioModeForModel(name) {
+  function isVoiceCapableModel(m) {
+    if (!m || m.modality !== 'audio') return false;
+    if (m.audio_role) return m.audio_role === 'duplex' || m.audio_role === 'tts';
+    return isTtsAudioName(m.name);
+  }
+
+  function syncAudioModeForModel(name, role) {
     const sel = $('audioMode');
     if (!sel || !name) return;
-    const want = isTtsAudioName(name) ? 'speech' : 'generate';
+    const want = isTtsAudioName(name, role) ? 'speech' : 'generate';
     if (sel.value !== want) {
       sel.value = want;
       sel.dispatchEvent(new Event('change'));
     }
   }
 
+  function updateVoiceSpeakerSelect(voices, currentVal) {
+    const wrap = $('rtVoiceWrap');
+    const sel = $('rtVoiceSelect');
+    if (!wrap || !sel) return;
+    const list = Array.isArray(voices) ? voices.filter(Boolean) : [];
+    if (!list.length) {
+      wrap.classList.add('hidden');
+      sel.innerHTML = '<option value="default">Default</option>';
+      sel.value = 'default';
+      return;
+    }
+    wrap.classList.remove('hidden');
+    sel.innerHTML = list.map((v) => {
+      const lbl = v.charAt(0).toUpperCase() + v.slice(1);
+      return '<option value="' + esc(v) + '">' + esc(lbl) + '</option>';
+    }).join('');
+    if (currentVal && list.includes(currentVal)) {
+      sel.value = currentVal;
+    } else {
+      sel.value = list[0];
+    }
+  }
+
+  function updateVoicePipelineChips(llmName, audioObj) {
+    const llmChip = $('rtLlmChip');
+    const ttsChip = $('rtTtsChip');
+    const isDuplex = !!(audioObj && audioObj.audio_role === 'duplex');
+    const isSpeech = !!(audioObj && (audioObj.audio_role === 'tts' || audioObj.audio_role === 'duplex'));
+    if (llmChip) {
+      if (isDuplex) {
+        llmChip.textContent = 'Mode: Native Full-Duplex';
+        llmChip.classList.add('active');
+      } else if (llmName) {
+        llmChip.textContent = 'LLM: ' + llmName;
+        llmChip.classList.add('active');
+      } else {
+        llmChip.textContent = 'LLM: Not loaded';
+        llmChip.classList.remove('active');
+      }
+    }
+    if (ttsChip) {
+      if (isDuplex) {
+        ttsChip.textContent = 'Engine: ' + audioObj.name + (audioObj.resident ? ' [loaded]' : ' [standby]');
+        ttsChip.classList.add('active');
+      } else if (isSpeech) {
+        ttsChip.textContent = 'TTS: ' + audioObj.name + (audioObj.resident ? ' [loaded]' : ' [standby]');
+        ttsChip.classList.add('active');
+      } else {
+        ttsChip.textContent = 'TTS: Browser Speech (load VoxCPM2/TTS for neural voice)';
+        ttsChip.classList.remove('active');
+      }
+    }
+    updateVoiceSpeakerSelect(isSpeech && audioObj ? audioObj.voices : [], $('rtVoiceSelect') ? $('rtVoiceSelect').value : '');
+  }
+
   function populateModelSelectors(data) {
     const local = (data && data.local) || [];
+    const catalog = (data && data.catalog) || [];
     const loaded = (data && data.loaded) || {};
     const specs = [
       { mod: 'llm', loadedKey: 'llm', selId: 'llmModelSelect', btnId: 'btnLlmSwitch', label: 'LLM' },
       { mod: 'image', loadedKey: 'image', selId: 'imgModelSelect', btnId: 'btnImgSwitch', label: 'image' },
       { mod: 'audio', loadedKey: 'audio', selId: 'audioModelSelect', btnId: 'btnAudioSwitch', label: 'audio' },
-      { mod: 'audio', loadedKey: 'audio', selId: 'rtModelSelect', btnId: 'btnRtSwitch', label: 'audio' },
       { mod: 'video', loadedKey: 'video', selId: 'videoModelSelect', btnId: 'btnVideoSwitch', label: 'video' },
       { mod: '3d', loadedKey: 'mesh3d', selId: 'mesh3dModelSelect', btnId: 'btn3dSwitch', label: '3D' },
     ];
@@ -1513,13 +1576,14 @@
       }
       const opts = items.map((m) => {
         const isAct = !!m.active || (activePath && (normP(activePath) === normP(m.path) || normP(activePath).startsWith(normP(m.path) + '/') || normP(activePath).startsWith(normP(m.path) + '\\')));
-        const suffix = (m.size_bytes ? ' · ' + fmtBytes(m.size_bytes) : '') + (isAct ? ' [loaded]' : '');
-        return { value: m.path, label: m.name + suffix, name: m.name, active: isAct };
+        const roleTag = m.audio_role ? ' · ' + m.audio_role.toUpperCase() : '';
+        const suffix = roleTag + (m.size_bytes ? ' · ' + fmtBytes(m.size_bytes) : '') + (isAct ? ' [loaded]' : '');
+        return { value: m.path, label: m.name + suffix, name: m.name, role: m.audio_role || '', active: isAct };
       });
       if (activeObj && activePath && !opts.some((o) => o.active)) {
-        opts.unshift({ value: activePath, label: (activeObj.name || activePath) + ' [loaded]', name: activeObj.name || activePath, active: true });
+        opts.unshift({ value: activePath, label: (activeObj.name || activePath) + ' [loaded]', name: activeObj.name || activePath, role: activeObj.audio_role || '', active: true });
       }
-      sel.innerHTML = opts.map((o) => '<option value="' + esc(o.value) + '" data-name="' + esc(o.name) + '">' + esc(o.label) + '</option>').join('');
+      sel.innerHTML = opts.map((o) => '<option value="' + esc(o.value) + '" data-name="' + esc(o.name) + '" data-role="' + esc(o.role) + '">' + esc(o.label) + '</option>').join('');
       sel.disabled = false;
       if ($(sp.btnId)) $(sp.btnId).disabled = false;
       if (prevVal && opts.some((o) => o.value === prevVal)) {
@@ -1529,6 +1593,51 @@
         if (actOpt) sel.value = actOpt.value;
       }
     });
+    const rtSel = $('rtModelSelect');
+    if (rtSel) {
+      const prevRt = rtSel.value;
+      const activeAudio = loaded.audio || null;
+      const activeAudioPath = (activeAudio && activeAudio.path) || '';
+      const activeAudioIsVoice = !!(activeAudio && (activeAudio.audio_role === 'duplex' || activeAudio.audio_role === 'tts' || isTtsAudioName(activeAudio.name)));
+      const localVoice = local.filter(isVoiceCapableModel).sort((a, b) => {
+        const ra = a.audio_role === 'duplex' ? 0 : 1;
+        const rb = b.audio_role === 'duplex' ? 0 : 1;
+        return ra - rb || a.name.localeCompare(b.name);
+      });
+      const rtOpts = localVoice.map((m) => {
+        const isAct = activeAudioIsVoice && (!!m.active || (activeAudioPath && (normP(activeAudioPath) === normP(m.path) || normP(activeAudioPath).startsWith(normP(m.path) + '/') || normP(activeAudioPath).startsWith(normP(m.path) + '\\'))));
+        const tag = m.audio_role === 'duplex' ? 'Full-Duplex' : 'Neural TTS';
+        const suffix = ' · ' + tag + (m.size_bytes ? ' · ' + fmtBytes(m.size_bytes) : '') + (isAct ? ' [loaded]' : '');
+        return { value: m.path, label: m.name + suffix, name: m.name, role: m.audio_role || 'tts', active: isAct };
+      });
+      if (activeAudioIsVoice && activeAudioPath && !rtOpts.some((o) => o.active)) {
+        const tag = activeAudio.audio_role === 'duplex' ? 'Full-Duplex' : 'Neural TTS';
+        rtOpts.unshift({ value: activeAudioPath, label: (activeAudio.name || activeAudioPath) + ' · ' + tag + ' [loaded]', name: activeAudio.name || activeAudioPath, role: activeAudio.audio_role || 'tts', active: true });
+      }
+      const catalogVoice = catalog.filter((c) => c.modality === 'audio' && (c.audio_role === 'duplex' || c.audio_role === 'tts') && !localVoice.some((l) => l.name.toLowerCase().includes(c.name.toLowerCase())));
+      let html = '';
+      if (rtOpts.length) {
+        html += '<optgroup label="Installed Voice Models">' + rtOpts.map((o) => '<option value="' + esc(o.value) + '" data-name="' + esc(o.name) + '" data-role="' + esc(o.role) + '">' + esc(o.label) + '</option>').join('') + '</optgroup>';
+      } else {
+        html += '<option value="">No neural voice/TTS model installed (using Browser Speech)</option>';
+      }
+      if (catalogVoice.length) {
+        html += '<optgroup label="Downloadable in Models Tab">' + catalogVoice.map((c) => {
+          const tag = c.audio_role === 'duplex' ? 'Full-Duplex' : 'Neural TTS';
+          return '<option value="" disabled>' + esc(c.name + ' · ' + tag + ' (pull in Models tab)') + '</option>';
+        }).join('') + '</optgroup>';
+      }
+      rtSel.innerHTML = html;
+      rtSel.disabled = !rtOpts.length;
+      if ($('btnRtSwitch')) $('btnRtSwitch').disabled = !rtOpts.length;
+      if (prevRt && rtOpts.some((o) => o.value === prevRt)) {
+        rtSel.value = prevRt;
+      } else {
+        const actOpt = rtOpts.find((o) => o.active) || rtOpts[0];
+        if (actOpt) rtSel.value = actOpt.value;
+      }
+      updateVoicePipelineChips(loaded.llm ? loaded.llm.name : '', activeAudio);
+    }
     const dSel = $('llmDrafterSelect');
     if (dSel) {
       const prevD = dSel.value;
@@ -3815,13 +3924,13 @@
       $('audioModelSelect').addEventListener('change', () => {
         const sel = $('audioModelSelect');
         const opt = sel.options[sel.selectedIndex];
-        if (opt && opt.dataset && opt.dataset.name) syncAudioModeForModel(opt.dataset.name);
+        if (opt && opt.dataset && opt.dataset.name) syncAudioModeForModel(opt.dataset.name, opt.dataset.role);
       });
     }
     const switchSpecs = [
       { btnId: 'btnImgSwitch', selId: 'imgModelSelect', autoId: 'imgAutoUnload', target: 'image', statusId: 'fluxTimingLine' },
       { btnId: 'btnAudioSwitch', selId: 'audioModelSelect', autoId: 'audioAutoUnload', target: 'audio', statusId: 'audioTimingLine' },
-      { btnId: 'btnRtSwitch', selId: 'rtModelSelect', autoId: 'audioAutoUnload', target: 'audio', statusId: 'rtOrbSub' },
+      { btnId: 'btnRtSwitch', selId: 'rtModelSelect', autoId: 'rtAutoUnload', target: 'audio', statusId: 'rtOrbSub', refreshRt: true },
       { btnId: 'btnVideoSwitch', selId: 'videoModelSelect', autoId: 'videoAutoUnload', target: 'video', statusId: 'videoTimingLine' },
       { btnId: 'btn3dSwitch', selId: 'mesh3dModelSelect', autoId: 'mesh3dAutoUnload', target: 'mesh3d', statusId: 'mesh3dTimingLine' },
     ];
@@ -3842,6 +3951,8 @@
           statusEl: $(sp.statusId),
           triggerBtn: btn,
           name,
+        }).then(() => {
+          if (sp.refreshRt && window._radRtRefreshSession) window._radRtRefreshSession();
         }).catch(() => {});
       });
     });
@@ -4112,9 +4223,57 @@
       activeSources: [],
       curAiMsgEl: null,
       curAiText: '',
+      gotAudioForResp: false,
       ttsAvailable: false,
       nativeDuplex: false,
     };
+
+    function getHttpsUrl() {
+      const tlsPort = (state.snap && state.snap.ui_tls_port) || (state.bootstrap && state.bootstrap.ui_tls_port) || ((Number(window.location.port) || 3342) + 1);
+      return 'https://' + window.location.hostname + ':' + tlsPort + '/#voice';
+    }
+
+    function updateHttpsBanner() {
+      const banner = $('rtHttpsBanner');
+      const link = $('btnRtOpenHttps');
+      if (!banner) return;
+      const insecure = !window.isSecureContext && window.location.protocol === 'http:';
+      banner.classList.toggle('hidden', !insecure);
+      if (insecure && link) {
+        const tlsPort = (state.snap && state.snap.ui_tls_port) || (state.bootstrap && state.bootstrap.ui_tls_port) || ((Number(window.location.port) || 3342) + 1);
+        link.href = getHttpsUrl();
+        link.textContent = 'Open HTTPS (:' + tlsPort + ') for Mic';
+      }
+    }
+    updateHttpsBanner();
+    setTimeout(updateHttpsBanner, 1200);
+
+    function ensureAudioCtx() {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return null;
+      if (!rt.audioCtx) {
+        rt.audioCtx = new Ctx();
+      }
+      if (rt.audioCtx.state === 'suspended') {
+        rt.audioCtx.resume().catch(() => {});
+      }
+      return rt.audioCtx;
+    }
+
+    function speakBrowserFallback(text) {
+      if (rt.muted || !text || !('speechSynthesis' in window)) return;
+      try {
+        window.speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(text);
+        u.rate = 1.05;
+        u.onstart = () => { rt.outLevel = 0.55; setRtMode('speaking', 'Speaking (Browser Speech)...'); };
+        u.onend = () => { rt.outLevel = 0; setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready'); };
+        u.onerror = () => { rt.outLevel = 0; setRtMode(rt.micActive ? 'listening' : 'standby', 'Ready'); };
+        window.speechSynthesis.speak(u);
+      } catch (e) {
+        showToast('Browser speech playback error: ' + e.message, 'warn');
+      }
+    }
 
     function setRtMode(mode, sub) {
       rt.mode = mode;
@@ -4155,47 +4314,72 @@
       rt.outLevel = 0;
     }
 
-    function playPcm16Base64(b64, sr) {
+    function playPcm16Base64(b64, sr, channels) {
       if (rt.muted) return;
       try {
-        if (!rt.audioCtx) {
-          const Ctx = window.AudioContext || window.webkitAudioContext;
-          rt.audioCtx = new Ctx({ sampleRate: sr || 24000 });
-        }
-        if (rt.audioCtx.state === 'suspended') rt.audioCtx.resume();
+        const ctx = ensureAudioCtx();
+        if (!ctx) return;
         const bin = atob(b64);
-        const len = bin.length >> 1;
-        if (!len) return;
-        const f32 = new Float32Array(len);
+        const totalSamples = bin.length >> 1;
+        const ch = Math.max(1, channels || 1);
+        const frames = Math.floor(totalSamples / ch);
+        if (!frames) return;
+        const sampleRate = sr || 24000;
+        const buf = ctx.createBuffer(ch, frames, sampleRate);
         let sq = 0;
-        for (let i = 0; i < len; i++) {
-          const lo = bin.charCodeAt(i * 2);
-          const hi = bin.charCodeAt(i * 2 + 1);
-          let v = (hi << 8) | lo;
-          if (v >= 0x8000) v -= 0x10000;
-          const f = v / 32768;
-          f32[i] = f;
-          sq += f * f;
-        }
-        rt.outLevel = Math.min(1, Math.sqrt(sq / len) * 4.2);
-        const buf = rt.audioCtx.createBuffer(1, len, sr || 24000);
-        buf.copyToChannel(f32, 0);
-        const src = rt.audioCtx.createBufferSource();
-        src.buffer = buf;
-        src.connect(rt.audioCtx.destination);
-        const now = rt.audioCtx.currentTime;
-        const startAt = Math.max(now + 0.015, rt.playNextTime);
-        src.start(startAt);
-        rt.playNextTime = startAt + buf.duration;
-        rt.activeSources.push(src);
-        src.onended = () => {
-          rt.activeSources = rt.activeSources.filter(x => x !== src);
-          if (!rt.activeSources.length && rt.mode === 'speaking') {
-            rt.outLevel = 0;
-            setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready');
+        if (ch === 1) {
+          const out = buf.getChannelData(0);
+          for (let i = 0; i < frames; i++) {
+            const lo = bin.charCodeAt(i * 2);
+            const hi = bin.charCodeAt(i * 2 + 1);
+            let v = (hi << 8) | lo;
+            if (v >= 0x8000) v -= 0x10000;
+            const f = v / 32768;
+            out[i] = f;
+            sq += f * f;
           }
+        } else {
+          const outs = [];
+          for (let c = 0; c < ch; c++) outs.push(buf.getChannelData(c));
+          for (let i = 0; i < frames; i++) {
+            for (let c = 0; c < ch; c++) {
+              const idx = (i * ch + c) * 2;
+              const lo = bin.charCodeAt(idx);
+              const hi = bin.charCodeAt(idx + 1);
+              let v = (hi << 8) | lo;
+              if (v >= 0x8000) v -= 0x10000;
+              const f = v / 32768;
+              outs[c][i] = f;
+              sq += f * f;
+            }
+          }
+        }
+        rt.outLevel = Math.min(1, Math.sqrt(sq / Math.max(1, frames * ch)) * 4.2);
+        const schedulePlay = () => {
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          src.connect(ctx.destination);
+          const now = ctx.currentTime;
+          const startAt = Math.max(now + 0.015, rt.playNextTime);
+          src.start(startAt);
+          rt.playNextTime = startAt + buf.duration;
+          rt.activeSources.push(src);
+          src.onended = () => {
+            rt.activeSources = rt.activeSources.filter(x => x !== src);
+            if (!rt.activeSources.length && rt.mode === 'speaking') {
+              rt.outLevel = 0;
+              setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready');
+            }
+          };
         };
-      } catch (_) {}
+        if (ctx.state === 'suspended') {
+          ctx.resume().then(schedulePlay).catch((e) => showToast('Audio playback blocked: ' + e.message, 'warn'));
+        } else {
+          schedulePlay();
+        }
+      } catch (e) {
+        showToast('PCM playback error: ' + e.message, 'warn');
+      }
     }
 
     function sendWs(obj) {
@@ -4208,13 +4392,16 @@
       sendWs({
         type: 'session.update',
         session: {
-          voice: $('rtVoiceSelect') ? $('rtVoiceSelect').value : 'serena',
+          voice: $('rtVoiceSelect') ? ($('rtVoiceSelect').value || 'default') : 'default',
           instructions: $('rtInstructions') ? $('rtInstructions').value : '',
           sample_rate: 24000,
           turn_detection: $('rtVadToggle') && $('rtVadToggle').checked ? { type: 'server_vad', threshold: 0.018 } : null,
         },
       });
     }
+    window._radRtRefreshSession = () => {
+      if (rt.connected) sendSessionUpdate();
+    };
 
     async function stopMic() {
       rt.micActive = false;
@@ -4238,34 +4425,46 @@
       if (!rt.connected) return;
       try {
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          showToast('Microphone requires localhost or HTTPS in browser', 'warn');
+          updateHttpsBanner();
+          showToast('Browser blocks mic on plain LAN HTTP — click "Open HTTPS for Mic" above', 'warn');
           return;
         }
-        const Ctx = window.AudioContext || window.webkitAudioContext;
-        if (!rt.audioCtx) rt.audioCtx = new Ctx({ sampleRate: 24000 });
-        if (rt.audioCtx.state === 'suspended') await rt.audioCtx.resume();
+        const ctx = ensureAudioCtx();
+        if (!ctx) return;
+        if (ctx.state === 'suspended') await ctx.resume();
         const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
         rt.micStream = stream;
-        const src = rt.audioCtx.createMediaStreamSource(stream);
-        const proc = rt.audioCtx.createScriptProcessor(2048, 1, 1);
+        const src = ctx.createMediaStreamSource(stream);
+        const proc = ctx.createScriptProcessor(2048, 1, 1);
+        const inRate = ctx.sampleRate || 48000;
+        const outRate = 24000;
         proc.onaudioprocess = (ev) => {
           if (!rt.micActive && !rt.pttDown) return;
           const ch = ev.inputBuffer.getChannelData(0);
-          const pcm = new Int16Array(ch.length);
+          const ratio = inRate / outRate;
+          const outLen = Math.max(1, Math.round(ch.length / ratio));
+          const pcm = new Int16Array(outLen);
           let sq = 0;
-          for (let i = 0; i < ch.length; i++) {
-            const s = Math.max(-1, Math.min(1, ch[i]));
+          for (let i = 0; i < outLen; i++) {
+            const srcPos = i * ratio;
+            const i0 = Math.min(ch.length - 1, Math.floor(srcPos));
+            const i1 = Math.min(ch.length - 1, i0 + 1);
+            const frac = srcPos - i0;
+            const s = Math.max(-1, Math.min(1, ch[i0] * (1 - frac) + ch[i1] * frac));
             pcm[i] = s < 0 ? s * 32768 : s * 32767;
             sq += s * s;
           }
-          const rms = Math.sqrt(sq / ch.length);
+          const rms = Math.sqrt(sq / outLen);
           rt.inLevel = Math.min(1, rms * 5.0);
           if (rt.ws && rt.ws.readyState === WebSocket.OPEN) {
             rt.ws.send(pcm.buffer);
           }
         };
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
         src.connect(proc);
-        proc.connect(rt.audioCtx.destination);
+        proc.connect(silentGain);
+        silentGain.connect(ctx.destination);
         rt.micProc = proc;
         rt.micActive = true;
         if ($('btnRtMic')) {
@@ -4294,7 +4493,32 @@
       setRtMode('standby', 'Connect to start full-duplex speech over /v1/realtime');
     }
 
+    function applySessionCaps(session) {
+      const caps = (session && session.rad_capabilities) || {};
+      rt.nativeDuplex = !!caps.native_duplex;
+      rt.ttsAvailable = !!caps.tts_available;
+      const llmName = caps.llm_model || '';
+      const audioName = caps.audio_model || '';
+      const audioObj = audioName ? {
+        name: audioName,
+        audio_role: caps.audio_role || '',
+        resident: !!caps.audio_resident,
+        voices: caps.voices || [],
+      } : null;
+      updateVoicePipelineChips(llmName, audioObj);
+      if ($('rtOrbTitle')) {
+        if (rt.nativeDuplex && audioName) {
+          $('rtOrbTitle').textContent = audioName;
+        } else if (rt.ttsAvailable && audioName) {
+          $('rtOrbTitle').textContent = (llmName || 'LLM') + ' + ' + audioName;
+        } else {
+          $('rtOrbTitle').textContent = (llmName || 'RAD Voice') + ' · Browser Speech';
+        }
+      }
+    }
+
     function connectWs() {
+      ensureAudioCtx();
       if (rt.connected) {
         disconnectWs();
         return;
@@ -4318,15 +4542,13 @@
         let msg;
         try { msg = JSON.parse(ev.data); } catch (_) { return; }
         switch (msg.type) {
-          case 'session.created': {
-            const caps = (msg.session && msg.session.rad_capabilities) || {};
-            rt.nativeDuplex = !!caps.native_duplex;
-            rt.ttsAvailable = !!caps.tts_available;
-            const modelName = (msg.session && msg.session.model) || 'RAD Realtime';
-            if ($('rtEngineBadge')) $('rtEngineBadge').textContent = modelName + (rt.nativeDuplex ? ' · native duplex' : (rt.ttsAvailable ? ' · LLM+TTS' : ' · LLM voice'));
-            if ($('rtOrbTitle')) $('rtOrbTitle').textContent = modelName;
+          case 'session.created':
+          case 'session.updated':
+            applySessionCaps(msg.session);
             break;
-          }
+          case 'rad.tts_error':
+            showToast('Neural TTS error (using browser speech): ' + (msg.message || 'unknown'), 'warn');
+            break;
           case 'rad.input_level':
             rt.inLevel = Math.max(rt.inLevel * 0.7, Math.min(1, (msg.rms || 0) * 5.0));
             break;
@@ -4340,6 +4562,7 @@
           case 'response.created':
             rt.curAiMsgEl = null;
             rt.curAiText = '';
+            rt.gotAudioForResp = false;
             setRtMode('thinking', 'Synthesizing response...');
             break;
           case 'response.audio_transcript.delta':
@@ -4351,22 +4574,17 @@
             if (rt.mode !== 'speaking') setRtMode('speaking', 'Streaming voice reply...');
             break;
           case 'response.audio.delta':
+            rt.gotAudioForResp = true;
             if (msg.ttfa_ms && $('rtLatencyPill')) $('rtLatencyPill').textContent = 'TTFA ' + Math.round(msg.ttfa_ms) + ' ms';
             setRtMode('speaking', 'Speaking live...');
-            playPcm16Base64(msg.delta || '', msg.sample_rate || 24000);
+            playPcm16Base64(msg.delta || '', msg.sample_rate || 24000, msg.channels || 1);
             break;
           case 'response.done':
             if (msg.response && msg.response.ttfa_ms && $('rtLatencyPill')) {
               $('rtLatencyPill').textContent = 'TTFA ' + Math.round(msg.response.ttfa_ms) + ' ms';
             }
-            if (!rt.ttsAvailable && !rt.muted && rt.curAiText && 'speechSynthesis' in window) {
-              try {
-                window.speechSynthesis.cancel();
-                const u = new SpeechSynthesisUtterance(rt.curAiText);
-                u.onstart = () => { rt.outLevel = 0.55; setRtMode('speaking', 'Speaking...'); };
-                u.onend = () => { rt.outLevel = 0; setRtMode(rt.micActive ? 'listening' : 'standby', 'Ready'); };
-                window.speechSynthesis.speak(u);
-              } catch (_) {}
+            if (!rt.gotAudioForResp && !rt.muted && rt.curAiText && 'speechSynthesis' in window) {
+              speakBrowserFallback(rt.curAiText);
             } else if (!rt.activeSources.length) {
               rt.outLevel = 0;
               setRtMode(rt.micActive ? 'listening' : 'standby', rt.micActive ? 'Listening...' : 'Ready');
@@ -4438,6 +4656,7 @@
     if ($('rtInstructions')) $('rtInstructions').addEventListener('change', sendSessionUpdate);
 
     const triggerTextTurn = () => {
+      ensureAudioCtx();
       const inp = $('rtTextInput');
       if (!inp) return;
       const txt = inp.value.trim();
@@ -4459,6 +4678,10 @@
       sendWs({ type: 'response.create' });
       inp.value = '';
     };
+    if (window.location.hash === '#voice') {
+      const vBtn = document.querySelector('#tabBar .tab[data-tab="realtime"]');
+      if (vBtn) vBtn.click();
+    }
     if ($('btnRtSendText')) $('btnRtSendText').addEventListener('click', triggerTextTurn);
     if ($('rtTextInput')) {
       $('rtTextInput').addEventListener('keydown', (e) => {

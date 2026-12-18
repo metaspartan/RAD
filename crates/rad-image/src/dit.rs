@@ -97,8 +97,8 @@ pub struct Flux3DiT {
     buf_txt_blk_cache: DevBuf,
     txt_blk_cache_key: Option<(usize, usize)>,
     txt_cache_cap: usize,
-    step_graph: Option<((usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, bool), rad_hip::CapturedGraph)>,
-    step_graph_warmed: Option<(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, bool)>,
+    step_graph: Option<(([usize; 14], bool), rad_hip::CapturedGraph)>,
+    step_graph_warmed: Option<([usize; 14], bool)>,
     step_graph_failed: bool,
 }
 
@@ -925,11 +925,16 @@ impl Flux3DiT {
             self.txt_ctx_cache_key == Some(txt_key)
         };
         let gkey = (
-            d_img_in.ptr as usize, img_len, txt_len,
-            d_cond_in.map(|(b, _)| b.ptr as usize).unwrap_or(0), cond_len,
-            d_txt_cos.ptr as usize, d_txt_sin.ptr as usize,
-            d_img_cos.ptr as usize, d_img_sin.ptr as usize,
-            d_joint_cos.ptr as usize, d_out.ptr as usize,
+            [
+                d_img_in.ptr as usize, img_len, txt_len,
+                d_cond_in.map(|(b, _)| b.ptr as usize).unwrap_or(0), cond_len,
+                d_txt_cos.ptr as usize, d_txt_sin.ptr as usize,
+                d_img_cos.ptr as usize, d_img_sin.ptr as usize,
+                d_cond_cos.map(|b| b.ptr as usize).unwrap_or(0),
+                d_cond_sin.map(|b| b.ptr as usize).unwrap_or(0),
+                d_joint_cos.ptr as usize, d_joint_sin.ptr as usize,
+                d_out.ptr as usize,
+            ],
             static_txt_blocks,
         );
         let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);

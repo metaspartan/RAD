@@ -18,6 +18,7 @@ mod transformers_worker;
 mod types;
 mod ui;
 mod ui_state;
+mod ui_tls;
 mod video_cluster;
 mod weightdojo_cmd;
 
@@ -121,6 +122,9 @@ pub(crate) struct CliOpts {
     pub(crate) thinking: bool,
     pub(crate) ui_enabled: bool,
     pub(crate) ui_port: u16,
+    pub(crate) ui_tls_port: Option<u16>,
+    pub(crate) ui_tls_cert: Option<String>,
+    pub(crate) ui_tls_key: Option<String>,
     pub(crate) ui_host: String,
     pub(crate) ui_no_auth: bool,
     pub(crate) smart_unload: bool,
@@ -278,6 +282,10 @@ pub(crate) fn print_usage() {
     println!("      --thinking                 Enable thinking tokens for `rad run`");
     println!("      --ui                       Enable optional Web UI console (OFF by default) [env: RAD_UI=1]");
     println!("      --ui-port <PORT>           Web UI console port [default: 3342] (implies --ui) [env: RAD_UI_PORT]");
+    println!("      --ui-tls-port <PORT>       Web UI HTTPS port for LAN mic/wss [default: ui-port+1] [env: RAD_UI_TLS_PORT]");
+    println!("      --ui-no-tls                Disable automatic Web UI HTTPS listener [env: RAD_UI_NO_TLS=1]");
+    println!("      --ui-tls-cert <PEM>        Optional custom TLS certificate PEM for Web UI HTTPS");
+    println!("      --ui-tls-key <PEM>         Optional custom TLS private key PEM for Web UI HTTPS");
     println!("      --ui-host <HOST>           Web UI bind address [default: 0.0.0.0] [env: RAD_UI_HOST]");
     println!("      --ui-no-auth               Allow unauthenticated Web UI access when --api-key is set");
     println!("      --smart-unload             Auto-unload idle models to standby and reload on demand [env: RAD_SMART_UNLOAD=1]");
@@ -418,6 +426,10 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut thinking = false;
     let mut ui_enabled = std::env::var("RAD_UI").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
     let mut ui_port: u16 = std::env::var("RAD_UI_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(3342);
+    let mut ui_no_tls = std::env::var("RAD_UI_NO_TLS").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+    let mut ui_tls_port_explicit: Option<u16> = std::env::var("RAD_UI_TLS_PORT").ok().and_then(|s| s.parse().ok());
+    let mut ui_tls_cert = std::env::var("RAD_UI_TLS_CERT").ok().filter(|s| !s.trim().is_empty());
+    let mut ui_tls_key = std::env::var("RAD_UI_TLS_KEY").ok().filter(|s| !s.trim().is_empty());
     let mut ui_host = std::env::var("RAD_UI_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let mut ui_no_auth = std::env::var("RAD_UI_NO_AUTH").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
     let mut smart_unload = std::env::var("RAD_SMART_UNLOAD").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
@@ -776,6 +788,22 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
                 ui_port = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --ui-port value"))?.parse()?;
                 ui_enabled = true;
             }
+            "--ui-tls-port" => {
+                idx += 1;
+                ui_tls_port_explicit = Some(args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --ui-tls-port value"))?.parse()?);
+                ui_enabled = true;
+            }
+            "--ui-no-tls" => {
+                ui_no_tls = true;
+            }
+            "--ui-tls-cert" => {
+                idx += 1;
+                ui_tls_cert = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --ui-tls-cert value"))?);
+            }
+            "--ui-tls-key" => {
+                idx += 1;
+                ui_tls_key = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --ui-tls-key value"))?);
+            }
             "--ui-host" => {
                 idx += 1;
                 ui_host = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --ui-host value"))?;
@@ -1078,6 +1106,9 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         thinking,
         ui_enabled,
         ui_port,
+        ui_tls_port: if ui_no_tls { None } else { Some(ui_tls_port_explicit.unwrap_or_else(|| ui_port.saturating_add(1))) },
+        ui_tls_cert,
+        ui_tls_key,
         ui_host,
         ui_no_auth,
         smart_unload,
@@ -2529,9 +2560,31 @@ async fn async_main() -> anyhow::Result<()> {
         let ui_listener = tokio::net::TcpListener::bind(&ui_bind).await?;
         eprintln!("rad web ui listening on http://{ui_bind}");
         state.ui.push_log("info", "ui", format!("Web UI console bound on http://{ui_bind}"));
+        let ui_router_tls = ui_router.clone();
         tokio::spawn(async move {
             let _ = axum::serve(ui_listener, ui_router).await;
         });
+        if let Some(tls_port) = opts.ui_tls_port {
+            let tls_bind = format!("{}:{tls_port}", opts.ui_host);
+            match ui_tls::build_tls_acceptor(opts.ui_tls_cert.as_deref(), opts.ui_tls_key.as_deref()) {
+                Ok(acceptor) => match tokio::net::TcpListener::bind(&tls_bind).await {
+                    Ok(tls_listener) => {
+                        state.ui.ui_tls_port.store(tls_port, std::sync::atomic::Ordering::Relaxed);
+                        eprintln!("rad web ui HTTPS listening on https://{tls_bind}");
+                        state.ui.push_log("info", "ui", format!("Web UI HTTPS console bound on https://{tls_bind} (enables LAN mic & wss://)"));
+                        tokio::spawn(async move {
+                            ui_tls::serve_ui_tls(tls_listener, ui_router_tls, acceptor).await;
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("rad web ui HTTPS bind {tls_bind} skipped: {e}");
+                    }
+                },
+                Err(e) => {
+                    eprintln!("rad web ui HTTPS setup skipped: {e:#}");
+                }
+            }
+        }
     }
     let app = Router::new()
         .route("/health", get(health)).route("/ping", get(ping_endpoint)).route("/ready", get(ping_endpoint)).route("/live", get(ping_endpoint))

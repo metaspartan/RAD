@@ -200,10 +200,12 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
         }
     }
     let llm = st.get_llm();
+    let tls_port = st.ui.ui_tls_port.load(std::sync::atomic::Ordering::Relaxed);
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "api_port": st.port,
         "ui_port": st.ui.ui_port,
+        "ui_tls_port": if tls_port > 0 { Some(tls_port) } else { None::<u16> },
         "model": {
             "name": llm.model_name,
             "path": st.ui.active_llm_path(),
@@ -329,9 +331,15 @@ async fn ui_models(
     let catalog: Vec<serde_json::Value> = MODEL_REGISTRY
         .iter()
         .map(|e| {
+            let role = if e.modality.as_str() == "audio" {
+                Some(crate::ui_state::classify_audio_role(Path::new(e.name), &e.name.to_ascii_lowercase()))
+            } else {
+                None
+            };
             json!({
                 "name": e.name,
                 "modality": e.modality.as_str(),
+                "audio_role": role,
                 "repo": e.repo,
                 "description": e.description,
                 "companion_repo": e.companion_repo,
@@ -365,13 +373,27 @@ async fn ui_models(
                 "resident": st.ui.is_image_resident(),
                 "loading": st.ui.is_image_loading(),
             })),
-            "audio": st.get_audio_worker().map(|w| json!({
-                "name": w.model_id,
-                "path": st.ui.active_model_path("audio"),
-                "sample_rate": w.cfg.sample_rate,
-                "resident": st.ui.is_audio_resident(),
-                "loading": st.ui.is_audio_loading(),
-            })),
+            "audio": st.get_audio_worker().map(|w| {
+                let mut voices: Vec<String> = w.cfg.voices.keys().cloned().collect();
+                voices.sort();
+                if voices.is_empty() {
+                    if matches!(w.arch, rad_audio::AudioArch::Haru4B) {
+                        voices = vec!["haru".to_string()];
+                    } else if matches!(w.arch, rad_audio::AudioArch::SophonRealtime2) {
+                        voices = vec!["sophon".to_string()];
+                    }
+                }
+                let role = crate::ui_state::audio_role_for_arch(w.arch, w.cfg.modality);
+                json!({
+                    "name": w.model_id,
+                    "path": st.ui.active_model_path("audio"),
+                    "sample_rate": w.cfg.sample_rate,
+                    "audio_role": role,
+                    "voices": voices,
+                    "resident": st.ui.is_audio_resident(),
+                    "loading": st.ui.is_audio_loading(),
+                })
+            }),
             "video": st.get_video_worker().map(|w| json!({
                 "name": w.model_id,
                 "path": st.ui.active_model_path("video"),
@@ -630,7 +652,7 @@ async fn ui_model_switch(
                 }
                 let _ = st_bg.ui.take_audio_unload();
                 let _ = st_bg.ui.take_audio_load();
-                let w = spawn_audio_worker_from_path(model_path, st_bg.ui.clone(), false)?;
+                let w = spawn_audio_worker_from_path(model_path, st_bg.ui.clone(), false, !unload_others)?;
                 let id = w.model_id.clone();
                 st_bg.set_audio_worker(Some(w));
                 st_bg.ui.set_active_model_path("audio", Some(path_str.clone()));

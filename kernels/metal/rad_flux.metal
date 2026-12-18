@@ -419,8 +419,8 @@ kernel void mtl_rad_flux_bidir_attn_scalar(
     int dh = p.dh;
     float scale = rsqrt(float(dh));
     int stride_tok = p.n_head * dh;
-    threadgroup float sm_q[512];
-    threadgroup float sm_o[512];
+    threadgroup float sm_q[2048];
+    threadgroup float sm_o[2048];
     threadgroup float sm_red[4];
     ulong qoff = ulong(t) * ulong(stride_tok) + ulong(h * dh);
     for (int d = int(tid); d < dh; d += 128) {
@@ -661,8 +661,8 @@ kernel void mtl_rad_vae_mid_attn(
     int c = p.c;
     ulong hw_u = ulong(p.hw);
     float scale = rsqrt(float(c));
-    threadgroup float sm_q[512];
-    threadgroup float sm_o[512];
+    threadgroup float sm_q[2048];
+    threadgroup float sm_o[2048];
     threadgroup float sm_red[8];
     for (int d = int(tid); d < c; d += 256) {
         sm_q[d] = q[ulong(d) * hw_u + ulong(qi)];

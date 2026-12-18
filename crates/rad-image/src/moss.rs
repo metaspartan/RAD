@@ -71,7 +71,7 @@ impl MossImageDiT {
     pub fn load(path: &Path, prefer_q4: bool, lora_spec: Option<&str>) -> Result<Self> {
         let src = WeightSource::open_with_lora_spec(path, lora_spec)?;
         let cfg = Flux3Config::from_source(&src)?;
-        let fmt = if prefer_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
+        let fmt = if prefer_q4 && !src.is_gguf() { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
         let dim = cfg.inner_dim();
         let ffn_dim = cfg.mlp_inner_dim();
         let pfx = if src.has_tensor("model.diffusion_model.video_embedder.weight") {
