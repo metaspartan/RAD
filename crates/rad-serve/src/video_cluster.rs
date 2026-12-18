@@ -397,7 +397,9 @@ fn spawn_video_worker_inner(
                 let _ = job.tx.send(res);
                 if ui.has_video_unload_pending() && pipe.take().is_some() {
                     let _ = ui.take_video_unload();
-                    rad_core::clear_gpu_caches();
+                    if !ui.is_llm_resident() {
+                        rad_core::clear_gpu_caches();
+                    }
                     ui.set_video_resident(false);
                     ui.release_vram_owner(4);
                     ui.push_log("info", "memory", format!("{model_id} yielded VRAM"));
@@ -410,7 +412,9 @@ fn spawn_video_worker_inner(
                     && rt.smart_unload_enabled
                     && last_active.elapsed().as_secs() >= rt.idle_unload_secs.max(15));
             if should_unload && pipe.take().is_some() {
-                rad_core::clear_gpu_caches();
+                if !ui.is_llm_resident() {
+                    rad_core::clear_gpu_caches();
+                }
                 ui.set_video_resident(false);
                 ui.release_vram_owner(4);
                 ui.push_log("info", "memory", format!("{model_id} unloaded to standby"));
@@ -463,7 +467,9 @@ fn spawn_video_worker_inner(
             std::thread::sleep(Duration::from_millis(sleep_ms));
         }
         if pipe.take().is_some() {
-            rad_core::clear_gpu_caches();
+            if !ui.is_llm_resident() {
+                rad_core::clear_gpu_caches();
+            }
             ui.set_video_resident(false);
             ui.release_vram_owner(4);
         }

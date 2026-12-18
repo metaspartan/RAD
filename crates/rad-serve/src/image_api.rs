@@ -274,7 +274,9 @@ impl ImageWorker {
                     if pipe.is_some() && target_idx != active_idx {
                         let prev_id = catalog[active_idx].id.clone();
                         pipe = None;
-                        rad_core::clear_gpu_caches();
+                        if !ui.is_llm_resident() {
+                            rad_core::clear_gpu_caches();
+                        }
                         ui.set_image_resident(false);
                         ui.push_log("info", "memory", format!("{prev_id} unloaded to switch to {}", catalog[target_idx].id));
                     }
@@ -336,7 +338,9 @@ impl ImageWorker {
                     let _ = job.resp_tx.send(res);
                     if ui.has_image_unload_pending() && pipe.take().is_some() {
                         let _ = ui.take_image_unload();
-                        rad_core::clear_gpu_caches();
+                        if !ui.is_llm_resident() {
+                            rad_core::clear_gpu_caches();
+                        }
                         ui.set_image_resident(false);
                         ui.release_vram_owner(2);
                         ui.push_log("info", "memory", format!("{} yielded VRAM to LLM", spec.id));
@@ -350,7 +354,9 @@ impl ImageWorker {
                         && last_active.elapsed().as_secs() >= rt.idle_unload_secs.max(15));
                 if should_unload && pipe.take().is_some() {
                     let cur_id = catalog[active_idx].id.clone();
-                    rad_core::clear_gpu_caches();
+                    if !ui.is_llm_resident() {
+                        rad_core::clear_gpu_caches();
+                    }
                     ui.set_image_resident(false);
                     ui.release_vram_owner(2);
                     ui.push_log("info", "memory", format!("{cur_id} unloaded to standby"));
@@ -382,7 +388,9 @@ impl ImageWorker {
             std::thread::sleep(Duration::from_millis(sleep_ms));
         }
         if pipe.take().is_some() {
-            rad_core::clear_gpu_caches();
+            if !ui.is_llm_resident() {
+                rad_core::clear_gpu_caches();
+            }
             ui.set_image_resident(false);
             ui.release_vram_owner(2);
         }
