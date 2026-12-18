@@ -2985,6 +2985,7 @@ impl StandardLlm {
             self.reset();
         }
         let cur_pos = self.pos;
+        self.skip_last_layer_tail = 0;
         self.forward_chunk_ext(None, Some(hidden_in), &[cur_pos as i32], cur_pos, None, None, None)?;
         self.pos = cur_pos + 1;
         let s = self.stream;
@@ -3006,6 +3007,11 @@ impl StandardLlm {
         let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n_embd * 4) };
         dev_copy_to_host(&self.norm_buf, raw)?;
         Ok(out)
+    }
+    pub fn step_hidden_in_with_tok(&mut self, hidden_in: &[f32]) -> Result<(Vec<f32>, i32)> {
+        let h = self.step_hidden_in(hidden_in)?;
+        let tok = self.compute_last_logits_and_argmax(0)?;
+        Ok((h, tok))
     }
     pub fn copy_logits(&mut self) -> Result<Vec<f32>> {
         self.materialize_logits_if_screened()?;

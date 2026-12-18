@@ -83,45 +83,48 @@ fn sinusoidal_embed(val: f32, dim: usize) -> Vec<f32> {
     out
 }
 
-fn conv1d_same(
+fn conv1d_causal(
     x: &[f32],
     c_in: usize,
-    t_len: usize,
+    t_in: usize,
     w: &[f32],
     b: &[f32],
     c_out: usize,
     kernel: usize,
-) -> Vec<f32> {
-    if t_len == 0 || c_in == 0 || c_out == 0 {
-        return Vec::new();
+    stride: usize,
+) -> (Vec<f32>, usize) {
+    let stride = stride.max(1);
+    if t_in == 0 || c_in == 0 || c_out == 0 || kernel == 0 {
+        return (Vec::new(), 0);
     }
-    let pad = kernel / 2;
-    let mut out = vec![0.0f32; c_out * t_len];
+    let t_out = (t_in + stride - 1) / stride;
+    let pad_left = kernel.saturating_sub(stride);
+    let mut out = vec![0.0f32; c_out * t_out];
     let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(c_out).max(1);
     let chunk_co = (c_out + n_threads - 1) / n_threads;
     std::thread::scope(|sc| {
-        for (ti_idx, slice) in out.chunks_mut(chunk_co * t_len).enumerate() {
+        for (ti_idx, slice) in out.chunks_mut(chunk_co * t_out).enumerate() {
             let co0 = ti_idx * chunk_co;
-            let co_cnt = slice.len() / t_len;
+            let co_cnt = slice.len() / t_out;
             sc.spawn(move || {
                 for lco in 0..co_cnt {
                     let co = co0 + lco;
                     let bv = b.get(co).copied().unwrap_or(0.0);
-                    let o_row = &mut slice[lco * t_len..(lco + 1) * t_len];
+                    let o_row = &mut slice[lco * t_out..(lco + 1) * t_out];
                     o_row.fill(bv);
                     for ci in 0..c_in {
-                        let x_row = &x[ci * t_len..(ci + 1) * t_len];
+                        let x_row = &x[ci * t_in..(ci + 1) * t_in];
                         let w_base = (co * c_in + ci) * kernel;
                         for k in 0..kernel {
                             let wv = w[w_base + k];
                             if wv == 0.0 {
                                 continue;
                             }
-                            let t_start = if k < pad { pad - k } else { 0 };
-                            let t_end = if k > pad { t_len.saturating_sub(k - pad) } else { t_len };
-                            for t in t_start..t_end {
-                                let src_i = (t as isize + k as isize - pad as isize) as usize;
-                                o_row[t] += x_row[src_i] * wv;
+                            for to in 0..t_out {
+                                let src_i = (to * stride + k) as isize - pad_left as isize;
+                                if src_i >= 0 && (src_i as usize) < t_in {
+                                    o_row[to] += x_row[src_i as usize] * wv;
+                                }
                             }
                         }
                     }
@@ -129,10 +132,10 @@ fn conv1d_same(
             });
         }
     });
-    out
+    (out, t_out)
 }
 
-fn conv_transpose1d_cpu(
+fn conv_transpose1d_causal_cpu(
     x: &[f32],
     c_in: usize,
     t_in: usize,
@@ -146,7 +149,6 @@ fn conv_transpose1d_cpu(
     if t_out == 0 || c_in == 0 || c_out == 0 {
         return Vec::new();
     }
-    let pad = (kernel.saturating_sub(stride)) / 2;
     let mut out = vec![0.0f32; c_out * t_out];
     let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(c_out).max(1);
     let chunk_co = (c_out + n_threads - 1) / n_threads;
@@ -168,12 +170,10 @@ fn conv_transpose1d_cpu(
                             if xv == 0.0 {
                                 continue;
                             }
-                            let base_t = (ti * stride) as isize - pad as isize;
-                            for k in 0..kernel {
-                                let to = base_t + k as isize;
-                                if to >= 0 && to < t_out as isize {
-                                    o_row[to as usize] += xv * w[w_base + k];
-                                }
+                            let base_t = ti * stride;
+                            let k_max = kernel.min(t_out.saturating_sub(base_t));
+                            for k in 0..k_max {
+                                o_row[base_t + k] += xv * w[w_base + k];
                             }
                         }
                     }
@@ -305,7 +305,7 @@ impl ConvNeXtBlock1d {
         if x.len() != c * len || len == 0 {
             return Ok(());
         }
-        let pad = self.kernel / 2;
+        let pad_left = self.kernel.saturating_sub(1);
         let mut inv_rms = vec![0.0f32; len];
         for t in 0..len {
             let mut sq = 0.0f64;
@@ -337,8 +337,8 @@ impl ConvNeXtBlock1d {
                         for t in 0..len {
                             let mut acc = bv;
                             for k in 0..self.kernel {
-                                let ti = t as isize + k as isize - pad as isize;
-                                if ti >= 0 && ti < len as isize {
+                                let ti = t as isize + k as isize - pad_left as isize;
+                                if ti >= 0 && (ti as usize) < len {
                                     acc += hrow[ti as usize] * self.conv_w[w_off + k];
                                 }
                             }
@@ -477,7 +477,6 @@ impl UpsampleConv1d {
     fn forward(&self, s: HipStream, x: &[f32], t_in: usize, d_xq: &mut DevBuf) -> Result<Vec<f32>> {
         if let Some(ref gw) = self.gpu_w {
             let t_out = t_in * self.stride;
-            let pad = (self.kernel.saturating_sub(self.stride)) / 2;
             let mut x_tc = vec![0.0f32; t_in * self.c_in];
             for ci in 0..self.c_in {
                 let src = &x[ci * t_in..(ci + 1) * t_in];
@@ -503,13 +502,11 @@ impl UpsampleConv1d {
                             o_row.fill(bv);
                             let col_off = co * self.kernel;
                             for ti in 0..t_in {
-                                let base_t = (ti * self.stride) as isize - pad as isize;
+                                let base_t = ti * self.stride;
                                 let c_row = &cols_ref[ti * n_col + col_off..ti * n_col + col_off + self.kernel];
-                                for k in 0..self.kernel {
-                                    let to = base_t + k as isize;
-                                    if to >= 0 && to < t_out as isize {
-                                        o_row[to as usize] += c_row[k];
-                                    }
+                                let k_max = self.kernel.min(t_out.saturating_sub(base_t));
+                                for k in 0..k_max {
+                                    o_row[base_t + k] += c_row[k];
                                 }
                             }
                         }
@@ -518,8 +515,36 @@ impl UpsampleConv1d {
             });
             Ok(out)
         } else {
-            Ok(conv_transpose1d_cpu(x, self.c_in, t_in, &self.w, &self.b, self.c_out, self.kernel, self.stride))
+            Ok(conv_transpose1d_causal_cpu(x, self.c_in, t_in, &self.w, &self.b, self.c_out, self.kernel, self.stride))
         }
+    }
+}
+
+struct DownsampleConv1d {
+    w: Vec<f32>,
+    b: Vec<f32>,
+    c_in: usize,
+    c_out: usize,
+    kernel: usize,
+    stride: usize,
+}
+
+impl DownsampleConv1d {
+    fn try_load(src: &WeightSource, prefix: &str, stride: usize) -> Option<Self> {
+        let wn = format!("{prefix}.weight");
+        if !src.has_tensor(&wn) {
+            return None;
+        }
+        let sh = src.tensor_shape(&wn).ok()?;
+        if sh.len() != 3 {
+            return None;
+        }
+        let c_out = sh[0];
+        let c_in = sh[1];
+        let kernel = sh[2];
+        let w = src.load_f32(&wn).ok()?;
+        let b = src.load_f32(&format!("{prefix}.bias")).unwrap_or_else(|_| vec![0.0; c_out]);
+        Some(Self { w, b, c_in, c_out, kernel, stride })
     }
 }
 
@@ -527,6 +552,17 @@ struct HaruCodec {
     latent_dim: usize,
     latent_scale: f32,
     latent_bias: f32,
+    enc_stem_w: Vec<f32>,
+    enc_stem_b: Vec<f32>,
+    enc_stem_c_out: usize,
+    enc_stem_k: usize,
+    enc_stages: Vec<Vec<ConvNeXtBlock1d>>,
+    enc_downs: Vec<DownsampleConv1d>,
+    enc_head_w: Vec<f32>,
+    enc_head_b: Vec<f32>,
+    enc_head_c_in: usize,
+    enc_head_k: usize,
+    silence_norm: Vec<f32>,
     dec_stem_w: Vec<f32>,
     dec_stem_b: Vec<f32>,
     dec_stem_c_out: usize,
@@ -540,8 +576,37 @@ struct HaruCodec {
 }
 
 impl HaruCodec {
-    fn load(src: &WeightSource, latent_dim: usize) -> Self {
+    fn load(src: &WeightSource, latent_dim: usize, stream: HipStream) -> Self {
         let ratios = [8usize, 5, 5, 4, 2, 2];
+        let enc_strides = [2usize, 2, 4, 5, 5, 8];
+        let enc_stem_sh = src.tensor_shape("codec.encoder.stem.weight").unwrap_or_else(|_| vec![32, 1, 7]);
+        let enc_stem_w = src.load_f32("codec.encoder.stem.weight").unwrap_or_default();
+        let enc_stem_b = src.load_f32("codec.encoder.stem.bias").unwrap_or_default();
+        let enc_stem_c_out = enc_stem_sh.first().copied().unwrap_or(32);
+        let enc_stem_k = enc_stem_sh.get(2).copied().unwrap_or(7);
+        let mut enc_stages = Vec::new();
+        for s in 0..7 {
+            let mut e_blocks = Vec::new();
+            let max_b = if s == 6 { 8 } else { 3 };
+            for b in 0..max_b {
+                if let Some(blk) = ConvNeXtBlock1d::try_load(src, &format!("codec.encoder.stages.{s}.{b}")) {
+                    e_blocks.push(blk);
+                }
+            }
+            enc_stages.push(e_blocks);
+        }
+        let mut enc_downs = Vec::new();
+        for (i, &st) in enc_strides.iter().enumerate() {
+            if let Some(d) = DownsampleConv1d::try_load(src, &format!("codec.encoder.down.{i}"), st) {
+                enc_downs.push(d);
+            }
+        }
+        let enc_head_sh = src.tensor_shape("codec.encoder.head.weight").unwrap_or_else(|_| vec![latent_dim, 2048, 7]);
+        let enc_head_w = src.load_f32("codec.encoder.head.weight").unwrap_or_default();
+        let enc_head_b = src.load_f32("codec.encoder.head.bias").unwrap_or_else(|_| vec![0.0; latent_dim]);
+        let enc_head_c_in = enc_head_sh.get(1).copied().unwrap_or(2048);
+        let enc_head_k = enc_head_sh.get(2).copied().unwrap_or(7);
+
         let dec_stem_sh = src.tensor_shape("codec.decoder.stem.weight").unwrap_or_else(|_| vec![2048, latent_dim, 7]);
         let dec_stem_w = src.load_f32("codec.decoder.stem.weight").unwrap_or_default();
         let dec_stem_b = src.load_f32("codec.decoder.stem.bias").unwrap_or_default();
@@ -583,10 +648,21 @@ impl HaruCodec {
             .filter(|v| v.is_finite())
             .unwrap_or(0.0);
 
-        Self {
+        let mut codec = Self {
             latent_dim,
             latent_scale,
             latent_bias,
+            enc_stem_w,
+            enc_stem_b,
+            enc_stem_c_out,
+            enc_stem_k,
+            enc_stages,
+            enc_downs,
+            enc_head_w,
+            enc_head_b,
+            enc_head_c_in,
+            enc_head_k,
+            silence_norm: vec![0.0f32; latent_dim],
             dec_stem_w,
             dec_stem_b,
             dec_stem_c_out,
@@ -597,35 +673,86 @@ impl HaruCodec {
             dec_head_b,
             dec_head_c_in,
             dec_head_k,
-        }
-    }
-
-    fn encode_frame(&self, pcm_24k: &[f32]) -> Vec<f32> {
-        let mut lat = vec![0.0f32; self.latent_dim];
-        if pcm_24k.is_empty() {
-            return lat;
-        }
-        let step = (pcm_24k.len() / self.latent_dim.max(1)).max(1);
-        for d in 0..self.latent_dim {
-            let s0 = (d * step).min(pcm_24k.len());
-            let s1 = ((d + 1) * step).min(pcm_24k.len());
-            let mut acc = 0.0f32;
-            for &v in &pcm_24k[s0..s1] {
-                acc += v;
+        };
+        let sil_pcm = vec![0.0f32; 4 * HARU_FRAME_SAMPLES];
+        if let Ok(frames) = codec.encode_pcm_raw(stream, &sil_pcm) {
+            if let Some(last) = frames.last() {
+                codec.silence_norm = codec.scale_latent(last);
             }
-            lat[d] = (acc / (s1 - s0).max(1) as f32 + self.latent_bias) * self.latent_scale;
         }
-        lat
+        codec
     }
 
-    fn decode_frames(&self, s: HipStream, frames: &[Vec<f32>]) -> Result<Vec<f32>> {
-        let n_frames = frames.len();
+    fn scale_latent(&self, raw: &[f32]) -> Vec<f32> {
+        raw.iter().map(|&v| (v + self.latent_bias) * self.latent_scale).collect()
+    }
+
+    fn encode_pcm_raw(&self, s: HipStream, pcm_24k: &[f32]) -> Result<Vec<Vec<f32>>> {
+        if pcm_24k.is_empty() || self.enc_stem_w.is_empty() || self.enc_downs.is_empty() || self.enc_head_w.is_empty() {
+            let n = ((pcm_24k.len() + HARU_FRAME_SAMPLES - 1) / HARU_FRAME_SAMPLES).max(1);
+            return Ok(vec![vec![0.0f32; self.latent_dim]; n]);
+        }
+        let n_frames = (pcm_24k.len() + HARU_FRAME_SAMPLES - 1) / HARU_FRAME_SAMPLES;
+        let pad_len = n_frames * HARU_FRAME_SAMPLES;
+        let mut x = vec![0.0f32; pad_len];
+        x[..pcm_24k.len()].copy_from_slice(pcm_24k);
+        let (mut cur, mut cur_t) = conv1d_causal(&x, 1, pad_len, &self.enc_stem_w, &self.enc_stem_b, self.enc_stem_c_out, self.enc_stem_k, 1);
+        let mut cur_c = self.enc_stem_c_out;
+        let mut d_xq = dev_alloc(64 * 1024)?;
+        for (si, stage) in self.enc_stages.iter().enumerate() {
+            for blk in stage {
+                if blk.channels == cur_c && cur.len() == cur_c * cur_t {
+                    blk.forward(s, &mut cur, cur_t, &mut d_xq)?;
+                }
+            }
+            if let Some(dn) = self.enc_downs.get(si) {
+                if dn.c_in == cur_c {
+                    let (next, nt) = conv1d_causal(&cur, dn.c_in, cur_t, &dn.w, &dn.b, dn.c_out, dn.kernel, dn.stride);
+                    cur = next;
+                    cur_c = dn.c_out;
+                    cur_t = nt;
+                }
+            }
+        }
+        let (out_ct, out_t) = if cur_c == self.enc_head_c_in {
+            conv1d_causal(&cur, cur_c, cur_t, &self.enc_head_w, &self.enc_head_b, self.latent_dim, self.enc_head_k, 1)
+        } else {
+            (vec![0.0f32; self.latent_dim * n_frames], n_frames)
+        };
+        let mut frames = Vec::with_capacity(out_t);
+        for t in 0..out_t {
+            let mut f = vec![0.0f32; self.latent_dim];
+            for c in 0..self.latent_dim {
+                f[c] = out_ct[c * out_t + t];
+            }
+            frames.push(f);
+        }
+        Ok(frames)
+    }
+
+    fn encode_pcm_norm(&self, s: HipStream, pcm_24k: &[f32]) -> Vec<Vec<f32>> {
+        let is_silent = pcm_24k.iter().all(|&v| v.abs() < 1e-6);
+        if is_silent {
+            let n = ((pcm_24k.len() + HARU_FRAME_SAMPLES - 1) / HARU_FRAME_SAMPLES).max(1);
+            return vec![self.silence_norm.clone(); n];
+        }
+        match self.encode_pcm_raw(s, pcm_24k) {
+            Ok(raws) => raws.iter().map(|r| self.scale_latent(r)).collect(),
+            Err(_) => {
+                let n = ((pcm_24k.len() + HARU_FRAME_SAMPLES - 1) / HARU_FRAME_SAMPLES).max(1);
+                vec![self.silence_norm.clone(); n]
+            }
+        }
+    }
+
+    fn decode_frames(&self, s: HipStream, frames_norm: &[Vec<f32>]) -> Result<Vec<f32>> {
+        let n_frames = frames_norm.len();
         if n_frames == 0 {
             return Ok(Vec::new());
         }
         let inv_scale = 1.0 / self.latent_scale.max(1e-4);
         let mut lat = vec![0.0f32; self.latent_dim * n_frames];
-        for (t, f) in frames.iter().enumerate() {
+        for (t, f) in frames_norm.iter().enumerate() {
             for c in 0..self.latent_dim.min(f.len()) {
                 lat[c * n_frames + t] = f[c] * inv_scale - self.latent_bias;
             }
@@ -633,7 +760,7 @@ impl HaruCodec {
         if self.dec_stem_w.is_empty() || self.dec_ups.is_empty() {
             return Ok(vec![0.0f32; n_frames * HARU_FRAME_SAMPLES]);
         }
-        let mut cur = conv1d_same(
+        let (mut cur, mut cur_t) = conv1d_causal(
             &lat,
             self.latent_dim,
             n_frames,
@@ -641,9 +768,9 @@ impl HaruCodec {
             &self.dec_stem_b,
             self.dec_stem_c_out,
             self.dec_stem_k,
+            1,
         );
         let mut cur_c = self.dec_stem_c_out;
-        let mut cur_t = n_frames;
         let mut d_xq = dev_alloc(64 * 1024)?;
 
         for (si, stage) in self.dec_stages.iter().enumerate() {
@@ -662,37 +789,24 @@ impl HaruCodec {
         }
 
         let mut pcm = if !self.dec_head_w.is_empty() && cur_c == self.dec_head_c_in {
-            conv1d_same(&cur, cur_c, cur_t, &self.dec_head_w, &self.dec_head_b, 1, self.dec_head_k)
+            conv1d_causal(&cur, cur_c, cur_t, &self.dec_head_w, &self.dec_head_b, 1, self.dec_head_k, 1).0
         } else {
             vec![0.0f32; cur_t]
         };
-        let mut sum = 0.0f64;
-        let mut cnt = 0usize;
-        for &v in &pcm {
-            if v.is_finite() {
-                sum += v as f64;
-                cnt += 1;
-            }
-        }
-        let dc = if cnt > 0 { (sum / cnt as f64) as f32 } else { 0.0 };
         let mut peak = 0.0f32;
         for v in &mut pcm {
             if !v.is_finite() {
                 *v = 0.0;
             } else {
-                *v -= dc;
+                *v = v.clamp(-1.0, 1.0);
                 peak = peak.max(v.abs());
             }
         }
-        let gain = if peak > 1.0 {
-            0.90 / peak
-        } else if peak > 1e-4 && peak < 0.25 {
-            (0.60 / peak).min(12.0)
-        } else {
-            1.0
-        };
-        for v in &mut pcm {
-            *v = (*v * gain).tanh() * 0.92;
+        if peak > 1e-4 && peak < 0.15 {
+            let gain = (0.45 / peak).min(6.0);
+            for v in &mut pcm {
+                *v = (*v * gain).clamp(-1.0, 1.0);
+            }
         }
         Ok(pcm)
     }
@@ -755,10 +869,13 @@ struct MeanFlowHead {
     final_proj: Option<GpuLinear>,
     latent_dim: usize,
     hidden_dim: usize,
+    interval_embed: f32,
+    num_steps: usize,
+    norm_eps: f32,
 }
 
 impl MeanFlowHead {
-    fn load(src: &WeightSource, hidden_dim: usize, latent_dim: usize) -> Self {
+    fn load(src: &WeightSource, hidden_dim: usize, latent_dim: usize, interval_embed: f32, num_steps: usize, norm_eps: f32) -> Self {
         let latent_proj = src
             .first_existing(&["head.latent_proj.weight", "head.in_proj.weight"])
             .and_then(|n| src.load_linear_gpu(n, None, LinearFormat::F32).ok());
@@ -804,20 +921,26 @@ impl MeanFlowHead {
             final_proj,
             latent_dim,
             hidden_dim,
+            interval_embed,
+            num_steps: num_steps.max(1),
+            norm_eps,
         }
     }
 
-    fn sample_1step(&self, s: HipStream, cond: &[f32], guidance: f32, rng: &mut SplitMix) -> Result<Vec<f32>> {
+    fn velocity(
+        &self,
+        s: HipStream,
+        z: &[f32],
+        cond_proj_vec: &[f32],
+        t: f32,
+        h: f32,
+        guidance: f32,
+        d_xq: &DevBuf,
+    ) -> Result<Vec<f32>> {
         let dim = self.hidden_dim;
-        let mut z = vec![0.0f32; self.latent_dim];
-        for v in &mut z {
-            *v = rng.next_gaussian();
-        }
-        let d_xq = dev_alloc(((dim * 4 + 31) / 32) * 40)?;
-
         let mut x = vec![0.0f32; dim];
         if let Some(ref lp) = self.latent_proj {
-            let d_z = rad_core::weights::upload_f32(&z)?;
+            let d_z = rad_core::weights::upload_f32(z)?;
             let d_o = dev_alloc(dim * 4)?;
             lp.matmul(s, d_z.ptr as *const f32, d_xq.ptr, d_o.ptr as *mut f32, 1)?;
             unsafe { rad_hip::hipStreamSynchronize(s); }
@@ -825,25 +948,14 @@ impl MeanFlowHead {
             dev_copy_to_host(&d_o, raw)?;
         }
 
+        let omega = 1.0 - 1.0 / guidance.max(1.0);
+        let te = self.t_embed.forward(s, t, dim, d_xq)?;
+        let dte = self.dt_embed.forward(s, self.interval_embed, dim, d_xq)?;
+        let he = self.h_embed.forward(s, h, dim, d_xq)?;
+        let oe = self.omega_embed.forward(s, omega, dim, d_xq)?;
         let mut c_vec = vec![0.0f32; dim];
-        if let Some(ref cp) = self.cond_proj {
-            let d_c = rad_core::weights::upload_f32(cond)?;
-            let d_co = dev_alloc(dim * 4)?;
-            cp.matmul(s, d_c.ptr as *const f32, d_xq.ptr, d_co.ptr as *mut f32, 1)?;
-            unsafe { rad_hip::hipStreamSynchronize(s); }
-            let raw = unsafe { std::slice::from_raw_parts_mut(c_vec.as_mut_ptr() as *mut u8, dim * 4) };
-            dev_copy_to_host(&d_co, raw)?;
-        } else {
-            for i in 0..dim.min(cond.len()) {
-                c_vec[i] = cond[i];
-            }
-        }
-        let te = self.t_embed.forward(s, 1.0, dim, &d_xq)?;
-        let dte = self.dt_embed.forward(s, 1.0, dim, &d_xq)?;
-        let he = self.h_embed.forward(s, 7.0, dim, &d_xq)?;
-        let oe = self.omega_embed.forward(s, guidance, dim, &d_xq)?;
         for i in 0..dim {
-            c_vec[i] = silu(c_vec[i] + te[i] + dte[i] + he[i] + oe[i]);
+            c_vec[i] = silu(cond_proj_vec[i] + te[i] + dte[i] + he[i] + oe[i]);
         }
         let d_c_silu = rad_core::weights::upload_f32(&c_vec)?;
         let d_ada_out = dev_alloc(dim * 3 * 4)?;
@@ -866,7 +978,7 @@ impl MeanFlowHead {
                 scale.copy_from_slice(&tmp[dim..2 * dim]);
                 gate.copy_from_slice(&tmp[2 * dim..3 * dim]);
             }
-            let xn = rms_norm_vec(&x, &layer.norm_w, 1e-5);
+            let xn = rms_norm_vec(&x, &layer.norm_w, self.norm_eps);
             let mut xm = vec![0.0f32; dim];
             for i in 0..dim {
                 xm[i] = xn[i] * (1.0 + scale[i]) + shift[i];
@@ -901,7 +1013,7 @@ impl MeanFlowHead {
             f_scale.copy_from_slice(&tmp[dim..2 * dim]);
         }
         let ones = vec![1.0f32; dim];
-        let xn = rms_norm_vec(&x, &ones, 1e-5);
+        let xn = rms_norm_vec(&x, &ones, self.norm_eps);
         let mut xf = vec![0.0f32; dim];
         for i in 0..dim {
             xf[i] = xn[i] * (1.0 + f_scale[i]) + f_shift[i];
@@ -915,8 +1027,37 @@ impl MeanFlowHead {
             let raw = unsafe { std::slice::from_raw_parts_mut(vel.as_mut_ptr() as *mut u8, self.latent_dim * 4) };
             dev_copy_to_host(&d_v, raw)?;
         }
-        for i in 0..self.latent_dim {
-            z[i] -= vel[i];
+        Ok(vel)
+    }
+
+    fn sample(&self, s: HipStream, cond: &[f32], guidance: f32, rng: &mut SplitMix) -> Result<Vec<f32>> {
+        let dim = self.hidden_dim;
+        let mut z = vec![0.0f32; self.latent_dim];
+        for v in &mut z {
+            *v = rng.next_gaussian();
+        }
+        let d_xq = dev_alloc(((dim * 4 + 31) / 32) * 40)?;
+        let mut cond_proj_vec = vec![0.0f32; dim];
+        if let Some(ref cp) = self.cond_proj {
+            let d_c = rad_core::weights::upload_f32(cond)?;
+            let d_co = dev_alloc(dim * 4)?;
+            cp.matmul(s, d_c.ptr as *const f32, d_xq.ptr, d_co.ptr as *mut f32, 1)?;
+            unsafe { rad_hip::hipStreamSynchronize(s); }
+            let raw = unsafe { std::slice::from_raw_parts_mut(cond_proj_vec.as_mut_ptr() as *mut u8, dim * 4) };
+            dev_copy_to_host(&d_co, raw)?;
+        } else {
+            for i in 0..dim.min(cond.len()) {
+                cond_proj_vec[i] = cond[i];
+            }
+        }
+        let steps = self.num_steps.max(1);
+        let h = 1.0 / (steps as f32);
+        for i in 0..steps {
+            let t = (i as f32) * h;
+            let vel = self.velocity(s, &z, &cond_proj_vec, t, h, guidance, &d_xq)?;
+            for j in 0..self.latent_dim {
+                z[j] += h * vel[j];
+            }
         }
         Ok(z)
     }
@@ -936,30 +1077,29 @@ impl AudioProj {
         Some(Self { fc1, fc2, norm_w })
     }
 
-    fn forward(&self, s: HipStream, lat: &[f32], d_xq: &DevBuf) -> Result<Vec<f32>> {
+    fn forward(&self, s: HipStream, lat_norm: &[f32], d_xq: &DevBuf) -> Result<Vec<f32>> {
         let dim = self.fc2.n_out;
-        let d_in = rad_core::weights::upload_f32(lat)?;
+        let d_in = rad_core::weights::upload_f32(lat_norm)?;
         let d_m = dev_alloc(self.fc1.n_out * 4)?;
         self.fc1.matmul(s, d_in.ptr as *const f32, d_xq.ptr, d_m.ptr as *mut f32, 1)?;
         unsafe { rad_hip::hipStreamSynchronize(s); }
         let mut mid = vec![0.0f32; self.fc1.n_out];
         let raw_m = unsafe { std::slice::from_raw_parts_mut(mid.as_mut_ptr() as *mut u8, self.fc1.n_out * 4) };
         dev_copy_to_host(&d_m, raw_m)?;
-        for v in &mut mid {
-            *v = silu(*v);
-        }
-        let d_m2 = rad_core::weights::upload_f32(&mid)?;
+        let mid_norm = rms_norm_vec(&mid, &self.norm_w, 1e-6);
+        let d_m2 = rad_core::weights::upload_f32(&mid_norm)?;
         let d_o = dev_alloc(dim * 4)?;
         self.fc2.matmul(s, d_m2.ptr as *const f32, d_xq.ptr, d_o.ptr as *mut f32, 1)?;
         unsafe { rad_hip::hipStreamSynchronize(s); }
         let mut out = vec![0.0f32; dim];
         let raw_o = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, dim * 4) };
         dev_copy_to_host(&d_o, raw_o)?;
-        Ok(rms_norm_vec(&out, &self.norm_w, 1e-5))
+        Ok(out)
     }
 }
 
 struct HaruDuplexState {
+    initialized: bool,
     prev_text_tok: i32,
     prev_model_latent: Vec<f32>,
     step_idx: usize,
@@ -990,6 +1130,9 @@ impl Haru4BEngine {
             let tp = base.join("tokenizer.json");
             if tp.is_file() { Tokenizer::from_file(&tp).ok() } else { None }
         };
+        let mut interval_embed = 7.0f32;
+        let mut num_steps = 1usize;
+        let mut norm_eps = 1e-5f32;
         let cfg_path = base.join("config.json");
         if cfg_path.is_file() {
             if let Ok(txt) = std::fs::read_to_string(&cfg_path) {
@@ -1009,11 +1152,20 @@ impl Haru4BEngine {
                     if let Some(g) = v["head"]["guidance_scale"].as_f64() {
                         cfg.default_guidance = g as f32;
                     }
+                    if let Some(ie) = v["head"]["interval_embed"].as_f64() {
+                        interval_embed = ie as f32;
+                    }
+                    if let Some(ns) = v["head"]["num_steps"].as_u64() {
+                        num_steps = (ns as usize).max(1);
+                    }
+                    if let Some(ne) = v["head"]["norm_eps"].as_f64() {
+                        norm_eps = ne as f32;
+                    }
                 }
             }
         }
-        let codec = HaruCodec::load(&src, cfg.latent_dim);
-        let head = MeanFlowHead::load(&src, cfg.hidden_size, cfg.latent_dim);
+        let codec = HaruCodec::load(&src, cfg.latent_dim, stream);
+        let head = MeanFlowHead::load(&src, cfg.hidden_size, cfg.latent_dim, interval_embed, num_steps, norm_eps);
         let user_audio_proj = AudioProj::try_load(&src, "user_audio_proj", cfg.hidden_size);
         let model_audio_proj = AudioProj::try_load(&src, "model_audio_proj", cfg.hidden_size);
 
@@ -1033,19 +1185,23 @@ impl Haru4BEngine {
             .map_err(|e| anyhow!("Haru-4B Qwen3.5 LM load failed: {e}"))?;
         let dim = cfg.hidden_size;
         let max_ff = cfg.intermediate_size.max(dim * 4);
+        let sil_lat = codec.silence_norm.clone();
         let duplex = Mutex::new(HaruDuplexState {
+            initialized: false,
             prev_text_tok: HARU_PAD_TOKEN_ID,
-            prev_model_latent: vec![0.0f32; cfg.latent_dim],
+            prev_model_latent: sil_lat,
             step_idx: 0,
         });
 
         eprintln!(
-            "haru-4b loaded: llm_layers={}, mf_layers={}, dec_stages={}, dec_ups={}, latent_scale={:.4}",
+            "haru-4b loaded: llm_layers={}, mf_layers={}, enc_stages={}, dec_stages={}, dec_ups={}, latent_scale={:.4}, guidance={:.2}",
             llm.cfg.n_layer,
             head.layers.len(),
+            codec.enc_stages.len(),
             codec.dec_stages.len(),
             codec.dec_ups.len(),
-            codec.latent_scale
+            codec.latent_scale,
+            cfg.default_guidance
         );
 
         Ok(Self {
@@ -1069,8 +1225,9 @@ impl Haru4BEngine {
             llm.reset();
         }
         if let Ok(mut st) = self.duplex.lock() {
+            st.initialized = false;
             st.prev_text_tok = HARU_PAD_TOKEN_ID;
-            st.prev_model_latent.fill(0.0);
+            st.prev_model_latent = self.codec.silence_norm.clone();
             st.step_idx = 0;
         }
     }
@@ -1089,60 +1246,124 @@ impl Haru4BEngine {
         }
     }
 
-    fn step_latent(&self, user_pcm_24k: &[f32], tok_override: Option<i32>, guidance: f32, seed: u64) -> Result<Vec<f32>> {
-        let user_lat = self.codec.encode_frame(user_pcm_24k);
-        let mut st = self.duplex.lock().map_err(|_| anyhow!("haru duplex lock poisoned"))?;
+    fn build_step_embed(&self, tok_id: i32, model_lat_norm: Option<&[f32]>, user_lat_norm: Option<&[f32]>) -> Result<Vec<f32>> {
         let dim = self.cfg.hidden_size;
         let mut x = vec![0.0f32; dim];
-        let tok_id = tok_override.unwrap_or(st.prev_text_tok);
         self.lookup_tok_embed(tok_id, &mut x);
-        if let Some(ref up) = self.user_audio_proj {
-            let p = up.forward(self.stream, &user_lat, &self.d_xq)?;
+        if let (Some(ref mp), Some(ml)) = (&self.model_audio_proj, model_lat_norm) {
+            let p = mp.forward(self.stream, ml, &self.d_xq)?;
             for (a, b) in x.iter_mut().zip(p.iter()) {
                 *a += *b;
             }
         }
-        if let Some(ref mp) = self.model_audio_proj {
-            let p = mp.forward(self.stream, &st.prev_model_latent, &self.d_xq)?;
+        if let (Some(ref up), Some(ul)) = (&self.user_audio_proj, user_lat_norm) {
+            let p = up.forward(self.stream, ul, &self.d_xq)?;
             for (a, b) in x.iter_mut().zip(p.iter()) {
                 *a += *b;
             }
         }
-        let h = {
-            let mut llm = self.llm.lock().map_err(|_| anyhow!("haru llm lock poisoned"))?;
-            llm.step_hidden_in(&x)?
-        };
-        let mut rng = SplitMix::new(seed.wrapping_add(st.step_idx as u64));
-        let next_lat = self.head.sample_1step(self.stream, &h, guidance, &mut rng)?;
-        st.prev_model_latent = next_lat.clone();
-        st.prev_text_tok = tok_id;
-        st.step_idx += 1;
-        Ok(next_lat)
+        Ok(x)
+    }
+
+    fn init_prompt_and_first_hidden(&self, system_prompt: &str, reference_audio: Option<&[f32]>) -> Result<Vec<f32>> {
+        let card = format!("<|im_start|>system\n{system_prompt}<|im_end|>\n");
+        let card_ids: Vec<i32> = self
+            .tokenizer
+            .as_ref()
+            .and_then(|tk| tk.encode(card.as_str(), false).ok())
+            .map(|e| e.get_ids().iter().map(|&id| id as i32).collect())
+            .unwrap_or_default();
+        let ref_lats = reference_audio
+            .filter(|a| !a.is_empty())
+            .map(|a| self.codec.encode_pcm_norm(self.stream, a))
+            .unwrap_or_default();
+        let room_tone = ref_lats.last().cloned().unwrap_or_else(|| self.codec.silence_norm.clone());
+        let sil = &self.codec.silence_norm;
+
+        let mut llm = self.llm.lock().map_err(|_| anyhow!("haru llm lock poisoned"))?;
+        llm.reset();
+        if !card_ids.is_empty() {
+            let _ = llm.prefill(&card_ids)?;
+        }
+        if !ref_lats.is_empty() {
+            for (i, rl) in ref_lats.iter().enumerate() {
+                let tid = if i + 1 == ref_lats.len() { HARU_EOP_TOKEN_ID } else { HARU_PAD_TOKEN_ID };
+                let emb = self.build_step_embed(tid, Some(rl), None)?;
+                let _ = llm.step_hidden_in(&emb)?;
+            }
+        }
+        let emb_pad = self.build_step_embed(HARU_PAD_TOKEN_ID, Some(&room_tone), Some(sil))?;
+        let _ = llm.step_hidden_in(&emb_pad)?;
+        let emb_eop = self.build_step_embed(HARU_EOP_TOKEN_ID, Some(&room_tone), Some(sil))?;
+        llm.step_hidden_in(&emb_eop)
     }
 
     pub fn step_duplex_frame(&self, user_pcm_24k: &[f32], text_hint: Option<&str>, seed: u64) -> Result<(Vec<f32>, String)> {
+        let user_lats = self.codec.encode_pcm_norm(self.stream, user_pcm_24k);
         let tok_ids: Vec<i32> = text_hint
             .and_then(|t| self.tokenizer.as_ref().and_then(|tk| tk.encode(t, false).ok()))
             .map(|enc| enc.get_ids().iter().map(|&id| id as i32).collect())
             .unwrap_or_default();
-        let n_in_frames = ((user_pcm_24k.len() + HARU_FRAME_SAMPLES - 1) / HARU_FRAME_SAMPLES).clamp(1, 16);
-        let n_out_frames = n_in_frames.max(tok_ids.len() + 2).clamp(8, 24);
-        let silence = vec![0.0f32; HARU_FRAME_SAMPLES];
+        let n_out_frames = user_lats.len().max(tok_ids.len() * 2 + 4).clamp(8, 28);
+        let mut st = self.duplex.lock().map_err(|_| anyhow!("haru duplex lock poisoned"))?;
         let mut latents = Vec::with_capacity(n_out_frames);
-        for f in 0..n_out_frames {
-            let s0 = f * HARU_FRAME_SAMPLES;
-            let chunk = if s0 < user_pcm_24k.len() {
-                let s1 = (s0 + HARU_FRAME_SAMPLES).min(user_pcm_24k.len());
-                &user_pcm_24k[s0..s1]
-            } else {
-                &silence
-            };
-            let tid = tok_ids.get(f).copied().unwrap_or(HARU_PAD_TOKEN_ID);
-            let lat = self.step_latent(chunk, Some(tid), self.cfg.default_guidance, seed.wrapping_add(f as u64))?;
-            latents.push(lat);
+        let mut generated_toks: Vec<u32> = Vec::new();
+        let guidance = self.cfg.default_guidance;
+
+        if !st.initialized {
+            drop(st);
+            let h0 = self.init_prompt_and_first_hidden("You are Haru, a warm, natural, concise English voice assistant.", None)?;
+            st = self.duplex.lock().map_err(|_| anyhow!("haru duplex lock poisoned"))?;
+            let mut rng0 = SplitMix::new(seed);
+            let lat0 = self.head.sample(self.stream, &h0, guidance, &mut rng0)?;
+            st.initialized = true;
+            st.prev_model_latent = lat0.clone();
+            st.prev_text_tok = tok_ids.first().copied().unwrap_or(HARU_PAD_TOKEN_ID);
+            st.step_idx = 1;
+            latents.push(lat0);
         }
+
+        let start_f = latents.len();
+        for f in start_f..n_out_frames {
+            let u_lat = user_lats.get(f).unwrap_or(&self.codec.silence_norm);
+            let tid = if !tok_ids.is_empty() {
+                if f % 2 == 0 {
+                    tok_ids.get(f / 2).copied().unwrap_or(HARU_PAD_TOKEN_ID)
+                } else {
+                    HARU_PAD_TOKEN_ID
+                }
+            } else {
+                st.prev_text_tok
+            };
+            let emb = self.build_step_embed(tid, Some(&st.prev_model_latent), Some(u_lat))?;
+            let (h, pred_tok) = {
+                let mut llm = self.llm.lock().map_err(|_| anyhow!("haru llm lock poisoned"))?;
+                if tok_ids.is_empty() {
+                    llm.step_hidden_in_with_tok(&emb)?
+                } else {
+                    (llm.step_hidden_in(&emb)?, tid)
+                }
+            };
+            let mut rng = SplitMix::new(seed.wrapping_add(st.step_idx as u64));
+            let next_lat = self.head.sample(self.stream, &h, guidance, &mut rng)?;
+            st.prev_model_latent = next_lat.clone();
+            st.prev_text_tok = pred_tok;
+            st.step_idx += 1;
+            if tok_ids.is_empty() && pred_tok >= 0 && pred_tok != HARU_PAD_TOKEN_ID && pred_tok != HARU_EOP_TOKEN_ID {
+                generated_toks.push(pred_tok as u32);
+            }
+            latents.push(next_lat);
+        }
+        drop(st);
         let pcm = self.codec.decode_frames(self.stream, &latents)?;
-        Ok((pcm, text_hint.unwrap_or("").to_string()))
+        let out_text = if let Some(hint) = text_hint.filter(|s| !s.trim().is_empty()) {
+            hint.to_string()
+        } else if let Some(ref tk) = self.tokenizer {
+            tk.decode(&generated_toks, true).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Ok((pcm, out_text))
     }
 
     pub fn synthesize(&self, params: &HaruParams<'_>) -> Result<(Vec<f32>, usize)> {
@@ -1155,26 +1376,33 @@ impl Haru4BEngine {
             Vec::new()
         };
         let word_cnt = params.text.split_whitespace().count().max(1);
-        let natural_frames = ((word_cnt * 3) + 4).max(tok_ids.len() + 3);
-        let target_frames = natural_frames.clamp(8, params.max_frames.clamp(8, 36));
-        let silence = vec![0.0f32; HARU_FRAME_SAMPLES];
+        let natural_frames = (tok_ids.len() * 2 + 4).max(word_cnt * 3 + 4);
+        let target_frames = natural_frames.clamp(10, params.max_frames.clamp(10, 48));
+        let guidance = if params.guidance_scale > 0.0 { params.guidance_scale } else { self.cfg.default_guidance };
+        let h0 = self.init_prompt_and_first_hidden(
+            "You are Haru, a warm, natural, clear English voice assistant.",
+            params.reference_audio,
+        )?;
         let mut latents = Vec::with_capacity(target_frames);
-        for f in 0..target_frames {
-            let chunk = if let Some(ra) = params.reference_audio {
-                let s0 = f * HARU_FRAME_SAMPLES;
-                if s0 < ra.len() {
-                    let s1 = (s0 + HARU_FRAME_SAMPLES).min(ra.len());
-                    &ra[s0..s1]
-                } else {
-                    &silence
-                }
+        let mut rng0 = SplitMix::new(params.seed);
+        let mut prev_lat = self.head.sample(self.stream, &h0, guidance, &mut rng0)?;
+        latents.push(prev_lat.clone());
+
+        let sil = &self.codec.silence_norm;
+        let mut llm = self.llm.lock().map_err(|_| anyhow!("haru llm lock poisoned"))?;
+        for f in 1..target_frames {
+            let tid = if (f - 1) % 2 == 0 {
+                tok_ids.get((f - 1) / 2).copied().unwrap_or(HARU_PAD_TOKEN_ID)
             } else {
-                &silence
+                HARU_PAD_TOKEN_ID
             };
-            let tid = tok_ids.get(f).copied().unwrap_or(HARU_PAD_TOKEN_ID);
-            let lat = self.step_latent(chunk, Some(tid), params.guidance_scale, params.seed.wrapping_add(f as u64))?;
-            latents.push(lat);
+            let emb = self.build_step_embed(tid, Some(&prev_lat), Some(sil))?;
+            let h = llm.step_hidden_in(&emb)?;
+            let mut rng = SplitMix::new(params.seed.wrapping_add(f as u64));
+            prev_lat = self.head.sample(self.stream, &h, guidance, &mut rng)?;
+            latents.push(prev_lat.clone());
         }
+        drop(llm);
         let pcm = self.codec.decode_frames(self.stream, &latents)?;
         Ok((pcm, target_frames))
     }

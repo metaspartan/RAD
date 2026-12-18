@@ -905,17 +905,14 @@ impl DecisionEngineHandle {
 fn lexical_overlap_score(state_and_q: &str, opt_text: &str) -> f32 {
     let s_low = state_and_q.to_ascii_lowercase();
     let o_low = opt_text.to_ascii_lowercase();
-    let mut s_words = std::collections::HashSet::new();
-    for w in s_low.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 2) {
-        s_words.insert(w);
-    }
+    let s_words: Vec<&str> = s_low.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 2).collect();
     let o_words: Vec<&str> = o_low.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 2).collect();
     if o_words.is_empty() {
         return 0.0;
     }
     let mut hits = 0.0f32;
     for w in &o_words {
-        if s_words.contains(w) {
+        if s_words.iter().any(|sw| sw == w || (w.len() >= 4 && sw.len() >= 4 && (sw.starts_with(w) || w.starts_with(sw)))) {
             hits += 1.0;
         }
     }
@@ -976,6 +973,14 @@ fn build_calibrated_decision_result(
     })
 }
 
+fn norm_decision_key(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+fn value_as_prob(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| if s.contains('%') { x / 100.0 } else { x })))
+}
+
 async fn score_with_active_llm(
     state: &Arc<AppState>,
     state_text: &str,
@@ -987,6 +992,7 @@ async fn score_with_active_llm(
         return Err("no decision model or LLM is currently loaded".to_string());
     }
     let mut q_block = String::new();
+    let mut schema_ex = serde_json::Map::new();
     for (qid, instr, opts) in questions {
         q_block.push_str(&format!("- {qid}: {instr}\n  Options: "));
         let parts: Vec<String> = opts
@@ -995,9 +1001,16 @@ async fn score_with_active_llm(
             .collect();
         q_block.push_str(&parts.join(", "));
         q_block.push('\n');
+        let mut o_ex = serde_json::Map::new();
+        let u = (1.0 / (opts.len().max(1) as f64) * 100.0).round() / 100.0;
+        for (k, _) in opts {
+            o_ex.insert(k.clone(), json!(u));
+        }
+        schema_ex.insert(qid.clone(), Value::Object(o_ex));
     }
-    let sys = "You are a calibrated System One decision engine. Given the State and typed Questions, output ONLY a strict JSON object mapping each question_id to an object of option_id -> probability (summing to 1.0). No prose, no markdown.";
-    let user = format!("State:\n{state_text}\n\nQuestions:\n{q_block}\nReturn JSON probabilities:");
+    let schema_str = serde_json::to_string(&Value::Object(schema_ex)).unwrap_or_else(|_| "{}".to_string());
+    let sys = "You are a calibrated System One decision engine. Output ONLY valid JSON matching the exact schema keys with calibrated probabilities between 0.0 and 1.0 summing to 1.0 per question. No markdown, no explanation.";
+    let user = format!("State:\n{state_text}\n\nQuestions:\n{q_block}\nRequired JSON format:\n{schema_str}\n\nJSON:");
     let msgs = vec![
         crate::types::ChatMessage {
             role: "system".to_string(),
@@ -1033,7 +1046,7 @@ async fn score_with_active_llm(
         images: Vec::new(),
         max_tokens: 320,
         enable_thinking: false,
-        json_grammar: true,
+        json_grammar: false,
         ignore_eos: false,
         cache_salt: 0,
         echo_logprobs: false,
@@ -1056,20 +1069,68 @@ async fn score_with_active_llm(
             _ => {}
         }
     }
-    let decoded = llm.tokenizer.decode(&out_ids, true).unwrap_or_default();
+    let decoded_raw = llm.tokenizer.decode(&out_ids, true).unwrap_or_default();
+    let decoded = if let Some(idx) = decoded_raw.rfind("</think>") {
+        &decoded_raw[idx + 8..]
+    } else {
+        decoded_raw.as_str()
+    };
     let json_start = decoded.find('{').unwrap_or(0);
     let json_end = decoded.rfind('}').map(|i| i + 1).unwrap_or(decoded.len());
-    let parsed_val: Value = serde_json::from_str(&decoded[json_start..json_end]).unwrap_or_else(|_| json!({}));
+    let parsed_val: Value = if json_start < json_end {
+        serde_json::from_str(&decoded[json_start..json_end]).unwrap_or_else(|_| json!({}))
+    } else {
+        json!({})
+    };
 
     let mut out_map = serde_json::Map::new();
     for (qid, instr, opts) in questions {
-        let mut logits = Vec::with_capacity(opts.len());
-        let q_obj = parsed_val.get(qid).and_then(|v| v.as_object());
-        for (oid, crit) in opts {
-            if let Some(p) = q_obj.and_then(|m| m.get(oid)).and_then(|v| v.as_f64()) {
-                let pc = (p as f32).clamp(1e-4, 0.9999);
-                logits.push(pc.ln());
+        let qid_n = norm_decision_key(qid);
+        let q_obj = parsed_val
+            .get(qid)
+            .and_then(|v| v.as_object())
+            .or_else(|| {
+                parsed_val.as_object().and_then(|root| {
+                    root.iter()
+                        .find(|(k, _)| norm_decision_key(k) == qid_n)
+                        .and_then(|(_, v)| v.as_object())
+                })
+            })
+            .or_else(|| {
+                if questions.len() == 1 {
+                    parsed_val.as_object()
+                } else {
+                    None
+                }
+            });
+        let mut parsed_probs: Vec<Option<f32>> = Vec::with_capacity(opts.len());
+        let mut any_parsed = false;
+        for (oid, _) in opts {
+            let oid_n = norm_decision_key(oid);
+            let p_opt = q_obj.and_then(|m| {
+                m.get(oid)
+                    .and_then(value_as_prob)
+                    .or_else(|| {
+                        m.iter()
+                            .find(|(k, _)| norm_decision_key(k) == oid_n)
+                            .and_then(|(_, v)| value_as_prob(v))
+                    })
+            });
+            if let Some(p) = p_opt {
+                any_parsed = true;
+                parsed_probs.push(Some(p as f32));
             } else {
+                parsed_probs.push(None);
+            }
+        }
+        let mut logits = Vec::with_capacity(opts.len());
+        if any_parsed {
+            for p_opt in parsed_probs {
+                let pc = p_opt.unwrap_or(1e-4).clamp(1e-4, 0.9999);
+                logits.push(pc.ln());
+            }
+        } else {
+            for (oid, crit) in opts {
                 let lex = lexical_overlap_score(&format!("{instr} {state_text}"), &format!("{oid} {crit}"));
                 logits.push(lex * 3.0);
             }
@@ -1115,6 +1176,21 @@ pub(crate) struct DecisionSwitchReq {
 fn parse_questions(qmap: &BTreeMap<String, Value>) -> Vec<(String, String, Vec<(String, String)>)> {
     let mut out = Vec::new();
     for (qid, qv) in qmap {
+        if let Some(arr) = qv.as_array() {
+            let mut opts: Vec<(String, String)> = Vec::new();
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    opts.push((s.to_string(), String::new()));
+                } else if let Some(id) = item.get("id").or_else(|| item.get("label")).and_then(|x| x.as_str()) {
+                    let desc = item.get("description").or_else(|| item.get("criteria")).and_then(|x| x.as_str()).unwrap_or("");
+                    opts.push((id.to_string(), desc.to_string()));
+                }
+            }
+            if !opts.is_empty() {
+                out.push((qid.clone(), String::new(), opts));
+            }
+            continue;
+        }
         let qtype = qv.get("type").and_then(|x| x.as_str()).unwrap_or("choice").to_ascii_lowercase();
         let instr = qv
             .get("instructions")
@@ -1149,6 +1225,35 @@ fn parse_questions(qmap: &BTreeMap<String, Value>) -> Vec<(String, String, Vec<(
     out
 }
 
+fn find_local_decision_model_path(st: &Arc<AppState>, want_model: &str) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(d) = st.ui.get_models_dir() {
+        dirs.push(d);
+    }
+    let cache_root = crate::models_hub::models_cache_root();
+    if !dirs.iter().any(|d| d == &cache_root) {
+        dirs.push(cache_root);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let hm = PathBuf::from(home).join("models");
+        if hm.is_dir() && !dirs.iter().any(|d| d == &hm) {
+            dirs.push(hm);
+        }
+    }
+    for d in &dirs {
+        for item in scan_local_decision_models(d) {
+            let name = item["name"].as_str().unwrap_or("").to_ascii_lowercase();
+            let arch = item["arch"].as_str().unwrap_or("").to_ascii_lowercase();
+            if name == want_model || arch == want_model || name.contains(want_model) || arch.contains(want_model) {
+                if let Some(p) = item["path"].as_str() {
+                    return Some(PathBuf::from(p));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) async fn handle_systemone(
     State(st): State<Arc<AppState>>,
     Json(req): Json<SystemOneRequest>,
@@ -1165,13 +1270,36 @@ pub(crate) async fn handle_systemone(
     }
 
     let want_model = req.model.as_deref().unwrap_or("").trim().to_ascii_lowercase();
-    let loaded_dec = st.get_decision_engine();
-    let use_dedicated = loaded_dec.as_ref().filter(|d| {
+    let force_llm = want_model == "llm" || want_model == "llm-systemone";
+    let mut loaded_dec = if force_llm { None } else { st.get_decision_engine() };
+    let matches_loaded = loaded_dec.as_ref().map(|d| {
         want_model.is_empty()
             || want_model == "auto"
             || d.model_id.to_ascii_lowercase().contains(&want_model)
             || d.arch.id() == want_model
-    });
+    }).unwrap_or(false);
+
+    if !force_llm && !want_model.is_empty() && want_model != "auto" && !matches_loaded {
+        if let Some(path) = find_local_decision_model_path(&st, &want_model) {
+            let _guard = st.switch_lock.lock().await;
+            let loaded_res = tokio::task::spawn_blocking(move || DecisionEngineHandle::load(path)).await;
+            if let Ok(Ok(handle)) = loaded_res {
+                st.set_decision_engine(Some(handle.clone()));
+                loaded_dec = Some(handle);
+            }
+        }
+    }
+
+    let use_dedicated = if force_llm {
+        None
+    } else {
+        loaded_dec.as_ref().filter(|d| {
+            want_model.is_empty()
+                || want_model == "auto"
+                || d.model_id.to_ascii_lowercase().contains(&want_model)
+                || d.arch.id() == want_model
+        })
+    };
 
     if let Some(eng) = use_dedicated {
         let eng_c = eng.clone();
