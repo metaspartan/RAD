@@ -93,6 +93,7 @@ async fn ui_viewer3d_js() -> impl IntoResponse {
 }
 
 async fn ui_bootstrap(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let llm = st.get_llm();
     Json(json!({
         "engine": "rad",
         "version": env!("CARGO_PKG_VERSION"),
@@ -101,21 +102,21 @@ async fn ui_bootstrap(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "auth_required": st.security.ui_auth_required(),
         "ui_password_set": st.security.has_ui_password(),
         "require_api_key": st.security.require_api_key(),
-        "model_name": st.model_name,
-        "llm_loaded": !st.workers.is_empty(),
+        "model_name": llm.model_name,
+        "llm_loaded": !llm.workers.is_empty(),
         "image_model": st.get_image_worker().map(|w| w.model_id.clone()),
         "audio_model": st.get_audio_worker().map(|w| w.model_id.clone()),
         "video_loaded": st.get_video_worker().is_some(),
         "video_model": st.get_video_worker().map(|w| w.model_id.clone()),
         "mesh3d_loaded": st.get_mesh3d_worker().is_some(),
         "mesh3d_model": st.get_mesh3d_worker().map(|w| w.model_id.clone()),
-        "vision_enabled": st.vision_enabled,
-        "spec_enabled": st.spec_enabled,
-        "spec_mode": st.spec_mode,
+        "vision_enabled": llm.vision_enabled,
+        "spec_enabled": llm.spec_enabled,
+        "spec_mode": llm.spec_mode,
         "kv_cache_mode": st.ui.kv_cache_mode,
-        "max_ctx": st.max_ctx,
+        "max_ctx": llm.max_ctx,
         "max_seqs": st.ui.max_seqs,
-        "arch": st.ui.arch_meta,
+        "arch": st.ui.get_arch_meta(),
     }))
 }
 
@@ -198,14 +199,16 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
             );
         }
     }
+    let llm = st.get_llm();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "api_port": st.port,
         "ui_port": st.ui.ui_port,
         "model": {
-            "name": st.model_name,
-            "path": st.ui.model_path,
-            "llm_loaded": !st.workers.is_empty(),
+            "name": llm.model_name,
+            "path": st.ui.active_llm_path(),
+            "llm_loaded": !llm.workers.is_empty(),
+            "drafter_path": llm.drafter_path,
             "image_model": st.get_image_worker().map(|w| w.model_id.clone()),
             "image_model_path": st.ui.active_model_path("image"),
             "audio_model": st.get_audio_worker().map(|w| w.model_id.clone()),
@@ -214,17 +217,17 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
             "video_model_path": st.ui.active_model_path("video"),
             "mesh3d_model": st.get_mesh3d_worker().map(|w| w.model_id.clone()),
             "mesh3d_model_path": st.ui.active_model_path("mesh3d"),
-            "spec_enabled": st.spec_enabled,
-            "spec_mode": st.spec_mode,
-            "vision_enabled": st.vision_enabled,
+            "spec_enabled": llm.spec_enabled,
+            "spec_mode": llm.spec_mode,
+            "vision_enabled": llm.vision_enabled,
             "kv_cache_mode": st.ui.kv_cache_mode,
             "kv_block_size": st.kv_block_size,
             "prefill_chunk_size": st.prefill_chunk_size,
-            "max_ctx": st.max_ctx,
+            "max_ctx": llm.max_ctx,
             "max_seqs": st.ui.max_seqs,
             "parallel_mode": st.parallel_mode,
             "gpu_count": st.gpu_ids.len(),
-            "arch": st.ui.arch_meta,
+            "arch": st.ui.get_arch_meta(),
         },
         "summary": summary,
         "mflashkv": mflashkv,
@@ -335,17 +338,21 @@ async fn ui_models(
             })
         })
         .collect();
+    let llm = st.get_llm();
+    let arch_meta = st.ui.get_arch_meta();
     Json(json!({
         "models_dir": st.ui.models_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "loaded": {
-            "llm": if !st.workers.is_empty() {
+            "llm": if !llm.workers.is_empty() {
                 Some(json!({
-                    "name": st.model_name,
-                    "path": st.ui.model_path,
-                    "arch": st.ui.arch_meta.arch_name,
-                    "max_ctx": st.max_ctx,
+                    "name": llm.model_name,
+                    "path": st.ui.active_llm_path(),
+                    "drafter_path": llm.drafter_path,
+                    "arch": arch_meta.arch_name,
+                    "max_ctx": llm.max_ctx,
                     "kv_cache": st.ui.kv_cache_mode,
-                    "spec_mode": st.spec_mode,
+                    "spec_mode": llm.spec_mode,
+                    "vision": llm.vision_enabled,
                     "resident": st.ui.is_llm_resident(),
                     "loading": st.ui.is_llm_loading(),
                 }))
@@ -429,6 +436,35 @@ struct ModelSwitchReq {
     path: String,
     #[serde(default = "default_true")]
     unload_others: bool,
+    #[serde(default)]
+    model_name: Option<String>,
+    #[serde(default)]
+    drafter_path: Option<String>,
+    #[serde(default)]
+    max_ctx: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ModelAliasReq {
+    model_name: String,
+}
+
+async fn ui_model_alias(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiAuthQuery>,
+    Json(req): Json<ModelAliasReq>,
+) -> Response {
+    if !check_ui_auth(&headers, q.api_key.as_deref(), &st) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let clean = req.model_name.trim().to_string();
+    if clean.is_empty() || clean.len() > 128 {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "alias must be 1..128 characters"}))).into_response();
+    }
+    let saved = st.set_model_alias(clean);
+    st.ui.push_log("info", "memory", format!("Renamed active LLM alias to {saved}"));
+    Json(json!({"ok": true, "model_name": saved})).into_response()
 }
 
 fn validate_local_model_path(st: &AppState, raw: &str) -> Result<PathBuf, String> {
@@ -461,6 +497,7 @@ fn validate_local_model_path(st: &AppState, raw: &str) -> Result<PathBuf, String
     }
     if !allowed {
         for cur in [
+            st.ui.active_model_path("llm"),
             st.ui.active_model_path("image"),
             st.ui.active_model_path("audio"),
             st.ui.active_model_path("video"),
@@ -493,6 +530,7 @@ async fn ui_model_switch(
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
     }
     let target_norm = match req.target.to_ascii_lowercase().as_str() {
+        "llm" => "llm",
         "image" => "image",
         "audio" => "audio",
         "video" => "video",
@@ -500,7 +538,7 @@ async fn ui_model_switch(
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"ok": false, "error": "unsupported switch target (use image, audio, video, or mesh3d)"})),
+                Json(json!({"ok": false, "error": "unsupported switch target (use llm, image, audio, video, or mesh3d)"})),
             )
                 .into_response();
         }
@@ -509,6 +547,17 @@ async fn ui_model_switch(
         Ok(p) => p,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
     };
+    let validated_drafter = match req.drafter_path.as_deref().map(|s| s.trim()) {
+        None | Some("") => None,
+        Some("auto") => Some("auto".to_string()),
+        Some("none") | Some("off") => Some("none".to_string()),
+        Some(raw_d) => match validate_local_model_path(&st, raw_d) {
+            Ok(dp) => Some(dp.to_string_lossy().into_owned()),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": format!("drafter: {e}")}))).into_response(),
+        },
+    };
+    let alias_override = req.model_name.clone();
+    let ctx_override = req.max_ctx;
     let unload_others = req.unload_others;
     let st_bg = st.clone();
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, String)> {
@@ -519,6 +568,41 @@ async fn ui_model_switch(
             st_bg.ui.wait_for_vram_clear(6000);
         }
         match target_norm {
+            "llm" => {
+                let prev_llm = st_bg.get_llm();
+                let eff_ctx = ctx_override.unwrap_or(prev_llm.max_ctx).clamp(2048, 1_048_576);
+                let eff_seqs = prev_llm.max_seqs.max(1);
+                if !prev_llm.workers.is_empty() {
+                    st_bg.clear_llm_workers();
+                    drop(prev_llm);
+                    st_bg.ui.wait_for_vram_clear(6000);
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                let _ = st_bg.ui.take_llm_unload();
+                let _ = st_bg.ui.take_llm_load();
+                let (next_llm, arch_meta) = crate::spawn_llm_runtime_from_path(
+                    model_path,
+                    alias_override,
+                    validated_drafter,
+                    eff_ctx,
+                    eff_seqs,
+                    &st_bg.gpu_ids,
+                    st_bg.prefer_q4,
+                    st_bg.use_spec,
+                    st_bg.ubtree_nodes,
+                    st_bg.mtp_depth,
+                    st_bg.prefill_chunk_size,
+                    st_bg.metrics.clone(),
+                    st_bg.ui.clone(),
+                )?;
+                let id = next_llm.model_name.clone();
+                let final_path = next_llm.model_path.clone();
+                let spec_m = next_llm.spec_mode;
+                st_bg.set_llm(next_llm);
+                st_bg.ui.set_llm_meta(final_path.clone(), arch_meta, eff_ctx, spec_m);
+                st_bg.ui.push_log("info", "memory", format!("Switched active LLM to {id} (ctx={eff_ctx}, spec={spec_m})"));
+                Ok((id, final_path))
+            }
             "image" => {
                 if st_bg.get_image_worker().is_some() {
                     st_bg.set_image_worker(None);
@@ -1246,8 +1330,9 @@ pub(crate) fn spawn_ui_sampler(st: Arc<AppState>) {
                     active_gpus.first().map(|g| g.name.clone()).unwrap_or_else(|| "CPU".to_string())
                 };
                 let mut local_models = Vec::new();
-                if !st.workers.is_empty() {
-                    local_models.push(st.model_name.clone());
+                let llm = st.get_llm();
+                if !llm.workers.is_empty() {
+                    local_models.push(llm.model_name.clone());
                 }
                 if let Some(iw) = st.get_image_worker() {
                     local_models.push(iw.model_id.clone());
@@ -2149,6 +2234,7 @@ pub(crate) fn build_ui_router(state: Arc<AppState>) -> Router {
         .route("/api/ui/models/unload_all", post(ui_models_unload_all))
         .route("/api/ui/models/load", post(ui_model_load))
         .route("/api/ui/models/switch", post(ui_model_switch))
+        .route("/api/ui/models/alias", post(ui_model_alias))
         .route("/api/ui/settings", get(ui_get_settings).post(ui_post_settings))
         .route("/api/ui/settings/reset", post(ui_reset_settings))
         .route("/api/ui/diagnostics", get(ui_diagnostics))

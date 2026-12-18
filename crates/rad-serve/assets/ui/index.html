@@ -16,7 +16,7 @@
         <button type="button" class="top-update-pill hidden" id="btnTopUpdate" title="New RAD update available on GitHub">Update available</button>
       </div>
       <span class="top-sep">/</span>
-      <span class="top-model" id="llmName">Loading...</span>
+      <button type="button" class="top-model top-model-btn" id="llmName" title="Click to switch LLM or rename served alias">Loading...</button>
       <span class="top-spec" id="topMeta">TQ3 · 1M · MTP</span>
       <span class="top-img hidden" id="imgPill">+ <span id="imgName">flux3-klein</span></span>
       <button class="top-action" id="btnTopLlmCtl">Unload LLM</button>
@@ -219,9 +219,32 @@
               <label class="toggle toggle-sm"><input type="checkbox" id="chatThink"><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Think</span></label>
               <label class="lbl-num">Temp <input class="inp-num" id="chatTemp" type="number" step="0.1" min="0" max="2" value="0.0"></label>
               <label class="lbl-num">Max <input class="inp-num" id="chatMaxTok" type="number" step="64" min="16" max="8192" value="512"></label>
+              <button class="btn-line" id="btnCopyLlmCurl" type="button" title="Copy curl command for current LLM endpoint">cURL</button>
               <button class="btn-line" id="btnExportChat">Export</button>
               <button class="btn-line" id="btnClearChat">Clear</button>
             </div>
+          </div>
+          <div class="llm-picker-box">
+            <div class="model-picker-row">
+              <select id="llmModelSelect" class="inp-sel model-sel" title="Select local LLM model"></select>
+              <button class="btn-line" id="btnLlmSwitch" type="button">Switch &amp; Load</button>
+              <label class="toggle toggle-sm" title="Unload other pipelines before loading LLM to free GPU VRAM"><input id="llmAutoUnload" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Auto-unload</span></label>
+            </div>
+            <div class="model-picker-sub">
+              <label class="lbl-num">Drafter <select id="llmDrafterSelect" class="inp-sel inp-sel-sm" title="Companion speculative drafter"></select></label>
+              <label class="lbl-num">Ctx <select id="llmCtxSelect" class="inp-sel inp-sel-sm" title="Context length on next switch">
+                <option value="" selected>Current</option>
+                <option value="32768">32K</option>
+                <option value="65536">65K</option>
+                <option value="131072">131K</option>
+                <option value="262144">262K</option>
+                <option value="524288">524K</option>
+                <option value="1048576">1M</option>
+              </select></label>
+              <label class="lbl-num lbl-alias">Alias <input id="llmAliasInput" class="inp-alias" type="text" placeholder="served model id..."></label>
+              <button class="btn-line" id="btnLlmAlias" type="button" title="Rename served /v1/models alias without reloading weights">Rename</button>
+            </div>
+            <div class="llm-switch-status hidden" id="llmSwitchStatus"></div>
           </div>
           <div class="sys-row">
             <input id="chatSysPrompt" class="inp-wide" type="text" placeholder="Optional system prompt for this playground session...">

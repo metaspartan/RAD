@@ -466,14 +466,14 @@ struct CpuPrev {
 pub(crate) struct UiTelemetry {
     pub(crate) started_at: Instant,
     pub(crate) started_unix: u64,
-    pub(crate) model_path: String,
+    active_llm_path: RwLock<String>,
     active_image_path: RwLock<Option<String>>,
     active_audio_path: RwLock<Option<String>>,
     active_video_path: RwLock<Option<String>>,
     active_mesh3d_path: RwLock<Option<String>>,
     pub(crate) models_dir: Option<PathBuf>,
     pub(crate) kv_cache_mode: String,
-    pub(crate) arch_meta: ModelArchMeta,
+    arch_meta: RwLock<ModelArchMeta>,
     pub(crate) max_seqs: usize,
     pub(crate) ui_port: u16,
     #[allow(dead_code)]
@@ -553,14 +553,14 @@ impl UiTelemetry {
         let me = Self {
             started_at: Instant::now(),
             started_unix: now_secs(),
-            model_path,
+            active_llm_path: RwLock::new(model_path),
             active_image_path: RwLock::new(image_model_path),
             active_audio_path: RwLock::new(audio_model_path),
             active_video_path: RwLock::new(video_model_path),
             active_mesh3d_path: RwLock::new(mesh3d_model_path),
             models_dir,
             kv_cache_mode,
-            arch_meta,
+            arch_meta: RwLock::new(arch_meta),
             max_seqs: slot_count,
             ui_port,
             ui_enabled,
@@ -2116,7 +2116,7 @@ impl UiTelemetry {
                 "generating"
             } else if tool_waiting {
                 "tool_wait"
-            } else if !llm_res && !self.model_path.is_empty() {
+            } else if !llm_res && !self.active_llm_path().is_empty() {
                 "standby"
             } else {
                 "idle"
@@ -2210,7 +2210,37 @@ impl UiTelemetry {
         (slots, image, hist, reqs, logs, summary)
     }
 
+    pub(crate) fn active_llm_path(&self) -> String {
+        self.active_llm_path.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn get_arch_meta(&self) -> ModelArchMeta {
+        self.arch_meta.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn set_llm_meta(&self, path: String, arch: ModelArchMeta, max_ctx: usize, spec_mode: &str) {
+        if let Ok(mut g) = self.active_llm_path.write() {
+            *g = path;
+        }
+        if let Ok(mut g) = self.arch_meta.write() {
+            *g = arch;
+        }
+        if let Ok(mut sl) = self.slots.lock() {
+            for s in sl.iter_mut() {
+                s.ctx_limit = max_ctx;
+                s.spec_mode = spec_mode.to_string();
+            }
+        }
+        self.wake();
+    }
+
     pub(crate) fn set_active_model_path(&self, target: &str, path: Option<String>) {
+        if target == "llm" {
+            if let Ok(mut g) = self.active_llm_path.write() {
+                *g = path.unwrap_or_default();
+            }
+            return;
+        }
         let slot = match target {
             "image" => &self.active_image_path,
             "audio" => &self.active_audio_path,
@@ -2224,6 +2254,10 @@ impl UiTelemetry {
     }
 
     pub(crate) fn active_model_path(&self, target: &str) -> Option<String> {
+        if target == "llm" {
+            let p = self.active_llm_path();
+            return if p.is_empty() { None } else { Some(p) };
+        }
         let slot = match target {
             "image" => &self.active_image_path,
             "audio" => &self.active_audio_path,
@@ -2257,7 +2291,8 @@ impl UiTelemetry {
         let Ok(rd) = std::fs::read_dir(dir) else {
             return out;
         };
-        let active_llm = Path::new(&self.model_path);
+        let active_llm_s = self.active_llm_path();
+        let active_llm = Path::new(&active_llm_s);
         let active_img_s = self.active_model_path("image");
         let active_aud_s = self.active_model_path("audio");
         let active_vid_s = self.active_model_path("video");
@@ -2408,7 +2443,7 @@ impl UiTelemetry {
             } else {
                 continue;
             };
-            let is_active = (!self.model_path.is_empty() && (active_llm.starts_with(&p) || p.starts_with(active_llm)))
+            let is_active = (!active_llm_s.is_empty() && (active_llm.starts_with(&p) || p.starts_with(active_llm)))
                 || active_img.map(|ip| ip.starts_with(&p) || p.starts_with(ip)).unwrap_or(false)
                 || active_aud.map(|ap| ap.starts_with(&p) || p.starts_with(ap)).unwrap_or(false)
                 || active_vid.map(|vp| vp.starts_with(&p) || p.starts_with(vp)).unwrap_or(false)

@@ -311,12 +311,29 @@ impl Drop for InFlightGuard {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct WorkerHandle {
     #[allow(dead_code)]
     pub(crate) dev_id: i32,
     pub(crate) job_tx: mpsc::UnboundedSender<GenJob>,
     pub(crate) in_flight: Arc<AtomicU64>,
     pub(crate) last_prefix_hash: Arc<AtomicU64>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LlmRuntime {
+    pub(crate) workers: Vec<WorkerHandle>,
+    pub(crate) arch_kind: rad_core::ArchKind,
+    pub(crate) model_name: String,
+    pub(crate) model_path: String,
+    pub(crate) tokenizer: Arc<Tokenizer>,
+    pub(crate) spec_enabled: bool,
+    pub(crate) spec_mode: &'static str,
+    pub(crate) vision_enabled: bool,
+    pub(crate) mmproj_path: Option<String>,
+    pub(crate) drafter_path: Option<String>,
+    pub(crate) max_ctx: usize,
+    pub(crate) max_seqs: usize,
 }
 
 pub(crate) fn compute_prefix_hash(tokens: &[i32]) -> u64 {
@@ -329,19 +346,19 @@ pub(crate) fn compute_prefix_hash(tokens: &[i32]) -> u64 {
 }
 
 pub(crate) struct AppState {
-    pub(crate) workers: Vec<WorkerHandle>,
+    pub(crate) llm: std::sync::RwLock<Arc<LlmRuntime>>,
     pub(crate) image_worker: std::sync::RwLock<Option<Arc<crate::image_api::ImageWorker>>>,
     pub(crate) video_worker: std::sync::RwLock<Option<crate::video_cluster::VideoWorkerHandle>>,
     pub(crate) mesh3d_worker: std::sync::RwLock<Option<crate::mesh3d_api::Mesh3DWorkerHandle>>,
     pub(crate) audio_worker: std::sync::RwLock<Option<crate::audio_api::AudioWorkerHandle>>,
     pub(crate) prefer_q4: bool,
+    pub(crate) use_spec: bool,
+    pub(crate) ubtree_nodes: usize,
+    pub(crate) mtp_depth: usize,
     pub(crate) cluster: Option<Arc<rad_cluster::ClusterRuntime>>,
-    pub(crate) arch_kind: rad_core::ArchKind,
-    pub(crate) model_name: String,
     pub(crate) gpu_ids: Vec<i32>,
     pub(crate) parallel_mode: &'static str,
     pub(crate) p2p_links: usize,
-    pub(crate) tokenizer: Arc<Tokenizer>,
     pub(crate) metrics: Arc<metrics::Metrics>,
     pub(crate) ui: Arc<crate::ui_state::UiTelemetry>,
     pub(crate) security: Arc<rad_http::SecurityManager>,
@@ -349,17 +366,39 @@ pub(crate) struct AppState {
     pub(crate) updater: Arc<rad_http::UpdateManager>,
     pub(crate) hf: Arc<rad_http::HfManager>,
     pub(crate) metrics_auth: bool,
-    pub(crate) spec_enabled: bool,
-    pub(crate) spec_mode: &'static str,
-    pub(crate) vision_enabled: bool,
-    pub(crate) mmproj_path: Option<String>,
     pub(crate) prefill_chunk_size: usize,
     pub(crate) kv_block_size: usize,
-    pub(crate) max_ctx: usize,
     pub(crate) port: u16,
 }
 
 impl AppState {
+    pub(crate) fn get_llm(&self) -> Arc<LlmRuntime> {
+        self.llm.read().map(|g| g.clone()).expect("llm lock poisoned")
+    }
+
+    pub(crate) fn set_llm(&self, next: Arc<LlmRuntime>) {
+        if let Ok(mut g) = self.llm.write() {
+            *g = next;
+        }
+    }
+
+    pub(crate) fn clear_llm_workers(&self) {
+        if let Ok(mut g) = self.llm.write() {
+            let mut next = (**g).clone();
+            next.workers.clear();
+            *g = Arc::new(next);
+        }
+    }
+
+    pub(crate) fn set_model_alias(&self, alias: String) -> String {
+        if let Ok(mut g) = self.llm.write() {
+            let mut next = (**g).clone();
+            next.model_name = alias.clone();
+            *g = Arc::new(next);
+        }
+        alias
+    }
+
     pub(crate) fn get_image_worker(&self) -> Option<Arc<crate::image_api::ImageWorker>> {
         self.image_worker.read().ok().and_then(|g| g.clone())
     }
@@ -401,21 +440,22 @@ impl AppState {
     }
 
     pub(crate) fn dispatch(&self, job: GenJob) -> Result<Arc<AtomicU64>, ()> {
-        if self.workers.is_empty() {
+        let llm = self.get_llm();
+        if llm.workers.is_empty() {
             return Err(());
         }
         let ph = compute_prefix_hash(&job.prompt_ids);
         let mut best_idx = 0usize;
-        if self.workers.len() > 1 {
+        if llm.workers.len() > 1 {
             let mut min_load = u64::MAX;
-            for (i, w) in self.workers.iter().enumerate() {
+            for (i, w) in llm.workers.iter().enumerate() {
                 let load = w.in_flight.load(Ordering::Relaxed);
                 if load < min_load {
                     min_load = load;
                     best_idx = i;
                 }
             }
-            for (i, w) in self.workers.iter().enumerate() {
+            for (i, w) in llm.workers.iter().enumerate() {
                 if w.last_prefix_hash.load(Ordering::Relaxed) == ph {
                     let load = w.in_flight.load(Ordering::Relaxed);
                     if load <= min_load + 1 {
@@ -425,7 +465,7 @@ impl AppState {
                 }
             }
         }
-        let w = &self.workers[best_idx];
+        let w = &llm.workers[best_idx];
         w.last_prefix_hash.store(ph, Ordering::Relaxed);
         w.in_flight.fetch_add(1, Ordering::Relaxed);
         if w.job_tx.send(job).is_err() {

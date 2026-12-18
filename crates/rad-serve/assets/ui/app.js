@@ -686,6 +686,15 @@
     }
 
     const topLlmBtn = $('btnTopLlmCtl');
+    if (m.name && $('llmName')) {
+      $('llmName').textContent = m.name;
+    }
+    if ($('topMeta')) {
+      $('topMeta').textContent = (m.kv_cache_mode || 'f16').toUpperCase() + ' · ' + fmtNum(m.max_ctx || 0) + ' · ' + (m.spec_mode || 'none').toUpperCase();
+    }
+    if ($('llmAliasInput') && document.activeElement !== $('llmAliasInput') && m.name) {
+      $('llmAliasInput').value = m.name;
+    }
     if (topLlmBtn) {
       if (m.llm_loaded) {
         topLlmBtn.classList.remove('hidden');
@@ -1446,7 +1455,7 @@
             : m.modality === 'audio'
               ? 'rad serve --audio-model "' + m.path + '" --ui'
               : 'rad serve -m "' + m.path + '" --ui';
-      const canHotSwitch = m.modality === 'image' || m.modality === 'audio' || m.modality === 'video' || m.modality === '3d';
+      const canHotSwitch = m.modality === 'llm' || m.modality === 'image' || m.modality === 'audio' || m.modality === 'video' || m.modality === '3d';
       const swTarget = m.modality === '3d' ? 'mesh3d' : m.modality;
       const loadBtn = canHotSwitch
         ? '<button class="btn-line switch-model-btn" data-target="' + esc(swTarget) + '" data-path="' + esc(m.path) + '" data-name="' + esc(m.name) + '">' + (m.active ? 'Reload' : 'Load') + '</button>'
@@ -1481,11 +1490,13 @@
     const local = (data && data.local) || [];
     const loaded = (data && data.loaded) || {};
     const specs = [
+      { mod: 'llm', loadedKey: 'llm', selId: 'llmModelSelect', btnId: 'btnLlmSwitch', label: 'LLM' },
       { mod: 'image', loadedKey: 'image', selId: 'imgModelSelect', btnId: 'btnImgSwitch', label: 'image' },
       { mod: 'audio', loadedKey: 'audio', selId: 'audioModelSelect', btnId: 'btnAudioSwitch', label: 'audio' },
       { mod: 'video', loadedKey: 'video', selId: 'videoModelSelect', btnId: 'btnVideoSwitch', label: 'video' },
       { mod: '3d', loadedKey: 'mesh3d', selId: 'mesh3dModelSelect', btnId: 'btn3dSwitch', label: '3D' },
     ];
+    const normP = (p) => String(p || '').replace(/[\\/]+$/, '');
     specs.forEach((sp) => {
       const sel = $(sp.selId);
       if (!sel) return;
@@ -1500,11 +1511,11 @@
         return;
       }
       const opts = items.map((m) => {
-        const isAct = (activePath && m.path === activePath) || !!m.active;
+        const isAct = !!m.active || (activePath && (normP(activePath) === normP(m.path) || normP(activePath).startsWith(normP(m.path) + '/') || normP(activePath).startsWith(normP(m.path) + '\\')));
         const suffix = (m.size_bytes ? ' · ' + fmtBytes(m.size_bytes) : '') + (isAct ? ' [loaded]' : '');
         return { value: m.path, label: m.name + suffix, name: m.name, active: isAct };
       });
-      if (activeObj && activePath && !opts.some((o) => o.value === activePath)) {
+      if (activeObj && activePath && !opts.some((o) => o.active)) {
         opts.unshift({ value: activePath, label: (activeObj.name || activePath) + ' [loaded]', name: activeObj.name || activePath, active: true });
       }
       sel.innerHTML = opts.map((o) => '<option value="' + esc(o.value) + '" data-name="' + esc(o.name) + '">' + esc(o.label) + '</option>').join('');
@@ -1517,6 +1528,24 @@
         if (actOpt) sel.value = actOpt.value;
       }
     });
+    const dSel = $('llmDrafterSelect');
+    if (dSel) {
+      const prevD = dSel.value;
+      const drafters = local.filter((m) => m.modality === 'drafter');
+      const dOpts = [
+        { value: 'auto', label: 'Auto-detect' },
+        { value: 'none', label: 'None (target only)' },
+      ].concat(drafters.map((d) => ({ value: d.path, label: d.name + (d.size_bytes ? ' · ' + fmtBytes(d.size_bytes) : '') })));
+      dSel.innerHTML = dOpts.map((o) => '<option value="' + esc(o.value) + '">' + esc(o.label) + '</option>').join('');
+      if (prevD && dOpts.some((o) => o.value === prevD)) {
+        dSel.value = prevD;
+      } else {
+        dSel.value = 'auto';
+      }
+    }
+    if ($('llmAliasInput') && document.activeElement !== $('llmAliasInput') && loaded.llm && loaded.llm.name) {
+      $('llmAliasInput').value = loaded.llm.name;
+    }
   }
 
   async function switchActiveModel(target, path, opts) {
@@ -1533,13 +1562,20 @@
     }
     const shortName = o.name || path.split(/[\\/]/).filter(Boolean).pop() || target;
     if (statusEl) {
+      statusEl.classList.remove('hidden');
       statusEl.textContent = (unloadOthers ? 'Unloading other models & loading ' : 'Loading ') + shortName + ' into VRAM...';
     }
     try {
+      const payload = { target, path, unload_others: unloadOthers };
+      if (target === 'llm') {
+        if (o.modelName) payload.model_name = o.modelName;
+        if (o.drafterPath) payload.drafter_path = o.drafterPath;
+        if (o.maxCtx) payload.max_ctx = o.maxCtx;
+      }
       const res = await apiFetch('/api/ui/models/switch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target, path, unload_others: unloadOthers }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
@@ -1556,7 +1592,10 @@
       } catch (_) {}
       return data;
     } catch (err) {
-      if (statusEl) statusEl.textContent = 'Switch failed: ' + err.message;
+      if (statusEl) {
+        statusEl.classList.remove('hidden');
+        statusEl.textContent = 'Switch failed: ' + err.message;
+      }
       showToast(err.message, 'err');
       throw err;
     } finally {
@@ -1575,16 +1614,23 @@
     const loadedKey = target === '3d' ? 'mesh3d' : target;
     const curObj = state.modelsData && state.modelsData.loaded && state.modelsData.loaded[loadedKey];
     const snapModel = state.snap && state.snap.model;
-    const snapPathKey = loadedKey + '_model_path';
-    const snapNameKey = loadedKey + '_model';
+    const snapPathKey = loadedKey === 'llm' ? 'path' : (loadedKey + '_model_path');
+    const snapNameKey = loadedKey === 'llm' ? 'llm_loaded' : (loadedKey + '_model');
     const curPath = (curObj && curObj.path) || (snapModel && snapModel[snapPathKey]) || '';
     const hasWorker = !!(curObj || (snapModel && snapModel[snapNameKey]));
     const norm = (p) => String(p || '').replace(/[\\/]+$/, '');
-    if (!hasWorker || (curPath && norm(curPath) !== norm(chosenPath))) {
+    const samePath = curPath && (norm(curPath) === norm(chosenPath) || norm(curPath).startsWith(norm(chosenPath) + '/') || norm(curPath).startsWith(norm(chosenPath) + '\\'));
+    if (!hasWorker || (curPath && !samePath)) {
       const opt = sel.options[sel.selectedIndex];
       const name = (opt && opt.dataset && opt.dataset.name) || '';
       const unloadOthers = $(autoUnloadId) ? !!$(autoUnloadId).checked : true;
-      await switchActiveModel(loadedKey, chosenPath, { unloadOthers, statusEl, name });
+      const extra = {};
+      if (loadedKey === 'llm') {
+        if ($('llmDrafterSelect') && $('llmDrafterSelect').value) extra.drafterPath = $('llmDrafterSelect').value;
+        const ctxV = $('llmCtxSelect') && parseInt($('llmCtxSelect').value, 10);
+        if (ctxV) extra.maxCtx = ctxV;
+      }
+      await switchActiveModel(loadedKey, chosenPath, Object.assign({ unloadOthers, statusEl, name }, extra));
     }
   }
 
@@ -2102,7 +2148,6 @@
     feed.appendChild(aDiv);
     feed.scrollTop = feed.scrollHeight;
 
-    const model = (state.snap && state.snap.model && state.snap.model.name) || 'qwen4-35b-a3b';
     const t0 = performance.now();
     let firstTokAt = 0;
     let tokCount = 0;
@@ -2110,6 +2155,8 @@
     let fullThink = '';
 
     try {
+      await ensureSelectedModelLoaded('llm', 'llmModelSelect', 'llmAutoUnload', $('llmSwitchStatus'));
+      const model = (state.snap && state.snap.model && state.snap.model.name) || 'rad';
       const sysTxt = ($('chatSysPrompt') && $('chatSysPrompt').value.trim()) || '';
       const msgsPayload = sysTxt ? [{ role: 'system', content: sysTxt }].concat(state.chatHistory) : state.chatHistory;
       const res = await apiFetch('/v1/chat/completions', {
@@ -3668,6 +3715,86 @@
       });
     }
 
+    if ($('llmName')) {
+      $('llmName').addEventListener('click', () => {
+        const studioTab = document.querySelector('.tab[data-tab="studio"]');
+        if (studioTab) studioTab.click();
+        if (!state.modelsData) loadModels();
+        setTimeout(() => {
+          if ($('llmModelSelect')) $('llmModelSelect').focus();
+        }, 60);
+      });
+    }
+    if ($('btnLlmSwitch')) {
+      $('btnLlmSwitch').addEventListener('click', () => {
+        const sel = $('llmModelSelect');
+        if (!sel || !sel.value) {
+          showToast('No local LLM selected', 'warn');
+          return;
+        }
+        const opt = sel.options[sel.selectedIndex];
+        const name = (opt && opt.dataset && opt.dataset.name) || '';
+        const unloadOthers = $('llmAutoUnload') ? !!$('llmAutoUnload').checked : true;
+        const drafterPath = ($('llmDrafterSelect') && $('llmDrafterSelect').value) || 'auto';
+        const ctxVal = $('llmCtxSelect') ? parseInt($('llmCtxSelect').value, 10) : 0;
+        const aliasRaw = ($('llmAliasInput') && $('llmAliasInput').value.trim()) || '';
+        const curName = (state.snap && state.snap.model && state.snap.model.name) || '';
+        const curPath = (state.snap && state.snap.model && state.snap.model.path) || '';
+        const normP = (p) => String(p || '').replace(/[\\/]+$/, '');
+        const switchingDifferentModel = curPath && !(normP(curPath) === normP(sel.value) || normP(curPath).startsWith(normP(sel.value) + '/') || normP(curPath).startsWith(normP(sel.value) + '\\'));
+        const modelName = (aliasRaw && (!switchingDifferentModel || aliasRaw !== curName)) ? aliasRaw : '';
+        switchActiveModel('llm', sel.value, {
+          unloadOthers,
+          statusEl: $('llmSwitchStatus'),
+          triggerBtn: $('btnLlmSwitch'),
+          name,
+          drafterPath,
+          maxCtx: ctxVal || undefined,
+          modelName: modelName || undefined,
+        }).catch(() => {});
+      });
+    }
+    if ($('btnLlmAlias')) {
+      $('btnLlmAlias').addEventListener('click', async () => {
+        const inp = $('llmAliasInput');
+        const nextName = (inp && inp.value.trim()) || '';
+        if (!nextName) {
+          showToast('Enter a served model alias first', 'warn');
+          return;
+        }
+        const btn = $('btnLlmAlias');
+        btn.disabled = true;
+        try {
+          const res = await apiFetch('/api/ui/models/alias', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model_name: nextName }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+          showToast('Served LLM alias renamed to ' + data.model_name);
+          await loadModels();
+          const sres = await apiFetch('/api/ui/snapshot');
+          if (sres.ok) applySnapshot(await sres.json());
+        } catch (err) {
+          showToast(err.message, 'err');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+    if ($('btnCopyLlmCurl')) {
+      $('btnCopyLlmCurl').addEventListener('click', () => {
+        const mName = (state.snap && state.snap.model && state.snap.model.name) || 'rad';
+        const apiPort = (state.bootstrap && state.bootstrap.api_port) || (state.snap && state.snap.api_port) || 8088;
+        const host = window.location.hostname || '127.0.0.1';
+        const cmd = 'curl http://' + host + ':' + apiPort + '/v1/chat/completions -H "Content-Type: application/json" -d \'{"model":"' + mName + '","messages":[{"role":"user","content":"Hello"}]}\'';
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(cmd);
+          showToast('Copied cURL for ' + mName);
+        }
+      });
+    }
     if ($('audioModelSelect')) {
       $('audioModelSelect').addEventListener('change', () => {
         const sel = $('audioModelSelect');

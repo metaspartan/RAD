@@ -1224,6 +1224,310 @@ pub(crate) fn detect_arch(path: &str) -> ArchKind {
     ArchKind::Inkling2
 }
 
+fn resolve_llm_model_file(raw: &Path) -> std::path::PathBuf {
+    if !raw.is_dir() {
+        return raw.to_path_buf();
+    }
+    let Ok(rd) = std::fs::read_dir(raw) else {
+        return raw.to_path_buf();
+    };
+    let mut ggufs: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            if !p.is_file() {
+                return false;
+            }
+            let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            n.ends_with(".gguf")
+                && !n.contains("mmproj")
+                && !n.contains("dflash")
+                && !n.contains("ubtree")
+                && !n.contains("draft")
+                && !n.contains("lora")
+                && !n.contains("vae")
+                && !n.contains("encoder")
+        })
+        .collect();
+    ggufs.sort();
+    if let Some(first_shard) = ggufs.iter().find(|p| {
+        let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        n.contains("00001-of-")
+    }) {
+        return first_shard.clone();
+    }
+    if let Some(first) = ggufs.into_iter().next() {
+        return first;
+    }
+    raw.to_path_buf()
+}
+
+fn auto_detect_llm_drafter(model_path: &Path, models_dir: Option<&Path>) -> Option<String> {
+    let base = if model_path.is_dir() { model_path } else { model_path.parent()? };
+    if base.join("dflash2").is_dir() {
+        return Some(base.join("dflash2").to_string_lossy().into_owned());
+    }
+    let root = models_dir.or_else(|| base.parent())?;
+    let dir_name = base.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let low = dir_name.to_ascii_lowercase();
+    let mut cands: Vec<std::path::PathBuf> = vec![
+        root.join(format!("{dir_name}-dflash2")),
+        root.join(format!("{dir_name}-ubtree")),
+    ];
+    if low.contains("qwen4") && low.contains("35b") {
+        cands.push(root.join("qwen4-35b-a3b-dflash2"));
+    }
+    if low.contains("inkling2") {
+        cands.push(root.join("inkling2-dflash2"));
+    }
+    for c in cands {
+        if c.exists() {
+            return Some(c.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn auto_detect_llm_mmproj(model_path: &Path) -> Option<String> {
+    let base = if model_path.is_dir() { model_path } else { model_path.parent()? };
+    let rd = std::fs::read_dir(base).ok()?;
+    let mut hits: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file() && {
+                let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                n.contains("mmproj") && (n.ends_with(".gguf") || n.ends_with(".safetensors"))
+            }
+        })
+        .collect();
+    hits.sort();
+    hits.into_iter().next().map(|p| p.to_string_lossy().into_owned())
+}
+
+fn load_llm_tokenizer_for_path(resolved: &Path) -> anyhow::Result<Arc<Tokenizer>> {
+    let base = if resolved.is_dir() { resolved } else { resolved.parent().unwrap_or(Path::new(".")) };
+    let cands = [
+        base.join("tokenizer.json"),
+        base.parent().map(|p| p.join("tokenizer.json")).unwrap_or_else(|| std::path::PathBuf::from("tokenizer.json")),
+    ];
+    for c in cands {
+        if c.is_file() {
+            if let Ok(t) = Tokenizer::from_file(&c) {
+                return Ok(Arc::new(t));
+            }
+        }
+    }
+    if resolved.is_file() && resolved.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("gguf")).unwrap_or(false) {
+        return Ok(Arc::new(rad_image::load_tokenizer_from_gguf(resolved)?));
+    }
+    anyhow::bail!("could not locate tokenizer.json or GGUF tokenizer for {}", resolved.display())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_llm_runtime_from_path(
+    model_path: std::path::PathBuf,
+    alias_override: Option<String>,
+    drafter_override: Option<String>,
+    ctx: usize,
+    max_seqs: usize,
+    gpu_ids: &[i32],
+    prefer_q4: bool,
+    use_spec: bool,
+    ubtree_nodes: usize,
+    mtp_depth: usize,
+    prefill_chunk_size: usize,
+    metrics: Arc<metrics::Metrics>,
+    ui: Arc<ui_state::UiTelemetry>,
+) -> anyhow::Result<(Arc<types::LlmRuntime>, ui_state::ModelArchMeta)> {
+    let resolved = resolve_llm_model_file(&model_path);
+    let resolved_str = resolved.to_string_lossy().into_owned();
+    let tokenizer = load_llm_tokenizer_for_path(&resolved)?;
+    let arch_kind = detect_arch(&resolved_str);
+    let arch_meta = detect_arch_meta(&resolved_str);
+    let raw_stem = if resolved.is_file() {
+        resolved.file_stem().and_then(|s| s.to_str()).unwrap_or("rad")
+    } else {
+        resolved.file_name().and_then(|s| s.to_str()).unwrap_or("rad")
+    };
+    let clean_stem = strip_shard_suffix(raw_stem);
+    let model_name = alias_override
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or(clean_stem);
+    let drafter_path = match drafter_override.as_deref().map(|s| s.trim()) {
+        Some("none") | Some("off") => None,
+        Some("auto") | None | Some("") => auto_detect_llm_drafter(&resolved, ui.models_dir.as_deref()),
+        Some(custom) => Some(custom.to_string()),
+    };
+    let mmproj_path = auto_detect_llm_mmproj(&resolved);
+    let image_tok_id = tokenizer.token_to_id("<|content_image|>").map(|id| id as i32);
+    let mut workers: Vec<WorkerHandle> = Vec::with_capacity(gpu_ids.len());
+    let mut spec_enabled = false;
+    let mut spec_mode: &'static str = "none";
+    let mut vision_enabled = false;
+    let mut vocab_grammar: Option<Arc<grammar::VocabGrammarTable>> = None;
+    ui.set_llm_loading(true);
+    let _ = ui.acquire_vram_owner(1, 180_000);
+    for &dev_id in gpu_ids {
+        rad_hip::set_device(dev_id).map_err(|e| anyhow::anyhow!("hipSetDevice({dev_id}) failed: rc={e}"))?;
+        let _ = rad_hip::set_device_spin();
+        let (job_tx, job_rx) = mpsc::unbounded_channel();
+        let sched_metrics = metrics.clone();
+        let worker_ui = ui.clone();
+        let worker_model_name = model_name.clone();
+        if arch_kind == ArchKind::Inkling2 {
+            let mut engine = InklingEngine::load_multi(Path::new(&resolved_str), ctx, max_seqs)?;
+            engine.capture_decode_graph()?;
+            let drafter = if use_spec {
+                if let Some(ref dp) = drafter_path {
+                    if Path::new(dp).exists() {
+                        let low_d = dp.to_ascii_lowercase();
+                        if low_d.contains("dspark") {
+                            let _ = engine.capture_verify_graph(6);
+                            DsparkDrafter::load_multi(Path::new(dp), ctx, max_seqs.min(16))
+                                .ok()
+                                .map(|mut d| {
+                                    let _ = d.capture_draft_graph(&engine, 6);
+                                    Drafter::Dspark(d)
+                                })
+                        } else {
+                            for &bk in &[8usize, 12, 16, 24, 32, 48, 64, 96, 128] {
+                                let _ = engine.capture_verify_graph(bk);
+                            }
+                            DFlash2Drafter::load_multi(Path::new(dp), ctx, max_seqs.min(16))
+                                .ok()
+                                .map(|mut d| {
+                                    let _ = d.capture_draft_graph(&engine, 8);
+                                    Drafter::DFlash2(d)
+                                })
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let vision = if let Some(ref mp) = mmproj_path {
+                VisionEncoder::load(Path::new(mp)).ok()
+            } else {
+                None
+            };
+            spec_enabled = drafter.is_some();
+            spec_mode = drafter.as_ref().map(|d| d.mode_name()).unwrap_or("none");
+            vision_enabled = vision.is_some();
+            let vg = vocab_grammar
+                .get_or_insert_with(|| Arc::new(grammar::VocabGrammarTable::build(&tokenizer, engine.cfg.vocab_unpadded)))
+                .clone();
+            std::thread::spawn(move || {
+                let _ = rad_hip::set_device(dev_id);
+                run_scheduler(engine, drafter, vision, image_tok_id, vg, sched_metrics, prefill_chunk_size, job_rx);
+                rad_core::clear_gpu_caches();
+                worker_ui.set_llm_resident(false);
+                worker_ui.release_vram_owner(1);
+            });
+        } else {
+            let mut engine = load_standard_with_adapters(&resolved_str, ctx, prefer_q4, None, None)?;
+            let ubt = if use_spec {
+                if let Some(ref up) = drafter_path {
+                    if Path::new(up).exists() {
+                        UBTreeDrafter::load(Path::new(up), ctx, prefer_q4).ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let auto_mtp = engine.cfg.n_nextn_layers > 0 && std::env::var("RAD_AUTO_MTP").map(|v| v != "0").unwrap_or(true);
+            let mtp_path = if auto_mtp { Some(resolved_str.clone()) } else { None };
+            let mtp = if use_spec && ubt.is_none() {
+                mtp_path.as_deref().and_then(|mp| QwenMtpDrafter::load(Path::new(mp), &engine, prefer_q4).ok())
+            } else {
+                None
+            };
+            if let Some(ref dr) = ubt {
+                spec_enabled = true;
+                spec_mode = if dr.is_pure_dflash { "dflash+suffix" } else { "ubtree+suffix" };
+            } else if mtp.is_some() {
+                spec_enabled = true;
+                spec_mode = "mtp+suffix";
+            } else if use_spec && engine.supports_suffix_spec() && std::env::var("RAD_SUFFIX_SPEC").map(|v| v != "0").unwrap_or(true) {
+                spec_enabled = true;
+                spec_mode = "suffix";
+            }
+            let std_img_tok_id = resolve_image_tok_id(arch_kind, &tokenizer);
+            let vision = if let Some(ref mp) = mmproj_path {
+                match VisionEncoder::load(Path::new(mp)) {
+                    Ok(v) if v.proj_dim == engine.cfg.n_embd && std_img_tok_id.is_some() => Some(v),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            vision_enabled = vision.is_some();
+            let reload_spec = StdReloadSpec {
+                model_path: resolved_str.clone(),
+                ctx,
+                prefer_q4,
+                use_spec,
+                ubt_path: drafter_path.clone(),
+                mtp_path,
+                mmproj_path: if vision_enabled { mmproj_path.clone() } else { None },
+                lora_path: None,
+                loop_opts: None,
+                dev_id,
+            };
+            let vg = vocab_grammar
+                .get_or_insert_with(|| Arc::new(grammar::VocabGrammarTable::build(&tokenizer, engine.cfg.vocab_size)))
+                .clone();
+            let warm_n = if engine.max_batch >= 4096 && engine.max_ctx > 4100 { 4096usize } else { 256usize };
+            if engine.max_batch >= 256 && engine.max_ctx > warm_n + 24 && !cfg!(target_os = "macos") {
+                let warm_toks = vec![1i32; warm_n];
+                if let Ok(t0) = engine.prefill(&warm_toks) {
+                    let _ = engine.step(t0);
+                    engine.reset();
+                }
+            }
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            std::thread::spawn(move || {
+                let _ = rad_hip::set_device(dev_id);
+                run_standard_worker(engine, ubt, ubtree_nodes, mtp, mtp_depth, vision, std_img_tok_id, reload_spec, vg, sched_metrics, worker_ui, worker_model_name, prefill_chunk_size, job_rx, ready_tx, None);
+            });
+            let _ = ready_rx.recv();
+        }
+        workers.push(WorkerHandle {
+            dev_id,
+            job_tx,
+            in_flight: Arc::new(AtomicU64::new(0)),
+            last_prefix_hash: Arc::new(AtomicU64::new(0)),
+        });
+    }
+    ui.set_llm_resident(true);
+    let rt = Arc::new(types::LlmRuntime {
+        workers,
+        arch_kind,
+        model_name,
+        model_path: resolved_str,
+        tokenizer,
+        spec_enabled,
+        spec_mode,
+        vision_enabled,
+        mmproj_path: if vision_enabled { mmproj_path } else { None },
+        drafter_path,
+        max_ctx: ctx,
+        max_seqs,
+    });
+    Ok((rt, arch_meta))
+}
+
 fn detect_arch_meta(path: &str) -> ui_state::ModelArchMeta {
     if let Ok(src) = WeightSource::open(Path::new(path)) {
         if let Ok(cfg) = LlmConfig::detect(&src) {
@@ -2165,20 +2469,35 @@ async fn async_main() -> anyhow::Result<()> {
         "rad",
     );
     let hf = rad_http::HfManager::new(ui.models_dir.clone());
-    let state = Arc::new(AppState {
+    let init_drafter = opts.ubtree.clone().or_else(|| opts.dflash2.clone()).or_else(|| opts.dspark.clone());
+    let init_llm = Arc::new(types::LlmRuntime {
         workers,
+        arch_kind,
+        model_name,
+        model_path: if load_llm { opts.model.clone() } else { String::new() },
+        tokenizer,
+        spec_enabled,
+        spec_mode,
+        vision_enabled,
+        mmproj_path: opts.mmproj,
+        drafter_path: init_drafter,
+        max_ctx: opts.ctx,
+        max_seqs: opts.max_seqs,
+    });
+    let state = Arc::new(AppState {
+        llm: std::sync::RwLock::new(init_llm),
         image_worker: std::sync::RwLock::new(image_worker),
         video_worker: std::sync::RwLock::new(video_worker),
         mesh3d_worker: std::sync::RwLock::new(mesh3d_worker),
         audio_worker: std::sync::RwLock::new(audio_worker),
         prefer_q4: opts.prefer_q4,
+        use_spec: opts.use_spec,
+        ubtree_nodes: opts.ubtree_nodes,
+        mtp_depth: opts.mtp_depth,
         cluster,
-        arch_kind,
-        model_name,
         gpu_ids,
         parallel_mode,
         p2p_links,
-        tokenizer,
         metrics,
         ui,
         security,
@@ -2186,13 +2505,8 @@ async fn async_main() -> anyhow::Result<()> {
         updater,
         hf,
         metrics_auth: opts.metrics_auth,
-        spec_enabled,
-        spec_mode,
-        vision_enabled,
-        mmproj_path: opts.mmproj,
         prefill_chunk_size: opts.prefill_chunk_size,
         kv_block_size: opts.kv_block_size,
-        max_ctx: opts.ctx,
         port: opts.port,
     });
     if opts.ui_enabled {

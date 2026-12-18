@@ -62,6 +62,7 @@ fn filter_turn_tool_calls(
 }
 
 pub(crate) async fn health(State(st): State<Arc<AppState>>) -> Json<Health> {
+    let llm = st.get_llm();
     let mf = st.ui.mflashkv_snapshot();
     Json(Health {
         status: "ok",
@@ -70,16 +71,16 @@ pub(crate) async fn health(State(st): State<Arc<AppState>>) -> Json<Health> {
         gpu_ids: st.gpu_ids.clone(),
         parallel_mode: st.parallel_mode,
         p2p_links: st.p2p_links,
-        speculative_decoding: st.spec_enabled,
-        spec_mode: st.spec_mode,
-        vision_enabled: st.vision_enabled,
+        speculative_decoding: llm.spec_enabled,
+        spec_mode: llm.spec_mode,
+        vision_enabled: llm.vision_enabled,
         image_generation: st.get_image_worker().is_some(),
         audio_generation: st.get_audio_worker().is_some(),
         video_generation: st.get_video_worker().is_some(),
         mesh3d_generation: st.get_mesh3d_worker().is_some(),
         mflashkv_enabled: mf.enabled,
         mflashkv_backend: mf.backend,
-        mmproj_detected: st.mmproj_path.is_some(),
+        mmproj_detected: llm.mmproj_path.is_some(),
         paged_kv: st.metrics.kv_blocks_total.load(Ordering::Relaxed) > 0,
         kv_block_size: st.kv_block_size,
         kv_blocks_used: st.metrics.kv_blocks_used.load(Ordering::Relaxed),
@@ -88,7 +89,7 @@ pub(crate) async fn health(State(st): State<Arc<AppState>>) -> Json<Health> {
         prefill_chunk_size: st.prefill_chunk_size,
         grammar_constraints: true,
         metrics_enabled: true,
-        max_ctx: st.max_ctx,
+        max_ctx: llm.max_ctx,
         port: st.port,
     })
 }
@@ -108,15 +109,16 @@ pub(crate) async fn props_endpoint(State(st): State<Arc<AppState>>, headers: Hea
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
+    let llm = st.get_llm();
     Json(json!({
         "default_generation_settings": {
-            "n_ctx": st.max_ctx,
-            "model": st.model_name
+            "n_ctx": llm.max_ctx,
+            "model": llm.model_name
         },
-        "total_slots": st.workers.len(),
-        "speculative_decoding": st.spec_enabled,
-        "spec_mode": st.spec_mode,
-        "vision_enabled": st.vision_enabled,
+        "total_slots": llm.workers.len(),
+        "speculative_decoding": llm.spec_enabled,
+        "spec_mode": llm.spec_mode,
+        "vision_enabled": llm.vision_enabled,
         "kv_block_size": st.kv_block_size,
         "prefill_chunk_size": st.prefill_chunk_size,
         "version": env!("CARGO_PKG_VERSION")
@@ -147,11 +149,12 @@ pub(crate) async fn tokenize_endpoint(
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
+    let llm = st.get_llm();
     let text = req.prompt.or(req.text).or(req.content).unwrap_or_default();
-    match st.tokenizer.encode(text, false) {
+    match llm.tokenizer.encode(text, false) {
         Ok(enc) => {
             let ids = enc.get_ids();
-            Json(json!({"tokens": ids, "count": ids.len(), "max_model_len": st.max_ctx})).into_response()
+            Json(json!({"tokens": ids, "count": ids.len(), "max_model_len": llm.max_ctx})).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
     }
@@ -165,7 +168,8 @@ pub(crate) async fn detokenize_endpoint(
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
-    match st.tokenizer.decode(&req.tokens, false) {
+    let llm = st.get_llm();
+    match llm.tokenizer.decode(&req.tokens, false) {
         Ok(text) => Json(json!({"text": text, "content": text})).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
     }
@@ -216,6 +220,7 @@ pub(crate) async fn model_by_id(State(st): State<Arc<AppState>>, headers: Header
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
+    let llm = st.get_llm();
     let now = now_unix();
     Json(json!({
         "id": id,
@@ -223,10 +228,10 @@ pub(crate) async fn model_by_id(State(st): State<Arc<AppState>>, headers: Header
         "created": now,
         "owned_by": "rad",
         "capabilities": {
-            "speculative_decoding": st.spec_enabled,
-            "spec_mode": st.spec_mode,
-            "vision": st.vision_enabled,
-            "mmproj_detected": st.mmproj_path.is_some()
+            "speculative_decoding": llm.spec_enabled,
+            "spec_mode": llm.spec_mode,
+            "vision": llm.vision_enabled,
+            "mmproj_detected": llm.mmproj_path.is_some()
         }
     }))
     .into_response()
@@ -236,19 +241,20 @@ pub(crate) async fn models(State(st): State<Arc<AppState>>, headers: HeaderMap) 
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
+    let llm = st.get_llm();
     let now = now_unix();
     let mut list = Vec::new();
-    if !st.workers.is_empty() {
+    if !llm.workers.is_empty() {
         list.push(json!({
-            "id": st.model_name,
+            "id": llm.model_name,
             "object": "model",
             "created": now,
             "owned_by": "rad",
             "capabilities": {
-                "speculative_decoding": st.spec_enabled,
-                "spec_mode": st.spec_mode,
-                "vision": st.vision_enabled,
-                "mmproj_detected": st.mmproj_path.is_some()
+                "speculative_decoding": llm.spec_enabled,
+                "spec_mode": llm.spec_mode,
+                "vision": llm.vision_enabled,
+                "mmproj_detected": llm.mmproj_path.is_some()
             }
         }));
     }
@@ -319,9 +325,10 @@ pub(crate) async fn chat_completions(
             return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("invalid request JSON: {e}")}))).into_response();
         }
     };
+    let llm = st.get_llm();
     let ui_cfg = st.ui.get_settings();
-    let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
-    if let Some(peer) = st.fleet.select_peer_for_model(&model_id, &[st.model_name.clone()]) {
+    let model_id = req.model.unwrap_or_else(|| llm.model_name.clone());
+    if let Some(peer) = st.fleet.select_peer_for_model(&model_id, &[llm.model_name.clone()]) {
         st.fleet.record_routed();
         st.ui.push_log("info", "fleet", format!("Routed /v1/chat/completions ({model_id}) -> {}", peer.name));
         return rad_http::proxy_post_json_to_peer(
@@ -386,7 +393,7 @@ pub(crate) async fn chat_completions(
     } else {
         req.repetition_penalty.unwrap_or_else(|| if extra_pen > 1e-4 { 1.0 + 0.15 * extra_pen } else { def_rep })
     };
-    let (loop_repeats, blocked_sigs) = if st.arch_kind == rad_core::ArchKind::Inkling2 {
+    let (loop_repeats, blocked_sigs) = if llm.arch_kind == rad_core::ArchKind::Inkling2 {
         detect_repeated_tool_loop(&req.messages)
     } else {
         (0, Vec::new())
@@ -444,15 +451,15 @@ pub(crate) async fn chat_completions(
     let eff_messages = eff_msgs_buf.as_deref().unwrap_or(&req.messages);
     let eff_tools = if disable_tools { None } else { req.tools.as_deref() };
     let (mut prompt, images, allowed_tools) =
-        crate::std_worker::format_prompt_for_arch_with_tools_effort(st.arch_kind, eff_messages, eff_tools, initial_thinking, effort_opt);
-    if !images.is_empty() && !st.vision_enabled {
+        crate::std_worker::format_prompt_for_arch_with_tools_effort(llm.arch_kind, eff_messages, eff_tools, initial_thinking, effort_opt);
+    if !images.is_empty() && !llm.vision_enabled {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": {"message": format!("request includes {} image(s), but vision is not enabled on this server (pass --mmproj <PATH>)", images.len()), "type": "invalid_request_error"}})),
         )
             .into_response();
     }
-    if st.arch_kind == rad_core::ArchKind::Inkling2 {
+    if llm.arch_kind == rad_core::ArchKind::Inkling2 {
         apply_tool_loop_guard(&mut prompt, &mut sampling, loop_repeats);
     }
     if force_tool_json {
@@ -474,7 +481,7 @@ pub(crate) async fn chat_completions(
         }
     }
 
-    let enc = match st.tokenizer.encode(prompt.clone(), false) {
+    let enc = match llm.tokenizer.encode(prompt.clone(), false) {
         Ok(e) => e,
         Err(e) => {
             st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -501,13 +508,13 @@ pub(crate) async fn chat_completions(
             tail
         );
     }
-    if prompt_ids.len() >= st.max_ctx {
+    if prompt_ids.len() >= llm.max_ctx {
         st.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "error": {
-                    "message": format!("prompt has {} tokens which exceeds max_ctx {}", prompt_ids.len(), st.max_ctx),
+                    "message": format!("prompt has {} tokens which exceeds max_ctx {}", prompt_ids.len(), llm.max_ctx),
                     "type": "invalid_request_error",
                     "code": "context_length_exceeded"
                 }
@@ -515,7 +522,7 @@ pub(crate) async fn chat_completions(
         )
             .into_response();
     }
-    let max_tokens = max_tokens.min(st.max_ctx.saturating_sub(prompt_ids.len() + 1).max(1));
+    let max_tokens = max_tokens.min(llm.max_ctx.saturating_sub(prompt_ids.len() + 1).max(1));
     let created = now_unix();
     let req_id = next_id("chatcmpl");
     let call_prefix = next_id("call");
@@ -532,9 +539,9 @@ pub(crate) async fn chat_completions(
         };
         st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
-        let tok = st.tokenizer.clone();
+        let tok = llm.tokenizer.clone();
         let ui = st.ui.clone();
-        let arch_kind = st.arch_kind;
+        let arch_kind = llm.arch_kind;
         tokio::spawn(async move {
             let _guard = in_flight;
             let mut parser = grammar::InklingStreamParser::new_for_arch(arch_kind, &tok, initial_thinking, call_prefix, allowed_tools);
@@ -777,7 +784,7 @@ pub(crate) async fn chat_completions(
         };
     st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
     let pred_n = out_ids.len();
-    let mut parsed = grammar::parse_tokens_for_arch(st.arch_kind, &out_ids, &st.tokenizer, initial_thinking, &allowed_tools, &call_prefix);
+    let mut parsed = grammar::parse_tokens_for_arch(llm.arch_kind, &out_ids, &llm.tokenizer, initial_thinking, &allowed_tools, &call_prefix);
     filter_turn_tool_calls(&mut parsed.tool_calls, &blocked_sigs);
     if !parsed.tool_calls.is_empty() {
         let mut tnames: Vec<String> = Vec::new();
@@ -855,7 +862,8 @@ pub(crate) async fn completions(
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
-    let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
+    let llm = st.get_llm();
+    let model_id = req.model.unwrap_or_else(|| llm.model_name.clone());
     let max_tokens = req.max_tokens.unwrap_or(256).min(16384);
     let stream = req.stream.unwrap_or(false);
     let include_usage = req.stream_options.and_then(|s| s.include_usage).unwrap_or(false);
@@ -874,7 +882,7 @@ pub(crate) async fn completions(
     let mut prompt_id_batches: Vec<Vec<i32>> = Vec::new();
     match req.prompt {
         PromptInput::Single(s) => {
-            let enc = match st.tokenizer.encode(s, false) {
+            let enc = match llm.tokenizer.encode(s, false) {
                 Ok(e) => e,
                 Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
             };
@@ -885,7 +893,7 @@ pub(crate) async fn completions(
         }
         PromptInput::Batch(v) => {
             for s in v {
-                let enc = match st.tokenizer.encode(s, false) {
+                let enc = match llm.tokenizer.encode(s, false) {
                     Ok(e) => e,
                     Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
                 };
@@ -901,10 +909,10 @@ pub(crate) async fn completions(
 
     if stream && prompt_id_batches.len() == 1 && !echo_logprobs {
         let prompt_ids = prompt_id_batches.pop().unwrap();
-        if prompt_ids.len() >= st.max_ctx {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("prompt has {} tokens which exceeds max_ctx {}", prompt_ids.len(), st.max_ctx)}))).into_response();
+        if prompt_ids.len() >= llm.max_ctx {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("prompt has {} tokens which exceeds max_ctx {}", prompt_ids.len(), llm.max_ctx)}))).into_response();
         }
-        let max_tokens = max_tokens.min(st.max_ctx.saturating_sub(prompt_ids.len() + 1).max(1));
+        let max_tokens = max_tokens.min(llm.max_ctx.saturating_sub(prompt_ids.len() + 1).max(1));
         let req_uid = st.ui.next_req_uid();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let in_flight = match st.dispatch(GenJob { req_uid, endpoint: "cmpl", prompt_ids, images: Vec::new(), max_tokens, enable_thinking: false, json_grammar: false, ignore_eos, cache_salt, echo_logprobs: false, sampling, tx }) {
@@ -916,7 +924,7 @@ pub(crate) async fn completions(
         };
         st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
-        let tok = st.tokenizer.clone();
+        let tok = llm.tokenizer.clone();
         tokio::spawn(async move {
             let _guard = in_flight;
             let mut prompt_n = 0usize;
@@ -987,10 +995,10 @@ pub(crate) async fn completions(
 
     let mut handles = Vec::with_capacity(prompt_id_batches.len());
     for prompt_ids in prompt_id_batches {
-        if prompt_ids.len() >= st.max_ctx {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("prompt has {} tokens which exceeds max_ctx {}", prompt_ids.len(), st.max_ctx)}))).into_response();
+        if prompt_ids.len() >= llm.max_ctx {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("prompt has {} tokens which exceeds max_ctx {}", prompt_ids.len(), llm.max_ctx)}))).into_response();
         }
-        let eff_max = max_tokens.min(st.max_ctx.saturating_sub(prompt_ids.len() + 1).max(1));
+        let eff_max = max_tokens.min(llm.max_ctx.saturating_sub(prompt_ids.len() + 1).max(1));
         let st_c = st.clone();
         let req_uid = st.ui.next_req_uid();
         let pids_copy = if echo_logprobs { prompt_ids.clone() } else { Vec::new() };
@@ -1025,14 +1033,14 @@ pub(crate) async fn completions(
         if dm > max_dec_ms {
             max_dec_ms = dm;
         }
-        let mut txt = st.tokenizer.decode(&out_ids, true).unwrap_or_default();
+        let mut txt = llm.tokenizer.decode(&out_ids, true).unwrap_or_default();
         if let Some(lps) = prompt_lps {
             let p_u32: Vec<u32> = pids_copy.iter().map(|&x| x as u32).collect();
-            let p_txt = st.tokenizer.decode(&p_u32, false).unwrap_or_default();
+            let p_txt = llm.tokenizer.decode(&p_u32, false).unwrap_or_default();
             txt = format!("{p_txt}{txt}");
             let mut toks_out: Vec<String> = Vec::with_capacity(p_u32.len());
             for &tid in &p_u32 {
-                toks_out.push(st.tokenizer.decode(&[tid], false).unwrap_or_default());
+                toks_out.push(llm.tokenizer.decode(&[tid], false).unwrap_or_default());
             }
             let mut lp_vals: Vec<serde_json::Value> = Vec::with_capacity(p_u32.len());
             lp_vals.push(serde_json::Value::Null);
@@ -1090,9 +1098,10 @@ pub(crate) async fn anthropic_count_tokens(
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"type":"error","error":{"type":"authentication_error","message":"unauthorized"}}))).into_response();
     }
+    let llm = st.get_llm();
     let (msgs, oai_tools, enable_thinking) = convert_anthropic_request(&req);
-    let (prompt, _, _) = crate::std_worker::format_prompt_for_arch_with_tools(st.arch_kind, &msgs, oai_tools.as_deref(), enable_thinking);
-    match st.tokenizer.encode(prompt, false) {
+    let (prompt, _, _) = crate::std_worker::format_prompt_for_arch_with_tools(llm.arch_kind, &msgs, oai_tools.as_deref(), enable_thinking);
+    match llm.tokenizer.encode(prompt, false) {
         Ok(enc) => Json(json!({"input_tokens": enc.get_ids().len()})).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"type":"error","error":{"type":"invalid_request_error","message":format!("{e}")}}))).into_response(),
     }
@@ -1106,7 +1115,8 @@ pub(crate) async fn anthropic_messages(
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"type":"error","error":{"type":"authentication_error","message":"unauthorized"}}))).into_response();
     }
-    let model_id = req.model.clone().unwrap_or_else(|| "inkling-2-mini".into());
+    let llm = st.get_llm();
+    let model_id = req.model.clone().unwrap_or_else(|| llm.model_name.clone());
     let max_tokens = req.max_tokens.unwrap_or(4096).min(16384);
     let stream = req.stream.unwrap_or(false);
     let stop_seqs = req.stop_sequences.clone().unwrap_or_default();
@@ -1117,8 +1127,8 @@ pub(crate) async fn anthropic_messages(
     if let Some(mp) = req.min_p { sampling.min_p = mp.clamp(0.0, 1.0); }
     let (msgs, oai_tools, enable_thinking) = convert_anthropic_request(&req);
     let (loop_repeats, blocked_sigs) = detect_repeated_tool_loop(&msgs);
-    let (mut prompt, images, allowed_tools) = crate::std_worker::format_prompt_for_arch_with_tools(st.arch_kind, &msgs, oai_tools.as_deref(), enable_thinking);
-    if !images.is_empty() && !st.vision_enabled {
+    let (mut prompt, images, allowed_tools) = crate::std_worker::format_prompt_for_arch_with_tools(llm.arch_kind, &msgs, oai_tools.as_deref(), enable_thinking);
+    if !images.is_empty() && !llm.vision_enabled {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": format!("request includes {} image(s), but vision is not enabled on this server (pass --mmproj <PATH>)", images.len())}})),
@@ -1126,15 +1136,15 @@ pub(crate) async fn anthropic_messages(
             .into_response();
     }
     apply_tool_loop_guard(&mut prompt, &mut sampling, loop_repeats);
-    let enc = match st.tokenizer.encode(prompt, false) {
+    let enc = match llm.tokenizer.encode(prompt, false) {
         Ok(e) => e,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"type":"error","error":{"type":"invalid_request_error","message":format!("{e}")}}))).into_response(),
     };
     let prompt_ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
-    if prompt_ids.len() >= st.max_ctx {
-        return (StatusCode::BAD_REQUEST, Json(json!({"type":"error","error":{"type":"invalid_request_error","message":format!("prompt has {} tokens which exceeds max_ctx {}", prompt_ids.len(), st.max_ctx)}}))).into_response();
+    if prompt_ids.len() >= llm.max_ctx {
+        return (StatusCode::BAD_REQUEST, Json(json!({"type":"error","error":{"type":"invalid_request_error","message":format!("prompt has {} tokens which exceeds max_ctx {}", prompt_ids.len(), llm.max_ctx)}}))).into_response();
     }
-    let max_tokens = max_tokens.min(st.max_ctx.saturating_sub(prompt_ids.len() + 1).max(1));
+    let max_tokens = max_tokens.min(llm.max_ctx.saturating_sub(prompt_ids.len() + 1).max(1));
     let msg_id = next_id("msg");
     let call_prefix = next_id("toolu");
 
@@ -1150,9 +1160,9 @@ pub(crate) async fn anthropic_messages(
         };
         st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
-        let tok = st.tokenizer.clone();
+        let tok = llm.tokenizer.clone();
         let ui = st.ui.clone();
-        let arch_kind = st.arch_kind;
+        let arch_kind = llm.arch_kind;
         tokio::spawn(async move {
             let _guard = in_flight;
             let mut parser = grammar::InklingStreamParser::new_for_arch(arch_kind, &tok, enable_thinking, call_prefix, allowed_tools);
@@ -1404,7 +1414,7 @@ pub(crate) async fn anthropic_messages(
         };
     st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
     let pred_n = out_ids.len();
-    let mut parsed = grammar::parse_tokens_for_arch(st.arch_kind, &out_ids, &st.tokenizer, enable_thinking, &allowed_tools, &call_prefix);
+    let mut parsed = grammar::parse_tokens_for_arch(llm.arch_kind, &out_ids, &llm.tokenizer, enable_thinking, &allowed_tools, &call_prefix);
     filter_turn_tool_calls(&mut parsed.tool_calls, &blocked_sigs);
     if !parsed.tool_calls.is_empty() {
         let mut tnames: Vec<String> = Vec::new();
@@ -1465,7 +1475,8 @@ pub(crate) async fn responses_http(
     if !st.security.check_api_headers(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
-    let model_id = req.model.unwrap_or_else(|| "inkling-2-mini".into());
+    let llm = st.get_llm();
+    let model_id = req.model.unwrap_or_else(|| llm.model_name.clone());
     let max_tokens = req.max_output_tokens.unwrap_or(4096).min(16384);
     let stream = req.stream.unwrap_or(false);
     let enable_thinking = req
@@ -1480,13 +1491,13 @@ pub(crate) async fn responses_http(
         _ => req.tools.as_deref(),
     };
     let (prompt, images, allowed_tools) = format_responses_input_with_tools(
-        st.arch_kind,
+        llm.arch_kind,
         &req.input,
         req.instructions.as_deref(),
         effective_tools,
         enable_thinking,
     );
-    let enc = match st.tokenizer.encode(prompt, false) {
+    let enc = match llm.tokenizer.encode(prompt, false) {
         Ok(e) => e,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e}")}))).into_response(),
     };
@@ -1508,9 +1519,9 @@ pub(crate) async fn responses_http(
         };
         st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
-        let tok = st.tokenizer.clone();
+        let tok = llm.tokenizer.clone();
         let ui = st.ui.clone();
-        let arch_kind = st.arch_kind;
+        let arch_kind = llm.arch_kind;
         tokio::spawn(async move {
             let _guard = in_flight;
             let mut parser = grammar::InklingStreamParser::new_for_arch(arch_kind, &tok, enable_thinking, call_prefix, allowed_tools);
@@ -1728,7 +1739,7 @@ pub(crate) async fn responses_http(
         };
     st.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
     let pred_n = out_ids.len();
-    let parsed = grammar::parse_tokens_for_arch(st.arch_kind, &out_ids, &st.tokenizer, enable_thinking, &allowed_tools, &call_prefix);
+    let parsed = grammar::parse_tokens_for_arch(llm.arch_kind, &out_ids, &llm.tokenizer, enable_thinking, &allowed_tools, &call_prefix);
     if !parsed.tool_calls.is_empty() {
         let mut tnames: Vec<String> = Vec::new();
         for tc in &parsed.tool_calls {
@@ -1813,14 +1824,15 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
                 continue;
             }
         };
+        let llm = st.get_llm();
         let body = val.get("response").unwrap_or(&val);
-        let model_id = body.get("model").and_then(|v| v.as_str()).unwrap_or("inkling-2-mini").to_string();
+        let model_id = body.get("model").and_then(|v| v.as_str()).unwrap_or(&llm.model_name).to_string();
         let max_tokens = body.get("max_output_tokens").and_then(|v| v.as_u64()).unwrap_or(4096).min(16384) as usize;
         let instructions = body.get("instructions").and_then(|v| v.as_str());
         let input = body.get("input").cloned().unwrap_or_else(|| json!(""));
         let tools_vec = body.get("tools").and_then(|v| v.as_array()).cloned();
-        let (prompt, images, allowed_tools) = format_responses_input_with_tools(st.arch_kind, &input, instructions, tools_vec.as_deref(), false);
-        let enc = match st.tokenizer.encode(prompt, false) {
+        let (prompt, images, allowed_tools) = format_responses_input_with_tools(llm.arch_kind, &input, instructions, tools_vec.as_deref(), false);
+        let enc = match llm.tokenizer.encode(prompt, false) {
             Ok(e) => e,
             Err(e) => {
                 let _ = socket.send(Message::Text(json!({"type":"error","error":format!("{e}")}).to_string())).await;
@@ -1847,7 +1859,7 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
             "response": {"id": resp_id, "object": "response", "status": "in_progress", "model": model_id, "output": []}
         }).to_string())).await;
 
-        let mut parser = grammar::InklingStreamParser::new_for_arch(st.arch_kind, &st.tokenizer, false, call_prefix, allowed_tools);
+        let mut parser = grammar::InklingStreamParser::new_for_arch(llm.arch_kind, &llm.tokenizer, false, call_prefix, allowed_tools);
         let mut output_items: Vec<serde_json::Value> = Vec::new();
         let mut tool_names: Vec<String> = Vec::new();
         let mut msg_started = false;
@@ -1864,7 +1876,7 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
                 }
                 GenEvent::PromptLogprobs(_) => {}
                 GenEvent::Token(t) => {
-                    for d in parser.push_token(t, &st.tokenizer) {
+                    for d in parser.push_token(t, &llm.tokenizer) {
                         match d {
                             grammar::StreamDelta::Text(delta) => {
                                 msg_started = true;
@@ -1885,7 +1897,7 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
                                 }
                                 st.ui.on_tool_call_detected(req_uid, &tc.name);
                                 if msg_started {
-                                    let full_txt = parser.full_text(&st.tokenizer);
+                                    let full_txt = parser.full_text(&llm.tokenizer);
                                     output_items.push(json!({
                                         "id": msg_id,
                                         "type": "message",
@@ -1917,7 +1929,7 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
                     }
                 }
                 GenEvent::Done { pred_n, dec_ms, .. } => {
-                    for d in parser.finish(&st.tokenizer) {
+                    for d in parser.finish(&llm.tokenizer) {
                         if let grammar::StreamDelta::ToolCall(tc) = d {
                             if !tool_names.iter().any(|n| n == &tc.name) {
                                 tool_names.push(tc.name.clone());
@@ -1944,7 +1956,7 @@ pub(crate) async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
                     if !tool_names.is_empty() {
                         st.ui.on_request_tool_calls(req_uid, &tool_names);
                     }
-                    let full = parser.full_text(&st.tokenizer).trim().to_string();
+                    let full = parser.full_text(&llm.tokenizer).trim().to_string();
                     if msg_started || output_items.is_empty() {
                         output_items.push(json!({
                             "id": msg_id,

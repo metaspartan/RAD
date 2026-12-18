@@ -694,12 +694,12 @@ pub(crate) async fn cluster_status_endpoint(State(st): State<Arc<AppState>>) -> 
         }));
     };
     let peers = cl.snapshot_peers();
-    let m = &st.ui.arch_meta;
+    let m = st.ui.get_arch_meta();
     let plan = if m.n_layer > 0 && m.n_embd > 0 {
         let n_head = m.n_head.max(1);
         let n_head_kv = m.n_head_kv.max(1);
         let n_ff = m.n_embd.saturating_mul(3);
-        let disk_bytes = estimate_model_bytes_on_disk(&st.ui.model_path);
+        let disk_bytes = estimate_model_bytes_on_disk(&st.ui.active_llm_path());
         let model_bytes = if disk_bytes > 0 {
             disk_bytes
         } else {

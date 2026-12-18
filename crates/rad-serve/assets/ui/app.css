@@ -1789,6 +1789,66 @@ textarea:focus, input:focus, select:focus {
   gap: 6px;
   justify-content: flex-end;
 }
+.top-model-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 2px 7px;
+  cursor: pointer;
+  color: var(--ink);
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+.top-model-btn:hover {
+  border-color: var(--line-hi);
+  background: var(--bg-3);
+  color: var(--mint);
+}
+.llm-picker-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.model-picker-sub {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.inp-sel-sm {
+  padding: 4px 8px;
+  font-size: 11.5px;
+  max-width: 170px;
+}
+.lbl-alias {
+  flex: 1;
+  min-width: 150px;
+}
+.inp-alias {
+  flex: 1;
+  min-width: 110px;
+  background: var(--bg-3);
+  color: var(--ink);
+  border: 1px solid var(--line-hi);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  outline: none;
+}
+.inp-alias:focus {
+  border-color: var(--mint);
+}
+.llm-switch-status {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--mint);
+  padding: 2px 4px;
+}
 
 @media (max-width: 1120px) {
   .hero { grid-template-columns: 1fr; gap: 22px; }

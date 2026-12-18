@@ -667,6 +667,13 @@ pub(crate) fn run_standard_worker(
                         if let Some(ref mf) = mflash {
                             mf.flush();
                         }
+                        sys_snaps.clear();
+                        let _ = last_snap.take();
+                        if loaded.take().is_some() {
+                            rad_core::clear_gpu_caches();
+                            ui.set_llm_resident(false);
+                            ui.release_vram_owner(1);
+                        }
                         return;
                     }
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
