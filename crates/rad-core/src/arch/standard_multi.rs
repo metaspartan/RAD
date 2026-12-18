@@ -54,7 +54,7 @@ impl StandardLlm {
                     let mut c_buf = dev_alloc(c_bytes)?;
                     dev_copy_from(&mut c_buf, &vec![0u8; c_bytes], None)?;
                     conv_states.push(Some(c_buf));
-                    let gdn_f16 = cfg!(target_os = "macos") && gdn.head_dim == 128 && std::env::var("RAD_GDN_STATE_F16").map(|v| v != "0").unwrap_or(true);
+                    let gdn_f16 = gdn.head_dim == 128 && std::env::var("RAD_GDN_STATE_F16").map(|v| v != "0").unwrap_or(true);
                     let s_bytes = gdn.n_v_heads * gdn.head_dim * gdn.head_dim * if gdn_f16 { 2 } else { 4 };
                     let mut s_buf = dev_alloc(s_bytes)?;
                     dev_copy_from(&mut s_buf, &vec![0u8; s_bytes], None)?;
@@ -101,7 +101,7 @@ impl StandardLlm {
                 StdAttn::Gdn(gdn) => {
                     let cdim = gdn.n_k_heads * gdn.head_dim * 2 + gdn.n_v_heads * gdn.head_dim;
                     tot += cdim * gdn.d_conv.saturating_sub(1).max(1) * 4;
-                    let gdn_f16 = cfg!(target_os = "macos") && gdn.head_dim == 128 && std::env::var("RAD_GDN_STATE_F16").map(|v| v != "0").unwrap_or(true);
+                    let gdn_f16 = gdn.head_dim == 128 && std::env::var("RAD_GDN_STATE_F16").map(|v| v != "0").unwrap_or(true);
                     tot += gdn.n_v_heads * gdn.head_dim * gdn.head_dim * if gdn_f16 { 2 } else { 4 };
                 }
                 _ => {
@@ -136,14 +136,14 @@ impl StandardLlm {
         let mut cap = want_seqs.min(self.max_batch).min(256);
         let full_per_slot = self.slot_bytes_estimate_ctx(self.max_ctx);
         let force_full = std::env::var("RAD_MULTI_FULL_CTX").ok().as_deref() == Some("1");
-        let use_tiered = !force_full && self.max_ctx > 36_864 && full_per_slot >= 1024 * 1024 * 1024;
-        let long_ctx = if use_tiered { 36_864usize.min(self.max_ctx) } else { self.max_ctx };
-        let short_ctx = if use_tiered { 8_192usize.min(self.max_ctx) } else { self.max_ctx };
+        let mut use_tiered = !force_full && self.max_ctx > 36_864 && full_per_slot >= 1024 * 1024 * 1024;
+        let mut long_ctx = if use_tiered { 36_864usize.min(self.max_ctx) } else { self.max_ctx };
+        let mut short_ctx = if use_tiered { 8_192usize.min(self.max_ctx) } else { self.max_ctx };
         let mut free_b: usize = 0;
         let mut total_b: usize = 0;
         if unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) } == rad_hip::HIP_SUCCESS && free_b > 0 {
             let mut avail_b = free_b;
-            let mut reserve_b: usize = 2 * 1024 * 1024 * 1024;
+            let mut reserve_b: usize = 768 * 1024 * 1024;
             if total_b >= 60 * 1024 * 1024 * 1024 {
                 if let Ok(mi) = std::fs::read_to_string("/proc/meminfo") {
                     for line in mi.lines() {
@@ -159,6 +159,25 @@ impl StandardLlm {
             }
             let logits_per = self.cfg.vocab_size * 4;
             let budget = avail_b.saturating_sub(reserve_b);
+            if !force_full && !use_tiered && cap > 1 && (cap - 1).saturating_mul(full_per_slot + logits_per) > budget {
+                use_tiered = true;
+                let tiers: &[(usize, usize)] = &[(36_864, 8_192), (16_384, 8_192), (8_192, 4_096), (4_096, 2_048)];
+                long_ctx = 4_096usize.min(self.max_ctx);
+                short_ctx = 2_048usize.min(self.max_ctx);
+                for &(lc, sc) in tiers {
+                    let lc_c = lc.min(self.max_ctx);
+                    let sc_c = sc.min(self.max_ctx);
+                    let lb = self.slot_bytes_estimate_ctx(lc_c) + logits_per;
+                    let sb = self.slot_bytes_estimate_ctx(sc_c) + logits_per;
+                    let n_l = 3usize.min(cap - 1);
+                    let n_s = (cap - 1).saturating_sub(n_l);
+                    if n_l * lb + n_s * sb <= budget {
+                        long_ctx = lc_c;
+                        short_ctx = sc_c;
+                        break;
+                    }
+                }
+            }
             if use_tiered {
                 let long_bytes = self.slot_bytes_estimate_ctx(long_ctx) + logits_per;
                 let short_bytes = self.slot_bytes_estimate_ctx(short_ctx) + logits_per;
@@ -180,6 +199,7 @@ impl StandardLlm {
             if full_per_slot >= 4 * 1024 * 1024 * 1024 {
                 cap = cap.min(8);
             }
+            eprintln!("rad target multi: want={want_seqs} cap={cap} long_ctx={long_ctx} short_ctx={short_ctx} free_mb={}", free_b >> 20);
         }
         if cap <= 1 {
             return Ok(1);

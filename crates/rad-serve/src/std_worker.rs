@@ -330,6 +330,7 @@ struct StdActiveSlot {
     spec_acc_ema: f32,
     spec_rounds: u32,
     spec_wide: bool,
+    spec_narrow: bool,
     in_thinking: bool,
     think_toks: usize,
     first_emitted: bool,
@@ -597,8 +598,10 @@ pub(crate) fn run_standard_worker(
             tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: 0 }, || engine.reset_seq(0));
         }
     }
-    if max_seqs >= 4 && engine.cfg.n_expert >= 64 && tp_ref.is_none() {
-        engine.warm_multi_graphs(&[4, 8]);
+    if engine.cfg.n_expert >= 64 && tp_ref.is_none() {
+        if max_seqs >= 4 {
+            engine.warm_multi_graphs(&[4, 8]);
+        }
         if let Some(ref mut dr) = ubtree {
             engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 4), (3, 4), (4, 4), (2, 6), (5, 4), (6, 4), (7, 4), (8, 4)]);
         }
@@ -930,7 +933,7 @@ pub(crate) fn run_standard_worker(
                             metrics.prefill_us_total.fetch_add((pp_s * 1e6 / take_n as f64) as u64, Ordering::Relaxed);
                             metrics.observe_ttft(pp_s);
                             ui.on_slot_prefill_done(seq, prompt_n, 0, pp_ms, "none");
-                            active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: want_ubt_batch, mtp_synced: false, suffix: None, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_rounds: 0, spec_wide: false, in_thinking: false, think_toks: 0, first_emitted: false });
+                            active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: want_ubt_batch, mtp_synced: false, suffix: None, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_rounds: 0, spec_wide: false, spec_narrow: false, in_thinking: false, think_toks: 0, first_emitted: false });
                         }
                         metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
                         while let Ok(job) = rx.try_recv() { pending.push(job); }
@@ -1928,6 +1931,7 @@ pub(crate) fn run_standard_worker(
                 spec_acc_ema: 0.0,
                 spec_rounds: 0,
                 spec_wide: false,
+                spec_narrow: false,
                 in_thinking,
                 think_toks: 0,
                 first_emitted: first_already_emitted,
@@ -2004,6 +2008,7 @@ pub(crate) fn run_standard_worker(
                         spec_acc_ema: 0.0,
                         spec_rounds: 0,
                         spec_wide: false,
+                        spec_narrow: false,
                         in_thinking,
                         think_toks: 0,
                         first_emitted: false,
@@ -2110,9 +2115,12 @@ pub(crate) fn run_standard_worker(
             let dr = ubtree.as_mut().unwrap();
             let slot = &mut active[0];
             let base_nodes = if ubtree_nodes >= 2 { ubtree_nodes } else { dr.default_tree_nodes };
-            let wide_n = std::env::var("RAD_WIDE_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if dr.block_size >= 16 { 16 } else { 8 });
+            let wide_n = std::env::var("RAD_WIDE_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if dr.block_size >= 16 { 12 } else { 8 });
+            let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
             let n_nodes = if ubtree_nodes < 2 && !cfg!(target_os = "macos") && wide_n > base_nodes && slot.spec_wide {
                 wide_n
+            } else if ubtree_nodes < 2 && narrow_n < base_nodes && slot.spec_narrow {
+                narrow_n
             } else {
                 base_nodes
             };
@@ -2134,7 +2142,7 @@ pub(crate) fn run_standard_worker(
                 };
                 let step_res = (|| -> anyhow::Result<(Vec<i32>, Vec<i32>, i32, bool)> {
                     let mut used_suffix = false;
-                    let suf_max = std::env::var("RAD_SUFFIX_CAP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16);
+                    let suf_max = std::env::var("RAD_SUFFIX_CAP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(12);
                     let suf_cap = eff_nodes
                         .max(suf_max)
                         .min(avail_ctx)
@@ -2231,13 +2239,19 @@ pub(crate) fn run_standard_worker(
                         let r_f = round_acc as f32;
                         slot.spec_rounds = slot.spec_rounds.saturating_add(1);
                         slot.spec_acc_ema = if slot.spec_rounds == 1 { r_f } else { slot.spec_acc_ema * 0.65 + r_f * 0.35 };
-                        if slot.spec_rounds >= 3 {
+                        if slot.spec_rounds >= 2 {
                             let ema_hi = if dr.block_size >= 16 { 4.4f32 } else { 3.8f32 };
                             let ema_lo = if dr.block_size >= 16 { 3.6f32 } else { 3.1f32 };
                             if !slot.spec_wide && slot.spec_acc_ema >= ema_hi {
                                 slot.spec_wide = true;
+                                slot.spec_narrow = false;
                             } else if slot.spec_wide && slot.spec_acc_ema < ema_lo {
                                 slot.spec_wide = false;
+                            }
+                            if !slot.spec_wide && slot.spec_acc_ema < 2.5f32 {
+                                slot.spec_narrow = true;
+                            } else if slot.spec_narrow && slot.spec_acc_ema >= 3.0f32 {
+                                slot.spec_narrow = false;
                             }
                         }
                         metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);

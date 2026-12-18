@@ -22,20 +22,58 @@ static __device__ __forceinline__ void q4p_store_q8_1_warp(w_q8_1_blk* dst, floa
     }
 }
 
+static w_q8_1_blk* g_rocm_moe_xq_g = nullptr;
+static size_t g_rocm_moe_xq_g_cap = 0;
+
+static w_q8_1_blk* rocm_ensure_moe_xq(hipStream_t s, int total_pairs, int nblk) {
+    size_t need = (size_t)total_pairs * (size_t)nblk * sizeof(w_q8_1_blk);
+    if (need > g_rocm_moe_xq_g_cap) {
+        hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(s, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone) return nullptr;
+        if (g_rocm_moe_xq_g) (void)hipFree(g_rocm_moe_xq_g);
+        size_t alloc = need < (32ULL * 1024ULL * 1024ULL) ? (32ULL * 1024ULL * 1024ULL) : need;
+        if (hipMalloc(&g_rocm_moe_xq_g, alloc) != hipSuccess) {
+            g_rocm_moe_xq_g = nullptr;
+            g_rocm_moe_xq_g_cap = 0;
+            return nullptr;
+        }
+        g_rocm_moe_xq_g_cap = alloc;
+    }
+    return g_rocm_moe_xq_g;
+}
+
+__global__ void rad_rocm_moe_gather_xq_k(
+    const w_q8_1_blk* __restrict__ xq,
+    const int* __restrict__ d_exp_pairs,
+    w_q8_1_blk* __restrict__ xq_out,
+    int nblk, int topk, int total_pairs)
+{
+    int idx = blockIdx.x;
+    if (idx >= total_pairs) return;
+    int tok = d_exp_pairs[idx] / topk;
+    int n_i32 = nblk * 10;
+    const int32_t* src = reinterpret_cast<const int32_t*>(xq + (size_t)tok * nblk);
+    int32_t* dst = reinterpret_cast<int32_t*>(xq_out + (size_t)idx * nblk);
+    for (int i = threadIdx.x; i < n_i32; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+__launch_bounds__(256, 2)
 __global__ void rad_rocm_moe_gu_act_grouped_wmma_k(
     const uint8_t* __restrict__ w_gate_exps,
     const uint8_t* __restrict__ w_up_exps,
-    const w_q8_1_blk* __restrict__ xq,
+    const w_q8_1_blk* __restrict__ xq_g,
     const int* __restrict__ d_act_exps,
     const int* __restrict__ d_exp_offsets,
     const int* __restrict__ d_exp_pairs,
     const int* __restrict__ d_n_act,
     w_q8_1_blk* __restrict__ act_q8,
-    int n_ff, int k_dim, int topk, int act_kind)
+    int n_ff, int k_dim, int topk, int act_kind, int is_gathered)
 {
     int n_tile = blockIdx.x;
     int ai = blockIdx.y;
-    int row_base = n_tile * 32;
+    int row_base = n_tile * 64;
     if (row_base >= n_ff || ai >= d_n_act[0]) return;
     int eid = d_act_exps[ai];
     int p0 = d_exp_offsets[ai];
@@ -47,8 +85,8 @@ __global__ void rad_rocm_moe_gu_act_grouped_wmma_k(
     int lane = tid & 31;
     int col = lane & 15;
     int half = lane >> 4;
-    int is_up = warp >> 1;
-    int m_off = (warp & 1) * 16;
+    int is_up = warp >> 2;
+    int m_off = (warp & 3) * 16;
 
     int nblk = k_dim >> 5;
     int ff_nblk = n_ff >> 5;
@@ -59,36 +97,31 @@ __global__ void rad_rocm_moe_gu_act_grouped_wmma_k(
 
     __shared__ union {
         struct {
-            uint4 wg[2][32];
-            uint4 wu[2][32];
-            float dg[2][32];
-            float du[2][32];
-            int2 xq[2][4][64];
-            float xd[2][64];
-            int32_t xs[2][64];
+            uint4 wg[4][64];
+            uint4 wu[4][64];
+            float dg[4][64];
+            float du[4][64];
+            int2 xq[4][4][64];
+            float xd[4][64];
+            int32_t xs[4][64];
         } k;
         struct {
-            float g[64][32];
-            float u[64][32];
+            float g[64][64];
+            float u[64][64];
         } o;
     } sm;
     __shared__ int sm_pair[64];
     __shared__ int sm_tok[64];
 
-    int r_w = tid >> 1;
-    int kb_w = tid & 1;
-    int r_loc = r_w & 31;
-    int w_is_up = r_w >> 5;
-    int r_g = min(row_base + r_loc, n_ff - 1);
-    const uint8_t* wr_p = w_is_up ? (wu + (size_t)r_g * rbytes) : (wg + (size_t)r_g * rbytes);
-    const uint4* wq_r = reinterpret_cast<const uint4*>(wr_p);
-    const __half* wd_r = reinterpret_cast<const __half*>(wr_p + (size_t)nblk * 16u);
-    int t_c = tid >> 1;
-    int kb_x = tid & 1;
+    int r_c = tid >> 2;
+    int kb_c = tid & 3;
+    int r_g = min(row_base + r_c, n_ff - 1);
+    const uint4* gq_r = reinterpret_cast<const uint4*>(wg + (size_t)r_g * rbytes);
+    const __half* gd_r = reinterpret_cast<const __half*>(wg + (size_t)r_g * rbytes + (size_t)nblk * 16u);
+    const uint4* uq_r = reinterpret_cast<const uint4*>(wu + (size_t)r_g * rbytes);
+    const __half* ud_r = reinterpret_cast<const __half*>(wu + (size_t)r_g * rbytes + (size_t)nblk * 16u);
 
-    int z_id = blockIdx.z;
-    int z_cnt = gridDim.z;
-    for (int cur = p0 + z_id * 64; cur < p1; cur += z_cnt * 64) {
+    for (int cur = p0; cur < p1; cur += 64) {
         int cnt = min(64, p1 - cur);
         if (tid < 64) {
             int pr = (tid < cnt) ? d_exp_pairs[cur + tid] : d_exp_pairs[cur];
@@ -101,44 +134,36 @@ __global__ void rad_rocm_moe_gu_act_grouped_wmma_k(
         float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         float acc2[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         float acc3[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        int tok_c = sm_tok[t_c];
+        int x_row = is_gathered ? (cur + r_c) : sm_tok[r_c];
 
-        for (int b0 = 0; b0 < nblk; b0 += 2) {
-            int bi = b0 + kb_w;
+        for (int b0 = 0; b0 < nblk; b0 += 4) {
+            int bi = b0 + kb_c;
             if (bi < nblk) {
-                uint4 qv_l = wq_r[bi];
-                float dv_l = __half2float(wd_r[bi]);
-                if (w_is_up) {
-                    sm.k.wu[kb_w][r_loc] = qv_l;
-                    sm.k.du[kb_w][r_loc] = dv_l;
-                } else {
-                    sm.k.wg[kb_w][r_loc] = qv_l;
-                    sm.k.dg[kb_w][r_loc] = dv_l;
-                }
-                if (t_c < cnt) {
-                    w_q8_1_blk xb = xq[(size_t)tok_c * nblk + (b0 + kb_x)];
-                    sm.k.xq[kb_x][0][t_c] = make_int2(xb.q[0], xb.q[1]);
-                    sm.k.xq[kb_x][1][t_c] = make_int2(xb.q[2], xb.q[3]);
-                    sm.k.xq[kb_x][2][t_c] = make_int2(xb.q[4], xb.q[5]);
-                    sm.k.xq[kb_x][3][t_c] = make_int2(xb.q[6], xb.q[7]);
-                    sm.k.xd[kb_x][t_c] = xb.d;
-                    sm.k.xs[kb_x][t_c] = 8 * xb.s;
+                sm.k.wg[kb_c][r_c] = gq_r[bi];
+                sm.k.dg[kb_c][r_c] = __half2float(gd_r[bi]);
+                sm.k.wu[kb_c][r_c] = uq_r[bi];
+                sm.k.du[kb_c][r_c] = __half2float(ud_r[bi]);
+                if (r_c < cnt) {
+                    w_q8_1_blk xb = xq_g[(size_t)x_row * nblk + bi];
+                    sm.k.xq[kb_c][0][r_c] = make_int2(xb.q[0], xb.q[1]);
+                    sm.k.xq[kb_c][1][r_c] = make_int2(xb.q[2], xb.q[3]);
+                    sm.k.xq[kb_c][2][r_c] = make_int2(xb.q[4], xb.q[5]);
+                    sm.k.xq[kb_c][3][r_c] = make_int2(xb.q[6], xb.q[7]);
+                    sm.k.xd[kb_c][r_c] = xb.d;
+                    sm.k.xs[kb_c][r_c] = 8 * xb.s;
                 }
             } else {
-                if (w_is_up) {
-                    sm.k.wu[kb_w][r_loc] = make_uint4(0, 0, 0, 0);
-                    sm.k.du[kb_w][r_loc] = 0.0f;
-                } else {
-                    sm.k.wg[kb_w][r_loc] = make_uint4(0, 0, 0, 0);
-                    sm.k.dg[kb_w][r_loc] = 0.0f;
-                }
-                sm.k.xd[kb_x][t_c] = 0.0f;
-                sm.k.xs[kb_x][t_c] = 0;
+                sm.k.wg[kb_c][r_c] = make_uint4(0, 0, 0, 0);
+                sm.k.dg[kb_c][r_c] = 0.0f;
+                sm.k.wu[kb_c][r_c] = make_uint4(0, 0, 0, 0);
+                sm.k.du[kb_c][r_c] = 0.0f;
+                sm.k.xd[kb_c][r_c] = 0.0f;
+                sm.k.xs[kb_c][r_c] = 0;
             }
             __syncthreads();
 
 #pragma unroll
-            for (int kb = 0; kb < 2; ++kb) {
+            for (int kb = 0; kb < 4; ++kb) {
                 if (b0 + kb >= nblk) break;
 #if RAD_ROCM_IS_GFX11
                 int src_a = rad_gfx11_src_a(col);
@@ -258,7 +283,7 @@ __global__ void rad_rocm_moe_gu_act_grouped_wmma_k(
             __syncthreads();
         }
 
-        float (*sm_dst)[32] = is_up ? sm.o.u : sm.o.g;
+        float (*sm_dst)[64] = is_up ? sm.o.u : sm.o.g;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             int r = m_off + half * 8 + i;
@@ -269,14 +294,20 @@ __global__ void rad_rocm_moe_gu_act_grouped_wmma_k(
         }
         __syncthreads();
 
-        for (int m = warp; m < cnt; m += 4) {
-            float g = sm.o.g[m][lane];
-            float u = sm.o.u[m][lane];
-            float act = (act_kind == 1)
-                ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
-                : (g / (1.0f + __expf(-g)));
-            float y = (row_base + lane < n_ff) ? (act * u) : 0.0f;
-            q4p_store_q8_1_warp(act_q8 + (size_t)sm_pair[m] * ff_nblk + n_tile, y, lane);
+        for (int m = warp; m < cnt; m += 8) {
+            int pr = sm_pair[m];
+            for (int sub = 0; sub < 2; ++sub) {
+                int c_off = sub * 32 + lane;
+                float g = sm.o.g[m][c_off];
+                float u = sm.o.u[m][c_off];
+                float act = (act_kind == 1)
+                    ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
+                    : (g / (1.0f + __expf(-g)));
+                float y = (row_base + c_off < n_ff) ? (act * u) : 0.0f;
+                if (n_tile * 2 + sub < ff_nblk) {
+                    q4p_store_q8_1_warp(act_q8 + (size_t)pr * ff_nblk + (n_tile * 2 + sub), y, lane);
+                }
+            }
         }
         __syncthreads();
     }
@@ -656,11 +687,19 @@ extern "C" int rad_rocm_moe_gu_act_grouped_wmma(
     void* act_q8, int n_ff, int k_dim, int topk, int n_exp, int total_pairs, int act_kind)
 {
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
-    int gz = 1;
-    rad_rocm_moe_gu_act_grouped_wmma_k<<<dim3((n_ff + 31) / 32, gy, gz), dim3(128), 0, s>>>(
-        w_gate_exps, w_up_exps, reinterpret_cast<const w_q8_1_blk*>(xq),
+    int nblk = k_dim >> 5;
+    const w_q8_1_blk* xq_in = reinterpret_cast<const w_q8_1_blk*>(xq);
+    w_q8_1_blk* xq_g = (total_pairs >= 512) ? rocm_ensure_moe_xq(s, total_pairs, nblk) : nullptr;
+    int is_g = 0;
+    if (xq_g != nullptr) {
+        rad_rocm_moe_gather_xq_k<<<dim3(total_pairs), dim3(256), 0, s>>>(xq_in, d_exp_pairs, xq_g, nblk, topk, total_pairs);
+        xq_in = xq_g;
+        is_g = 1;
+    }
+    rad_rocm_moe_gu_act_grouped_wmma_k<<<dim3((n_ff + 63) / 64, gy, 1), dim3(256), 0, s>>>(
+        w_gate_exps, w_up_exps, xq_in,
         d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act,
-        reinterpret_cast<w_q8_1_blk*>(act_q8), n_ff, k_dim, topk, act_kind);
+        reinterpret_cast<w_q8_1_blk*>(act_q8), n_ff, k_dim, topk, act_kind, is_g);
     return 0;
 }
 
@@ -1905,10 +1944,18 @@ extern "C" int rad_llm_hc_down_silu_inject_q4(hipStream_t s, const uint8_t* w_do
     return 0;
 }
 
+extern "C" int rad_rocm_hc_up_collapse_w8a8(hipStream_t s, const uint8_t* w_up, int is_q8, const void* xq, const float* norm_buf, float* dst, void* q8_out, int n_embd, int low_rank, int hc_mult, int b, int write_q8);
+
 extern "C" int rad_llm_hc_up_collapse_q4(hipStream_t s, const uint8_t* w_up, const void* xq, const float* norm_buf, float* dst, void* q8_out, int n_embd, int low_rank, int hc_mult, int b, int write_q8) {
-    if (b < 1 || b > 16 || hc_mult < 1 || hc_mult > 4 || (n_embd & 31) != 0 || (low_rank & 31) != 0) return 1;
-    if (rad_rocm_hc_up_fast_q4(s, w_up, xq, norm_buf, dst, q8_out, n_embd, low_rank, hc_mult, b, write_q8) == 0) return 0;
-    rad_llm_hc_up_collapse_q4_k<<<dim3((n_embd + 31) / 32, b), dim3(256), 0, s>>>(w_up, reinterpret_cast<const w_q8_1_blk*>(xq), norm_buf, dst, reinterpret_cast<w_q8_1_blk*>(q8_out), n_embd, low_rank, hc_mult, b, write_q8);
+    int is_q8 = (hc_mult < 0) ? 1 : 0;
+    int hm = is_q8 ? -hc_mult : hc_mult;
+    if (b > 16 && hm == 4 && (n_embd & 31) == 0 && (low_rank & 63) == 0) {
+        if (rad_rocm_hc_up_collapse_w8a8(s, w_up, is_q8, xq, norm_buf, dst, q8_out, n_embd, low_rank, hm, b, write_q8) == 0) return 0;
+        return 1;
+    }
+    if (is_q8 || b < 1 || b > 16 || hm < 1 || hm > 4 || (n_embd & 31) != 0 || (low_rank & 31) != 0) return 1;
+    if (rad_rocm_hc_up_fast_q4(s, w_up, xq, norm_buf, dst, q8_out, n_embd, low_rank, hm, b, write_q8) == 0) return 0;
+    rad_llm_hc_up_collapse_q4_k<<<dim3((n_embd + 31) / 32, b), dim3(256), 0, s>>>(w_up, reinterpret_cast<const w_q8_1_blk*>(xq), norm_buf, dst, reinterpret_cast<w_q8_1_blk*>(q8_out), n_embd, low_rank, hm, b, write_q8);
     return 0;
 }
 
