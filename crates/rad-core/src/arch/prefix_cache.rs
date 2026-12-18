@@ -689,6 +689,21 @@ impl StandardLlm {
         checkpoint_pos: Option<usize>,
         turn_checkpoint_pos: Option<usize>,
     ) -> Result<(i32, Option<(StdPrefixSnap, UbtPrefixSnap)>, Option<(StdPrefixSnap, UbtPrefixSnap)>)> {
+        self.prefill_from_pos_with_ubtree_cb(dr, tokens, start_pos, checkpoint_pos, turn_checkpoint_pos, |_, t| t)
+    }
+
+    pub fn prefill_from_pos_with_ubtree_cb<F>(
+        &mut self,
+        dr: &mut UBTreeDrafter,
+        tokens: &[i32],
+        start_pos: usize,
+        checkpoint_pos: Option<usize>,
+        turn_checkpoint_pos: Option<usize>,
+        mut on_first: F,
+    ) -> Result<(i32, Option<(StdPrefixSnap, UbtPrefixSnap)>, Option<(StdPrefixSnap, UbtPrefixSnap)>)>
+    where
+        F: FnMut(&mut Self, i32) -> i32,
+    {
         let total = tokens.len();
         if total == 0 || start_pos >= total {
             anyhow::bail!("invalid prefill range start_pos={start_pos} total={total}");
@@ -705,6 +720,7 @@ impl StandardLlm {
         let mut saved_turn: Option<(StdPrefixSnap, UbtPrefixSnap)> = None;
         let mut off = start_pos;
         let mut last_chunk_len = 1usize;
+        let mut early_first: Option<i32> = None;
         let swa_tail = dr.swa_keep_tail();
         while off < total {
             let mut chunk = (total - off).min(self.max_batch);
@@ -715,6 +731,7 @@ impl StandardLlm {
                     }
                 }
             }
+            let is_final = off + chunk == total;
             let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
             let (skip, keep) = match swa_tail {
                 Some(w) => {
@@ -737,10 +754,15 @@ impl StandardLlm {
             };
             if keep > 0 {
                 if self.begin_prefill_dev_cap(&cap_layer_ids, skip, keep)? {
-                    self.skip_last_layer_tail = if off + chunk < total { 2 } else { 0 };
+                    self.skip_last_layer_tail = if !is_final { 2 } else { 0 };
                     let run_res = self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None);
                     let cap_ptr = self.end_prefill_dev_cap();
                     run_res?;
+                    if is_final {
+                        self.pos = off + chunk;
+                        let t_arg = self.compute_last_logits_and_argmax(chunk - 1)?;
+                        early_first = Some(on_first(self, t_arg));
+                    }
                     if skip > 0 {
                         dr.ctx_len = off + skip;
                     }
@@ -750,8 +772,13 @@ impl StandardLlm {
                         .iter()
                         .map(|&lid| (lid, Vec::new()))
                         .collect();
-                    self.skip_last_layer_tail = if off + chunk < total { 2 } else { 0 };
+                    self.skip_last_layer_tail = if !is_final { 2 } else { 0 };
                     self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+                    if is_final {
+                        self.pos = off + chunk;
+                        let t_arg = self.compute_last_logits_and_argmax(chunk - 1)?;
+                        early_first = Some(on_first(self, t_arg));
+                    }
                     if skip > 0 {
                         dr.ctx_len = off + skip;
                     }
@@ -768,7 +795,7 @@ impl StandardLlm {
                     dr.inject_context(&concat_feats, off + skip, keep)?;
                 }
             } else {
-                self.skip_last_layer_tail = if off + chunk < total { 2 } else { 0 };
+                self.skip_last_layer_tail = if !is_final { 2 } else { 0 };
                 self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
                 dr.ctx_len = off + chunk;
             }
@@ -786,7 +813,13 @@ impl StandardLlm {
                 saved_turn = Some((t_snap, u_snap));
             }
         }
-        let first_tok = self.compute_last_logits_and_argmax(last_chunk_len - 1)?;
+        let first_tok = match early_first {
+            Some(t) => t,
+            None => {
+                let t_arg = self.compute_last_logits_and_argmax(last_chunk_len - 1)?;
+                on_first(self, t_arg)
+            }
+        };
         Ok((first_tok, saved_cp, saved_turn))
     }
 }

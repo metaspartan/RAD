@@ -1845,6 +1845,14 @@ extern "C" int rad_llm_gu_act_q4_b4(hipStream_t s, const uint8_t* w_gate, const 
         case 6: rad_llm_gu_act_q4_nt_k<6><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
         case 7: rad_llm_gu_act_q4_nt_k<7><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
         case 8: rad_llm_gu_act_q4_nt_k<8><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 9: rad_llm_gu_act_q4_nt_k<9><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 10: rad_llm_gu_act_q4_nt_k<10><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 11: rad_llm_gu_act_q4_nt_k<11><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 12: rad_llm_gu_act_q4_nt_k<12><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 13: rad_llm_gu_act_q4_nt_k<13><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 14: rad_llm_gu_act_q4_nt_k<14><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 15: rad_llm_gu_act_q4_nt_k<15><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 16: rad_llm_gu_act_q4_nt_k<16><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
         default: return 1;
     }
 }

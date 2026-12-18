@@ -1784,10 +1784,28 @@ __global__ void rad_llm_shared_gate_res_hc_inject_k(
     }
 }
 
+extern "C" void* rad_rocm_get_hc_streams_bf16(const float* p);
+
+static __device__ __forceinline__ float4 qm_load4_bf16(const uint2* p, int i) {
+    uint2 v = p[i];
+    return make_float4(
+        __uint_as_float((v.x & 0xFFFFu) << 16),
+        __uint_as_float(v.x & 0xFFFF0000u),
+        __uint_as_float((v.y & 0xFFFFu) << 16),
+        __uint_as_float(v.y & 0xFFFF0000u));
+}
+
+static __device__ __forceinline__ void qm_store4_bf16(uint2* p, int i, float4 v) {
+    uint32_t ux = __float_as_uint(v.x), uy = __float_as_uint(v.y), uz = __float_as_uint(v.z), uw = __float_as_uint(v.w);
+    uint32_t lo = ((ux + 0x7FFFu + ((ux >> 16) & 1u)) >> 16) | (((uy + 0x7FFFu + ((uy >> 16) & 1u)) >> 16) << 16);
+    uint32_t hi = ((uz + 0x7FFFu + ((uz >> 16) & 1u)) >> 16) | (((uw + 0x7FFFu + ((uw >> 16) & 1u)) >> 16) << 16);
+    p[i] = make_uint2(lo, hi);
+}
+
 __global__ void rad_llm_hc4_inject_rmsnorm_q8_k(
     const float* __restrict__ norm_in, const float* __restrict__ gate_w,
     const float* __restrict__ sh_or_delta, const float* __restrict__ moe_accum,
-    float* __restrict__ streams, const float* __restrict__ inject_g,
+    float* __restrict__ streams, uint2* __restrict__ streams_bf16, const float* __restrict__ inject_g,
     const float* __restrict__ w_norm, float* __restrict__ norm_buf, q8_1_blk_qm* __restrict__ q8_out,
     int n_embd, int b_cnt, float eps, int write_q8, int with_sh)
 {
@@ -1825,16 +1843,28 @@ __global__ void rad_llm_hc4_inject_rmsnorm_q8_k(
     bool keep_reg = (nk <= 2);
     float ss[4] = {0.f, 0.f, 0.f, 0.f};
     size_t st_base = (size_t)t * 4u * (size_t)n_embd;
+    size_t st_base4 = (size_t)t * 4u * (size_t)n4;
 #pragma unroll
     for (int m = 0; m < 4; ++m) {
         float ig = igp[m];
-        float4* x4 = reinterpret_cast<float4*>(streams + st_base + (size_t)m * n_embd);
-        for (int k = 0, i = tid; i < n4; ++k, i += 256) {
-            float4 xv = x4[i], d = dv[k];
-            float4 v = make_float4(fmaf(ig, d.x, xv.x), fmaf(ig, d.y, xv.y), fmaf(ig, d.z, xv.z), fmaf(ig, d.w, xv.w));
-            x4[i] = v;
-            if (keep_reg) vr[m][k] = v;
-            ss[m] = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss[m]))));
+        if (streams_bf16 != nullptr) {
+            uint2* xb = streams_bf16 + st_base4 + (size_t)m * (size_t)n4;
+            for (int k = 0, i = tid; i < n4; ++k, i += 256) {
+                float4 xv = qm_load4_bf16(xb, i), d = dv[k];
+                float4 v = make_float4(fmaf(ig, d.x, xv.x), fmaf(ig, d.y, xv.y), fmaf(ig, d.z, xv.z), fmaf(ig, d.w, xv.w));
+                qm_store4_bf16(xb, i, v);
+                if (keep_reg) vr[m][k] = v;
+                ss[m] = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss[m]))));
+            }
+        } else {
+            float4* x4 = reinterpret_cast<float4*>(streams + st_base + (size_t)m * n_embd);
+            for (int k = 0, i = tid; i < n4; ++k, i += 256) {
+                float4 xv = x4[i], d = dv[k];
+                float4 v = make_float4(fmaf(ig, d.x, xv.x), fmaf(ig, d.y, xv.y), fmaf(ig, d.z, xv.z), fmaf(ig, d.w, xv.w));
+                x4[i] = v;
+                if (keep_reg) vr[m][k] = v;
+                ss[m] = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss[m]))));
+            }
         }
         float ws = w_warp_sum32(ss[m]);
         if (lane == 0) sm[m][wid] = ws;
@@ -1851,12 +1881,13 @@ __global__ void rad_llm_hc4_inject_rmsnorm_q8_k(
 #pragma unroll
     for (int m = 0; m < 4; ++m) {
         const float4* x4 = reinterpret_cast<const float4*>(streams + st_base + (size_t)m * n_embd);
+        const uint2* xb = streams_bf16 ? (streams_bf16 + st_base4 + (size_t)m * (size_t)n4) : nullptr;
         const float4* w4 = reinterpret_cast<const float4*>(w_norm + (size_t)m * n_embd);
         float4* y4 = reinterpret_cast<float4*>(norm_buf + st_base + (size_t)m * n_embd);
         size_t qbase = ((size_t)t * 4u + m) * nblk;
         float iv = inv[m];
         for (int k = 0, i = tid; i < n4; ++k, i += 256) {
-            float4 v = keep_reg ? vr[m][k] : x4[i];
+            float4 v = keep_reg ? vr[m][k] : (xb ? qm_load4_bf16(xb, i) : x4[i]);
             float4 wv = w4[i];
             float4 o = make_float4(v.x * iv * wv.x, v.y * iv * wv.y, v.z * iv * wv.z, v.w * iv * wv.w);
             y4[i] = o;
@@ -2022,7 +2053,8 @@ int rad_llm_shared_gate_res_hc_inject(hipStream_t s, const float* norm_buf, cons
 
 int rad_llm_hc_inject_group_rmsnorm_q8(hipStream_t s, float* streams, const float* delta, const float* inject_g, const float* w_norm, float* norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
     if (b >= 32 && hc_mult == 4 && (n_embd & 31) == 0 && n_embd <= 4096) {
-        rad_llm_hc4_inject_rmsnorm_q8_k<<<dim3(b), dim3(256), 0, s>>>(nullptr, nullptr, delta, nullptr, streams, inject_g, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, b, eps, write_q8, 0);
+        uint2* sb16 = reinterpret_cast<uint2*>(rad_rocm_get_hc_streams_bf16(streams));
+        rad_llm_hc4_inject_rmsnorm_q8_k<<<dim3(b), dim3(256), 0, s>>>(nullptr, nullptr, delta, nullptr, streams, sb16, inject_g, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, b, eps, write_q8, 0);
         return 0;
     }
     rad_llm_hc_inject_group_rmsnorm_q8_k<<<dim3(hc_mult, b), dim3(256), 0, s>>>(streams, delta, inject_g, w_norm, norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, eps, write_q8);
@@ -2032,7 +2064,8 @@ int rad_llm_hc_inject_group_rmsnorm_q8(hipStream_t s, float* streams, const floa
 int rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8(hipStream_t s, const float* norm_in, const float* gate_w, const float* sh_out, const float* moe_accum, float* streams, const float* inject_g, const float* w_next, float* next_norm_buf, void* q8_out, int n_embd, int hc_mult, int b, float eps, int write_q8) {
     if ((n_embd & 3) != 0 || hc_mult > 4) return 1;
     if (b >= 32 && hc_mult == 4 && (n_embd & 31) == 0 && n_embd <= 4096) {
-        rad_llm_hc4_inject_rmsnorm_q8_k<<<dim3(b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, b, eps, write_q8, 1);
+        uint2* sb16 = reinterpret_cast<uint2*>(rad_rocm_get_hc_streams_bf16(streams));
+        rad_llm_hc4_inject_rmsnorm_q8_k<<<dim3(b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, sb16, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, b, eps, write_q8, 1);
         return 0;
     }
     rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8_k<<<dim3(hc_mult, b), dim3(256), 0, s>>>(norm_in, gate_w, sh_out, moe_accum, streams, inject_g, w_next, next_norm_buf, reinterpret_cast<q8_1_blk_qm*>(q8_out), n_embd, hc_mult, b, eps, write_q8);

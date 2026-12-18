@@ -384,8 +384,6 @@ impl Drop for LayaEngine {
                 let _ = rad_hip::hipStreamSynchronize(self.stream);
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        rad_core::clear_gpu_caches();
     }
 }
 
@@ -469,10 +467,10 @@ impl LayaEngine {
             if !src.has_tensor(&qkv_n) {
                 break;
             }
-            let wqkv = src.load_linear_gpu(&qkv_n, None, LinearFormat::Q8_0).map_err(|e| format!("laya layer {li} wqkv: {e}"))?;
-            let wo = src.load_linear_gpu(&format!("{p}.attn.Wo.weight"), None, LinearFormat::Q8_0).map_err(|e| format!("laya layer {li} wo: {e}"))?;
-            let wi = src.load_linear_gpu(&format!("{p}.mlp.Wi.weight"), None, LinearFormat::Q8_0).map_err(|e| format!("laya layer {li} wi: {e}"))?;
-            let wo_mlp = src.load_linear_gpu(&format!("{p}.mlp.Wo.weight"), None, LinearFormat::Q8_0).map_err(|e| format!("laya layer {li} mlp wo: {e}"))?;
+            let wqkv = src.load_linear_gpu(&qkv_n, None, LinearFormat::Bf16).map_err(|e| format!("laya layer {li} wqkv: {e}"))?;
+            let wo = src.load_linear_gpu(&format!("{p}.attn.Wo.weight"), None, LinearFormat::Bf16).map_err(|e| format!("laya layer {li} wo: {e}"))?;
+            let wi = src.load_linear_gpu(&format!("{p}.mlp.Wi.weight"), None, LinearFormat::Bf16).map_err(|e| format!("laya layer {li} wi: {e}"))?;
+            let wo_mlp = src.load_linear_gpu(&format!("{p}.mlp.Wo.weight"), None, LinearFormat::Bf16).map_err(|e| format!("laya layer {li} mlp wo: {e}"))?;
             let attn_norm = src.load_f32(&format!("{p}.attn_norm.weight")).ok();
             let mlp_norm = src.load_f32(&format!("{p}.mlp_norm.weight")).unwrap_or_else(|_| vec![1.0; dim]);
             layers.push(ModernBertLayer {
@@ -493,13 +491,13 @@ impl LayaEngine {
             if !src.has_tensor(&ip_n) {
                 break;
             }
-            let in_proj = src.load_linear_gpu(&ip_n, Some(&format!("{p}.self_attn.in_proj_bias")), LinearFormat::Q8_0)
+            let in_proj = src.load_linear_gpu(&ip_n, Some(&format!("{p}.self_attn.in_proj_bias")), LinearFormat::Bf16)
                 .map_err(|e| format!("laya head {hi} in_proj: {e}"))?;
-            let out_proj = src.load_linear_gpu(&format!("{p}.self_attn.out_proj.weight"), Some(&format!("{p}.self_attn.out_proj.bias")), LinearFormat::Q8_0)
+            let out_proj = src.load_linear_gpu(&format!("{p}.self_attn.out_proj.weight"), Some(&format!("{p}.self_attn.out_proj.bias")), LinearFormat::Bf16)
                 .map_err(|e| format!("laya head {hi} out_proj: {e}"))?;
-            let linear1 = src.load_linear_gpu(&format!("{p}.linear1.weight"), Some(&format!("{p}.linear1.bias")), LinearFormat::Q8_0)
+            let linear1 = src.load_linear_gpu(&format!("{p}.linear1.weight"), Some(&format!("{p}.linear1.bias")), LinearFormat::Bf16)
                 .map_err(|e| format!("laya head {hi} linear1: {e}"))?;
-            let linear2 = src.load_linear_gpu(&format!("{p}.linear2.weight"), Some(&format!("{p}.linear2.bias")), LinearFormat::Q8_0)
+            let linear2 = src.load_linear_gpu(&format!("{p}.linear2.weight"), Some(&format!("{p}.linear2.bias")), LinearFormat::Bf16)
                 .map_err(|e| format!("laya head {hi} linear2: {e}"))?;
             let norm1_w = src.load_f32(&format!("{p}.norm1.weight")).unwrap_or_else(|_| vec![1.0; dim]);
             let norm1_b = src.load_f32(&format!("{p}.norm1.bias")).unwrap_or_else(|_| vec![0.0; dim]);
@@ -2812,6 +2810,29 @@ pub(crate) async fn handle_extract(
                 continue;
             }
             if ftype == "boolean" || ftype == "bool" {
+                let mut matched_bool: Option<bool> = None;
+                let fk_low = fname.to_ascii_lowercase();
+                for sp in &spans {
+                    let sp_low = sp.to_ascii_lowercase();
+                    if let Some((lhs, rhs)) = sp_low.split_once(':').or_else(|| sp_low.split_once('=')) {
+                        if lhs.trim().contains(&fk_low) {
+                            let rv = rhs.trim();
+                            if matches!(rv, "yes" | "true" | "1" | "approved" | "enabled" | "confirmed") {
+                                matched_bool = Some(true);
+                                break;
+                            }
+                            if matches!(rv, "no" | "false" | "0" | "denied" | "disabled" | "rejected") {
+                                matched_bool = Some(false);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(mb) = matched_bool {
+                    fields.insert(fname.clone(), json!(mb));
+                    confs.insert(fname.clone(), json!(0.99));
+                    continue;
+                }
                 let (vt, _, _) = eng_c.encode_embedding(&format!("{fname} {fdesc}: yes true confirmed"), None)?;
                 let (vf, _, _) = eng_c.encode_embedding(&format!("{fname} {fdesc}: no false absent denied"), None)?;
                 let st_v = dot_f32(&doc_vec, &vt) * 10.0;

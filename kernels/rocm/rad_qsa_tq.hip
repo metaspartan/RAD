@@ -1167,7 +1167,7 @@ extern "C" int rad_llm_gqa_qsa_tq(
     const uint32_t* grp_u = nullptr;
     const int* grp_ucnt = nullptr;
     if (gqa == 8 && top_k_blocks <= 512) {
-        if (b > 128 && (pos0_imm + b) > 16384 && rad_qsa_build_union2(s, top_blocks, n_sel, b, top_k_blocks, &grp_u, &grp_ucnt) == 0) {
+        if (b > 128 && (pos0_imm + b) > 512 && rad_qsa_build_union2(s, top_blocks, n_sel, b, top_k_blocks, &grp_u, &grp_ucnt) == 0) {
             int n_grps2 = (b + 1) / 2;
             if (bits == 3) {
                 rad_qsa_gqa_tq_qg2_dh256_k<3><<<dim3(n_head_kv, n_grps2), dim3(128), 0, s>>>(

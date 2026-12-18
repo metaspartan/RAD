@@ -1970,9 +1970,71 @@ int rad_llm_gqa_decode_f16_multi(
     return 0;
 }
 
-int rad_llm_hc_streams_bf16(void* s, float* streams, int n_elems, int enable) {
-    (void)s; (void)streams; (void)n_elems; (void)enable;
-    return 1;
+static const float* g_rocm_hc_bf16_src = nullptr;
+static uint16_t* g_rocm_hc_bf16_buf = nullptr;
+static size_t g_rocm_hc_bf16_cap = 0;
+
+static __device__ __forceinline__ uint16_t hip_f32_to_bf16_u16(float v) {
+    uint32_t u = __float_as_uint(v);
+    return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+static __device__ __forceinline__ float hip_bf16_u16_to_f32(uint16_t h) {
+    return __uint_as_float((uint32_t)h << 16);
+}
+
+__global__ void hip_hc_f32_to_bf16_k(const float* __restrict__ src, uint2* __restrict__ dst, size_t n4) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 v = reinterpret_cast<const float4*>(src)[i];
+    uint32_t lo = (uint32_t)hip_f32_to_bf16_u16(v.x) | ((uint32_t)hip_f32_to_bf16_u16(v.y) << 16);
+    uint32_t hi = (uint32_t)hip_f32_to_bf16_u16(v.z) | ((uint32_t)hip_f32_to_bf16_u16(v.w) << 16);
+    dst[i] = make_uint2(lo, hi);
+}
+
+__global__ void hip_hc_bf16_to_f32_k(const uint2* __restrict__ src, float* __restrict__ dst, size_t n4) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    uint2 p = src[i];
+    float4 v = make_float4(
+        hip_bf16_u16_to_f32((uint16_t)(p.x & 0xFFFFu)),
+        hip_bf16_u16_to_f32((uint16_t)(p.x >> 16)),
+        hip_bf16_u16_to_f32((uint16_t)(p.y & 0xFFFFu)),
+        hip_bf16_u16_to_f32((uint16_t)(p.y >> 16)));
+    reinterpret_cast<float4*>(dst)[i] = v;
+}
+
+extern "C" void* rad_rocm_get_hc_streams_bf16(const float* p) {
+    return (p != nullptr && p == g_rocm_hc_bf16_src) ? (void*)g_rocm_hc_bf16_buf : nullptr;
+}
+
+int rad_llm_hc_streams_bf16(void* s_v, float* streams, int n_elems, int enable) {
+    hipStream_t s = (hipStream_t)s_v;
+    if (!enable) {
+        if (streams && streams == g_rocm_hc_bf16_src && g_rocm_hc_bf16_buf && n_elems > 0 && (n_elems & 3) == 0) {
+            size_t n4 = (size_t)(n_elems >> 2);
+            hip_hc_bf16_to_f32_k<<<(unsigned)((n4 + 255u) / 256u), 256, 0, s>>>(reinterpret_cast<const uint2*>(g_rocm_hc_bf16_buf), streams, n4);
+        }
+        g_rocm_hc_bf16_src = nullptr;
+        return 0;
+    }
+    if (!streams || n_elems <= 0 || (n_elems & 3) != 0) return 1;
+    hipStreamCaptureStatus cstat = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(s, &cstat) == hipSuccess && cstat != hipStreamCaptureStatusNone) return 1;
+    size_t need = (size_t)n_elems;
+    if (need > g_rocm_hc_bf16_cap) {
+        if (g_rocm_hc_bf16_buf) (void)hipFree(g_rocm_hc_bf16_buf);
+        if (hipMalloc(&g_rocm_hc_bf16_buf, need * sizeof(uint16_t)) != hipSuccess) {
+            g_rocm_hc_bf16_buf = nullptr;
+            g_rocm_hc_bf16_cap = 0;
+            return 1;
+        }
+        g_rocm_hc_bf16_cap = need;
+    }
+    size_t n4 = need >> 2;
+    hip_hc_f32_to_bf16_k<<<(unsigned)((n4 + 255u) / 256u), 256, 0, s>>>(streams, reinterpret_cast<uint2*>(g_rocm_hc_bf16_buf), n4);
+    g_rocm_hc_bf16_src = streams;
+    return 0;
 }
 
 }

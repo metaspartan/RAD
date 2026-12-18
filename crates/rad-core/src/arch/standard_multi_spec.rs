@@ -2098,7 +2098,6 @@ impl StandardLlm {
 
     pub fn warm_multi_verify_graphs(&mut self, dr: &mut UBTreeDrafter, configs: &[(usize, usize)]) {
         if cfg!(target_os = "macos")
-            || self.kv_tq_bits != 0
             || std::env::var("RAD_MULTI_GRAPH").map(|v| v == "0").unwrap_or(false)
             || std::env::var("RAD_STD_NO_GRAPH").map(|v| v == "1").unwrap_or(false)
         {
@@ -2112,7 +2111,7 @@ impl StandardLlm {
             .filter(|&&(n_u, k_len)| n_u >= 2 && n_u <= max_s && k_len >= 2 && n_u * k_len <= 64)
             .map(|&(n_u, k_len)| ((0..n_u).collect(), k_len))
             .collect();
-        if !dev_ptrs_ok {
+        if !dev_ptrs_ok && self.kv_tq_bits == 0 {
             if max_s >= 4 {
                 shapes.push((vec![1, 2, 3], 2));
                 shapes.push((vec![2, 3], 6));
@@ -2138,11 +2137,13 @@ impl StandardLlm {
             }
             let _ = dr.draft_multi(&seqs, &anchors, self, k_len);
             let _ = dr.draft_multi(&seqs, &anchors, self, k_len);
-            for bk in 0..2usize {
-                if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
-                let _ = self.verify_multi_chains(&seqs, &chains, &tids, &cfgs);
-                if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
-                let _ = self.verify_multi_chains(&seqs, &chains, &tids, &cfgs);
+            if self.kv_tq_bits == 0 {
+                for bk in 0..2usize {
+                    if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
+                    let _ = self.verify_multi_chains(&seqs, &chains, &tids, &cfgs);
+                    if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
+                    let _ = self.verify_multi_chains(&seqs, &chains, &tids, &cfgs);
+                }
             }
             for &sq in &seqs {
                 self.reset_seq(sq);
@@ -2167,6 +2168,7 @@ impl StandardLlm {
             self.reset_seq(0);
         }
         let max_k_single = dr.block_size.clamp(8, 16);
+        let warm_sample = Some((0.7f32, 20i32, 0.95f32, 0.0f32, 42u64));
         for k_len in 2..=max_k_single {
             let toks = vec![1i32; k_len];
             let parents: Vec<i32> = (0..k_len).map(|i| i as i32 - 1).collect();
@@ -2178,6 +2180,11 @@ impl StandardLlm {
                 let _ = self.verify_ubtree(&toks, &parents, &depths, &anc, &tids);
                 if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
                 let _ = self.verify_ubtree(&toks, &parents, &depths, &anc, &tids);
+                self.reset_seq(0);
+                if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
+                let _ = self.verify_ubtree_sampled(&toks, &parents, &depths, &anc, &tids, warm_sample);
+                if let Some(st) = self.tree_state.as_mut() { st.gdn_cur_bank = bk; }
+                let _ = self.verify_ubtree_sampled(&toks, &parents, &depths, &anc, &tids, warm_sample);
             }
         }
         self.reset_seq(0);

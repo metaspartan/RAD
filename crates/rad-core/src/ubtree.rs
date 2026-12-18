@@ -595,7 +595,7 @@ impl UBTreeDrafter {
         let mut total_b: usize = 0;
         if unsafe { rad_hip::hipMemGetInfo(&mut free_b, &mut total_b) } == rad_hip::HIP_SUCCESS && free_b > 0 {
             let mut avail_b = free_b;
-            let mut reserve_b: usize = 2 * 1024 * 1024 * 1024;
+            let mut reserve_b: usize = 384 * 1024 * 1024;
             if total_b >= 60 * 1024 * 1024 * 1024 {
                 if let Ok(mi) = std::fs::read_to_string("/proc/meminfo") {
                     for line in mi.lines() {
@@ -610,22 +610,35 @@ impl UBTreeDrafter {
                 reserve_b = if cfg!(target_os = "macos") { 8 * 1024 * 1024 * 1024 } else { 12 * 1024 * 1024 * 1024 };
             }
             let budget = avail_b.saturating_sub(reserve_b);
-            if cap > 16 && per_tok_bytes > 0 {
-                let want_long = 7usize.min(cap - 1);
-                let long_bytes = want_long * full_slot_ctx * per_tok_bytes;
-                let rem_extra = (cap - 1).saturating_sub(want_long);
-                let min_short = 2048 + self.block_size + 64;
-                if budget > long_bytes + rem_extra * min_short * per_tok_bytes {
-                    long_slots = want_long;
-                    let rem_budget = budget - long_bytes;
-                    let max_ctx_rem = rem_budget / (rem_extra * per_tok_bytes).max(1);
-                    if max_ctx_rem < full_slot_ctx {
-                        slot_ctx = (max_ctx_rem & !255usize).max(min_short);
+            if cap >= 2 && per_tok_bytes > 0 {
+                let min_short = if total_b < 20 * 1024 * 1024 * 1024 {
+                    1024 + self.block_size + 64
+                } else {
+                    2048 + self.block_size + 64
+                };
+                if cap > 16 {
+                    let want_long = 7usize.min(cap - 1);
+                    let long_bytes = want_long * full_slot_ctx * per_tok_bytes;
+                    let rem_extra = (cap - 1).saturating_sub(want_long);
+                    if budget > long_bytes + rem_extra * min_short * per_tok_bytes {
+                        long_slots = want_long;
+                        let rem_budget = budget - long_bytes;
+                        let max_ctx_rem = rem_budget / (rem_extra * per_tok_bytes).max(1);
+                        if max_ctx_rem < full_slot_ctx {
+                            slot_ctx = (max_ctx_rem & !255usize).max(min_short);
+                        }
+                    } else {
+                        let max_ctx_for_cap = budget / ((cap - 1) * per_tok_bytes).max(1);
+                        if max_ctx_for_cap < slot_ctx && max_ctx_for_cap >= min_short {
+                            slot_ctx = (max_ctx_for_cap & !255usize).max(min_short);
+                        }
                     }
                 } else {
                     let max_ctx_for_cap = budget / ((cap - 1) * per_tok_bytes).max(1);
                     if max_ctx_for_cap < slot_ctx && max_ctx_for_cap >= min_short {
                         slot_ctx = (max_ctx_for_cap & !255usize).max(min_short);
+                    } else if max_ctx_for_cap < min_short {
+                        slot_ctx = min_short;
                     }
                 }
             }
@@ -634,6 +647,7 @@ impl UBTreeDrafter {
             let per_slot = slot_ctx * per_tok_bytes;
             let fit = long_slots + rem_budget / per_slot.max(1);
             cap = cap.min(fit + 1);
+            eprintln!("rad dflash2 multi: want={want_seqs} cap={cap} slot_ctx={slot_ctx} free_mb={}", free_b >> 20);
         }
         if cap <= 1 {
             return Ok(1);

@@ -1251,7 +1251,7 @@ __global__ void df2_gu_act_q8_nt_k(
 }
 
 extern "C" int rad_dflash2_qkv_q8_rocm(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k, float* v, int n_q, int n_kv, int k_dim, int b) {
-    if (k_dim <= 0 || (k_dim & 31) != 0 || b < 1 || b > 8) return 1;
+    if (k_dim <= 0 || (k_dim & 31) != 0 || b < 1 || b > 16) return 1;
     dim3 g((n_q + 15) / 16 + 2 * ((n_kv + 15) / 16), 1), th(256);
     const df2_q8_1_blk* xqb = reinterpret_cast<const df2_q8_1_blk*>(xq);
     switch (b) {
@@ -1263,12 +1263,20 @@ extern "C" int rad_dflash2_qkv_q8_rocm(hipStream_t s, const uint8_t* wq, const u
         case 6: df2_qkv_q8_nt_k<6><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
         case 7: df2_qkv_q8_nt_k<7><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
         case 8: df2_qkv_q8_nt_k<8><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 9: df2_qkv_q8_nt_k<9><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 10: df2_qkv_q8_nt_k<10><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 11: df2_qkv_q8_nt_k<11><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 12: df2_qkv_q8_nt_k<12><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 13: df2_qkv_q8_nt_k<13><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 14: df2_qkv_q8_nt_k<14><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 15: df2_qkv_q8_nt_k<15><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
+        case 16: df2_qkv_q8_nt_k<16><<<g, th, 0, s>>>(wq, wk, wv, xqb, q, k, v, n_q, n_kv, k_dim); return 0;
         default: return 1;
     }
 }
 
 extern "C" int rad_dflash2_pair_q8_rocm(hipStream_t s, const uint8_t* wa, const uint8_t* wb, const void* xq, float* ya, float* yb, int n_a, int n_b, int k_dim, int b) {
-    if (k_dim <= 0 || (k_dim & 31) != 0 || b < 1 || b > 8) return 1;
+    if (k_dim <= 0 || (k_dim & 31) != 0 || b < 1 || b > 16) return 1;
     dim3 g((n_a + 15) / 16 + (n_b + 15) / 16, 1), th(256);
     const df2_q8_1_blk* xqb = reinterpret_cast<const df2_q8_1_blk*>(xq);
     switch (b) {
@@ -1280,12 +1288,20 @@ extern "C" int rad_dflash2_pair_q8_rocm(hipStream_t s, const uint8_t* wa, const 
         case 6: df2_pair_q8_nt_k<6><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
         case 7: df2_pair_q8_nt_k<7><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
         case 8: df2_pair_q8_nt_k<8><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 9: df2_pair_q8_nt_k<9><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 10: df2_pair_q8_nt_k<10><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 11: df2_pair_q8_nt_k<11><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 12: df2_pair_q8_nt_k<12><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 13: df2_pair_q8_nt_k<13><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 14: df2_pair_q8_nt_k<14><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 15: df2_pair_q8_nt_k<15><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
+        case 16: df2_pair_q8_nt_k<16><<<g, th, 0, s>>>(wa, wb, xqb, ya, yb, n_a, n_b, k_dim); return 0;
         default: return 1;
     }
 }
 
 extern "C" int rad_dflash2_gu_act_q8_rocm(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind) {
-    if (k_dim <= 0 || (n_ff & 31) != 0 || (k_dim & 31) != 0 || b < 1 || b > 8) return 1;
+    if (k_dim <= 0 || (n_ff & 31) != 0 || (k_dim & 31) != 0 || b < 1 || b > 16) return 1;
     dim3 g((n_ff + 31) / 32, 1), th(512);
     const df2_q8_1_blk* xqb = reinterpret_cast<const df2_q8_1_blk*>(xq);
     df2_q8_1_blk* oqb = reinterpret_cast<df2_q8_1_blk*>(act_q8);
@@ -1298,6 +1314,14 @@ extern "C" int rad_dflash2_gu_act_q8_rocm(hipStream_t s, const uint8_t* w_gate, 
         case 6: df2_gu_act_q8_nt_k<6><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
         case 7: df2_gu_act_q8_nt_k<7><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
         case 8: df2_gu_act_q8_nt_k<8><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 9: df2_gu_act_q8_nt_k<9><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 10: df2_gu_act_q8_nt_k<10><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 11: df2_gu_act_q8_nt_k<11><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 12: df2_gu_act_q8_nt_k<12><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 13: df2_gu_act_q8_nt_k<13><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 14: df2_gu_act_q8_nt_k<14><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 15: df2_gu_act_q8_nt_k<15><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
+        case 16: df2_gu_act_q8_nt_k<16><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
         default: return 1;
     }
 }

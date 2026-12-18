@@ -554,6 +554,40 @@ __global__ void rad_q2u_gather_subset_k(
     }
 }
 
+__global__ void rad_q2u_gather_wmma_sub_k(
+    const uint4* __restrict__ src_q,
+    const __half* __restrict__ src_d,
+    const int* __restrict__ sub_ids,
+    uint4* __restrict__ dst_q,
+    __half* __restrict__ dst_d,
+    int n_sub, int k_chunks)
+{
+    int nb = (int)blockIdx.x;
+    int kb = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    int dst_row = nb * 128 + tid;
+    int wid = tid >> 4;
+    int col = tid & 15;
+    size_t dd_idx = ((size_t)nb * (size_t)k_chunks + (size_t)kb) * 128u + (size_t)tid;
+    size_t dq_base = (((size_t)nb * (size_t)k_chunks + (size_t)kb) * 8u + (size_t)wid) * 32u + (size_t)col;
+    if (dst_row >= n_sub) {
+        dst_d[dd_idx] = __float2half(0.0f);
+        dst_q[dq_base] = make_uint4(0u, 0u, 0u, 0u);
+        dst_q[dq_base + 16u] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+    int src_row = sub_ids[dst_row];
+    int s_nb = src_row >> 7;
+    int s_tid = src_row & 127;
+    int s_wid = s_tid >> 4;
+    int s_col = s_tid & 15;
+    size_t sd_idx = ((size_t)s_nb * (size_t)k_chunks + (size_t)kb) * 128u + (size_t)s_tid;
+    size_t sq_base = (((size_t)s_nb * (size_t)k_chunks + (size_t)kb) * 8u + (size_t)s_wid) * 32u + (size_t)s_col;
+    dst_d[dd_idx] = src_d[sd_idx];
+    dst_q[dq_base] = src_q[sq_base];
+    dst_q[dq_base + 16u] = src_q[sq_base + 16u];
+}
+
 template <int NT, bool NEED_CONF>
 __global__ void rad_q2u_screen_topk_k(
     const uint8_t* __restrict__ q2w,
@@ -1156,10 +1190,13 @@ struct RocmQ2uCacheEntry {
     int* sub_ids_dev;
     uint4* q2_wmma_q;
     __half* q2_wmma_d;
+    uint4* q2_wmma_sub_q;
+    __half* q2_wmma_sub_d;
     int n;
     int k;
     int sub_cap;
     int sub_len;
+    int wmma_sub_cap;
 };
 
 struct RocmQ2uScratch {
@@ -1266,8 +1303,10 @@ static RocmQ2uCacheEntry* q2u_get_entry(hipStream_t s, const uint8_t* src, int n
         if (g_q2u_cache[0].sub_ids_dev) (void)hipFree(g_q2u_cache[0].sub_ids_dev);
         if (g_q2u_cache[0].q2_wmma_q) (void)hipFree(g_q2u_cache[0].q2_wmma_q);
         if (g_q2u_cache[0].q2_wmma_d) (void)hipFree(g_q2u_cache[0].q2_wmma_d);
+        if (g_q2u_cache[0].q2_wmma_sub_q) (void)hipFree(g_q2u_cache[0].q2_wmma_sub_q);
+        if (g_q2u_cache[0].q2_wmma_sub_d) (void)hipFree(g_q2u_cache[0].q2_wmma_sub_d);
     }
-    g_q2u_cache[slot] = {src, dst, nullptr, nullptr, wq, wd, n, k, 0, 0};
+    g_q2u_cache[slot] = {src, dst, nullptr, nullptr, wq, wd, nullptr, nullptr, n, k, 0, 0, 0};
     return &g_q2u_cache[slot];
 }
 
@@ -1278,6 +1317,8 @@ extern "C" void rad_rocm_q2u_lm_clear() {
         if (g_q2u_cache[i].sub_ids_dev) (void)hipFree(g_q2u_cache[i].sub_ids_dev);
         if (g_q2u_cache[i].q2_wmma_q) (void)hipFree(g_q2u_cache[i].q2_wmma_q);
         if (g_q2u_cache[i].q2_wmma_d) (void)hipFree(g_q2u_cache[i].q2_wmma_d);
+        if (g_q2u_cache[i].q2_wmma_sub_q) (void)hipFree(g_q2u_cache[i].q2_wmma_sub_q);
+        if (g_q2u_cache[i].q2_wmma_sub_d) (void)hipFree(g_q2u_cache[i].q2_wmma_sub_d);
         g_q2u_cache[i] = {};
     }
     g_q2u_count = 0;
@@ -1319,6 +1360,33 @@ extern "C" int rad_llm_q2u_subset_pack(
     if (tpb < 32) tpb = 32;
     rad_q2u_gather_subset_k<<<dim3(cnt), dim3(tpb), 0, s>>>(e->q2_full, e->sub_ids_dev, e->q2_sub, n_sub, start_idx, row_u4);
     e->sub_len = n_sub;
+    if (e->q2_wmma_q && e->q2_wmma_d && (k_dim & 127) == 0) {
+        int n_nb_sub = (n_sub + 127) >> 7;
+        int k_chunks = k_dim >> 7;
+        if (n_sub > e->wmma_sub_cap) {
+            if (e->q2_wmma_sub_q) (void)hipFree(e->q2_wmma_sub_q);
+            if (e->q2_wmma_sub_d) (void)hipFree(e->q2_wmma_sub_d);
+            e->q2_wmma_sub_q = nullptr;
+            e->q2_wmma_sub_d = nullptr;
+            e->wmma_sub_cap = 0;
+            int wcap = (n_sub + 511) & ~511;
+            int wnb = (wcap + 127) >> 7;
+            size_t qb = (size_t)wnb * (size_t)k_chunks * 256u * sizeof(uint4);
+            size_t db = (size_t)wnb * (size_t)k_chunks * 128u * sizeof(__half);
+            if (hipMalloc(&e->q2_wmma_sub_q, qb) == hipSuccess && hipMalloc(&e->q2_wmma_sub_d, db) == hipSuccess) {
+                e->wmma_sub_cap = wcap;
+            } else {
+                if (e->q2_wmma_sub_q) (void)hipFree(e->q2_wmma_sub_q);
+                if (e->q2_wmma_sub_d) (void)hipFree(e->q2_wmma_sub_d);
+                e->q2_wmma_sub_q = nullptr;
+                e->q2_wmma_sub_d = nullptr;
+            }
+        }
+        if (e->q2_wmma_sub_q && e->q2_wmma_sub_d && n_sub <= e->wmma_sub_cap) {
+            rad_q2u_gather_wmma_sub_k<<<dim3(n_nb_sub, k_chunks), dim3(128), 0, s>>>(
+                e->q2_wmma_q, e->q2_wmma_d, e->sub_ids_dev, e->q2_wmma_sub_q, e->q2_wmma_sub_d, n_sub, k_chunks);
+        }
+    }
     return 0;
 }
 
@@ -1506,7 +1574,13 @@ extern "C" int rad_llm_lm_head_screen_sample(
     bool need_conf = (d_conf_out != nullptr && top_k != -16);
     bool used_wmma = false;
 #if defined(RAD_GFX12) || defined(RAD_HAS_WMMA)
-    if (b >= 1 && b <= 64 && sub_ids == nullptr && n_eff == n_vocab && (k_dim & 127) == 0 && x_f32 != nullptr && e->q2_wmma_q != nullptr && e->q2_wmma_d != nullptr) {
+    const uint4* wmma_q_use = (sub_ids == nullptr && n_eff == n_vocab)
+        ? e->q2_wmma_q
+        : ((sub_ids != nullptr && n_eff <= e->wmma_sub_cap) ? e->q2_wmma_sub_q : nullptr);
+    const __half* wmma_d_use = (sub_ids == nullptr && n_eff == n_vocab)
+        ? e->q2_wmma_d
+        : ((sub_ids != nullptr && n_eff <= e->wmma_sub_cap) ? e->q2_wmma_sub_d : nullptr);
+    if (b >= 1 && b <= 64 && (k_dim & 127) == 0 && x_f32 != nullptr && wmma_q_use != nullptr && wmma_d_use != nullptr) {
         int k_chunks = k_dim >> 7;
         int n_nb = (n_eff + 127) >> 7;
         rad_q2u_quant_x128_k<<<dim3(k_chunks, b), dim3(32), 0, s>>>(x_f32, sc->xq128, sc->xd128, sc->x15_128, k_dim, b);
@@ -1523,42 +1597,42 @@ extern "C" int rad_llm_lm_head_screen_sample(
             float* ts_c = sc->tile_sum + (size_t)b_off * (size_t)n_tiles;
             if (!need_conf) {
                 switch (cb) {
-                    case 1: rad_q2u_screen_wmma_k<1, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 2: rad_q2u_screen_wmma_k<2, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 3: rad_q2u_screen_wmma_k<3, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 4: rad_q2u_screen_wmma_k<4, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 5: rad_q2u_screen_wmma_k<5, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 6: rad_q2u_screen_wmma_k<6, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 7: rad_q2u_screen_wmma_k<7, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 8: rad_q2u_screen_wmma_k<8, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 9: rad_q2u_screen_wmma_k<9, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 10: rad_q2u_screen_wmma_k<10, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 11: rad_q2u_screen_wmma_k<11, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 12: rad_q2u_screen_wmma_k<12, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 13: rad_q2u_screen_wmma_k<13, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 14: rad_q2u_screen_wmma_k<14, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 15: rad_q2u_screen_wmma_k<15, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 16: rad_q2u_screen_wmma_k<16, false><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 1: rad_q2u_screen_wmma_k<1, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 2: rad_q2u_screen_wmma_k<2, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 3: rad_q2u_screen_wmma_k<3, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 4: rad_q2u_screen_wmma_k<4, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 5: rad_q2u_screen_wmma_k<5, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 6: rad_q2u_screen_wmma_k<6, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 7: rad_q2u_screen_wmma_k<7, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 8: rad_q2u_screen_wmma_k<8, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 9: rad_q2u_screen_wmma_k<9, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 10: rad_q2u_screen_wmma_k<10, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 11: rad_q2u_screen_wmma_k<11, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 12: rad_q2u_screen_wmma_k<12, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 13: rad_q2u_screen_wmma_k<13, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 14: rad_q2u_screen_wmma_k<14, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 15: rad_q2u_screen_wmma_k<15, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 16: rad_q2u_screen_wmma_k<16, false><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
                     default: break;
                 }
             } else {
                 switch (cb) {
-                    case 1: rad_q2u_screen_wmma_k<1, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 2: rad_q2u_screen_wmma_k<2, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 3: rad_q2u_screen_wmma_k<3, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 4: rad_q2u_screen_wmma_k<4, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 5: rad_q2u_screen_wmma_k<5, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 6: rad_q2u_screen_wmma_k<6, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 7: rad_q2u_screen_wmma_k<7, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 8: rad_q2u_screen_wmma_k<8, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 9: rad_q2u_screen_wmma_k<9, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 10: rad_q2u_screen_wmma_k<10, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 11: rad_q2u_screen_wmma_k<11, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 12: rad_q2u_screen_wmma_k<12, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 13: rad_q2u_screen_wmma_k<13, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 14: rad_q2u_screen_wmma_k<14, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 15: rad_q2u_screen_wmma_k<15, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
-                    case 16: rad_q2u_screen_wmma_k<16, true><<<gw, thw, 0, s>>>(e->q2_wmma_q, e->q2_wmma_d, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 1: rad_q2u_screen_wmma_k<1, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 2: rad_q2u_screen_wmma_k<2, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 3: rad_q2u_screen_wmma_k<3, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 4: rad_q2u_screen_wmma_k<4, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 5: rad_q2u_screen_wmma_k<5, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 6: rad_q2u_screen_wmma_k<6, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 7: rad_q2u_screen_wmma_k<7, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 8: rad_q2u_screen_wmma_k<8, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 9: rad_q2u_screen_wmma_k<9, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 10: rad_q2u_screen_wmma_k<10, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 11: rad_q2u_screen_wmma_k<11, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 12: rad_q2u_screen_wmma_k<12, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 13: rad_q2u_screen_wmma_k<13, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 14: rad_q2u_screen_wmma_k<14, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 15: rad_q2u_screen_wmma_k<15, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
+                    case 16: rad_q2u_screen_wmma_k<16, true><<<gw, thw, 0, s>>>(wmma_q_use, wmma_d_use, xq_c, xd_c, x15_c, cs_c, ci_c, tm_c, ts_c, n_eff, k_chunks, n_tiles); break;
                     default: break;
                 }
             }
