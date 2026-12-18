@@ -177,6 +177,9 @@ impl ImageWorker {
             || low.contains("qwen-image")
             || low.contains("qwen_image")
             || low.contains("ideogram")
+            || low.contains("flux3")
+            || low.contains("flux-3")
+            || low.contains("klein")
         {
             false
         } else {

@@ -221,7 +221,7 @@ impl Flux3DiT {
     pub fn load_with_lora(path: &Path, prefer_q4: bool, lora_spec: Option<&str>) -> Result<Self> {
         let src = WeightSource::open_with_lora_spec(path, lora_spec)?;
         let cfg = Flux3Config::from_source(&src)?;
-        let fmt = if prefer_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
+        let fmt = if prefer_q4 && !src.is_gguf() { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
         let small_fmt = LinearFormat::Bf16;
         let dim = cfg.inner_dim();
         let mlp_dim = cfg.mlp_inner_dim();

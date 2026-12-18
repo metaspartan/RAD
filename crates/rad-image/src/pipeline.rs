@@ -262,10 +262,23 @@ impl Flux3Pipeline {
         let mut init_free_b: usize = 0;
         let mut init_tot_b: usize = 0;
         let has_init_mem = unsafe { rad_hip::hipMemGetInfo(&mut init_free_b, &mut init_tot_b) } == rad_hip::HIP_SUCCESS;
-        let dit_q4 = prefer_q4
-            || (has_init_mem
-                && init_tot_b <= 36 * 1024 * 1024 * 1024
-                && matches!(arch, FluxArch::QwenImage21 | FluxArch::Ideogram46 | FluxArch::Flux2));
+        let is_large_dit = matches!(arch, FluxArch::QwenImage21 | FluxArch::Ideogram46)
+            || (arch == FluxArch::Flux2 && {
+                WeightSource::open(dit_path)
+                    .ok()
+                    .and_then(|s| Flux3Config::from_source(&s).ok())
+                    .map(|c| c.joint_attention_dim >= 15360)
+                    .unwrap_or(false)
+            });
+        let dit_q4 = if has_init_mem && init_tot_b <= 16 * 1024 * 1024 * 1024 {
+            true
+        } else if is_large_dit && has_init_mem && init_tot_b <= 36 * 1024 * 1024 * 1024 {
+            true
+        } else if is_large_dit {
+            prefer_q4
+        } else {
+            false
+        };
         let dit = match arch {
             FluxArch::ZImage => DiTModel::ZImage(ZImageDiT::load_with_lora(dit_path, dit_q4, lora_spec)?),
             FluxArch::QwenImage21 => DiTModel::Qwen21(Qwen21DiT::load_with_lora(dit_path, dit_q4, lora_spec)?),

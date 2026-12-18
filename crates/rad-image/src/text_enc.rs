@@ -467,9 +467,14 @@ impl Flux3TextEncoder {
                 .min(max_len);
             ids.resize(padded_len, self.pad_token_id);
             let mut mask = vec![0i32; padded_len];
-            let pos: Vec<i32> = (0..padded_len).map(|i| i as i32).collect();
+            let mut pos: Vec<i32> = (0..padded_len).map(|i| i as i32).collect();
             for item in mask.iter_mut().take(real_len) {
                 *item = 1;
+            }
+            if self.prompt_template == PromptTemplate::Qwen3 {
+                for p in pos.iter_mut().skip(real_len) {
+                    *p = 1;
+                }
             }
             (padded_len, mask, pos)
         };
