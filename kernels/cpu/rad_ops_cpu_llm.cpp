@@ -2628,4 +2628,242 @@ RAD_API int rad_dstreamer_concat_f32(
     }
     return 0;
 }
+
+RAD_API int rad_dstreamer_attn_f16_dpos(
+    void* s,
+    const float* q,
+    const float* k_blk,
+    const float* v_blk,
+    const uint16_t* k_cache,
+    const uint16_t* v_cache,
+    float* out,
+    const int* d_kv_len,
+    int blk_len,
+    int n_head,
+    int n_head_kv,
+    int dh,
+    int max_ctx,
+    int attn_window
+) {
+    int kv_len = d_kv_len ? d_kv_len[0] : 0;
+    return rad_dstreamer_attn_f16(s, q, k_blk, v_blk, k_cache, v_cache, out, kv_len, blk_len, n_head, n_head_kv, dh, max_ctx, attn_window);
+}
+
+RAD_API int rad_dstreamer_swiglu_q8(
+    void*,
+    const float* gate_up,
+    float* out_f32,
+    void* out_q8,
+    int batch,
+    int mlp_rank
+) {
+    if (batch <= 0 || mlp_rank <= 0 || (mlp_rank & 31) != 0) return -1;
+    int nblk = mlp_rank >> 5;
+    int r2 = 2 * mlp_rank;
+    struct CpuQ8_1 { float d; int32_t s; int8_t q[32]; };
+    CpuQ8_1* q8 = reinterpret_cast<CpuQ8_1*>(out_q8);
+    for (int t = 0; t < batch; ++t) {
+        const float* src = gate_up + (size_t)t * r2;
+        for (int bi = 0; bi < nblk; ++bi) {
+            float vals[32];
+            float amax = 0.0f;
+            for (int k = 0; k < 32; ++k) {
+                int j = bi * 32 + k;
+                float g = src[j];
+                float u = src[mlp_rank + j];
+                float v = (g / (1.0f + std::exp(-g))) * u;
+                vals[k] = v;
+                if (out_f32) out_f32[(size_t)t * mlp_rank + j] = v;
+                float av = std::fabs(v);
+                if (av > amax) amax = av;
+            }
+            if (q8) {
+                float d = amax / 127.0f;
+                float inv = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+                CpuQ8_1& dst = q8[(size_t)t * nblk + bi];
+                dst.d = d;
+                int32_t qsum = 0;
+                for (int k = 0; k < 32; ++k) {
+                    int qi = (int)std::lrintf(vals[k] * inv);
+                    if (qi < -127) qi = -127;
+                    if (qi > 127) qi = 127;
+                    dst.q[k] = (int8_t)qi;
+                    qsum += qi;
+                }
+                dst.s = qsum;
+            }
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_dstreamer_gru_step_split(
+    void*,
+    const float* ih_slot,
+    const float* ih_emb,
+    const float* hh,
+    const float* b_ih,
+    const float* b_hh,
+    const float* g_in,
+    float* g_out,
+    int batch,
+    int gru_hidden,
+    int has_hh
+) {
+    if (batch <= 0 || gru_hidden <= 0) return 0;
+    int g3 = 3 * gru_hidden;
+    for (int t = 0; t < batch; ++t) {
+        const float* is0 = ih_slot + (size_t)t * g3;
+        const float* ie0 = ih_emb + (size_t)t * g3;
+        const float* hht = (has_hh && hh) ? (hh + (size_t)t * g3) : nullptr;
+        const float* gin = (has_hh && g_in) ? (g_in + (size_t)t * gru_hidden) : nullptr;
+        float* gout = g_out + (size_t)t * gru_hidden;
+        for (int j = 0; j < gru_hidden; ++j) {
+            float ir = is0[j] + ie0[j] + (b_ih ? b_ih[j] : 0.0f);
+            float iz = is0[gru_hidden + j] + ie0[gru_hidden + j] + (b_ih ? b_ih[gru_hidden + j] : 0.0f);
+            float in_v = is0[2 * gru_hidden + j] + ie0[2 * gru_hidden + j] + (b_ih ? b_ih[2 * gru_hidden + j] : 0.0f);
+            float hr = (b_hh ? b_hh[j] : 0.0f) + (hht ? hht[j] : 0.0f);
+            float hz = (b_hh ? b_hh[gru_hidden + j] : 0.0f) + (hht ? hht[gru_hidden + j] : 0.0f);
+            float hn = (b_hh ? b_hh[2 * gru_hidden + j] : 0.0f) + (hht ? hht[2 * gru_hidden + j] : 0.0f);
+            float gi = gin ? gin[j] : 0.0f;
+            float r = 1.0f / (1.0f + std::exp(-(ir + hr)));
+            float z = 1.0f / (1.0f + std::exp(-(iz + hz)));
+            float n = std::tanh(in_v + r * hn);
+            gout[j] = (1.0f - z) * n + z * gi;
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_dstreamer_shortlist_extract(
+    void*,
+    const float* logits,
+    int* out_ids,
+    int vocab,
+    int n_rows,
+    int n_cand
+) {
+    if (vocab <= 0 || n_rows <= 0 || n_cand <= 0) return 0;
+    int nt = (n_cand + 1) / 2;
+    if (nt > 256) nt = 256;
+    if (nt < 1) nt = 1;
+    int kpt = (n_cand + nt - 1) / nt;
+    if (kpt > 4) kpt = 4;
+    for (int r = 0; r < n_rows; ++r) {
+        const float* lr = logits + (size_t)r * (size_t)vocab;
+        int* dst = out_ids + (size_t)r * (size_t)n_cand;
+        for (int lane = 0; lane < nt; ++lane) {
+            float bv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+            int bi[4] = {0, 0, 0, 0};
+            for (int v = lane; v < vocab; v += nt) {
+                float x = lr[v];
+                if (x > bv[kpt - 1]) {
+                    int pos = kpt - 1;
+                    while (pos > 0 && x > bv[pos - 1]) {
+                        bv[pos] = bv[pos - 1];
+                        bi[pos] = bi[pos - 1];
+                        pos -= 1;
+                    }
+                    bv[pos] = x;
+                    bi[pos] = v;
+                }
+            }
+            int base = lane * kpt;
+            for (int k = 0; k < kpt; ++k) {
+                if (base + k < n_cand) dst[base + k] = bi[k];
+            }
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_dstreamer_shortlist_lm_head(
+    void*,
+    const uint8_t* w_q4,
+    const uint16_t* w_bf16,
+    int is_q4,
+    const float* x_f32,
+    const void* x_q8,
+    const int* cand_ids,
+    int* out_top_ids,
+    float* out_top_vals,
+    int batch,
+    int n_cand,
+    int k_dim,
+    float softcap
+) {
+    if (batch <= 0 || k_dim <= 0) return 0;
+    if (is_q4 == 3) {
+        for (int b = 0; b < batch; ++b) {
+            const float* lr = x_f32 + (size_t)b * (size_t)k_dim;
+            float g0 = -1e30f, g1 = -1e30f;
+            int gi0 = 0, gi1 = 0;
+            for (int v = 0; v < k_dim; ++v) {
+                float val = lr[v];
+                if (val > g0) {
+                    g1 = g0; gi1 = gi0;
+                    g0 = val; gi0 = v;
+                } else if (val > g1) {
+                    g1 = val; gi1 = v;
+                }
+            }
+            out_top_ids[b * 2 + 0] = gi0;
+            out_top_ids[b * 2 + 1] = gi1;
+            out_top_vals[b * 2 + 0] = g0;
+            out_top_vals[b * 2 + 1] = g1;
+        }
+        return 0;
+    }
+    if (n_cand <= 0) return 0;
+    int nblk = k_dim >> 5;
+    size_t rbytes = (size_t)nblk * 16u + (((size_t)nblk * 2u + 15u) & ~15u);
+    struct CpuQ8_1 { float d; int32_t s; int8_t q[32]; };
+    const CpuQ8_1* xq = reinterpret_cast<const CpuQ8_1*>(x_q8);
+    for (int b = 0; b < batch; ++b) {
+        const int* cids = cand_ids + (size_t)b * (size_t)n_cand;
+        const float* xbf = x_f32 + (size_t)b * (size_t)k_dim;
+        const CpuQ8_1* xbq = xq + (size_t)b * (size_t)nblk;
+        float g0 = -1e30f, g1 = -1e30f;
+        int gi0 = 0, gi1 = 0;
+        for (int c = 0; c < n_cand; ++c) {
+            int vid = cids[c];
+            float acc = 0.0f;
+            if (is_q4) {
+                const uint8_t* wrow = w_q4 + (size_t)vid * rbytes;
+                const uint16_t* wd = reinterpret_cast<const uint16_t*>(wrow + (size_t)nblk * 16u);
+                for (int bi = 0; bi < nblk; ++bi) {
+                    const uint8_t* qs = wrow + (size_t)bi * 16u;
+                    const CpuQ8_1& xb = xbq[bi];
+                    int32_t si = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        uint8_t byte = qs[j];
+                        si += (int32_t)(byte & 0x0F) * (int32_t)xb.q[j];
+                        si += (int32_t)(byte >> 4) * (int32_t)xb.q[j + 16];
+                    }
+                    acc += f16_to_f32_cpu(wd[bi]) * xb.d * (float)(si - 8 * xb.s);
+                }
+            } else {
+                const uint16_t* wrow = w_bf16 + (size_t)vid * (size_t)k_dim;
+                for (int d = 0; d < k_dim; ++d) {
+                    uint32_t bits = (uint32_t)wrow[d] << 16;
+                    float wv;
+                    std::memcpy(&wv, &bits, 4);
+                    acc += wv * xbf[d];
+                }
+            }
+            if (softcap > 0.0f) acc = softcap * std::tanh(acc / softcap);
+            if (acc > g0) {
+                if (vid != gi0) { g1 = g0; gi1 = gi0; }
+                g0 = acc; gi0 = vid;
+            } else if (acc > g1 && vid != gi0) {
+                g1 = acc; gi1 = vid;
+            }
+        }
+        out_top_ids[b * 2 + 0] = gi0;
+        out_top_ids[b * 2 + 1] = gi1;
+        out_top_vals[b * 2 + 0] = g0;
+        out_top_vals[b * 2 + 1] = g1;
+    }
+    return 0;
+}
 }

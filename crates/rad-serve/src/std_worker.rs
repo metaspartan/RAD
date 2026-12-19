@@ -1920,6 +1920,11 @@ pub(crate) fn run_standard_worker(
                 "none"
             };
             ui.on_slot_prefill_done(seq, prompt_n, cached_n, pp_ms, slot_spec);
+            if seq == 0 {
+                if let Some(ref mut ds) = dstreamer {
+                    ds.index_prompt(&job.prompt_ids, cur_tok);
+                }
+            }
             let suffix = if suffix_enabled && runtime_spec_enabled && grammar.is_none() {
                 let mut si = SuffixIndex::new();
                 si.index_prompt(&job.prompt_ids);
@@ -2004,6 +2009,11 @@ pub(crate) fn run_standard_worker(
                     metrics.observe_ttft(pp_s);
                     let slot_spec = if dstreamer.is_some() && runtime_spec_enabled { "dstreamer" } else if pf.use_ubt && ubtree.is_some() { "dflash" } else if suffix_enabled { "suffix" } else { "none" };
                     ui.on_slot_prefill_done(pf.seq, prompt_n, pf.cached_n, pp_ms, slot_spec);
+                    if pf.seq == 0 {
+                        if let Some(ref mut ds) = dstreamer {
+                            ds.index_prompt(&pf.job.prompt_ids, cur_tok);
+                        }
+                    }
                     let suffix = if suffix_enabled && runtime_spec_enabled && pf.grammar.is_none() {
                         let mut si = SuffixIndex::new();
                         si.index_prompt(&pf.job.prompt_ids);
@@ -2167,24 +2177,20 @@ pub(crate) fn run_standard_worker(
                     ))
                 };
                 let step_res = (|| -> anyhow::Result<(Vec<i32>, i32, bool)> {
-                    let chain = ds.draft_chain_seq(0, slot.cur_tok, &mut engine, Some(eff_k))?;
-                    let k = chain.len();
-                    let parents: Vec<i32> = (0..k).map(|i| i as i32 - 1).collect();
-                    let depths: Vec<i32> = (0..k).map(|i| i as i32).collect();
-                    let anc: Vec<u64> = (0..k).map(|i| if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 }).collect();
+                    let prop = ds.draft_tree_seq(0, slot.cur_tok, &mut engine, Some(eff_k))?;
                     let pos0 = engine.pos;
                     let preds = tp_exec(
                         tp_ref,
                         || TpCmd::VerifyUbtree {
-                            tokens: chain.clone(),
-                            parents: parents.clone(),
-                            depths: depths.clone(),
-                            anc: anc.clone(),
+                            tokens: prop.tokens.clone(),
+                            parents: prop.parents.clone(),
+                            depths: prop.depths.clone(),
+                            anc: prop.anc.clone(),
                         },
-                        || engine.verify_ubtree_sampled(&chain, &parents, &depths, &anc, &[], sample_cfg),
+                        || engine.verify_ubtree_sampled(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &[], sample_cfg),
                     )?;
-                    let mut path: Vec<i32> = Vec::with_capacity(k);
-                    let mut extra: Vec<i32> = Vec::with_capacity(k);
+                    let mut path: Vec<i32> = Vec::with_capacity(prop.tokens.len());
+                    let mut extra: Vec<i32> = Vec::with_capacity(prop.tokens.len());
                     path.push(0);
                     let mut cur = 0usize;
                     let last_pred;
@@ -2200,8 +2206,8 @@ pub(crate) fn run_standard_worker(
                             last_pred = pred;
                             break;
                         }
-                        if cur + 1 < k && chain[cur + 1] == pred {
-                            cur += 1;
+                        if let Some(ch) = (1..prop.tokens.len()).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
+                            cur = ch;
                             path.push(cur as i32);
                             extra.push(pred);
                         } else {
@@ -2225,6 +2231,8 @@ pub(crate) fn run_standard_worker(
                         }
                     }
                     tp_exec(tp_ref, || TpCmd::CommitUbtree { path: path.clone() }, || engine.commit_ubtree_async(&path))?;
+                    ds.observe_tokens(&extra);
+                    ds.observe_tokens(&[last_pred]);
                     Ok((extra, last_pred, cancelled_early))
                 })();
                 match step_res {

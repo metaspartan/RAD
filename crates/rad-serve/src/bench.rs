@@ -161,8 +161,10 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
         }
 
         engine.reset();
+        ds.reset_suffix();
         let mut ds_toks = Vec::with_capacity(parity_n);
         let mut ct = engine.prefill(&pids)?;
+        ds.index_prompt(&pids, ct);
         while ds_toks.len() < ar_toks.len() {
             let remain = ar_toks.len() - ds_toks.len();
             let res = ds.verify_and_commit_single(&mut engine, ct, None, Some(win_k.min(remain).max(1)))?;
@@ -190,10 +192,21 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             }
         );
 
-        let prompts: [(&str, &str); 3] = [
+        let mut ds_long_code_ctx = String::from("Here is an existing Rust networking library:\n```rust\n");
+        for i in 0..38 {
+            ds_long_code_ctx.push_str(&format!(
+                "pub struct BufferPool{i} {{ cap: usize, used: usize }}\nimpl BufferPool{i} {{ pub fn new(cap: usize) -> Self {{ Self {{ cap, used: 0 }} }} pub fn remaining(&self) -> usize {{ self.cap - self.used }} }}\n"
+            ));
+        }
+        ds_long_code_ctx.push_str("```\nNow write a complete Python implementation of quicksort and mergesort with a benchmark comparing them on random arrays.");
+        let ds_rewrite_src = "pub struct CachePool {\n    pub cap: usize,\n    pub used: usize,\n    pub hits: u64,\n    pub misses: u64,\n}\nimpl CachePool {\n    pub fn new(cap: usize) -> Self {\n        Self { cap, used: 0, hits: 0, misses: 0 }\n    }\n    pub fn remaining(&self) -> usize {\n        self.cap.saturating_sub(self.used)\n    }\n    pub fn alloc(&mut self, n: usize) -> bool {\n        if self.remaining() < n { return false; }\n        self.used += n;\n        self.hits += 1;\n        true\n    }\n    pub fn free(&mut self, n: usize) {\n        self.used = self.used.saturating_sub(n);\n    }\n}\n";
+        let ds_rewrite_prompt = format!("Rewrite this exact Rust code with only the struct renamed to KvCachePool (keep every method identical):\n```rust\n{ds_rewrite_src}```");
+        let prompts: [(&str, &str); 5] = [
             ("Code", "Show me a Python implementation of quicksort and mergesort with a benchmark comparing them on random arrays."),
+            ("Code (2K ctx)", &ds_long_code_ctx),
             ("Math", "Derive the closed-form formula for the sum of squares 1^2 + 2^2 + ... + n^2 step by step and verify for n=5."),
             ("Prose", "Explain how modern GPU memory hierarchies work, from registers to L1/L2 caches and HBM, and why memory bandwidth limits LLM decoding."),
+            ("Code Rewrite (Suffix+UBTree)", &ds_rewrite_prompt),
         ];
         for (label, text) in prompts {
             let p = format_prompt_for_arch(
@@ -203,47 +216,69 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             );
             let ids: Vec<i32> = tokenizer.encode(p, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
             engine.reset();
+            ds.reset_suffix();
             let mut ct = engine.prefill(&ids)?;
+            ds.index_prompt(&ids, ct);
             let mut gen = 0usize;
             let mut rounds = 0usize;
             let mut d_ms = 0.0f64;
             let mut v_ms = 0.0f64;
+            let mut c_ms = 0.0f64;
             let t1 = Instant::now();
             while gen < 160 {
                 if engine.is_eos(ct) { break; }
                 let td0 = Instant::now();
-                let chain = ds.draft_chain_seq(0, ct, &mut engine, Some(win_k))?;
+                let prop = ds.draft_tree_seq(0, ct, &mut engine, Some(win_k))?;
                 d_ms += td0.elapsed().as_secs_f64() * 1000.0;
-                let k = chain.len();
-                let parents: Vec<i32> = (0..k).map(|i| i as i32 - 1).collect();
-                let depths: Vec<i32> = (0..k).map(|i| i as i32).collect();
-                let anc: Vec<u64> = (0..k).map(|i| if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 }).collect();
                 let tv0 = Instant::now();
-                let preds = engine.verify_ubtree(&chain, &parents, &depths, &anc, &[])?;
-                let (n_emit, next_tok) = rad_core::dstreamer::verify_accept_chain_greedy(&chain, &preds);
-                let path: Vec<i32> = (0..n_emit as i32).collect();
-                engine.commit_ubtree_async(&path)?;
-                engine.sync_stream();
+                let preds = engine.verify_ubtree(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &[])?;
                 v_ms += tv0.elapsed().as_secs_f64() * 1000.0;
-                gen += n_emit;
+                let mut path: Vec<i32> = Vec::with_capacity(prop.tokens.len());
+                let mut obs: Vec<i32> = Vec::with_capacity(prop.tokens.len());
+                let mut cur = 0usize;
+                path.push(0);
+                let next_tok;
+                loop {
+                    let pred = preds[cur];
+                    if engine.is_eos(pred) {
+                        next_tok = pred;
+                        break;
+                    }
+                    if let Some(ch) = (1..prop.tokens.len()).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
+                        path.push(ch as i32);
+                        obs.push(prop.tokens[ch]);
+                        cur = ch;
+                    } else {
+                        next_tok = pred;
+                        break;
+                    }
+                }
+                let tc0 = Instant::now();
+                engine.commit_ubtree_async(&path)?;
+                obs.push(next_tok);
+                ds.observe_tokens(&obs);
+                c_ms += tc0.elapsed().as_secs_f64() * 1000.0;
+                gen += path.len();
                 rounds += 1;
                 ct = next_tok;
             }
+            engine.sync_stream();
             let dt = t1.elapsed().as_secs_f64();
             let tps = gen as f64 / dt.max(1e-9);
             let speedup = tps / tg128_tps.max(1e-6);
             let avg_acc = gen as f64 / rounds.max(1) as f64;
             let r_f = rounds.max(1) as f64;
             println!(
-                "| {} ({}) | {:.1} tok/s ({:.2}x) | avg_acc={:.2}/K={} ({gen} tok/{rounds} rds, draft={:.2}ms ver={:.2}ms) |",
+                "| Single-User {} ({} K={}) | {:.1} tok/s ({:.2}x) | emit={:.2}, draft={:.2}ms, verify={:.2}ms, commit={:.2}ms |",
                 label,
                 ds.mode_label(),
+                win_k,
                 tps,
                 speedup,
                 avg_acc,
-                win_k,
                 d_ms / r_f,
-                v_ms / r_f
+                v_ms / r_f,
+                c_ms / r_f
             );
         }
     }
@@ -700,6 +735,54 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             let agg = tot as f64 / t1.elapsed().as_secs_f64();
             let per_u = agg / b as f64;
             println!("| Multi-User B={b} (Continuous Batching) | {:.1} agg tok/s | {:.1} tok/s/user (ITL {:.1}ms) |", agg, per_u, 1000.0 / per_u);
+
+            if let Some(ref mut ds) = ds_drafter {
+                let win_k = if opts.dstreamer_window >= 2 { opts.dstreamer_window } else { ds.window_size() };
+                let mk = win_k.min(ds.cfg.n_mask).min(8).max(2);
+                let mut cur_s = vec![0i32; b];
+                for u in 0..b {
+                    engine.reset_seq(u);
+                    cur_s[u] = engine.prefill_seq(u, &mids)?;
+                }
+                let mut tot_s = 0usize;
+                let mut rds_s = 0usize;
+                let t2 = Instant::now();
+                let target_toks = b * 96;
+                while tot_s < target_toks {
+                    let chains = ds.draft_multi(&seqs, &cur_s, &mut engine, mk)?;
+                    let mut offsets = Vec::with_capacity(b);
+                    let mut off = 0usize;
+                    for ch in &chains {
+                        offsets.push(off);
+                        off += ch.len();
+                    }
+                    let sample_none = vec![None; b];
+                    let preds = engine.verify_multi_chains(&seqs, &chains, &[], &sample_none)?;
+                    let mut acc_lens = Vec::with_capacity(b);
+                    let mut acc_tokens: Vec<Vec<i32>> = Vec::with_capacity(b);
+                    for u in 0..b {
+                        let (n_e, nxt) = rad_core::dstreamer::verify_accept_chain_greedy(&chains[u], &preds[u]);
+                        acc_lens.push(n_e);
+                        acc_tokens.push(chains[u][..n_e].to_vec());
+                        cur_s[u] = nxt;
+                        tot_s += n_e;
+                    }
+                    engine.commit_multi_chains_async(&seqs, &offsets, &acc_lens, &acc_tokens)?;
+                    rds_s += 1;
+                }
+                engine.sync_stream();
+                let agg_s = tot_s as f64 / t2.elapsed().as_secs_f64();
+                let per_us = agg_s / b as f64;
+                let avg_u = tot_s as f64 / (rds_s.max(1) * b) as f64;
+                println!(
+                    "| Multi-User B={b} ({} Spec, 0B draft KV) | {:.1} agg tok/s ({:.2}x vs AR) | {:.1} tok/s/user, avg_acc={:.2}/K={mk} |",
+                    ds.mode_label(),
+                    agg_s,
+                    agg_s / agg.max(1e-6),
+                    per_us,
+                    avg_u
+                );
+            }
         }
     }
     Ok(())

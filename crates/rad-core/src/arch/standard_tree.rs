@@ -1979,6 +1979,76 @@ impl StandardLlm {
         Ok(toks)
     }
 
+    pub fn lm_head_logits_into_tree_buf(
+        &mut self,
+        q4_head: Option<&crate::weights::GpuLinear>,
+        hidden_f32: *const f32,
+        n_rows: usize,
+    ) -> Result<*const f32> {
+        self.ensure_tree_state(n_rows.max(16))?;
+        let s = self.stream;
+        let vocab = self.cfg.vocab_size;
+        let logits_ptr = self.tree_state.as_ref().unwrap().d_tree_logits.ptr as *mut f32;
+        if let Some(q4h) = q4_head {
+            q4h.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, n_rows)?;
+        } else if let Some(ref head) = self.lm_head {
+            head.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, n_rows)?;
+        } else {
+            let n_embd = self.cfg.n_embd as i32;
+            match self.tok_embd_fmt {
+                41 => unsafe {
+                    ops_ext::rad_llm_gemm_q1_0(s, self.tok_embd.ptr as *const u8, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                42 => unsafe {
+                    ops_ext::rad_llm_gemm_q2_0(s, self.tok_embd.ptr as *const u8, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                8 => unsafe {
+                    ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, n_rows as i32);
+                    ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                2 => unsafe {
+                    ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, n_rows as i32);
+                    ops::rad_gemm_q4_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                30 => unsafe {
+                    ops::rad_gemm_bf16(s, self.tok_embd.ptr as *const u16, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                _ => unsafe {
+                    ops::rad_gemm_f32(s, self.tok_embd.ptr as *const f32, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+            }
+        }
+        Ok(logits_ptr as *const f32)
+    }
+
+    pub fn shortlist_lm_head_params(
+        &self,
+        q4_head: Option<&crate::weights::GpuLinear>,
+    ) -> Option<(*const u8, *const u16, i32, f32)> {
+        let cap = self.cfg.final_logit_softcap;
+        if let Some(q4h) = q4_head {
+            if matches!(q4h.fmt, LinearFormat::Q4_0) {
+                return Some((q4h.w.ptr as *const u8, std::ptr::null(), 1, cap));
+            }
+            if matches!(q4h.fmt, LinearFormat::Bf16) {
+                return Some((std::ptr::null(), q4h.w.ptr as *const u16, 0, cap));
+            }
+        }
+        if let Some(ref head) = self.lm_head {
+            if matches!(head.fmt, LinearFormat::Q4_0) {
+                return Some((head.w.ptr as *const u8, std::ptr::null(), 1, cap));
+            }
+            if matches!(head.fmt, LinearFormat::Bf16) {
+                return Some((std::ptr::null(), head.w.ptr as *const u16, 0, cap));
+            }
+        } else if self.tok_embd_fmt == 2 {
+            return Some((self.tok_embd.ptr as *const u8, std::ptr::null(), 1, cap));
+        } else if self.tok_embd_fmt == 30 {
+            return Some((std::ptr::null(), self.tok_embd.ptr as *const u16, 0, cap));
+        }
+        None
+    }
+
     pub fn prefill_for_mtp(&mut self, tokens: &[i32]) -> Result<(i32, DevBuf)> {
         if tokens.is_empty() {
             anyhow::bail!("empty prompt");
