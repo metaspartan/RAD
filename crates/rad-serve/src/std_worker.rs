@@ -309,7 +309,319 @@ pub(crate) fn format_prompt_for_arch_with_tools_effort(
             out.push_str("<start_of_turn>model\n");
             (out, images, Vec::new())
         }
+        ArchKind::MuseGlimmer => {
+            format_muse_glimmer_prompt(messages, tools, thinking, reasoning_effort, &mut images)
+        }
     }
+}
+
+fn mg_esc(s: &str) -> String {
+    s.replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+fn mg_esc_header(s: &str) -> String {
+    mg_esc(s).replace('\r', " ").replace('\n', " ")
+}
+
+fn mg_esc_attr(s: &str) -> String {
+    mg_esc_header(s)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn mg_render_content(val: &serde_json::Value, images: &mut Vec<String>) -> String {
+    match val {
+        serde_json::Value::String(s) => mg_esc(s),
+        serde_json::Value::Array(arr) => {
+            let mut out = String::new();
+            for part in arr {
+                let pt = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(pt, "image" | "input_image" | "image_url") {
+                    if let Some(u) = part
+                        .get("image_url")
+                        .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(|x| x.as_str())))
+                        .or_else(|| part.get("url").and_then(|v| v.as_str()))
+                        .or_else(|| part.get("image").and_then(|v| v.as_str()))
+                    {
+                        images.push(u.to_string());
+                    }
+                    out.push_str("<|patch|>");
+                } else if matches!(pt, "video" | "input_video" | "video_url") {
+                    out.push_str("<|video|>");
+                } else if matches!(pt, "text" | "input_text" | "output_text") {
+                    if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                        out.push_str(&mg_esc(t));
+                    }
+                }
+            }
+            out
+        }
+        serde_json::Value::Null => String::new(),
+        other => mg_esc(&other.to_string()),
+    }
+}
+
+fn mg_render_atem_call(tc: &serde_json::Value) -> String {
+    let f = tc.get("function").unwrap_or(tc);
+    let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+    let args_val = match f.get("arguments") {
+        Some(serde_json::Value::String(s)) => serde_json::from_str::<serde_json::Value>(s).unwrap_or(serde_json::json!({})),
+        Some(v) => v.clone(),
+        None => serde_json::json!({}),
+    };
+    let mut out = format!("<atem:function_calls>\n<atem:invoke name=\"{}\">\n", mg_esc_attr(name));
+    if let Some(obj) = args_val.as_object() {
+        for (k, v) in obj {
+            out.push_str("<atem:parameter name=\"");
+            out.push_str(&mg_esc_attr(k));
+            out.push_str("\">");
+            match v {
+                serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                serde_json::Value::Null => out.push_str("null"),
+                serde_json::Value::String(s) => out.push_str(&mg_esc(s)),
+                serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+                _ => out.push_str(&mg_esc(&serde_json::to_string(v).unwrap_or_default())),
+            }
+            out.push_str("</atem:parameter>\n");
+        }
+    }
+    out.push_str("</atem:invoke>\n</atem:function_calls>");
+    out
+}
+
+fn format_muse_glimmer_prompt(
+    messages: &[ChatMessage],
+    tools: Option<&[serde_json::Value]>,
+    thinking: bool,
+    reasoning_effort: Option<&str>,
+    images: &mut Vec<String>,
+) -> (String, Vec<String>, Vec<String>) {
+    let mut allowed = Vec::new();
+    let strength: u32 = if !thinking {
+        8
+    } else {
+        match reasoning_effort.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("low") => 8,
+            Some("medium") => 32,
+            Some("high") => 256,
+            Some("xhigh") => 512,
+            Some("off") | Some("none") => 8,
+            _ => 256,
+        }
+    };
+
+    let mut instructions: Option<String> = None;
+    let rest: &[ChatMessage] = if let Some(first) = messages.first() {
+        if first.role == "system" || first.role == "developer" {
+            let s = mg_render_content(&first.content, images)
+                .replace("Reasoning effort", "Reasoning strength")
+                .replace("Reasoning Effort", "Reasoning Strength")
+                .replace("reasoning effort", "reasoning strength")
+                .replace("REASONING EFFORT", "REASONING STRENGTH");
+            if !s.is_empty() {
+                instructions = Some(s);
+            }
+            &messages[1..]
+        } else {
+            messages
+        }
+    } else {
+        messages
+    };
+
+    let mut sys_parts: Vec<String> = vec![
+        "You are an open source large language model trained by Meta Superintelligence Labs".to_string(),
+        "Knowledge cutoff: 2026-02-28.".to_string(),
+    ];
+    if let Some(ref inst) = instructions {
+        sys_parts.push(inst.clone());
+    }
+
+    let mut first_fn_name: Option<String> = None;
+    if let Some(ts) = tools {
+        if !ts.is_empty() {
+            let mut tb = String::new();
+            tb.push_str("In this environment you have access to a set of tools you can use to answer the user's question.\n\n");
+            tb.push_str("You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n");
+            tb.push_str("<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n");
+            tb.push_str("String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n");
+            tb.push_str("Here are the functions available in JSONSchema format:\n");
+            tb.push_str("\x2f\x2f Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n\x2f\x2f Function schemas");
+            for t in ts {
+                let f = t.get("function").unwrap_or(t);
+                let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if !name.is_empty() {
+                    if first_fn_name.is_none() {
+                        first_fn_name = Some(name.clone());
+                    }
+                    allowed.push(name.clone());
+                }
+                let desc = f.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                let mut params = f.get("parameters").cloned().unwrap_or_else(|| {
+                    serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
+                });
+                if let Some(obj) = params.as_object_mut() {
+                    if obj.is_empty() {
+                        obj.insert("type".to_string(), serde_json::json!("object"));
+                        obj.insert("properties".to_string(), serde_json::json!({}));
+                        obj.insert("additionalProperties".to_string(), serde_json::json!(false));
+                    } else if !obj.contains_key("additionalProperties") {
+                        obj.insert("additionalProperties".to_string(), serde_json::json!(false));
+                    }
+                }
+                let name_j = serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".to_string());
+                let desc_j = serde_json::to_string(desc).unwrap_or_else(|_| "\"\"".to_string());
+                let params_j = serde_json::to_string(&params).unwrap_or_else(|_| "{}".to_string());
+                tb.push_str(&format!(
+                    "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+                    mg_esc(&name_j),
+                    mg_esc(&desc_j),
+                    mg_esc(&params_j)
+                ));
+            }
+            tb.push_str("\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n");
+            tb.push_str("(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n");
+            tb.push_str("to=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n");
+            tb.push_str("Tool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.");
+            sys_parts.push(tb);
+        }
+    }
+
+    let has_strength = instructions
+        .as_deref()
+        .map(|s| s.to_ascii_lowercase().contains("reasoning strength:"))
+        .unwrap_or(false);
+    if !has_strength {
+        sys_parts.push(format!("Reasoning strength: {strength}."));
+    }
+
+    let mut recips = vec!["\"self\"".to_string(), "\"commentary\"".to_string()];
+    let mut rec_block = String::from(
+        "Use the appropriate recipient for each message:\n\n\
+         - \"self\": private reasoning and tool planning.\n\
+         - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
+    );
+    if let Some(ref fname) = first_fn_name {
+        recips.push(format!("\"[func_name] (e.g., {})\"", mg_esc_header(fname)));
+        rec_block.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    recips.push("\"user\"".to_string());
+    rec_block.push_str("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: ");
+    rec_block.push_str(&recips.join(", "));
+    rec_block.push('.');
+    sys_parts.push(rec_block);
+
+    let mut out = String::from("<|begin_of_text|><|start|>system<|message|>");
+    out.push_str(&sys_parts.join("\n\n"));
+    out.push_str("<|eot|>");
+
+    for (idx, m) in rest.iter().enumerate() {
+        let role = m.role.as_str();
+        let end_tok = if idx + 1 < rest.len() && rest[idx + 1].role == role {
+            "<|eom|>"
+        } else {
+            "<|eot|>"
+        };
+        match role {
+            "system" | "developer" => {
+                out.push_str("<|start|>");
+                out.push_str(role);
+                out.push_str("<|message|>");
+                out.push_str(&mg_render_content(&m.content, images));
+                out.push_str("<|eot|>");
+            }
+            "user" => {
+                out.push_str("<|start|>user<|message|>");
+                out.push_str(&mg_render_content(&m.content, images));
+                out.push_str("<|eot|>");
+            }
+            "tool" => {
+                let tname = m
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        let tcid = m.tool_call_id.as_deref()?;
+                        for prev in messages {
+                            if let Some(ref tcs) = prev.tool_calls {
+                                for tc in tcs {
+                                    if tc.get("id").and_then(|v| v.as_str()) == Some(tcid) {
+                                        if let Some(n) = tc.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()) {
+                                            return Some(n.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(tcid.to_string())
+                    })
+                    .unwrap_or_else(|| "tool".to_string());
+                out.push_str("<|start|>tool ");
+                out.push_str(&mg_esc_header(&tname));
+                out.push_str("<|message|><tool_output name=\"");
+                out.push_str(&mg_esc_attr(&tname));
+                out.push_str("\">\n");
+                out.push_str(&mg_render_content(&m.content, images));
+                out.push_str("\n</tool_output><|eot|>");
+            }
+            "assistant" => {
+                let reasoning = m.reasoning_content.as_deref().unwrap_or("");
+                if !reasoning.is_empty() {
+                    out.push_str("<|start|>assistant to=self<|message|>");
+                    out.push_str(&mg_esc(reasoning));
+                    out.push_str("<|eom|>");
+                }
+                let body = mg_render_content(&m.content, images);
+                if let Some(ref tcs) = m.tool_calls {
+                    if !tcs.is_empty() {
+                        if !body.is_empty() {
+                            out.push_str("<|start|>assistant to=commentary<|message|>");
+                            out.push_str(&body);
+                            out.push_str("<|eom|>");
+                        }
+                        for (ti, tc) in tcs.iter().enumerate() {
+                            let fname = tc
+                                .get("function")
+                                .and_then(|f| f.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tool");
+                            out.push_str("<|start|>assistant to=");
+                            out.push_str(&mg_esc_header(fname));
+                            out.push_str("<|message|>");
+                            out.push_str(&mg_render_atem_call(tc));
+                            out.push_str(if ti + 1 == tcs.len() { end_tok } else { "<|eom|>" });
+                        }
+                        continue;
+                    }
+                }
+                if !body.is_empty() || reasoning.is_empty() {
+                    out.push_str("<|start|>assistant to=user<|message|>");
+                    out.push_str(&body);
+                    out.push_str("<|eot|>");
+                }
+            }
+            other => {
+                out.push_str("<|start|>");
+                out.push_str(&mg_esc_header(other));
+                out.push_str("<|message|>");
+                out.push_str(&mg_render_content(&m.content, images));
+                out.push_str("<|eot|>");
+            }
+        }
+    }
+
+    if thinking || !allowed.is_empty() {
+        out.push_str("<|start|>assistant");
+    } else {
+        out.push_str("<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>");
+    }
+    (out, images.clone(), allowed)
 }
 
 struct StdActiveSlot {

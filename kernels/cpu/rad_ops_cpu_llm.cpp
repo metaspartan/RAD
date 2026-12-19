@@ -190,6 +190,8 @@ RAD_API int rad_llm_scale_add(void*, float* dst, const float* src, float scale, 
 }
 
 RAD_API int rad_llm_post_res_rmsnorm_q8(void* s, float* cur, const float* delta, const float* post_w, const float* norm_w, float* norm_out, void* q8_out, int n, int b, float eps, float offset, int write_q8) {
+    int want_q8 = (write_q8 & 1) != 0 ? 1 : 0;
+    float peps = ((write_q8 & 2) != 0) ? 1e-8f : eps;
     std::vector<float> tmp((size_t)n);
     std::vector<float> out_scratch(norm_out ? 0 : (size_t)n * (size_t)b);
     float* out_base = norm_out ? norm_out : out_scratch.data();
@@ -198,7 +200,7 @@ RAD_API int rad_llm_post_res_rmsnorm_q8(void* s, float* cur, const float* delta,
         if (delta) {
             const float* d = delta + (size_t)t * n;
             if (post_w) {
-                rad_cpu::rmsnorm_row(d, post_w, tmp.data(), n, eps, offset);
+                rad_cpu::rmsnorm_row(d, post_w, tmp.data(), n, peps, offset);
                 for (int i = 0; i < n; ++i) c[i] += tmp[i];
             } else {
                 for (int i = 0; i < n; ++i) c[i] += d[i];
@@ -206,7 +208,7 @@ RAD_API int rad_llm_post_res_rmsnorm_q8(void* s, float* cur, const float* delta,
         }
         rad_cpu::rmsnorm_row(c, norm_w, out_base + (size_t)t * n, n, eps, offset);
     }
-    if (write_q8 && q8_out) rad_quantize_q8_1(s, out_base, q8_out, n, b);
+    if (want_q8 && q8_out) rad_quantize_q8_1(s, out_base, q8_out, n, b);
     return 0;
 }
 

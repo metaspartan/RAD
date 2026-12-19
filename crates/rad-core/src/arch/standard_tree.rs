@@ -423,6 +423,64 @@ impl StandardLlm {
         if rc != 0 {
             anyhow::bail!("rad_llm_embed_lookup failed rc={rc}");
         }
+        if let Some(ref ones) = self.embed_norm_ones {
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(
+                    stream,
+                    dst_f32 as *const f32,
+                    ones.ptr as *const f32,
+                    dst_f32,
+                    self.cfg.n_embd as i32,
+                    b as i32,
+                    self.cfg.rms_eps,
+                    0.0,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn embed_tokens_raw_into_dev_on(
+        &self,
+        stream: rad_hip::HipStream,
+        d_toks: *const i32,
+        dst_f32: *mut f32,
+        b: usize,
+    ) -> Result<()> {
+        if let Some(ref he) = self.host_embd {
+            let mut host_toks = vec![0i32; b];
+            unsafe {
+                let rc_s = rad_hip::hipStreamSynchronize(stream);
+                if rc_s != rad_hip::HIP_SUCCESS {
+                    anyhow::bail!("embed_tokens_raw_into_dev_on sync failed rc={rc_s}");
+                }
+                let rc_c = rad_hip::hipMemcpy(
+                    host_toks.as_mut_ptr() as *mut core::ffi::c_void,
+                    d_toks as *const core::ffi::c_void,
+                    b * 4,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                );
+                if rc_c != rad_hip::HIP_SUCCESS {
+                    anyhow::bail!("embed_tokens_raw_into_dev_on d2h failed rc={rc_c}");
+                }
+            }
+            return he.lookup_batch_to_raw_dev(stream, &host_toks, dst_f32);
+        }
+        let rc = unsafe {
+            ops_ext::rad_llm_embed_lookup(
+                stream,
+                self.tok_embd.ptr as *const u8,
+                d_toks,
+                dst_f32,
+                self.cfg.n_embd as i32,
+                b as i32,
+                self.tok_embd_fmt,
+                self.cfg.embd_scale,
+            )
+        };
+        if rc != 0 {
+            anyhow::bail!("rad_llm_embed_lookup failed rc={rc}");
+        }
         Ok(())
     }
 
@@ -835,7 +893,7 @@ impl StandardLlm {
                         b as i32,
                         self.cfg.rms_eps,
                         self.cfg.norm_weight_offset,
-                        attn_fuse_q8,
+                        attn_fuse_q8 | self.post_norm_flag(),
                     );
                 }
             }
@@ -1040,7 +1098,47 @@ impl StandardLlm {
                     let max_qkv_b = if cfg!(target_os = "macos") { 64 } else if gqa.wq.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
                     let min_qkv_b = if gqa.wq.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
                     let mut qkv_done = false;
-                    if b >= min_qkv_b && b <= max_qkv_b && matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gqa.wq.fmt == gqa.wk.fmt && gqa.wq.fmt == gqa.wv.fmt && gqa.wq.bias.is_none() && gqa.wk.bias.is_none() && gqa.wv.bias.is_none() {
+                    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                    let mut attn_gate_done = false;
+                    #[cfg(target_os = "macos")]
+                    if !gqa.q_has_gate
+                        && b >= 2
+                        && b <= 64
+                        && gqa.wq.fmt == LinearFormat::Q4_0
+                        && gqa.wk.fmt == LinearFormat::Q4_0
+                        && gqa.wv.fmt == LinearFormat::Q4_0
+                        && gqa.wq.bias.is_none()
+                        && gqa.wk.bias.is_none()
+                        && gqa.wv.bias.is_none()
+                    {
+                        if let Some(ref ag) = gqa.attn_gate {
+                            if ag.fmt == LinearFormat::Q4_0 && ag.bias.is_none() && ag.n_in == gqa.wq.n_in {
+                                attn_gate_done = unsafe {
+                                    ops_ext::rad_llm_qkvg_q4_b4(
+                                        s,
+                                        gqa.wq.w.ptr as *const u8,
+                                        gqa.wk.w.ptr as *const u8,
+                                        gqa.wv.w.ptr as *const u8,
+                                        ag.w.ptr as *const u8,
+                                        self.xq_buf.ptr,
+                                        q_proj_dst,
+                                        self.k_buf.ptr as *mut f32,
+                                        self.v_buf.ptr as *mut f32,
+                                        self.head_gate_buf.ptr as *mut f32,
+                                        gqa.wq.n_out as i32,
+                                        gqa.wk.n_out as i32,
+                                        ag.n_out as i32,
+                                        gqa.wq.n_in as i32,
+                                        b as i32,
+                                    ) == 0
+                                };
+                                if attn_gate_done {
+                                    qkv_done = true;
+                                }
+                            }
+                        }
+                    }
+                    if !qkv_done && b >= min_qkv_b && b <= max_qkv_b && matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gqa.wq.fmt == gqa.wk.fmt && gqa.wq.fmt == gqa.wv.fmt && gqa.wq.bias.is_none() && gqa.wk.bias.is_none() && gqa.wv.bias.is_none() {
                         let k_arg = if gqa.wq.fmt == LinearFormat::Q8_0 { -(gqa.wq.n_in as i32) } else { gqa.wq.n_in as i32 };
                         qkv_done = unsafe { ops_ext::rad_llm_qkv_q4_b4(s, gqa.wq.w.ptr as *const u8, gqa.wk.w.ptr as *const u8, gqa.wv.w.ptr as *const u8, self.xq_buf.ptr, q_proj_dst, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *mut f32, gqa.wq.n_out as i32, gqa.wk.n_out as i32, k_arg, b as i32) == 0 };
                     }
@@ -1061,8 +1159,10 @@ impl StandardLlm {
                                 b as i32,
                             );
                         }
-                    } else if let Some(ref ag) = gqa.attn_gate {
-                        ag.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.head_gate_buf.ptr as *mut f32, b)?;
+                    } else if !attn_gate_done {
+                        if let Some(ref ag) = gqa.attn_gate {
+                            ag.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.head_gate_buf.ptr as *mut f32, b)?;
+                        }
                     }
                     let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                     let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
@@ -1220,6 +1320,8 @@ impl StandardLlm {
                         }
                         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
                         let mut gqa_rot_fused = false;
+                        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                        let mut wo_q8_ready = false;
                         if gqa.q_has_gate {
                             #[cfg(target_os = "macos")]
                             if gqa.rot_o && (gqa.wo.n_in & 1023) == 0 && gqa.wo.n_in == self.cfg.n_head * self.cfg.head_dim {
@@ -1247,19 +1349,44 @@ impl StandardLlm {
                                     b as i32,
                                 );
                             }
-                        } else if gqa.attn_gate.is_some() {
-                            ops_ext::rad_llm_head_gate_mul(
-                                s,
-                                self.attn_out.ptr as *mut f32,
-                                self.head_gate_buf.ptr as *const f32,
-                                self.xq_buf.ptr,
-                                self.cfg.n_head as i32,
-                                self.cfg.head_dim as i32,
-                                b as i32,
-                                0,
-                            );
+                        } else if let Some(ref ag) = gqa.attn_gate {
+                            if ag.n_out == self.cfg.n_head * self.cfg.head_dim {
+                                #[cfg(target_os = "macos")]
+                                if !gqa.rot_o && matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                                    wo_q8_ready = ops_ext::rad_llm_elem_gate_mul_q8(
+                                        s,
+                                        self.attn_out.ptr as *const f32,
+                                        self.head_gate_buf.ptr as *const f32,
+                                        self.xq_buf.ptr,
+                                        (self.cfg.n_head * self.cfg.head_dim) as i32,
+                                        b as i32,
+                                    ) == 0;
+                                }
+                                if !wo_q8_ready {
+                                    ops_ext::rad_llm_elem_gate_mul(
+                                        s,
+                                        self.attn_out.ptr as *mut f32,
+                                        self.head_gate_buf.ptr as *const f32,
+                                        (self.cfg.n_head * self.cfg.head_dim) as i32,
+                                        b as i32,
+                                    );
+                                }
+                            } else {
+                                ops_ext::rad_llm_head_gate_mul(
+                                    s,
+                                    self.attn_out.ptr as *mut f32,
+                                    self.head_gate_buf.ptr as *const f32,
+                                    self.xq_buf.ptr,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.head_dim as i32,
+                                    b as i32,
+                                    0,
+                                );
+                            }
                         }
-                        if gqa_rot_fused {
+                        if wo_q8_ready {
+                            gqa.wo.matmul_prequant(s, self.xq_buf.ptr, self.attn_out.ptr as *const f32, self.proj_out.ptr as *mut f32, b)?;
+                        } else if gqa_rot_fused {
                             gqa.wo.matmul(s, self.rot_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                         } else if gqa.rot_o {
                             if let Some(ref h) = self.hadamard {
@@ -1341,7 +1468,7 @@ impl StandardLlm {
                         b as i32,
                         self.cfg.rms_eps,
                         self.cfg.norm_weight_offset,
-                        ffn_fuse_q8,
+                        ffn_fuse_q8 | self.post_norm_flag(),
                     );
                 }
             }
@@ -1484,7 +1611,7 @@ impl StandardLlm {
                 } else {
                     if let Some(ref pfn) = layer.post_ffn_norm {
                         unsafe {
-                            ops_ext::rad_llm_rmsnorm(s, self.proj_out.ptr as *const f32, pfn.ptr as *const f32, self.proj_out.ptr as *mut f32, n_embd_i, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset);
+                            ops_ext::rad_llm_rmsnorm(s, self.proj_out.ptr as *const f32, pfn.ptr as *const f32, self.proj_out.ptr as *mut f32, n_embd_i, b as i32, self.cfg.post_norm_eps, self.cfg.norm_weight_offset);
                         }
                     }
                     unsafe {

@@ -950,7 +950,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
                                 .and_then(|s| s.to_str())
                                 .map(|n| {
                                     let l = n.to_ascii_lowercase();
-                                    l.contains("mmproj") || l.contains("lora")
+                                    l.contains("mmproj") || l.contains("lora") || l.starts_with("dflash")
                                 })
                                 .unwrap_or(false)
                     })
@@ -983,6 +983,31 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         } else {
             resolve_sibling(&model, &["dflash2/model.safetensors"])
         };
+        if dflash2.is_none() {
+            let p = Path::new(&model);
+            let dir = if p.is_dir() { p } else { p.parent().unwrap_or(Path::new(".")) };
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                let mut cands: Vec<String> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|f| {
+                        f.is_file()
+                            && f.file_name()
+                                .and_then(|s| s.to_str())
+                                .map(|n| {
+                                    let lo = n.to_ascii_lowercase();
+                                    lo.starts_with("dflash") && lo.ends_with(".gguf")
+                                })
+                                .unwrap_or(false)
+                    })
+                    .filter_map(|f| f.to_str().map(|s| s.to_string()))
+                    .collect();
+                cands.sort();
+                if let Some(found) = cands.into_iter().next() {
+                    dflash2 = Some(found);
+                }
+            }
+        }
     }
     if dspark.is_none() {
         dspark = resolve_sibling(&model, &["dspark-Inkling-2-Mini-Q8_0.gguf", "dspark.gguf"]);
@@ -1189,6 +1214,12 @@ pub(crate) fn load_vision(opts: &CliOpts) -> anyhow::Result<Option<VisionEncoder
 }
 
 fn resolve_image_tok_id(arch: ArchKind, tok: &Tokenizer) -> Option<i32> {
+    if arch == ArchKind::MuseGlimmer {
+        if let Some(id) = tok.token_to_id("<|patch|>") {
+            return Some(id as i32);
+        }
+        return Some(200092);
+    }
     if matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe | ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2) {
         if let Some(id) = tok.token_to_id("<|image_pad|>") {
             return Some(id as i32);
@@ -1199,6 +1230,7 @@ fn resolve_image_tok_id(arch: ArchKind, tok: &Tokenizer) -> Option<i32> {
     }
     tok.token_to_id("<|content_image|>")
         .or_else(|| tok.token_to_id("<|image_pad|>"))
+        .or_else(|| tok.token_to_id("<|patch|>"))
         .or_else(|| tok.token_to_id("<image>"))
         .map(|id| id as i32)
 }

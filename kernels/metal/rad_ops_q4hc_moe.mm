@@ -1398,6 +1398,21 @@ int rad_llm_pair_q4_b14(hipStream_t s, const uint8_t* wa, const uint8_t* wb, con
     return 0;
 }
 
+int rad_llm_qkvg_q4_b4(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const uint8_t* wg, const void* xq, float* q, float* k, float* v, float* g, int n_q, int n_kv, int n_g, int k_dim, int b) {
+    if (!rad_mtl_has_nax() || k_dim <= 0 || b < 2 || b > 256 || !rad_mtl_is_tp_q4(wq) || !rad_mtl_is_tp_q4(wk) || !rad_mtl_is_tp_q4(wv) || !rad_mtl_is_tp_q4(wg) || (k_dim & 31) != 0) return 1;
+    void* xh = rad_mtl_ensure_xf16_for_xq(s, xq, k_dim, b);
+    if (!xh) return 1;
+    uint32_t gx = qm_cdiv(n_q, 32) + 2u * qm_cdiv(n_kv, 32) + qm_cdiv(n_g, 32);
+    struct { int n_q; int n_kv; int n_g; int k_dim; int b; } p{n_q, n_kv, n_g, k_dim, b};
+    const void* bufs[9] = {wq, wk, wv, wg, xh, q, k, v, g};
+    if (b <= 16) {
+        rad_mtl_dispatch(s, "mtl_nax_qkvg_q4_tp_b16", gx, 1, 1, 128, 1, 1, bufs, 9, &p, sizeof(p));
+    } else {
+        rad_mtl_dispatch(s, "mtl_nax_qkvg_q4_tp_b64", gx, qm_cdiv(b, 32), 1, 128, 1, 1, bufs, 9, &p, sizeof(p));
+    }
+    return 0;
+}
+
 int rad_llm_qkv_q4_b4(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k, float* v, int n_q, int n_kv, int k_dim, int b) {
     if (!rad_mtl_has_nax() || k_dim <= 0 || b < 2 || b > 256 || !rad_mtl_is_tp_q4(wq) || !rad_mtl_is_tp_q4(wk) || !rad_mtl_is_tp_q4(wv) || (k_dim & 31) != 0) return 1;
     void* xh = rad_mtl_ensure_xf16_for_xq(s, xq, k_dim, b);
