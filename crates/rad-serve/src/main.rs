@@ -1536,7 +1536,9 @@ pub(crate) fn spawn_llm_runtime_from_path(
     let models_dir_cur = ui.get_models_dir();
     let raw_drafter_spec = match drafter_override.as_deref().map(|s| s.trim()) {
         Some("none") | Some("off") => None,
-        Some("auto") | None | Some("") => auto_detect_llm_drafter(&resolved, models_dir_cur.as_deref()),
+        Some("auto") | Some("auto:dstreamer") | None | Some("") => auto_detect_llm_drafter(&resolved, models_dir_cur.as_deref()),
+        Some("auto:dflash2") => auto_detect_llm_drafter(&resolved, models_dir_cur.as_deref())
+            .map(|s| s.trim_start_matches("dstreamer:").to_string()),
         Some(custom) => Some(custom.to_string()),
     };
     let (force_dstreamer, drafter_path) = match raw_drafter_spec.as_deref() {

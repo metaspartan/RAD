@@ -1499,6 +1499,7 @@
       ? allLocal.filter((m) => m.modality === 'drafter')
       : allLocal;
     const aliasLow = String((c && c.name) || '').toLowerCase();
+    const aliases = Array.isArray(c && c.aliases) ? c.aliases.map((a) => String(a || '').toLowerCase()).filter(Boolean) : [];
     const pfLow = String((c && c.primary_file) || '').toLowerCase();
     const repoPart = String((c && c.repo) || '').split('/').pop().toLowerCase();
     return list.some((m) => {
@@ -1507,6 +1508,7 @@
       if (pfLow) {
         return mn.includes(pfLow) || mp.includes(pfLow) || (aliasLow && (mn === aliasLow || mn.includes(aliasLow)));
       }
+      if (aliases.some((a) => mn === a || mn.includes(a) || mp.includes(a))) return true;
       return (aliasLow && (mn === aliasLow || mn.includes(aliasLow) || mp.includes(aliasLow)))
         || (repoPart && (mn === repoPart || mn.includes(repoPart) || mp.includes(repoPart)));
     });
@@ -1543,17 +1545,30 @@
     }
   }
 
+  function recommendedDraftersForLlm(llmName) {
+    const low = String(llmName || '').toLowerCase();
+    if (low.includes('qwen4') || low.includes('luce')) return ['qwen4-35b-a3b-drafter'];
+    if (low.includes('muse') || low.includes('glimmer')) return ['muse-glimmer-1.5-30b-drafter'];
+    if (low.includes('inkling')) return ['inkling-2-mini-drafter'];
+    if (low.includes('glm-5.3') || low.includes('glm5.3')) return ['glm-5.3-flash-drafter'];
+    if (low.includes('qwen3-4b')) return ['dstreamer-qwen3-4b-k4', 'dstreamer-qwen3-4b-gru-k16', 'qwen3-4b-drafter'];
+    if (low.includes('ling-3') || low.includes('ling3')) {
+      return low.includes('tiny') ? ['ling-3.0-tiny-ubtree'] : ['ling-3.0-flash-ubtree'];
+    }
+    return ['qwen4-35b-a3b-drafter', 'muse-glimmer-1.5-30b-drafter'];
+  }
+
   function renderDrafterQuickPull(data) {
     const row = $('llmDrafterPullRow');
     if (!row) return;
     const local = (data && data.local) || (state.modelsData && state.modelsData.local) || [];
     const catalog = (data && data.catalog) || (state.modelsData && state.modelsData.catalog) || [];
-    const featuredNames = [
-      'dstreamer-qwen3-4b-k4',
-      'dstreamer-qwen3-4b-gru-k16',
-      'dflash2-qwen4-35b-a3b',
-      'dflash2-muse-glimmer-1.5-30b',
-    ];
+    const llmSel = $('llmModelSelect');
+    const selOpt = llmSel && llmSel.selectedIndex >= 0 ? llmSel.options[llmSel.selectedIndex] : null;
+    const activeLlmName = (selOpt && ((selOpt.dataset && selOpt.dataset.name) || selOpt.textContent))
+      || (data && data.loaded && data.loaded.llm && data.loaded.llm.name)
+      || '';
+    const featuredNames = recommendedDraftersForLlm(activeLlmName);
     const items = [];
     featuredNames.forEach((fn) => {
       const entry = catalog.find((c) => c.name === fn);
@@ -1566,12 +1581,13 @@
     if (!missingOrPulling.length) {
       row.classList.add('hidden');
       row.innerHTML = '';
+      row.dataset.lastHtml = '';
       return;
     }
     row.classList.remove('hidden');
     const html = '<span class="rt-pull-lbl">Pull Drafter:</span>' + missingOrPulling.map((c) => {
       const job = findHfJobForRepo(c.repo, c.name, c.primary_file);
-      const tag = c.name.startsWith('dstreamer') ? 'dStreamer' : 'dStreamer / DFlash-2';
+      const tag = c.name.startsWith('dstreamer-') ? 'Apple dStreamer' : 'dStreamer + DFlash-2';
       if (job) {
         const pct = Math.min(100, Math.max(0, Number(job.progress_pct || 0))).toFixed(0);
         const mbps = (Number(job.speed_bytes_per_sec || 0) / (1024 * 1024)).toFixed(1);
@@ -1862,6 +1878,7 @@
       updateVoicePipelineChips(loaded.llm ? loaded.llm.name : '', activeAudio);
     }
     const dSel = $('llmDrafterSelect');
+    const mSel = $('llmSpecModeSelect');
     if (dSel) {
       const prevD = dSel.value;
       const drafters = local.filter((m) => {
@@ -1873,50 +1890,30 @@
       const activeDrPath = normP((activeLlm && activeLlm.drafter_path) || '').replace(/^dstreamer:/, '');
       const activeIsDs = !!(activeLlm && activeLlm.spec_mode === 'dstreamer');
       const baseOpts = [
-        { value: 'auto', label: 'Auto-detect (prefers dStreamer)', active: false },
-        { value: 'none', label: 'None (target only)', active: false },
+        { value: 'auto', label: 'Auto-detect', kind: 'auto', active: false },
+        { value: 'none', label: 'None (off)', kind: 'none', active: false },
       ];
-      const installedOpts = [];
-      drafters.forEach((d) => {
+      const installedOpts = drafters.map((d) => {
         const dLow = (String(d.name || '') + ' ' + String(d.path || '')).toLowerCase();
         const sz = d.size_bytes ? ' · ' + fmtBytes(d.size_bytes) : '';
         const dpNorm = normP(d.path);
         const pathMatch = !!d.active || (activeDrPath && (activeDrPath === dpNorm || activeDrPath.startsWith(dpNorm + '/') || activeDrPath.startsWith(dpNorm + '\\')));
-        const isNativeDs = dLow.includes('dstreamer') || d.kind === 'pt';
-        const isDflash = dLow.includes('dflash') || dLow.includes('ubtree');
-        if (isNativeDs) {
-          const isAct = pathMatch && activeIsDs;
-          installedOpts.push({
-            value: 'dstreamer:' + d.path,
-            label: d.name + ' · [dStreamer]' + sz + (isAct ? ' [loaded]' : ''),
-            active: isAct,
-          });
-        } else if (isDflash) {
-          const isActDs = pathMatch && activeIsDs;
-          const isActDf = pathMatch && !activeIsDs;
-          installedOpts.push({
-            value: 'dstreamer:' + d.path,
-            label: d.name + ' · [dStreamer O(1) ring]' + sz + (isActDs ? ' [loaded]' : ''),
-            active: isActDs,
-          });
-          installedOpts.push({
-            value: d.path,
-            label: d.name + ' · [DFlash-2 / UBTree]' + sz + (isActDf ? ' [loaded]' : ''),
-            active: isActDf,
-          });
-        } else {
-          installedOpts.push({
-            value: d.path,
-            label: d.name + sz + (pathMatch ? ' [loaded]' : ''),
-            active: pathMatch,
-          });
-        }
+        const kind = (dLow.includes('dstreamer') || d.kind === 'pt')
+          ? 'native-dstreamer'
+          : (dLow.includes('dflash') ? 'dflash2' : (dLow.includes('dspark') ? 'dspark' : (dLow.includes('ubtree') ? 'ubtree' : 'other')));
+        const activeTag = pathMatch ? (' [loaded · ' + (activeIsDs ? 'dStreamer' : 'DFlash-2') + ']') : '';
+        return {
+          value: d.path,
+          label: d.name + sz + activeTag,
+          kind,
+          active: pathMatch,
+        };
       });
       const allVals = baseOpts.concat(installedOpts);
-      let dHtml = baseOpts.map((o) => '<option value="' + esc(o.value) + '">' + esc(o.label) + '</option>').join('');
+      let dHtml = baseOpts.map((o) => '<option value="' + esc(o.value) + '" data-kind="' + esc(o.kind) + '">' + esc(o.label) + '</option>').join('');
       if (installedOpts.length) {
         dHtml += '<optgroup label="Installed Drafters">'
-          + installedOpts.map((o) => '<option value="' + esc(o.value) + '">' + esc(o.label) + '</option>').join('')
+          + installedOpts.map((o) => '<option value="' + esc(o.value) + '" data-kind="' + esc(o.kind) + '">' + esc(o.label) + '</option>').join('')
           + '</optgroup>';
       }
       dSel.innerHTML = dHtml;
@@ -1925,11 +1922,57 @@
       } else {
         const actDr = installedOpts.find((o) => o.active);
         dSel.value = actDr ? actDr.value : 'auto';
+        if (mSel && activeLlm && activeLlm.spec_mode) {
+          mSel.value = activeIsDs ? 'dstreamer' : 'dflash2';
+        }
       }
+      syncSpecModeSelect();
     }
     if ($('llmAliasInput') && document.activeElement !== $('llmAliasInput') && loaded.llm && loaded.llm.name) {
       $('llmAliasInput').value = loaded.llm.name;
     }
+  }
+
+  function syncSpecModeSelect() {
+    const dSel = $('llmDrafterSelect');
+    const mSel = $('llmSpecModeSelect');
+    if (!dSel || !mSel) return;
+    const opt = dSel.selectedIndex >= 0 ? dSel.options[dSel.selectedIndex] : null;
+    const kind = (opt && opt.dataset && opt.dataset.kind) || 'auto';
+    const optDs = mSel.querySelector('option[value="dstreamer"]');
+    const optDf = mSel.querySelector('option[value="dflash2"]');
+    if (kind === 'none') {
+      mSel.disabled = true;
+      return;
+    }
+    mSel.disabled = false;
+    if (kind === 'native-dstreamer') {
+      if (optDs) optDs.disabled = false;
+      if (optDf) optDf.disabled = true;
+      mSel.value = 'dstreamer';
+    } else if (kind === 'dspark' || kind === 'ubtree' || kind === 'other') {
+      if (optDs) optDs.disabled = true;
+      if (optDf) optDf.disabled = false;
+      mSel.value = 'dflash2';
+    } else {
+      if (optDs) optDs.disabled = false;
+      if (optDf) optDf.disabled = false;
+    }
+  }
+
+  function resolveSelectedDrafterSpec() {
+    const dSel = $('llmDrafterSelect');
+    const mSel = $('llmSpecModeSelect');
+    const raw = (dSel && dSel.value) || 'auto';
+    const mode = (mSel && mSel.value) || 'dstreamer';
+    if (raw === 'none') return 'none';
+    if (raw === 'auto') return mode === 'dflash2' ? 'auto:dflash2' : 'auto';
+    const opt = dSel && dSel.selectedIndex >= 0 ? dSel.options[dSel.selectedIndex] : null;
+    const kind = (opt && opt.dataset && opt.dataset.kind) || 'other';
+    if (kind === 'native-dstreamer' || (kind === 'dflash2' && mode === 'dstreamer')) {
+      return 'dstreamer:' + raw;
+    }
+    return raw;
   }
 
   async function switchActiveModel(target, path, opts) {
@@ -2014,7 +2057,7 @@
       const unloadOthers = $(autoUnloadId) ? !!$(autoUnloadId).checked : true;
       const extra = {};
       if (loadedKey === 'llm') {
-        if ($('llmDrafterSelect') && $('llmDrafterSelect').value) extra.drafterPath = $('llmDrafterSelect').value;
+        extra.drafterPath = resolveSelectedDrafterSpec();
         const ctxV = $('llmCtxSelect') && parseInt($('llmCtxSelect').value, 10);
         if (ctxV) extra.maxCtx = ctxV;
       }
@@ -2040,6 +2083,8 @@
   function renderCatalogTable(catalog) {
     const q = state.catalogQuery.trim().toLowerCase();
     const cmod = state.catalogModFilter || 'all';
+    const drNote = $('catalogDrafterNote');
+    if (drNote) drNote.classList.toggle('hidden', cmod !== 'drafter');
     const local = (state.modelsData && state.modelsData.local) || [];
     const list = (catalog || []).filter((c) => {
       if (cmod !== 'all') {
@@ -4434,6 +4479,16 @@
         }
       });
     }
+    if ($('llmDrafterSelect')) {
+      $('llmDrafterSelect').addEventListener('change', () => {
+        syncSpecModeSelect();
+      });
+    }
+    if ($('llmModelSelect')) {
+      $('llmModelSelect').addEventListener('change', () => {
+        renderDrafterQuickPull();
+      });
+    }
     if ($('btnLlmSwitch')) {
       $('btnLlmSwitch').addEventListener('click', () => {
         const sel = $('llmModelSelect');
@@ -4444,7 +4499,7 @@
         const opt = sel.options[sel.selectedIndex];
         const name = (opt && opt.dataset && opt.dataset.name) || '';
         const unloadOthers = $('llmAutoUnload') ? !!$('llmAutoUnload').checked : true;
-        const drafterPath = ($('llmDrafterSelect') && $('llmDrafterSelect').value) || 'auto';
+        const drafterPath = resolveSelectedDrafterSpec();
         const ctxVal = $('llmCtxSelect') ? parseInt($('llmCtxSelect').value, 10) : 0;
         const aliasRaw = ($('llmAliasInput') && $('llmAliasInput').value.trim()) || '';
         const curName = (state.snap && state.snap.model && state.snap.model.name) || '';

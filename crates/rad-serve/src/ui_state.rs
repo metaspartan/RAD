@@ -2982,7 +2982,7 @@ pub(crate) fn scan_local_models_in_dir(
         let low = name.to_ascii_lowercase();
         let is_drafter_container = matches!(
             low.as_str(),
-            "dstreamer" | "drafter" | "drafters" | "dflash" | "dflash2" | "ubtree"
+            "dstreamer" | "drafter" | "drafters" | "drafts" | "dflash" | "dflash2" | "ubtree"
         ) && !is_drafter_checkpoint_dir(&p)
             && !p.join("model.safetensors").is_file();
         if p.is_dir()
@@ -3003,7 +3003,7 @@ pub(crate) fn scan_local_models_in_dir(
                     "audio" | "tts" | "voice" | "speech" => Some("audio"),
                     "video" => Some("video"),
                     "image" => Some("image"),
-                    "dstreamer" | "drafter" | "drafters" | "dflash" | "dflash2" | "ubtree" => {
+                    "dstreamer" | "drafter" | "drafters" | "drafts" | "dflash" | "dflash2" | "ubtree" => {
                         Some("drafter")
                     }
                     _ => None,

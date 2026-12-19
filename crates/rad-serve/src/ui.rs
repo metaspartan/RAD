@@ -344,6 +344,7 @@ async fn ui_models(
             };
             json!({
                 "name": e.name,
+                "aliases": e.aliases,
                 "modality": e.modality.as_str(),
                 "audio_role": role,
                 "repo": e.repo,
@@ -716,7 +717,8 @@ async fn ui_model_switch(
     };
     let validated_drafter = match req.drafter_path.as_deref().map(|s| s.trim()) {
         None | Some("") => None,
-        Some("auto") => Some("auto".to_string()),
+        Some("auto") | Some("auto:dstreamer") => Some("auto".to_string()),
+        Some("auto:dflash2") => Some("auto:dflash2".to_string()),
         Some("none") | Some("off") => Some("none".to_string()),
         Some(raw_d) => {
             let (prefix, inner) = if let Some(rest) = raw_d.strip_prefix("dstreamer:") {

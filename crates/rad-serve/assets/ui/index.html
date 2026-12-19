@@ -234,7 +234,11 @@
               <label class="toggle toggle-sm" title="Unload other pipelines before loading LLM to free GPU VRAM"><input id="llmAutoUnload" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Auto-unload</span></label>
             </div>
             <div class="model-picker-sub">
-              <label class="lbl-num">Drafter <select id="llmDrafterSelect" class="inp-sel inp-sel-sm" title="Companion speculative drafter (dStreamer / DFlash 2 / UBTree)"></select></label>
+              <label class="lbl-num">Drafter <select id="llmDrafterSelect" class="inp-sel inp-sel-sm" title="Select speculative drafter weights checkpoint"></select></label>
+              <label class="lbl-num">Engine <select id="llmSpecModeSelect" class="inp-sel inp-sel-xs" title="Speculative decoding engine: dStreamer (O(1) streaming ring, works on DFlash-2 &amp; Apple dStreamer checkpoints) or DFlash-2 / UBTree">
+                <option value="dstreamer" selected>dStreamer</option>
+                <option value="dflash2">DFlash-2</option>
+              </select></label>
               <button class="btn-line" id="btnBrowseDrafters" type="button" title="Browse &amp; install speculative drafters in Models tab">Get Drafters</button>
               <label class="lbl-num">Ctx <select id="llmCtxSelect" class="inp-sel inp-sel-sm" title="Context length on next switch">
                 <option value="" selected>Current</option>
@@ -789,6 +793,9 @@
             </div>
             <input id="catalogFilter" class="inp-search" type="search" placeholder="Filter catalog...">
           </div>
+        </div>
+        <div class="drafter-info-banner hidden" id="catalogDrafterNote">
+          <strong>One drafter checkpoint, both engines:</strong> For <strong>Qwen4-35B-A3B</strong>, <strong>Muse-Glimmer-1.5-30B</strong>, and <strong>Inkling-2-Mini</strong>, pull the model's drafter weights once — RAD runs the same checkpoint in either <strong>dStreamer</strong> or <strong>DFlash-2</strong> mode (switch via <em>Engine</em> in Studio). Apple's standalone <code>apple/dStreamer</code> adapters are published only for Qwen3-4B.
         </div>
         <div class="table-wrap">
           <table class="tbl">
