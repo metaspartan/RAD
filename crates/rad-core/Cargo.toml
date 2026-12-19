@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 rad-hip = { path = "../rad-hip" }
 rad-gguf = { path = "../rad-gguf" }
+rad-tenstorrent = { path = "../rad-tenstorrent" }
 anyhow = "1"
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }

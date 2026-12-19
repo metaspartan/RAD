@@ -4,6 +4,7 @@ use std::path::Path;
 
 pub const TENSTORRENT_PCI_VENDOR_ID: u16 = 0x1e52;
 pub const BLACKHOLE_PCI_DEVICE_ID: u16 = 0xb140;
+pub const BLACKHOLE_L1_BYTES_PER_CORE: u64 = 1_572_864;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlackholeBoard {
@@ -23,10 +24,13 @@ pub struct BlackholeSpec {
     pub asic_count: usize,
     pub tensix_cores_per_asic: usize,
     pub total_tensix_cores: usize,
+    pub grid_x: usize,
+    pub grid_y: usize,
     pub big_riscv_cores: usize,
     pub gddr6_bytes_per_asic: u64,
     pub total_gddr6_bytes: u64,
     pub dram_bandwidth_gbs: f64,
+    pub sram_bytes_per_core: u64,
     pub sram_bytes: u64,
     pub tdp_watts: u32,
     pub eth_ports: usize,
@@ -43,13 +47,16 @@ impl BlackholeBoard {
                 board: self,
                 model_name: "Tenstorrent Blackhole p150a".to_string(),
                 asic_count: 1,
-                tensix_cores_per_asic: 120,
-                total_tensix_cores: 120,
+                tensix_cores_per_asic: 140,
+                total_tensix_cores: 140,
+                grid_x: 14,
+                grid_y: 10,
                 big_riscv_cores: 16,
                 gddr6_bytes_per_asic: 32 * 1024 * 1024 * 1024,
                 total_gddr6_bytes: 32 * 1024 * 1024 * 1024,
                 dram_bandwidth_gbs: 512.0,
-                sram_bytes: 180 * 1024 * 1024,
+                sram_bytes_per_core: BLACKHOLE_L1_BYTES_PER_CORE,
+                sram_bytes: 140 * BLACKHOLE_L1_BYTES_PER_CORE,
                 tdp_watts: 300,
                 eth_ports: 4,
                 supports_bfp8: true,
@@ -61,13 +68,16 @@ impl BlackholeBoard {
                 board: self,
                 model_name: "Tenstorrent Blackhole p150b".to_string(),
                 asic_count: 1,
-                tensix_cores_per_asic: 120,
-                total_tensix_cores: 120,
+                tensix_cores_per_asic: 140,
+                total_tensix_cores: 140,
+                grid_x: 14,
+                grid_y: 10,
                 big_riscv_cores: 16,
                 gddr6_bytes_per_asic: 32 * 1024 * 1024 * 1024,
                 total_gddr6_bytes: 32 * 1024 * 1024 * 1024,
                 dram_bandwidth_gbs: 512.0,
-                sram_bytes: 180 * 1024 * 1024,
+                sram_bytes_per_core: BLACKHOLE_L1_BYTES_PER_CORE,
+                sram_bytes: 140 * BLACKHOLE_L1_BYTES_PER_CORE,
                 tdp_watts: 300,
                 eth_ports: 4,
                 supports_bfp8: true,
@@ -81,11 +91,14 @@ impl BlackholeBoard {
                 asic_count: 1,
                 tensix_cores_per_asic: 140,
                 total_tensix_cores: 140,
+                grid_x: 14,
+                grid_y: 10,
                 big_riscv_cores: 16,
                 gddr6_bytes_per_asic: 32 * 1024 * 1024 * 1024,
                 total_gddr6_bytes: 32 * 1024 * 1024 * 1024,
                 dram_bandwidth_gbs: 512.0,
-                sram_bytes: 210 * 1024 * 1024,
+                sram_bytes_per_core: BLACKHOLE_L1_BYTES_PER_CORE,
+                sram_bytes: 140 * BLACKHOLE_L1_BYTES_PER_CORE,
                 tdp_watts: 300,
                 eth_ports: 4,
                 supports_bfp8: true,
@@ -99,11 +112,14 @@ impl BlackholeBoard {
                 asic_count: 2,
                 tensix_cores_per_asic: 120,
                 total_tensix_cores: 240,
+                grid_x: 12,
+                grid_y: 10,
                 big_riscv_cores: 32,
                 gddr6_bytes_per_asic: 32 * 1024 * 1024 * 1024,
                 total_gddr6_bytes: 64 * 1024 * 1024 * 1024,
                 dram_bandwidth_gbs: 1024.0,
-                sram_bytes: 360 * 1024 * 1024,
+                sram_bytes_per_core: BLACKHOLE_L1_BYTES_PER_CORE,
+                sram_bytes: 240 * BLACKHOLE_L1_BYTES_PER_CORE,
                 tdp_watts: 300,
                 eth_ports: 8,
                 supports_bfp8: true,
@@ -117,11 +133,14 @@ impl BlackholeBoard {
                 asic_count: 2,
                 tensix_cores_per_asic: 120,
                 total_tensix_cores: 240,
+                grid_x: 12,
+                grid_y: 10,
                 big_riscv_cores: 32,
                 gddr6_bytes_per_asic: 32 * 1024 * 1024 * 1024,
                 total_gddr6_bytes: 64 * 1024 * 1024 * 1024,
                 dram_bandwidth_gbs: 1024.0,
-                sram_bytes: 360 * 1024 * 1024,
+                sram_bytes_per_core: BLACKHOLE_L1_BYTES_PER_CORE,
+                sram_bytes: 240 * BLACKHOLE_L1_BYTES_PER_CORE,
                 tdp_watts: 300,
                 eth_ports: 8,
                 supports_bfp8: true,
@@ -135,11 +154,14 @@ impl BlackholeBoard {
                 asic_count: 2,
                 tensix_cores_per_asic: 120,
                 total_tensix_cores: 240,
+                grid_x: 12,
+                grid_y: 10,
                 big_riscv_cores: 32,
                 gddr6_bytes_per_asic: 32 * 1024 * 1024 * 1024,
                 total_gddr6_bytes: 64 * 1024 * 1024 * 1024,
                 dram_bandwidth_gbs: 1024.0,
-                sram_bytes: 360 * 1024 * 1024,
+                sram_bytes_per_core: BLACKHOLE_L1_BYTES_PER_CORE,
+                sram_bytes: 240 * BLACKHOLE_L1_BYTES_PER_CORE,
                 tdp_watts: 350,
                 eth_ports: 8,
                 supports_bfp8: true,
@@ -153,11 +175,14 @@ impl BlackholeBoard {
                 asic_count: 1,
                 tensix_cores_per_asic: 120,
                 total_tensix_cores: 120,
+                grid_x: 12,
+                grid_y: 10,
                 big_riscv_cores: 16,
                 gddr6_bytes_per_asic: 32 * 1024 * 1024 * 1024,
                 total_gddr6_bytes: 32 * 1024 * 1024 * 1024,
                 dram_bandwidth_gbs: 512.0,
-                sram_bytes: 180 * 1024 * 1024,
+                sram_bytes_per_core: BLACKHOLE_L1_BYTES_PER_CORE,
+                sram_bytes: 120 * BLACKHOLE_L1_BYTES_PER_CORE,
                 tdp_watts: 300,
                 eth_ports: 4,
                 supports_bfp8: true,
@@ -238,6 +263,7 @@ pub struct TenstorrentClusterSummary {
     pub card_count: usize,
     pub total_asics: usize,
     pub total_tensix_cores: usize,
+    pub total_sram_bytes: u64,
     pub total_gddr6_bytes: u64,
     pub combined_bandwidth_gbs: f64,
     pub tp2_ready: bool,
@@ -248,22 +274,40 @@ pub fn summarize_cluster(devices: &[TenstorrentDeviceInfo]) -> TenstorrentCluste
     let card_count = devices.len();
     let total_asics: usize = devices.iter().map(|d| d.spec.asic_count).sum();
     let total_tensix_cores: usize = devices.iter().map(|d| d.spec.total_tensix_cores).sum();
+    let total_sram_bytes: u64 = devices.iter().map(|d| d.spec.sram_bytes).sum();
     let total_gddr6_bytes: u64 = devices.iter().map(|d| d.dram_total_bytes).sum();
     let combined_bandwidth_gbs: f64 = devices.iter().map(|d| d.spec.dram_bandwidth_gbs).sum();
     let tp2_ready = total_asics >= 2;
     let topology_label = if card_count == 2 && devices.iter().all(|d| matches!(d.board, BlackholeBoard::P150a | BlackholeBoard::P150b | BlackholeBoard::P150c)) {
-        format!("2x Tenstorrent Blackhole p150 (TP=2, {} GB GDDR6, {} Tensix cores)", total_gddr6_bytes / (1024 * 1024 * 1024), total_tensix_cores)
+        format!(
+            "2x Tenstorrent Blackhole p150 (TP=2, {} GB GDDR6, {} MB L1 SRAM, {} Tensix cores)",
+            total_gddr6_bytes / (1024 * 1024 * 1024),
+            total_sram_bytes / (1024 * 1024),
+            total_tensix_cores
+        )
     } else if card_count == 1 && total_asics == 2 {
-        format!("1x {} (Dual-ASIC TP=2, {} GB GDDR6)", devices[0].spec.model_name, total_gddr6_bytes / (1024 * 1024 * 1024))
+        format!(
+            "1x {} (Dual-ASIC TP=2, {} GB GDDR6, {} MB L1 SRAM)",
+            devices[0].spec.model_name,
+            total_gddr6_bytes / (1024 * 1024 * 1024),
+            total_sram_bytes / (1024 * 1024)
+        )
     } else if card_count == 0 {
         "No Tenstorrent Blackhole cards detected".to_string()
     } else {
-        format!("{}x Tenstorrent Blackhole ({} ASICs, {} GB GDDR6)", card_count, total_asics, total_gddr6_bytes / (1024 * 1024 * 1024))
+        format!(
+            "{}x Tenstorrent Blackhole ({} ASICs, {} GB GDDR6, {} MB L1 SRAM)",
+            card_count,
+            total_asics,
+            total_gddr6_bytes / (1024 * 1024 * 1024),
+            total_sram_bytes / (1024 * 1024)
+        )
     };
     TenstorrentClusterSummary {
         card_count,
         total_asics,
         total_tensix_cores,
+        total_sram_bytes,
         total_gddr6_bytes,
         combined_bandwidth_gbs,
         tp2_ready,

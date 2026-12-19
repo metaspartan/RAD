@@ -302,7 +302,8 @@ pub(crate) fn print_usage() {
     println!("      --ssd-cache-mb <MB>        VRAM LRU cache budget in MB for SSD-streamed MoE experts [env: RAD_SSD_CACHE_MB]");
     println!("      --max-vram-mb <MB>         Cap total VRAM footprint (e.g. 11500 for <=12 GB GPUs, auto-enables hybrid streaming) [env: RAD_MAX_VRAM_MB]");
     println!("      --ngram <PATH>             Path to Qwen4 n-gram / PLE companion GGUF shard [env: RAD_NGRAM_PATH]");
-    println!("      --device <auto|gpu|cpu>    Compute backend selection (auto probes GPU then CPU) [env: RAD_DEVICE]");
+    println!("      --device <auto|gpu|cpu|tt> Compute backend selection (auto probes GPU/TT then CPU) [env: RAD_DEVICE]");
+    println!("      --backend <auto|gpu|cpu|tt> Alias for compute backend selection (e.g. tt for Tenstorrent Blackhole) [env: RAD_BACKEND]");
     println!("  -h, --help                     Show this help message");
 }
 
@@ -523,11 +524,12 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
                 let v = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --ngram value"))?;
                 std::env::set_var("RAD_NGRAM_PATH", v);
             }
-            "--device" => {
+            "--device" | "--backend" => {
                 idx += 1;
-                let v = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --device value"))?;
+                let v = args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --device/--backend value"))?;
                 std::env::set_var("RAD_DEVICE", &v);
-                if v.eq_ignore_ascii_case("cpu") {
+                std::env::set_var("RAD_BACKEND", &v);
+                if v.eq_ignore_ascii_case("cpu") || v.eq_ignore_ascii_case("tt") || v.eq_ignore_ascii_case("tenstorrent") {
                     std::env::set_var("RAD_NO_GRAPH", "1");
                 }
             }

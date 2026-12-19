@@ -2177,3 +2177,298 @@ extern "C" {
         softcap: f32,
     ) -> i32;
 }
+
+pub mod tt_dispatch {
+    use rad_tenstorrent::{
+        discover_devices, probe_tp2_topology, summarize_cluster, BlackholeBoard, BlackholeEngine,
+        DualBlackholeMesh, TenstorrentClusterSummary, Tp2Collectives, Tp2DraftSyncResult,
+    };
+
+    fn is_tt_env(val: &str) -> bool {
+        let s = val.trim().to_ascii_lowercase();
+        s == "tt" || s == "tenstorrent" || s == "blackhole" || s == "p150a"
+    }
+
+    pub fn tt_backend_active() -> bool {
+        if let Ok(v) = std::env::var("RAD_BACKEND") {
+            if is_tt_env(&v) {
+                return true;
+            }
+        }
+        if let Ok(v) = std::env::var("RAD_DEVICE") {
+            if is_tt_env(&v) {
+                return true;
+            }
+        }
+        if std::env::var("RAD_TT_AUTO").map(|v| v == "1").unwrap_or(false) {
+            return !discover_devices().is_empty();
+        }
+        false
+    }
+
+    pub fn tt_cluster_summary() -> TenstorrentClusterSummary {
+        let devs = discover_devices();
+        summarize_cluster(&devs)
+    }
+
+    pub fn tt_engine() -> BlackholeEngine {
+        let devs = discover_devices();
+        if let Some(first) = devs.first() {
+            BlackholeEngine::on_device(first.board, first.index as i32)
+        } else {
+            BlackholeEngine::new(BlackholeBoard::P150a)
+        }
+    }
+
+    pub fn tt_dual_mesh() -> Option<DualBlackholeMesh> {
+        let devs = discover_devices();
+        if devs.len() >= 2 {
+            Some(DualBlackholeMesh::from_devices(
+                devs[0].board,
+                devs[0].index as i32,
+                devs[1].index as i32,
+            ))
+        } else if devs.first().map(|d| d.spec.asic_count >= 2).unwrap_or(false) {
+            Some(DualBlackholeMesh::from_devices(devs[0].board, 0, 1))
+        } else if tt_backend_active() {
+            Some(DualBlackholeMesh::p150a_pair())
+        } else {
+            None
+        }
+    }
+
+    pub fn tt_tp2_collectives() -> Option<Tp2Collectives> {
+        let devs = discover_devices();
+        if devs.len() >= 2 {
+            let topo = probe_tp2_topology(devs[0].index as i32, devs[1].index as i32, devs[0].board);
+            Some(Tp2Collectives::new(topo))
+        } else if tt_backend_active() {
+            Some(Tp2Collectives::p150a_pair())
+        } else {
+            None
+        }
+    }
+
+    pub fn dispatch_dstreamer_attn_f16(
+        q: &[f32],
+        k_blk: &[f32],
+        v_blk: &[f32],
+        k_cache: Option<&[u16]>,
+        v_cache: Option<&[u16]>,
+        kv_len: usize,
+        blk_len: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        head_dim: usize,
+        max_ctx: usize,
+        attn_window: i32,
+        ring_head: usize,
+        ring_window: usize,
+    ) -> Option<Vec<f32>> {
+        if !tt_backend_active() {
+            return None;
+        }
+        let eng = tt_engine();
+        Some(eng.dstreamer_attn_f16(
+            q,
+            k_blk,
+            v_blk,
+            k_cache,
+            v_cache,
+            kv_len,
+            blk_len,
+            n_head,
+            n_head_kv,
+            head_dim,
+            max_ctx,
+            attn_window,
+            ring_head,
+            ring_window,
+        ))
+    }
+
+    pub fn dispatch_dstreamer_attn_tq(
+        q: &[f32],
+        k_blk: &[f32],
+        v_blk: &[f32],
+        k_tq: Option<&[u32]>,
+        v_tq: Option<&[u32]>,
+        kv_len: usize,
+        blk_len: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        head_dim: usize,
+        max_ctx: usize,
+        attn_window: i32,
+        tq_bits: usize,
+    ) -> Option<Vec<f32>> {
+        if !tt_backend_active() {
+            return None;
+        }
+        let eng = tt_engine();
+        Some(eng.dstreamer_attn_tq(
+            q,
+            k_blk,
+            v_blk,
+            k_tq,
+            v_tq,
+            kv_len,
+            blk_len,
+            n_head,
+            n_head_kv,
+            head_dim,
+            max_ctx,
+            attn_window,
+            tq_bits,
+        ))
+    }
+
+    pub fn dispatch_dstreamer_gru_step_split(
+        ih_slot: &[f32],
+        ih_emb: &[f32],
+        hh: Option<&[f32]>,
+        b_ih: Option<&[f32]>,
+        b_hh: Option<&[f32]>,
+        g_in: Option<&[f32]>,
+        batch: usize,
+        gru_hidden: usize,
+    ) -> Option<Vec<f32>> {
+        if !tt_backend_active() {
+            return None;
+        }
+        let eng = tt_engine();
+        Some(eng.dstreamer_gru_step_split(
+            ih_slot,
+            ih_emb,
+            hh,
+            b_ih,
+            b_hh,
+            g_in,
+            batch,
+            gru_hidden,
+        ))
+    }
+
+    pub fn dispatch_dstreamer_swiglu_split(gate_up: &[f32], batch: usize, mlp_rank: usize) -> Option<Vec<f32>> {
+        if !tt_backend_active() {
+            return None;
+        }
+        Some(tt_engine().dstreamer_swiglu_split(gate_up, batch, mlp_rank))
+    }
+
+    pub fn dispatch_gdn_conv_silu(
+        qkv: &[f32],
+        conv_w: &[f32],
+        conv_state: &mut [f32],
+        conv_dim: usize,
+        d_conv: usize,
+        batch: usize,
+    ) -> Option<Vec<f32>> {
+        if !tt_backend_active() {
+            return None;
+        }
+        Some(tt_engine().gdn_conv_silu(qkv, conv_w, conv_state, conv_dim, d_conv, batch))
+    }
+
+    pub fn dispatch_gdn_recur_norm_gate(
+        qkv_conv: &[f32],
+        z: &[f32],
+        alpha: &[f32],
+        beta: &[f32],
+        ssm_a: &[f32],
+        ssm_dt: &[f32],
+        ssm_norm: &[f32],
+        ssm_state: &mut [f32],
+        n_k_heads: usize,
+        n_v_heads: usize,
+        head_dim: usize,
+        batch: usize,
+        eps: f32,
+    ) -> Option<Vec<f32>> {
+        if !tt_backend_active() {
+            return None;
+        }
+        Some(tt_engine().gdn_recur_norm_gate(
+            qkv_conv,
+            z,
+            alpha,
+            beta,
+            ssm_a,
+            ssm_dt,
+            ssm_norm,
+            ssm_state,
+            n_k_heads,
+            n_v_heads,
+            head_dim,
+            batch,
+            eps,
+        ))
+    }
+
+    pub fn dispatch_moe_route_topk(
+        logits: &[f32],
+        bias: Option<&[f32]>,
+        n_exp: usize,
+        topk: usize,
+        batch: usize,
+        use_sigmoid: i32,
+        norm_topk: bool,
+        scale: f32,
+    ) -> Option<(Vec<i32>, Vec<f32>)> {
+        if !tt_backend_active() {
+            return None;
+        }
+        Some(tt_engine().moe_route_topk(logits, bias, n_exp, topk, batch, use_sigmoid, norm_topk, scale))
+    }
+
+    pub fn dispatch_swa_softcap_attn(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        gate: Option<&[f32]>,
+        seq_q: usize,
+        seq_kv: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        head_dim: usize,
+        swa_window: usize,
+        is_global_nope: bool,
+        softcap: f32,
+    ) -> Option<Vec<f32>> {
+        if !tt_backend_active() {
+            return None;
+        }
+        Some(tt_engine().swa_softcap_attn(
+            q,
+            k,
+            v,
+            gate,
+            seq_q,
+            seq_kv,
+            n_head,
+            n_head_kv,
+            head_dim,
+            swa_window,
+            is_global_nope,
+            softcap,
+        ))
+    }
+
+    pub fn dispatch_tp2_allreduce_sum(chip0: &mut [f32], chip1: &mut [f32]) -> bool {
+        let Some(ccl) = tt_tp2_collectives() else {
+            return false;
+        };
+        ccl.all_reduce_sum(chip0, chip1);
+        true
+    }
+
+    pub fn dispatch_tp2_dstreamer_draft_sync(
+        logits_chip0: &mut [f32],
+        logits_chip1: &mut [f32],
+        n_spec: usize,
+        vocab_or_cand: usize,
+    ) -> Option<Tp2DraftSyncResult> {
+        let ccl = tt_tp2_collectives()?;
+        Some(ccl.dstreamer_l1_draft_sync(logits_chip0, logits_chip1, n_spec, vocab_or_cand))
+    }
+}

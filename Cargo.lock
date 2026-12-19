@@ -2012,6 +2012,7 @@ dependencies = [
  "memmap2",
  "rad-gguf",
  "rad-hip",
+ "rad-tenstorrent",
  "serde",
  "serde_json",
  "tokenizers",
