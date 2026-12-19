@@ -28,6 +28,19 @@ pub struct PendingMultiGdn {
     pub acc_lens: Vec<usize>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct TargetKvView {
+    pub k_ptr: *const core::ffi::c_void,
+    pub v_ptr: *const core::ffi::c_void,
+    pub kv_len: usize,
+    pub max_ctx: usize,
+    pub kv_tq_bits: i32,
+    pub rope_dim: i32,
+    pub rope_neox: i32,
+    pub rope_theta: f32,
+    pub swa_window: i32,
+}
+
 pub struct StdTreeState {
     pub max_nodes: usize,
     pub d_parent: DevBuf,
@@ -1656,20 +1669,89 @@ impl StandardLlm {
         }
     }
 
+    pub fn kv_layer_indices(&self) -> Vec<usize> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter_map(|(li, l)| match l.attn {
+                StdAttn::Gqa(_) => Some(li),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn target_kv_view(&self, seq: usize, layer_idx: usize) -> Result<TargetKvView> {
+        if layer_idx >= self.layers.len() {
+            anyhow::bail!("dstreamer target layer_idx {layer_idx} >= {}", self.layers.len());
+        }
+        if !matches!(self.layers[layer_idx].attn, StdAttn::Gqa(_)) {
+            anyhow::bail!("dstreamer target layer {layer_idx} does not have a GQA KV cache");
+        }
+        let kv_idx = if self.kv.len() == 1 { 0 } else { layer_idx };
+        let (k_ptr, v_ptr, kv_len, max_ctx) = if seq == 0 {
+            (
+                self.kv[kv_idx].k.ptr as *const core::ffi::c_void,
+                self.kv[kv_idx].v.ptr as *const core::ffi::c_void,
+                self.pos,
+                self.max_ctx,
+            )
+        } else {
+            let m = self.multi.as_ref().ok_or_else(|| anyhow::anyhow!("multi state not enabled for seq {seq}"))?;
+            let slot = m.extra.get(seq - 1).ok_or_else(|| anyhow::anyhow!("invalid seq {seq}"))?;
+            (
+                slot.kv[kv_idx].k.ptr as *const core::ffi::c_void,
+                slot.kv[kv_idx].v.ptr as *const core::ffi::c_void,
+                slot.pos,
+                slot.max_ctx,
+            )
+        };
+        let global_li = self.layer_offset + layer_idx;
+        let is_swa = self.cfg.layer_is_swa.get(global_li).copied().unwrap_or(false);
+        let swa_window = if is_swa { self.cfg.swa_window as i32 } else { 0 };
+        let no_rope = self.cfg.layer_no_rope.get(global_li).copied().unwrap_or(false);
+        let rope_dim = if no_rope {
+            0
+        } else if !is_swa && self.cfg.rope_full_head_split {
+            self.cfg.rope_dim_full as i32
+        } else {
+            self.cfg.rope_dim as i32
+        };
+        let neox = if self.cfg.rope_neox { 1 } else { 0 };
+        let rope_neox = if !is_swa && self.cfg.rope_full_head_split { 2 } else { neox };
+        let rope_theta = if is_swa { self.cfg.rope_theta_local } else { self.cfg.rope_theta };
+        Ok(TargetKvView {
+            k_ptr,
+            v_ptr,
+            kv_len,
+            max_ctx,
+            kv_tq_bits: self.kv_tq_bits,
+            rope_dim,
+            rope_neox,
+            rope_theta,
+            swa_window,
+        })
+    }
+
     pub fn build_q4_draft_lm_head(&self) -> Result<Option<crate::weights::GpuLinear>> {
         let n_out = self.cfg.vocab_size;
         let n_in = self.cfg.n_embd;
         if (n_in & 31) != 0 {
             return Ok(None);
         }
-        let src_ptr = if let Some(ref h) = self.lm_head {
-            if h.fmt == LinearFormat::Q8_0 {
-                h.w.ptr as *const u8
-            } else {
-                return Ok(None);
+        enum SrcKind {
+            Q8(*const u8),
+            Bf16(*const u16),
+        }
+        let src = if let Some(ref h) = self.lm_head {
+            match h.fmt {
+                LinearFormat::Q8_0 => SrcKind::Q8(h.w.ptr as *const u8),
+                LinearFormat::Bf16 => SrcKind::Bf16(h.w.ptr as *const u16),
+                _ => return Ok(None),
             }
         } else if self.tok_embd_fmt == 8 {
-            self.tok_embd.ptr as *const u8
+            SrcKind::Q8(self.tok_embd.ptr as *const u8)
+        } else if self.tok_embd_fmt == 30 {
+            SrcKind::Bf16(self.tok_embd.ptr as *const u16)
         } else {
             return Ok(None);
         };
@@ -1677,13 +1759,22 @@ impl StandardLlm {
         let dst_bytes = n_out * crate::weights::q4_soa_row_bytes(nblk);
         let dst = dev_alloc(dst_bytes.max(16))?;
         unsafe {
-            let rc = ops::rad_q8_0_to_q4_0(
-                self.stream,
-                src_ptr,
-                dst.ptr as *mut u8,
-                n_out,
-                nblk as i32,
-            );
+            let rc = match src {
+                SrcKind::Q8(ptr) => ops::rad_q8_0_to_q4_0(
+                    self.stream,
+                    ptr,
+                    dst.ptr as *mut u8,
+                    n_out,
+                    nblk as i32,
+                ),
+                SrcKind::Bf16(ptr) => ops::rad_bf16_to_q4_0(
+                    self.stream,
+                    ptr,
+                    dst.ptr as *mut u8,
+                    n_out,
+                    nblk as i32,
+                ),
+            };
             if rc != 0 {
                 return Ok(None);
             }
@@ -1832,6 +1923,12 @@ impl StandardLlm {
         } else {
             let n_embd = self.cfg.n_embd as i32;
             match self.tok_embd_fmt {
+                41 => unsafe {
+                    ops_ext::rad_llm_gemm_q1_0(s, self.tok_embd.ptr as *const u8, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                42 => unsafe {
+                    ops_ext::rad_llm_gemm_q2_0(s, self.tok_embd.ptr as *const u8, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
                 8 => unsafe {
                     ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, n_rows as i32);
                     ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd, n_rows as i32);

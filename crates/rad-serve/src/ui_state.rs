@@ -2419,6 +2419,7 @@ impl UiTelemetry {
                 let mod_str = if let Some(fm) = forced_mod {
                     fm
                 } else if lower.contains("dflash")
+                    || lower.contains("dstreamer")
                     || lower.contains("ubtree")
                     || lower.contains("draft")
                     || lower.contains("lora")

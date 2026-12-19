@@ -2056,4 +2056,64 @@ extern "C" {
         yarn_factor: f32,
         scale: f32,
     ) -> i32;
+    pub fn rad_dstreamer_attn_f16(
+        s: HipStream,
+        q: *const f32,
+        k_blk: *const f32,
+        v_blk: *const f32,
+        k_cache: *const u16,
+        v_cache: *const u16,
+        out: *mut f32,
+        kv_len: i32,
+        blk_len: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        max_ctx: i32,
+        attn_window: i32,
+    ) -> i32;
+    pub fn rad_dstreamer_attn_tq(
+        s: HipStream,
+        q: *const f32,
+        k_blk: *const f32,
+        v_blk: *const f32,
+        k_tq: *const u32,
+        v_tq: *const u32,
+        out: *mut f32,
+        kv_len: i32,
+        blk_len: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        max_ctx: i32,
+        attn_window: i32,
+        tq_bits: i32,
+    ) -> i32;
+    pub fn rad_dstreamer_gru_step(
+        s: HipStream,
+        ih: *const f32,
+        hh: *const f32,
+        b_ih: *const f32,
+        b_hh: *const f32,
+        g_in: *const f32,
+        g_out: *mut f32,
+        batch: i32,
+        gru_hidden: i32,
+    ) -> i32;
+    pub fn rad_dstreamer_swiglu_split(
+        s: HipStream,
+        gate_up: *const f32,
+        out: *mut f32,
+        batch: i32,
+        mlp_rank: i32,
+    ) -> i32;
+    pub fn rad_dstreamer_concat_f32(
+        s: HipStream,
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        batch: i32,
+        dim_a: i32,
+        dim_b: i32,
+    ) -> i32;
 }

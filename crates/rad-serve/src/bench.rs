@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::time::Instant;
-use rad_core::{ArchKind, InklingEngine, QwenMtpDrafter, SuffixIndex, UBTreeDrafter};
+use rad_core::{ArchKind, DStreamerDrafter, InklingEngine, QwenMtpDrafter, SuffixIndex, UBTreeDrafter};
 use serde_json::json;
 use crate::prompt::format_prompt;
 use crate::scheduler::{ngram_bucket_len, ngram_lookup_draft, prefill_with_drafter};
@@ -21,8 +21,17 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
     let tokenizer = load_tokenizer_auto(tok_path)?;
     let loop_opts = build_loop_opts(opts);
     let mut engine = load_standard_with_adapters(&opts.model, opts.ctx.max(4096), opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?;
+    let mut ds_drafter = if opts.use_spec && loop_opts.is_none() {
+        if let Some(ref dp) = opts.dstreamer {
+            Some(DStreamerDrafter::load(Path::new(dp), &engine, opts.prefer_q4)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let ubt_path = opts.ubtree.as_deref().or(opts.dflash2.as_deref());
-    let mut ubt = if opts.use_spec && loop_opts.is_none() {
+    let mut ubt = if opts.use_spec && ds_drafter.is_none() && loop_opts.is_none() {
         if let Some(up) = ubt_path {
             if Path::new(up).exists() {
                 Some(UBTreeDrafter::load(Path::new(up), opts.ctx.max(4096), opts.prefer_q4)?)
@@ -37,7 +46,7 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
     };
     let auto_mtp = loop_opts.is_none() && engine.cfg.n_nextn_layers > 0 && std::env::var("RAD_AUTO_MTP").map(|v| v != "0").unwrap_or(true);
     let mtp_path = opts.mtp.as_deref().or(if auto_mtp { Some(opts.model.as_str()) } else { None });
-    let mut mtp = if opts.use_spec && ubt.is_none() {
+    let mut mtp = if opts.use_spec && ds_drafter.is_none() && ubt.is_none() {
         if let Some(mp) = mtp_path {
             if Path::new(mp).exists() {
                 QwenMtpDrafter::load(Path::new(mp), &engine, opts.prefer_q4).ok()
@@ -51,7 +60,9 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
         None
     };
     let load_s = t0.elapsed().as_secs_f64();
-    let spec_mode = if let Some(ref dr) = ubt {
+    let spec_mode = if let Some(ref ds) = ds_drafter {
+        ds.mode_label()
+    } else if let Some(ref dr) = ubt {
         if dr.is_pure_dflash { "dflash+suffix" } else { "ubtree+suffix" }
     } else if mtp.is_some() {
         "mtp+suffix"
@@ -130,6 +141,112 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
     println!("| pp512 (No-Spec) | {:.1} tok/s | {} tokens |", pp512_tps, pp512_ids.len());
     println!("| pp2048 (No-Spec) | {:.1} tok/s | {} tokens |", pp2048_tps, pp2048_ids.len());
     println!("| tg128 (No-Spec AR) | {:.1} ± {:.1} tok/s | B=1 baseline (2 runs) |", tg128_tps, tg128_sd);
+
+    if let Some(ref mut ds) = ds_drafter {
+        let win_k = if opts.dstreamer_window >= 2 { opts.dstreamer_window } else { ds.window_size() };
+        let parity_p = format_prompt_for_arch(
+            arch,
+            &[ChatMessage { role: "user".into(), content: json!("Write a Python function to compute Fibonacci numbers iteratively."), tool_calls: None, tool_call_id: None, name: None, reasoning_content: None }],
+            opts.thinking,
+        );
+        let pids: Vec<i32> = tokenizer.encode(parity_p, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
+        let parity_n = 64usize;
+        engine.reset();
+        let mut ar_toks = Vec::with_capacity(parity_n);
+        let mut ct = engine.prefill(&pids)?;
+        for _ in 0..parity_n {
+            ar_toks.push(ct);
+            if engine.is_eos(ct) { break; }
+            ct = engine.step(ct)?;
+        }
+
+        engine.reset();
+        let mut ds_toks = Vec::with_capacity(parity_n);
+        let mut ct = engine.prefill(&pids)?;
+        while ds_toks.len() < ar_toks.len() {
+            let remain = ar_toks.len() - ds_toks.len();
+            let res = ds.verify_and_commit_single(&mut engine, ct, None, Some(win_k.min(remain).max(1)))?;
+            for &tk in &res.accepted_tokens {
+                ds_toks.push(tk);
+                if ds_toks.len() >= ar_toks.len() || engine.is_eos(tk) { break; }
+            }
+            ct = res.next_pending;
+            if engine.is_eos(ct) { break; }
+        }
+        let mut exact_match = 0usize;
+        for (a, b) in ar_toks.iter().zip(ds_toks.iter()) {
+            if a == b { exact_match += 1; } else { break; }
+        }
+        println!(
+            "| Greedy Parity (AR vs {}) | {}/{} exact | K={win_k}, draft_kv={}B{} |",
+            ds.mode_label(),
+            exact_match,
+            ar_toks.len(),
+            ds.extra_kv_bytes(),
+            if exact_match < ar_toks.len() {
+                format!(" (first diff @{}: ar={} ds={})", exact_match, ar_toks[exact_match], ds_toks[exact_match])
+            } else {
+                String::new()
+            }
+        );
+
+        let prompts: [(&str, &str); 3] = [
+            ("Code", "Show me a Python implementation of quicksort and mergesort with a benchmark comparing them on random arrays."),
+            ("Math", "Derive the closed-form formula for the sum of squares 1^2 + 2^2 + ... + n^2 step by step and verify for n=5."),
+            ("Prose", "Explain how modern GPU memory hierarchies work, from registers to L1/L2 caches and HBM, and why memory bandwidth limits LLM decoding."),
+        ];
+        for (label, text) in prompts {
+            let p = format_prompt_for_arch(
+                arch,
+                &[ChatMessage { role: "user".into(), content: json!(text), tool_calls: None, tool_call_id: None, name: None, reasoning_content: None }],
+                opts.thinking,
+            );
+            let ids: Vec<i32> = tokenizer.encode(p, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
+            engine.reset();
+            let mut ct = engine.prefill(&ids)?;
+            let mut gen = 0usize;
+            let mut rounds = 0usize;
+            let mut d_ms = 0.0f64;
+            let mut v_ms = 0.0f64;
+            let t1 = Instant::now();
+            while gen < 160 {
+                if engine.is_eos(ct) { break; }
+                let td0 = Instant::now();
+                let chain = ds.draft_chain_seq(0, ct, &mut engine, Some(win_k))?;
+                d_ms += td0.elapsed().as_secs_f64() * 1000.0;
+                let k = chain.len();
+                let parents: Vec<i32> = (0..k).map(|i| i as i32 - 1).collect();
+                let depths: Vec<i32> = (0..k).map(|i| i as i32).collect();
+                let anc: Vec<u64> = (0..k).map(|i| if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 }).collect();
+                let tv0 = Instant::now();
+                let preds = engine.verify_ubtree(&chain, &parents, &depths, &anc, &[])?;
+                let (n_emit, next_tok) = rad_core::dstreamer::verify_accept_chain_greedy(&chain, &preds);
+                let path: Vec<i32> = (0..n_emit as i32).collect();
+                engine.commit_ubtree_async(&path)?;
+                engine.sync_stream();
+                v_ms += tv0.elapsed().as_secs_f64() * 1000.0;
+                gen += n_emit;
+                rounds += 1;
+                ct = next_tok;
+            }
+            let dt = t1.elapsed().as_secs_f64();
+            let tps = gen as f64 / dt.max(1e-9);
+            let speedup = tps / tg128_tps.max(1e-6);
+            let avg_acc = gen as f64 / rounds.max(1) as f64;
+            let r_f = rounds.max(1) as f64;
+            println!(
+                "| {} ({}) | {:.1} tok/s ({:.2}x) | avg_acc={:.2}/K={} ({gen} tok/{rounds} rds, draft={:.2}ms ver={:.2}ms) |",
+                label,
+                ds.mode_label(),
+                tps,
+                speedup,
+                avg_acc,
+                win_k,
+                d_ms / r_f,
+                v_ms / r_f
+            );
+        }
+    }
 
     if let Some(ref mut dr) = ubt {
         let n_nodes = if opts.ubtree_nodes >= 2 { opts.ubtree_nodes } else { dr.default_tree_nodes };

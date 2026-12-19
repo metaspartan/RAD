@@ -31,7 +31,7 @@ use std::time::Instant;
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
-use rad_core::{ArchKind, DFlash2Drafter, DsparkDrafter, GpuTopology, InklingEngine, LlmConfig, LoopAdapterOpts, QwenMtpDrafter, StandardLlm, Tokenizer, UBTreeDrafter, VisionEncoder};
+use rad_core::{ArchKind, DFlash2Drafter, DStreamerDrafter, DsparkDrafter, GpuTopology, InklingEngine, LlmConfig, LoopAdapterOpts, QwenMtpDrafter, StandardLlm, Tokenizer, UBTreeDrafter, VisionEncoder};
 use rad_core::weights::WeightSource;
 use rad_image::{decode_b64_or_path, Flux3Pipeline, ImageFormat, ImageGenRequest};
 use tokio::sync::mpsc;
@@ -57,6 +57,8 @@ pub(crate) struct CliOpts {
     pub(crate) dspark: Option<String>,
     pub(crate) ubtree: Option<String>,
     pub(crate) ubtree_nodes: usize,
+    pub(crate) dstreamer: Option<String>,
+    pub(crate) dstreamer_window: usize,
     pub(crate) mtp: Option<String>,
     pub(crate) mtp_depth: usize,
     pub(crate) engine: String,
@@ -222,6 +224,8 @@ pub(crate) fn print_usage() {
     println!("  -d, --dspark <PATH>            DSpark draft GGUF (auto-detected if next to model)");
     println!("      --ubtree <PATH>            UBTree drafter dir/safetensors (Qwen3.8-27B-UBTree, Ling-3.0-UBTree) [env: RAD_UBTREE]");
     println!("      --ubtree-nodes <N>         UBTree verification node budget (2..64, 0=checkpoint default) [env: RAD_UBTREE_NODES]");
+    println!("      --dstreamer <PATH>         Apple dStreamer adapter dir/file (adapter.pt/safetensors + optional head.pt) [env: RAD_DSTREAMER]");
+    println!("      --dstreamer-window <K>     dStreamer speculative window size K (2..32, 0=checkpoint default) [env: RAD_DSTREAMER_K]");
     println!("      --mtp <PATH>               Native Qwen3.8/3.5/3.6 MTP weights (model_mtp.safetensors or dir) [env: RAD_MTP]");
     println!("      --mtp-depth <N>            MTP speculative draft depth (1..12, default 4) [env: RAD_MTP_DEPTH]");
     println!("      --suffix                   Enable standalone adaptive Suffix Decoding speculator (zero draft VRAM)");
@@ -360,6 +364,8 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut dspark = std::env::var("RAD_DSPARK").ok();
     let mut ubtree = std::env::var("RAD_UBTREE").ok();
     let mut ubtree_nodes: usize = std::env::var("RAD_UBTREE_NODES").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut dstreamer = std::env::var("RAD_DSTREAMER").ok();
+    let mut dstreamer_window: usize = std::env::var("RAD_DSTREAMER_K").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     let mut mtp = std::env::var("RAD_MTP").ok();
     let mut mtp_depth: usize = std::env::var("RAD_MTP_DEPTH").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     let mut engine = std::env::var("RAD_ENGINE").unwrap_or_else(|_| "native".to_string());
@@ -472,6 +478,14 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--ubtree-nodes" => {
                 idx += 1;
                 ubtree_nodes = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --ubtree-nodes value"))?.parse()?;
+            }
+            "--dstreamer" => {
+                idx += 1;
+                dstreamer = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --dstreamer value"))?);
+            }
+            "--dstreamer-window" => {
+                idx += 1;
+                dstreamer_window = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --dstreamer-window value"))?.parse()?;
             }
             "--mtp" => {
                 idx += 1;
@@ -1042,6 +1056,8 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         dspark,
         ubtree,
         ubtree_nodes,
+        dstreamer,
+        dstreamer_window,
         mtp,
         mtp_depth,
         engine,
@@ -1297,8 +1313,22 @@ fn resolve_llm_model_file(raw: &Path) -> std::path::PathBuf {
     raw.to_path_buf()
 }
 
+fn is_dstreamer_checkpoint(path: &Path) -> bool {
+    if path.is_file() {
+        let n = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        return n.ends_with(".pt") || n.contains("adapter.safetensors");
+    }
+    if path.is_dir() {
+        return path.join("adapter.pt").exists() || path.join("adapter.safetensors").exists();
+    }
+    false
+}
+
 fn auto_detect_llm_drafter(model_path: &Path, models_dir: Option<&Path>) -> Option<String> {
     let base = if model_path.is_dir() { model_path } else { model_path.parent()? };
+    if base.join("dstreamer").is_dir() {
+        return Some(base.join("dstreamer").to_string_lossy().into_owned());
+    }
     if base.join("dflash2").is_dir() {
         return Some(base.join("dflash2").to_string_lossy().into_owned());
     }
@@ -1306,6 +1336,7 @@ fn auto_detect_llm_drafter(model_path: &Path, models_dir: Option<&Path>) -> Opti
     let dir_name = base.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let low = dir_name.to_ascii_lowercase();
     let mut cands: Vec<std::path::PathBuf> = vec![
+        root.join(format!("{dir_name}-dstreamer")),
         root.join(format!("{dir_name}-dflash2")),
         root.join(format!("{dir_name}-ubtree")),
     ];
@@ -1480,7 +1511,21 @@ pub(crate) fn spawn_llm_runtime_from_path(
             });
         } else {
             let mut engine = load_standard_with_adapters(&resolved_str, ctx, prefer_q4, None, None)?;
-            let ubt = if use_spec {
+            let ds_drafter = if use_spec {
+                if let Some(ref dp) = drafter_path {
+                    let p = Path::new(dp);
+                    if p.exists() && is_dstreamer_checkpoint(p) {
+                        DStreamerDrafter::load(p, &engine, prefer_q4).ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let ubt = if use_spec && ds_drafter.is_none() {
                 if let Some(ref up) = drafter_path {
                     if Path::new(up).exists() {
                         UBTreeDrafter::load(Path::new(up), ctx, prefer_q4).ok()
@@ -1495,12 +1540,15 @@ pub(crate) fn spawn_llm_runtime_from_path(
             };
             let auto_mtp = engine.cfg.n_nextn_layers > 0 && std::env::var("RAD_AUTO_MTP").map(|v| v != "0").unwrap_or(true);
             let mtp_path = if auto_mtp { Some(resolved_str.clone()) } else { None };
-            let mtp = if use_spec && ubt.is_none() {
+            let mtp = if use_spec && ds_drafter.is_none() && ubt.is_none() {
                 mtp_path.as_deref().and_then(|mp| QwenMtpDrafter::load(Path::new(mp), &engine, prefer_q4).ok())
             } else {
                 None
             };
-            if let Some(ref dr) = ubt {
+            if ds_drafter.is_some() {
+                spec_enabled = true;
+                spec_mode = "dstreamer";
+            } else if let Some(ref dr) = ubt {
                 spec_enabled = true;
                 spec_mode = if dr.is_pure_dflash { "dflash+suffix" } else { "ubtree+suffix" };
             } else if mtp.is_some() {
@@ -1525,7 +1573,9 @@ pub(crate) fn spawn_llm_runtime_from_path(
                 ctx,
                 prefer_q4,
                 use_spec,
-                ubt_path: drafter_path.clone(),
+                ubt_path: if ds_drafter.is_some() { None } else { drafter_path.clone() },
+                dstreamer_path: if ds_drafter.is_some() { drafter_path.clone() } else { None },
+                dstreamer_window: 0,
                 mtp_path,
                 mmproj_path: if vision_enabled { mmproj_path.clone() } else { None },
                 lora_path: None,
@@ -1546,7 +1596,7 @@ pub(crate) fn spawn_llm_runtime_from_path(
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
             std::thread::spawn(move || {
                 let _ = rad_hip::set_device(dev_id);
-                run_standard_worker(engine, ubt, ubtree_nodes, mtp, mtp_depth, vision, std_img_tok_id, reload_spec, vg, sched_metrics, worker_ui, worker_model_name, prefill_chunk_size, job_rx, ready_tx, None);
+                run_standard_worker(engine, ubt, ubtree_nodes, ds_drafter, mtp, mtp_depth, vision, std_img_tok_id, reload_spec, vg, sched_metrics, worker_ui, worker_model_name, prefill_chunk_size, job_rx, ready_tx, None);
             });
             let _ = ready_rx.recv();
         }
@@ -1750,6 +1800,7 @@ async fn async_main() -> anyhow::Result<()> {
         println!("  dflash2:     {:?}", opts.dflash2);
         println!("  dspark:      {:?}", opts.dspark);
         println!("  ubtree:      {:?} (nodes={})", opts.ubtree, opts.ubtree_nodes);
+        println!("  dstreamer:   {:?} (window={})", opts.dstreamer, opts.dstreamer_window);
         println!("  mtp:         {:?} (depth={})", opts.mtp, opts.mtp_depth);
         println!("  engine:      {} (trust_remote_code={})", opts.engine, opts.trust_remote_code);
         println!("  mmproj:      {:?} (vision={})", opts.mmproj, opts.use_vision && opts.mmproj.is_some());
@@ -1776,8 +1827,17 @@ async fn async_main() -> anyhow::Result<()> {
         if arch != ArchKind::Inkling2 {
             let loop_opts = build_loop_opts(&opts);
             let mut engine = load_standard_with_adapters(&opts.model, opts.ctx, opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?;
+            let mut ds_drafter = if opts.use_spec && loop_opts.is_none() {
+                if let Some(ref dp) = opts.dstreamer {
+                    Some(DStreamerDrafter::load(Path::new(dp), &engine, opts.prefer_q4)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let ubt_path = opts.ubtree.as_deref().or(opts.dflash2.as_deref());
-            let mut ubt = if opts.use_spec && loop_opts.is_none() {
+            let mut ubt = if opts.use_spec && ds_drafter.is_none() && loop_opts.is_none() {
                 if let Some(up) = ubt_path {
                     if Path::new(up).exists() {
                         Some(UBTreeDrafter::load(Path::new(up), opts.ctx, opts.prefer_q4)?)
@@ -1792,7 +1852,7 @@ async fn async_main() -> anyhow::Result<()> {
             };
             let auto_mtp = loop_opts.is_none() && engine.cfg.n_nextn_layers > 0 && std::env::var("RAD_AUTO_MTP").map(|v| v != "0").unwrap_or(true);
             let mtp_path = opts.mtp.as_deref().or(if auto_mtp { Some(opts.model.as_str()) } else { None });
-            let mut mtp = if opts.use_spec && ubt.is_none() {
+            let mut mtp = if opts.use_spec && ds_drafter.is_none() && ubt.is_none() {
                 if let Some(mp) = mtp_path {
                     if Path::new(mp).exists() {
                         QwenMtpDrafter::load(Path::new(mp), &engine, opts.prefer_q4).ok()
@@ -1809,7 +1869,9 @@ async fn async_main() -> anyhow::Result<()> {
                 "rad loaded {} ({:?}, spec={}) in {:.2}s",
                 engine.cfg.arch_name,
                 arch,
-                if let Some(ref dr) = ubt {
+                if let Some(ref ds) = ds_drafter {
+                    ds.mode_label()
+                } else if let Some(ref dr) = ubt {
                     if dr.is_pure_dflash { "dflash" } else { "ubtree" }
                 } else if mtp.is_some() {
                     "mtp"
@@ -1900,7 +1962,39 @@ async fn async_main() -> anyhow::Result<()> {
             let td = Instant::now();
             let mut emitted: Vec<u32> = Vec::new();
             let mut prev_len = 0usize;
-            if let Some(ref mut dr) = ubt {
+            if let Some(ref mut ds) = ds_drafter {
+                let win_k = if opts.dstreamer_window >= 2 { Some(opts.dstreamer_window) } else { None };
+                while emitted.len() < opts.max_tokens {
+                    if engine.is_eos(cur_tok) {
+                        break;
+                    }
+                    let remain = opts.max_tokens - emitted.len();
+                    let eff_k = win_k.unwrap_or_else(|| ds.window_size()).min(remain).max(1);
+                    let res = ds.verify_and_commit_single(&mut engine, cur_tok, None, Some(eff_k))?;
+                    let mut stop = false;
+                    for &tk in &res.accepted_tokens {
+                        if engine.is_eos(tk) {
+                            stop = true;
+                            break;
+                        }
+                        emitted.push(tk as u32);
+                        if emitted.len() >= opts.max_tokens {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    let txt = tokenizer.decode(&emitted, true).unwrap_or_default();
+                    if txt.len() > prev_len && txt.is_char_boundary(prev_len) && !txt.ends_with('\u{FFFD}') {
+                        print!("{}", &txt[prev_len..]);
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        prev_len = txt.len();
+                    }
+                    cur_tok = res.next_pending;
+                    if stop || engine.is_eos(cur_tok) {
+                        break;
+                    }
+                }
+            } else if let Some(ref mut dr) = ubt {
                 let n_nodes = if opts.ubtree_nodes >= 2 { opts.ubtree_nodes } else { dr.default_tree_nodes };
                 dr.index_prompt(&ids, cur_tok);
                 while emitted.len() < opts.max_tokens {
@@ -2350,8 +2444,17 @@ async fn async_main() -> anyhow::Result<()> {
                 } else {
                     (load_standard_with_adapters(&opts.model, opts.ctx, opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?, None)
                 };
+                let ds_drafter = if opts.use_spec && loop_opts.is_none() {
+                    if let Some(ref dp) = opts.dstreamer {
+                        Some(DStreamerDrafter::load(Path::new(dp), &engine, opts.prefer_q4)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let ubt_path = opts.ubtree.as_deref().or(opts.dflash2.as_deref());
-                let ubt = if opts.use_spec && loop_opts.is_none() {
+                let ubt = if opts.use_spec && ds_drafter.is_none() && loop_opts.is_none() {
                     if let Some(up) = ubt_path {
                         if Path::new(up).exists() {
                             Some(UBTreeDrafter::load(Path::new(up), opts.ctx, opts.prefer_q4)?)
@@ -2366,7 +2469,7 @@ async fn async_main() -> anyhow::Result<()> {
                 };
                 let auto_mtp = loop_opts.is_none() && engine.cfg.n_nextn_layers > 0 && std::env::var("RAD_AUTO_MTP").map(|v| v != "0").unwrap_or(true);
                 let mtp_path = opts.mtp.as_deref().or(if auto_mtp { Some(opts.model.as_str()) } else { None });
-                let mtp = if opts.use_spec && ubt.is_none() {
+                let mtp = if opts.use_spec && ds_drafter.is_none() && ubt.is_none() {
                     if let Some(mp) = mtp_path {
                         if Path::new(mp).exists() {
                             QwenMtpDrafter::load(Path::new(mp), &engine, opts.prefer_q4).ok()
@@ -2379,7 +2482,10 @@ async fn async_main() -> anyhow::Result<()> {
                 } else {
                     None
                 };
-                if let Some(ref dr) = ubt {
+                if ds_drafter.is_some() {
+                    spec_enabled = true;
+                    spec_mode = "dstreamer";
+                } else if let Some(ref dr) = ubt {
                     spec_enabled = true;
                     spec_mode = if dr.is_pure_dflash { "dflash+suffix" } else { "ubtree+suffix" };
                 } else if mtp.is_some() {
@@ -2435,6 +2541,8 @@ async fn async_main() -> anyhow::Result<()> {
                     prefer_q4: opts.prefer_q4,
                     use_spec: opts.use_spec,
                     ubt_path: ubt_path.map(|s| s.to_string()),
+                    dstreamer_path: opts.dstreamer.clone(),
+                    dstreamer_window: opts.dstreamer_window,
                     mtp_path: mtp_path.map(|s| s.to_string()),
                     mmproj_path: if vision_enabled { opts.mmproj.clone() } else { None },
                     lora_path: opts.lora.clone(),
@@ -2456,7 +2564,7 @@ async fn async_main() -> anyhow::Result<()> {
                 let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
                 std::thread::spawn(move || {
                     let _ = rad_hip::set_device(dev_id);
-                    run_standard_worker(engine, ubt, ubt_nodes, mtp, mtp_d, vision, image_tok_id, reload_spec, vg, sched_metrics, worker_ui, worker_model_name, worker_prefill_chunk, job_rx, ready_tx, tp_coord);
+                    run_standard_worker(engine, ubt, ubt_nodes, ds_drafter, mtp, mtp_d, vision, image_tok_id, reload_spec, vg, sched_metrics, worker_ui, worker_model_name, worker_prefill_chunk, job_rx, ready_tx, tp_coord);
                 });
                 let _ = ready_rx.recv();
             }
@@ -2519,7 +2627,7 @@ async fn async_main() -> anyhow::Result<()> {
         "rad",
     );
     let hf = rad_http::HfManager::new(ui.get_models_dir());
-    let init_drafter = opts.ubtree.clone().or_else(|| opts.dflash2.clone()).or_else(|| opts.dspark.clone());
+    let init_drafter = opts.dstreamer.clone().or_else(|| opts.ubtree.clone()).or_else(|| opts.dflash2.clone()).or_else(|| opts.dspark.clone());
     let init_llm = Arc::new(types::LlmRuntime {
         workers,
         arch_kind,
