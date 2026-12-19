@@ -1221,7 +1221,8 @@ extern "C" __global__ void rad_llm_post_res_rmsnorm_q8_k(
                     d_reg[k_it] = dv;
                     sq_d += dv.x * dv.x + dv.y * dv.y + dv.z * dv.z + dv.w * dv.w;
                 }
-                float inv_d = rsqrtf(llm_block_sum256(sq_d, sm) / (float)n + eps);
+                float peps = (has_post == 2) ? 1e-8f : eps;
+                float inv_d = rsqrtf(llm_block_sum256(sq_d, sm) / (float)n + peps);
                 k_it = 0;
                 for (int i = tid; i < n4; i += 256, ++k_it) {
                     float4 p = pw4[i];
@@ -1538,11 +1539,12 @@ int rad_llm_head_gate_mul(void* s_v, float* attn_out, const float* gate_logits, 
     return 0;
 }
 int rad_llm_post_res_rmsnorm_q8(void* s_v, float* cur, const float* delta, const float* post_w, const float* norm_w, float* norm_out, void* q8_out, int n, int b, float eps, float weight_offset, int write_q8) {
-    int do_q8 = (write_q8 != 0 && q8_out != nullptr && (n & 31) == 0) ? 1 : 0; if (do_q8) rad_cu_invalidate_xi8(q8_out);
+    int do_q8 = ((write_q8 & 1) != 0 && q8_out != nullptr && (n & 31) == 0) ? 1 : 0; if (do_q8) rad_cu_invalidate_xi8(q8_out);
+    int post_mode = (post_w != nullptr) ? (((write_q8 & 2) != 0) ? 2 : 1) : 0;
     rad_llm_post_res_rmsnorm_q8_k<<<dim3(b), dim3(256), 0, (cudaStream_t)s_v>>>(
         cur, delta ? delta : cur, post_w ? post_w : norm_w, norm_w, norm_out,
         reinterpret_cast<q8_1_blk_llm*>(q8_out), n, b, eps, weight_offset,
-        delta != nullptr ? 1 : 0, post_w != nullptr ? 1 : 0, do_q8);
+        delta != nullptr ? 1 : 0, post_mode, do_q8);
     return 0;
 }
 int rad_llm_gu_act_q8_b1(void* s_v, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* out_q8, int n_ff, int k_dim, int act_kind) {

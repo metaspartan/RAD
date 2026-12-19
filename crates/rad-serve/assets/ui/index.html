@@ -234,7 +234,8 @@
               <label class="toggle toggle-sm" title="Unload other pipelines before loading LLM to free GPU VRAM"><input id="llmAutoUnload" type="checkbox" checked><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Auto-unload</span></label>
             </div>
             <div class="model-picker-sub">
-              <label class="lbl-num">Drafter <select id="llmDrafterSelect" class="inp-sel inp-sel-sm" title="Companion speculative drafter"></select></label>
+              <label class="lbl-num">Drafter <select id="llmDrafterSelect" class="inp-sel inp-sel-sm" title="Companion speculative drafter (dStreamer / DFlash 2 / UBTree)"></select></label>
+              <button class="btn-line" id="btnBrowseDrafters" type="button" title="Browse &amp; install speculative drafters in Models tab">Get Drafters</button>
               <label class="lbl-num">Ctx <select id="llmCtxSelect" class="inp-sel inp-sel-sm" title="Context length on next switch">
                 <option value="" selected>Current</option>
                 <option value="32768">32K</option>
@@ -247,6 +248,7 @@
               <label class="lbl-num lbl-alias">Alias <input id="llmAliasInput" class="inp-alias" type="text" placeholder="served model id..."></label>
               <button class="btn-line" id="btnLlmAlias" type="button" title="Rename served /v1/models alias without reloading weights">Rename</button>
             </div>
+            <div class="rt-pull-strip hidden" id="llmDrafterPullRow"></div>
             <div class="llm-switch-status hidden" id="llmSwitchStatus"></div>
           </div>
           <div class="sys-row">
@@ -618,6 +620,7 @@
             <div class="mod-tabs" id="localModTabs">
               <button class="f-btn active" data-mod="all">All</button>
               <button class="f-btn" data-mod="llm">LLM</button>
+              <button class="f-btn" data-mod="drafter">Drafters</button>
               <button class="f-btn" data-mod="voice">Voice &amp; TTS</button>
               <button class="f-btn" data-mod="music">Music</button>
               <button class="f-btn" data-mod="image">Image</button>
@@ -777,6 +780,7 @@
             <div class="mod-tabs" id="catalogModTabs">
               <button class="f-btn active" data-cmod="all">All</button>
               <button class="f-btn" data-cmod="llm">LLM</button>
+              <button class="f-btn" data-cmod="drafter">Drafters</button>
               <button class="f-btn" data-cmod="voice">Voice &amp; TTS</button>
               <button class="f-btn" data-cmod="music">Music</button>
               <button class="f-btn" data-cmod="image">Image</button>
@@ -1190,7 +1194,7 @@
               <textarea id="setSysPrompt" rows="2" placeholder="Leave blank for none..."></textarea>
             </label>
             <div class="rule"></div>
-            <label class="toggle-row"><span class="toggle-copy">Speculative decoding enabled (MTP / DFlash 2 / UBTree)</span><span class="toggle"><input type="checkbox" id="setSpec"><span class="toggle-track"><span class="toggle-thumb"></span></span></span></label>
+            <label class="toggle-row"><span class="toggle-copy">Speculative decoding enabled (dStreamer / DFlash 2 / UBTree / MTP)</span><span class="toggle"><input type="checkbox" id="setSpec"><span class="toggle-track"><span class="toggle-thumb"></span></span></span></label>
             <label class="toggle-row"><span class="toggle-copy">Prefix KV + recurrent state caching enabled</span><span class="toggle"><input type="checkbox" id="setPrefixCache"><span class="toggle-track"><span class="toggle-thumb"></span></span></span></label>
             <label class="toggle-row"><span class="toggle-copy">Smart model auto-unload when idle (reloads on demand)</span><span class="toggle"><input type="checkbox" id="setSmartUnload"><span class="toggle-track"><span class="toggle-thumb"></span></span></span></label>
             <div class="preset-row">

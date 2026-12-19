@@ -190,6 +190,8 @@ RAD_API int rad_llm_scale_add(void*, float* dst, const float* src, float scale, 
 }
 
 RAD_API int rad_llm_post_res_rmsnorm_q8(void* s, float* cur, const float* delta, const float* post_w, const float* norm_w, float* norm_out, void* q8_out, int n, int b, float eps, float offset, int write_q8) {
+    int want_q8 = (write_q8 & 1) != 0 ? 1 : 0;
+    float peps = ((write_q8 & 2) != 0) ? 1e-8f : eps;
     std::vector<float> tmp((size_t)n);
     std::vector<float> out_scratch(norm_out ? 0 : (size_t)n * (size_t)b);
     float* out_base = norm_out ? norm_out : out_scratch.data();
@@ -198,7 +200,7 @@ RAD_API int rad_llm_post_res_rmsnorm_q8(void* s, float* cur, const float* delta,
         if (delta) {
             const float* d = delta + (size_t)t * n;
             if (post_w) {
-                rad_cpu::rmsnorm_row(d, post_w, tmp.data(), n, eps, offset);
+                rad_cpu::rmsnorm_row(d, post_w, tmp.data(), n, peps, offset);
                 for (int i = 0; i < n; ++i) c[i] += tmp[i];
             } else {
                 for (int i = 0; i < n; ++i) c[i] += d[i];
@@ -206,7 +208,7 @@ RAD_API int rad_llm_post_res_rmsnorm_q8(void* s, float* cur, const float* delta,
         }
         rad_cpu::rmsnorm_row(c, norm_w, out_base + (size_t)t * n, n, eps, offset);
     }
-    if (write_q8 && q8_out) rad_quantize_q8_1(s, out_base, q8_out, n, b);
+    if (want_q8 && q8_out) rad_quantize_q8_1(s, out_base, q8_out, n, b);
     return 0;
 }
 
@@ -2344,4 +2346,541 @@ extern "C" void rad_llm_moe_defer_reduce(const float*, int) {}
 extern "C" int rad_llm_moe_gu_act_grouped_sh_q4_0(void*, const uint8_t*, const uint8_t*, const void*, const int*, const int*, const int*, const int*, void*, int, int, int, int, int, int, const uint8_t*, const uint8_t*, void*, int) { return 1; }
 extern "C" int rad_llm_moe_dn_grouped_sh_q4_0(void*, const uint8_t*, const void*, const float*, const int*, const int*, const int*, const int*, float*, int, int, int, int, int, const uint8_t*, const void*, float*, int) { return 1; }
 extern "C" int rad_llm_lm_head_screen_sample_multi(void*, const uint8_t*, int, const void*, int, int, float, const int*, const float*, const int*, const float*, const float*, const uint64_t*, int, int*) { return 1; }
+
+static inline float ds_cpu_tq_sign(int d, uint32_t seed) {
+    uint32_t h = (uint32_t)d * 0x9e3779b1u ^ seed;
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    return (h & 1u) ? 1.0f : -1.0f;
+}
+
+static inline void ds_cpu_fwht(float* v, int dh) {
+    for (int len = 1; len < dh; len <<= 1) {
+        for (int i = 0; i < dh; i += (len << 1)) {
+            for (int j = 0; j < len; ++j) {
+                float a = v[i + j];
+                float b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+    float inv = 1.0f / std::sqrt((float)dh);
+    for (int i = 0; i < dh; ++i) v[i] *= inv;
+}
+
+RAD_API int rad_dstreamer_attn_f16(
+    void*,
+    const float* q,
+    const float* k_blk,
+    const float* v_blk,
+    const uint16_t* k_cache,
+    const uint16_t* v_cache,
+    float* out,
+    int kv_len,
+    int blk_len,
+    int n_head,
+    int n_head_kv,
+    int dh,
+    int max_ctx,
+    int attn_window
+) {
+    if (blk_len <= 0 || n_head <= 0 || n_head_kv <= 0 || dh <= 0) return 0;
+    int group = std::max(1, n_head / n_head_kv);
+    float scale = 1.0f / std::sqrt((float)dh);
+    bool causal_blk = (attn_window < 0);
+    int eff_win = causal_blk ? -(attn_window + 1) : attn_window;
+    int lo = (eff_win > 0 && kv_len > eff_win) ? (kv_len - eff_win) : 0;
+    int total_work = blk_len * n_head;
+    rad_cpu::parallel_for(total_work, [&](int w0, int w1) {
+        std::vector<float> acc((size_t)dh);
+        for (int w = w0; w < w1; ++w) {
+            int t = w / n_head;
+            int h = w % n_head;
+            int kh = h / group;
+            const float* qh = q + ((size_t)t * n_head + h) * dh;
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            float m = -1e30f;
+            float l = 0.0f;
+            if (k_cache && v_cache && kv_len > lo) {
+                for (int pos = lo; pos < kv_len; ++pos) {
+                    const uint16_t* kp = k_cache + ((size_t)kh * max_ctx + pos) * dh;
+                    const uint16_t* vp = v_cache + ((size_t)kh * max_ctx + pos) * dh;
+                    float dot = 0.0f;
+                    for (int d = 0; d < dh; ++d) dot += qh[d] * rad_cpu::f16_to_f32(kp[d]);
+                    dot *= scale;
+                    float nm = std::max(m, dot);
+                    float a = (m > -1e29f) ? std::exp(m - nm) : 0.0f;
+                    float b = std::exp(dot - nm);
+                    l = l * a + b;
+                    m = nm;
+                    for (int d = 0; d < dh; ++d) acc[d] = acc[d] * a + b * rad_cpu::f16_to_f32(vp[d]);
+                }
+            }
+            int j_end = causal_blk ? (t + 1) : blk_len;
+            for (int j = 0; j < j_end; ++j) {
+                const float* kp = k_blk + ((size_t)j * n_head_kv + kh) * dh;
+                const float* vp = v_blk + ((size_t)j * n_head_kv + kh) * dh;
+                float dot = 0.0f;
+                for (int d = 0; d < dh; ++d) dot += qh[d] * kp[d];
+                dot *= scale;
+                float nm = std::max(m, dot);
+                float a = (m > -1e29f) ? std::exp(m - nm) : 0.0f;
+                float b = std::exp(dot - nm);
+                l = l * a + b;
+                m = nm;
+                for (int d = 0; d < dh; ++d) acc[d] = acc[d] * a + b * vp[d];
+            }
+            float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+            float* oh = out + ((size_t)t * n_head + h) * dh;
+            for (int d = 0; d < dh; ++d) oh[d] = acc[d] * inv;
+        }
+    });
+    return 0;
+}
+
+RAD_API int rad_dstreamer_attn_tq(
+    void*,
+    const float* q,
+    const float* k_blk,
+    const float* v_blk,
+    const uint32_t* k_tq,
+    const uint32_t* v_tq,
+    float* out,
+    int kv_len,
+    int blk_len,
+    int n_head,
+    int n_head_kv,
+    int dh,
+    int,
+    int attn_window,
+    int tq_bits
+) {
+    if (blk_len <= 0 || n_head <= 0 || n_head_kv <= 0 || dh <= 0) return 0;
+    static const float TQ3_C[8] = {
+        -2.15194f, -1.34391f, -0.75601f, -0.24509f,
+         0.24509f,  0.75601f,  1.34391f,  2.15194f
+    };
+    static const float TQ4_C[16] = {
+        -2.73259f, -2.06902f, -1.61805f, -1.25615f,
+        -0.94234f, -0.65676f, -0.38805f, -0.12840f,
+         0.12840f,  0.38805f,  0.65676f,  0.94234f,
+         1.25615f,  1.61805f,  2.06902f,  2.73259f
+    };
+    int group = std::max(1, n_head / n_head_kv);
+    float scale = 1.0f / std::sqrt((float)dh);
+    bool causal_blk = (attn_window < 0);
+    int eff_win = causal_blk ? -(attn_window + 1) : attn_window;
+    int lo = (eff_win > 0 && kv_len > eff_win) ? (kv_len - eff_win) : 0;
+    int dl = dh >> 5;
+    int kw = 1 + dl * (tq_bits + 1);
+    int vw = 1 + dl * tq_bits;
+    int total_work = blk_len * n_head;
+    rad_cpu::parallel_for(total_work, [&](int w0, int w1) {
+        std::vector<float> q1((size_t)dh), q2((size_t)dh), o_tq((size_t)dh), o_blk((size_t)dh);
+        for (int w = w0; w < w1; ++w) {
+            int t = w / n_head;
+            int h = w % n_head;
+            int kh = h / group;
+            const float* qh = q + ((size_t)t * n_head + h) * dh;
+            std::fill(o_tq.begin(), o_tq.end(), 0.0f);
+            float m_tq = -1e30f;
+            float l_tq = 0.0f;
+            if (k_tq && v_tq && kv_len > lo && (tq_bits == 3 || tq_bits == 4)) {
+                for (int d = 0; d < dh; ++d) q1[d] = qh[d] * scale * ds_cpu_tq_sign(d, 0x51a7c3d9u);
+                ds_cpu_fwht(q1.data(), dh);
+                for (int d = 0; d < dh; ++d) q2[d] = q1[d] * ds_cpu_tq_sign(d, 0xa3f19b27u);
+                ds_cpu_fwht(q2.data(), dh);
+                for (int pos = lo; pos < kv_len; ++pos) {
+                    const uint32_t* kp = k_tq + ((size_t)pos * n_head_kv + kh) * kw;
+                    const uint32_t* vp = v_tq + ((size_t)pos * n_head_kv + kh) * vw;
+                    uint16_t sk_h = (uint16_t)(kp[0] & 0xFFFFu);
+                    uint16_t sr_h = (uint16_t)((kp[0] >> 16) & 0xFFFFu);
+                    float sk = rad_cpu::f16_to_f32(sk_h);
+                    float sr = rad_cpu::f16_to_f32(sr_h);
+                    float dm = 0.0f;
+                    float dr = 0.0f;
+                    for (int lane = 0; lane < 32; ++lane) {
+                        uint32_t lmask = 1u << lane;
+                        for (int i = 0; i < dl; ++i) {
+                            int d = lane * dl + i;
+                            int b0 = 1 + i * tq_bits;
+                            int q_idx = ((kp[b0] & lmask) ? 1 : 0)
+                                      | ((kp[b0 + 1] & lmask) ? 2 : 0)
+                                      | ((kp[b0 + 2] & lmask) ? 4 : 0);
+                            if (tq_bits == 4) q_idx |= ((kp[b0 + 3] & lmask) ? 8 : 0);
+                            float cv = (tq_bits == 3) ? TQ3_C[q_idx] : TQ4_C[q_idx];
+                            dm += q1[d] * cv;
+                            uint32_t qs = kp[1 + dl * tq_bits + i];
+                            dr += (qs & lmask) ? q2[d] : -q2[d];
+                        }
+                    }
+                    float dot = sk * dm + sr * dr;
+                    float nm = std::max(m_tq, dot);
+                    float a = (m_tq > -1e29f) ? std::exp(m_tq - nm) : 0.0f;
+                    float b = std::exp(dot - nm);
+                    l_tq = l_tq * a + b;
+                    m_tq = nm;
+                    float sv = rad_cpu::f16_to_f32((uint16_t)(vp[0] & 0xFFFFu));
+                    float bsv = b * sv;
+                    for (int lane = 0; lane < 32; ++lane) {
+                        uint32_t lmask = 1u << lane;
+                        for (int i = 0; i < dl; ++i) {
+                            int d = lane * dl + i;
+                            int b0 = 1 + i * tq_bits;
+                            int v_idx = ((vp[b0] & lmask) ? 1 : 0)
+                                      | ((vp[b0 + 1] & lmask) ? 2 : 0)
+                                      | ((vp[b0 + 2] & lmask) ? 4 : 0);
+                            if (tq_bits == 4) v_idx |= ((vp[b0 + 3] & lmask) ? 8 : 0);
+                            float cv = (tq_bits == 3) ? TQ3_C[v_idx] : TQ4_C[v_idx];
+                            o_tq[d] = o_tq[d] * a + bsv * cv;
+                        }
+                    }
+                }
+                if (l_tq > 0.0f) {
+                    ds_cpu_fwht(o_tq.data(), dh);
+                    for (int d = 0; d < dh; ++d) o_tq[d] *= ds_cpu_tq_sign(d, 0x51a7c3d9u);
+                }
+            }
+            std::fill(o_blk.begin(), o_blk.end(), 0.0f);
+            float m_blk = -1e30f;
+            float l_blk = 0.0f;
+            int j_end = causal_blk ? (t + 1) : blk_len;
+            for (int j = 0; j < j_end; ++j) {
+                const float* kp = k_blk + ((size_t)j * n_head_kv + kh) * dh;
+                const float* vp = v_blk + ((size_t)j * n_head_kv + kh) * dh;
+                float dot = 0.0f;
+                for (int d = 0; d < dh; ++d) dot += qh[d] * kp[d];
+                dot *= scale;
+                float nm = std::max(m_blk, dot);
+                float a = (m_blk > -1e29f) ? std::exp(m_blk - nm) : 0.0f;
+                float b = std::exp(dot - nm);
+                l_blk = l_blk * a + b;
+                m_blk = nm;
+                for (int d = 0; d < dh; ++d) o_blk[d] = o_blk[d] * a + b * vp[d];
+            }
+            float m = std::max(m_tq, m_blk);
+            float w_tq = (l_tq > 0.0f) ? std::exp(m_tq - m) : 0.0f;
+            float w_blk = (l_blk > 0.0f) ? std::exp(m_blk - m) : 0.0f;
+            float denom = l_tq * w_tq + l_blk * w_blk;
+            float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+            float* oh = out + ((size_t)t * n_head + h) * dh;
+            for (int d = 0; d < dh; ++d) oh[d] = (o_tq[d] * w_tq + o_blk[d] * w_blk) * inv;
+        }
+    });
+    return 0;
+}
+
+RAD_API int rad_dstreamer_gru_step(
+    void*,
+    const float* ih,
+    const float* hh,
+    const float* b_ih,
+    const float* b_hh,
+    const float* g_in,
+    float* g_out,
+    int batch,
+    int gru_hidden
+) {
+    if (batch <= 0 || gru_hidden <= 0) return 0;
+    int g3 = 3 * gru_hidden;
+    for (int t = 0; t < batch; ++t) {
+        const float* iht = ih + (size_t)t * g3;
+        const float* hht = hh + (size_t)t * g3;
+        const float* gin = g_in + (size_t)t * gru_hidden;
+        float* gout = g_out + (size_t)t * gru_hidden;
+        for (int j = 0; j < gru_hidden; ++j) {
+            float ir = iht[j] + (b_ih ? b_ih[j] : 0.0f);
+            float iz = iht[gru_hidden + j] + (b_ih ? b_ih[gru_hidden + j] : 0.0f);
+            float in_v = iht[2 * gru_hidden + j] + (b_ih ? b_ih[2 * gru_hidden + j] : 0.0f);
+            float hr = hht[j] + (b_hh ? b_hh[j] : 0.0f);
+            float hz = hht[gru_hidden + j] + (b_hh ? b_hh[gru_hidden + j] : 0.0f);
+            float hn = hht[2 * gru_hidden + j] + (b_hh ? b_hh[2 * gru_hidden + j] : 0.0f);
+            float r = 1.0f / (1.0f + std::exp(-(ir + hr)));
+            float z = 1.0f / (1.0f + std::exp(-(iz + hz)));
+            float n = std::tanh(in_v + r * hn);
+            gout[j] = (1.0f - z) * n + z * gin[j];
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_dstreamer_swiglu_split(
+    void*,
+    const float* gate_up,
+    float* out,
+    int batch,
+    int mlp_rank
+) {
+    if (batch <= 0 || mlp_rank <= 0) return 0;
+    int r2 = 2 * mlp_rank;
+    for (int t = 0; t < batch; ++t) {
+        const float* src = gate_up + (size_t)t * r2;
+        float* dst = out + (size_t)t * mlp_rank;
+        for (int j = 0; j < mlp_rank; ++j) {
+            float g = src[j];
+            float u = src[mlp_rank + j];
+            dst[j] = (g / (1.0f + std::exp(-g))) * u;
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_dstreamer_concat_f32(
+    void*,
+    const float* a,
+    const float* b,
+    float* out,
+    int batch,
+    int dim_a,
+    int dim_b
+) {
+    if (batch <= 0 || (dim_a <= 0 && dim_b <= 0)) return 0;
+    int dim_out = dim_a + dim_b;
+    for (int t = 0; t < batch; ++t) {
+        float* dst = out + (size_t)t * dim_out;
+        if (dim_a > 0) std::memcpy(dst, a + (size_t)t * dim_a, (size_t)dim_a * sizeof(float));
+        if (dim_b > 0) std::memcpy(dst + dim_a, b + (size_t)t * dim_b, (size_t)dim_b * sizeof(float));
+    }
+    return 0;
+}
+
+RAD_API int rad_dstreamer_attn_f16_dpos(
+    void* s,
+    const float* q,
+    const float* k_blk,
+    const float* v_blk,
+    const uint16_t* k_cache,
+    const uint16_t* v_cache,
+    float* out,
+    const int* d_kv_len,
+    int blk_len,
+    int n_head,
+    int n_head_kv,
+    int dh,
+    int max_ctx,
+    int attn_window
+) {
+    int kv_len = d_kv_len ? d_kv_len[0] : 0;
+    return rad_dstreamer_attn_f16(s, q, k_blk, v_blk, k_cache, v_cache, out, kv_len, blk_len, n_head, n_head_kv, dh, max_ctx, attn_window);
+}
+
+RAD_API int rad_dstreamer_swiglu_q8(
+    void*,
+    const float* gate_up,
+    float* out_f32,
+    void* out_q8,
+    int batch,
+    int mlp_rank
+) {
+    if (batch <= 0 || mlp_rank <= 0 || (mlp_rank & 31) != 0) return -1;
+    int nblk = mlp_rank >> 5;
+    int r2 = 2 * mlp_rank;
+    struct CpuQ8_1 { float d; int32_t s; int8_t q[32]; };
+    CpuQ8_1* q8 = reinterpret_cast<CpuQ8_1*>(out_q8);
+    for (int t = 0; t < batch; ++t) {
+        const float* src = gate_up + (size_t)t * r2;
+        for (int bi = 0; bi < nblk; ++bi) {
+            float vals[32];
+            float amax = 0.0f;
+            for (int k = 0; k < 32; ++k) {
+                int j = bi * 32 + k;
+                float g = src[j];
+                float u = src[mlp_rank + j];
+                float v = (g / (1.0f + std::exp(-g))) * u;
+                vals[k] = v;
+                if (out_f32) out_f32[(size_t)t * mlp_rank + j] = v;
+                float av = std::fabs(v);
+                if (av > amax) amax = av;
+            }
+            if (q8) {
+                float d = amax / 127.0f;
+                float inv = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+                CpuQ8_1& dst = q8[(size_t)t * nblk + bi];
+                dst.d = d;
+                int32_t qsum = 0;
+                for (int k = 0; k < 32; ++k) {
+                    int qi = (int)std::lrintf(vals[k] * inv);
+                    if (qi < -127) qi = -127;
+                    if (qi > 127) qi = 127;
+                    dst.q[k] = (int8_t)qi;
+                    qsum += qi;
+                }
+                dst.s = qsum;
+            }
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_dstreamer_gru_step_split(
+    void*,
+    const float* ih_slot,
+    const float* ih_emb,
+    const float* hh,
+    const float* b_ih,
+    const float* b_hh,
+    const float* g_in,
+    float* g_out,
+    int batch,
+    int gru_hidden,
+    int has_hh
+) {
+    if (batch <= 0 || gru_hidden <= 0) return 0;
+    int g3 = 3 * gru_hidden;
+    for (int t = 0; t < batch; ++t) {
+        const float* is0 = ih_slot + (size_t)t * g3;
+        const float* ie0 = ih_emb + (size_t)t * g3;
+        const float* hht = (has_hh && hh) ? (hh + (size_t)t * g3) : nullptr;
+        const float* gin = (has_hh && g_in) ? (g_in + (size_t)t * gru_hidden) : nullptr;
+        float* gout = g_out + (size_t)t * gru_hidden;
+        for (int j = 0; j < gru_hidden; ++j) {
+            float ir = is0[j] + ie0[j] + (b_ih ? b_ih[j] : 0.0f);
+            float iz = is0[gru_hidden + j] + ie0[gru_hidden + j] + (b_ih ? b_ih[gru_hidden + j] : 0.0f);
+            float in_v = is0[2 * gru_hidden + j] + ie0[2 * gru_hidden + j] + (b_ih ? b_ih[2 * gru_hidden + j] : 0.0f);
+            float hr = (b_hh ? b_hh[j] : 0.0f) + (hht ? hht[j] : 0.0f);
+            float hz = (b_hh ? b_hh[gru_hidden + j] : 0.0f) + (hht ? hht[gru_hidden + j] : 0.0f);
+            float hn = (b_hh ? b_hh[2 * gru_hidden + j] : 0.0f) + (hht ? hht[2 * gru_hidden + j] : 0.0f);
+            float gi = gin ? gin[j] : 0.0f;
+            float r = 1.0f / (1.0f + std::exp(-(ir + hr)));
+            float z = 1.0f / (1.0f + std::exp(-(iz + hz)));
+            float n = std::tanh(in_v + r * hn);
+            gout[j] = (1.0f - z) * n + z * gi;
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_dstreamer_shortlist_extract(
+    void*,
+    const float* logits,
+    int* out_ids,
+    int vocab,
+    int n_rows,
+    int n_cand
+) {
+    if (vocab <= 0 || n_rows <= 0 || n_cand <= 0) return 0;
+    int nt = (n_cand + 1) / 2;
+    if (nt > 256) nt = 256;
+    if (nt < 1) nt = 1;
+    int kpt = (n_cand + nt - 1) / nt;
+    if (kpt > 4) kpt = 4;
+    for (int r = 0; r < n_rows; ++r) {
+        const float* lr = logits + (size_t)r * (size_t)vocab;
+        int* dst = out_ids + (size_t)r * (size_t)n_cand;
+        for (int lane = 0; lane < nt; ++lane) {
+            float bv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+            int bi[4] = {0, 0, 0, 0};
+            for (int v = lane; v < vocab; v += nt) {
+                float x = lr[v];
+                if (x > bv[kpt - 1]) {
+                    int pos = kpt - 1;
+                    while (pos > 0 && x > bv[pos - 1]) {
+                        bv[pos] = bv[pos - 1];
+                        bi[pos] = bi[pos - 1];
+                        pos -= 1;
+                    }
+                    bv[pos] = x;
+                    bi[pos] = v;
+                }
+            }
+            int base = lane * kpt;
+            for (int k = 0; k < kpt; ++k) {
+                if (base + k < n_cand) dst[base + k] = bi[k];
+            }
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_dstreamer_shortlist_lm_head(
+    void*,
+    const uint8_t* w_q4,
+    const uint16_t* w_bf16,
+    int is_q4,
+    const float* x_f32,
+    const void* x_q8,
+    const int* cand_ids,
+    int* out_top_ids,
+    float* out_top_vals,
+    int batch,
+    int n_cand,
+    int k_dim,
+    float softcap
+) {
+    if (batch <= 0 || k_dim <= 0) return 0;
+    if (is_q4 == 3) {
+        for (int b = 0; b < batch; ++b) {
+            const float* lr = x_f32 + (size_t)b * (size_t)k_dim;
+            float g0 = -1e30f, g1 = -1e30f;
+            int gi0 = 0, gi1 = 0;
+            for (int v = 0; v < k_dim; ++v) {
+                float val = lr[v];
+                if (val > g0) {
+                    g1 = g0; gi1 = gi0;
+                    g0 = val; gi0 = v;
+                } else if (val > g1) {
+                    g1 = val; gi1 = v;
+                }
+            }
+            out_top_ids[b * 2 + 0] = gi0;
+            out_top_ids[b * 2 + 1] = gi1;
+            out_top_vals[b * 2 + 0] = g0;
+            out_top_vals[b * 2 + 1] = g1;
+        }
+        return 0;
+    }
+    if (n_cand <= 0) return 0;
+    int nblk = k_dim >> 5;
+    size_t rbytes = (size_t)nblk * 16u + (((size_t)nblk * 2u + 15u) & ~15u);
+    struct CpuQ8_1 { float d; int32_t s; int8_t q[32]; };
+    const CpuQ8_1* xq = reinterpret_cast<const CpuQ8_1*>(x_q8);
+    for (int b = 0; b < batch; ++b) {
+        const int* cids = cand_ids + (size_t)b * (size_t)n_cand;
+        const float* xbf = x_f32 + (size_t)b * (size_t)k_dim;
+        const CpuQ8_1* xbq = xq + (size_t)b * (size_t)nblk;
+        float g0 = -1e30f, g1 = -1e30f;
+        int gi0 = 0, gi1 = 0;
+        for (int c = 0; c < n_cand; ++c) {
+            int vid = cids[c];
+            float acc = 0.0f;
+            if (is_q4) {
+                const uint8_t* wrow = w_q4 + (size_t)vid * rbytes;
+                const uint16_t* wd = reinterpret_cast<const uint16_t*>(wrow + (size_t)nblk * 16u);
+                for (int bi = 0; bi < nblk; ++bi) {
+                    const uint8_t* qs = wrow + (size_t)bi * 16u;
+                    const CpuQ8_1& xb = xbq[bi];
+                    int32_t si = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        uint8_t byte = qs[j];
+                        si += (int32_t)(byte & 0x0F) * (int32_t)xb.q[j];
+                        si += (int32_t)(byte >> 4) * (int32_t)xb.q[j + 16];
+                    }
+                    acc += f16_to_f32_cpu(wd[bi]) * xb.d * (float)(si - 8 * xb.s);
+                }
+            } else {
+                const uint16_t* wrow = w_bf16 + (size_t)vid * (size_t)k_dim;
+                for (int d = 0; d < k_dim; ++d) {
+                    uint32_t bits = (uint32_t)wrow[d] << 16;
+                    float wv;
+                    std::memcpy(&wv, &bits, 4);
+                    acc += wv * xbf[d];
+                }
+            }
+            if (softcap > 0.0f) acc = softcap * std::tanh(acc / softcap);
+            if (acc > g0) {
+                if (vid != gi0) { g1 = g0; gi1 = gi0; }
+                g0 = acc; gi0 = vid;
+            } else if (acc > g1 && vid != gi0) {
+                g1 = acc; gi1 = vid;
+            }
+        }
+        out_top_ids[b * 2 + 0] = gi0;
+        out_top_ids[b * 2 + 1] = gi1;
+        out_top_vals[b * 2 + 0] = g0;
+        out_top_vals[b * 2 + 1] = g1;
+    }
+    return 0;
+}
 }

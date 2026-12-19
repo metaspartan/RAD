@@ -22,7 +22,7 @@ impl UBTreeDrafter {
         let kv_dim = self.n_head_kv * self.dh;
         let d_mp_base = self.d_multi_ptrs.ptr as *const u64;
 
-        target.embed_tokens_into_dev_on(s, self.d_toks.ptr as *const i32, self.x.ptr as *mut f32, b_tot)?;
+        target.embed_tokens_raw_into_dev_on(s, self.d_toks.ptr as *const i32, self.x.ptr as *mut f32, b_tot)?;
         let can_fuse_q8 = !cfg!(target_os = "macos") && n_embd <= 8192 && (n_embd & 31) == 0;
         let can_act_q8 = !cfg!(target_os = "macos") && (self.n_ff & 31) == 0;
         let anc_ptr = if self.is_causal { self.d_causal_anc.ptr as *const u64 } else { std::ptr::null() };
@@ -334,6 +334,7 @@ impl UBTreeDrafter {
         } else {
             df2.evict_alpha
         };
+        let eff_softcap = if df2.softcap > 0.0 { df2.softcap } else { target.cfg.final_logit_softcap };
         unsafe {
             ops::rad_dflash2_select_path(
                 s,
@@ -347,7 +348,7 @@ impl UBTreeDrafter {
                 n_users as i32,
                 bs as i32,
                 self.rank as i32,
-                df2.softcap,
+                eff_softcap,
                 eff_evict_alpha,
             );
         }

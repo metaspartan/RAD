@@ -18,6 +18,8 @@ pub(super) struct StdSeqSlot {
     pub(super) ple_prev_tokens: Vec<i32>,
     pub(super) ple_conv_states: Vec<DevBuf>,
     pub(super) clean: bool,
+    pub(super) d_anchor_h: DevBuf,
+    pub(super) d_anchor_taps: Option<DevBuf>,
 }
 
 pub(super) struct StdMultiState {
@@ -88,7 +90,13 @@ impl StandardLlm {
         } else {
             Vec::new()
         };
-        Ok(StdSeqSlot { pos: 0, max_ctx: slot_ctx, kv, qsa_kv, conv_states, gdn_ssm_states, ple_prev_tokens, ple_conv_states, clean: true })
+        let d_anchor_h = dev_alloc(self.cfg.n_embd * 4)?;
+        let d_anchor_taps = if !self.anchor_tap_layers.is_empty() {
+            Some(dev_alloc(self.anchor_tap_layers.len() * self.cfg.n_embd * 4)?)
+        } else {
+            None
+        };
+        Ok(StdSeqSlot { pos: 0, max_ctx: slot_ctx, kv, qsa_kv, conv_states, gdn_ssm_states, ple_prev_tokens, ple_conv_states, clean: true, d_anchor_h, d_anchor_taps })
     }
 
     fn slot_bytes_estimate_ctx(&self, slot_ctx: usize) -> usize {
@@ -251,6 +259,8 @@ impl StandardLlm {
                 std::mem::swap(&mut self.kv, &mut slot.kv);
                 std::mem::swap(&mut self.conv_states, &mut slot.conv_states);
                 std::mem::swap(&mut self.gdn_ssm_states, &mut slot.gdn_ssm_states);
+                std::mem::swap(&mut self.d_anchor_h, &mut slot.d_anchor_h);
+                std::mem::swap(&mut self.d_anchor_taps, &mut slot.d_anchor_taps);
                 if let Some(ref mut qsa) = self.qsa {
                     std::mem::swap(&mut qsa.kv, &mut slot.qsa_kv);
                 }
@@ -311,6 +321,78 @@ impl StandardLlm {
         let res = self.prefill(tokens);
         self.swap_slot_with_zero_raw(seq);
         self.restore_gdn_pending(saved);
+        res
+    }
+
+    pub fn prefill_tail_capture_seq(
+        &mut self,
+        seq: usize,
+        tokens: &[i32],
+        tail_window: usize,
+    ) -> Result<(i32, Vec<f32>, usize)> {
+        if tail_window == 0 || self.anchor_tap_layers.is_empty() {
+            let tok = self.prefill_seq(seq, tokens)?;
+            return Ok((tok, Vec::new(), tokens.len()));
+        }
+        if tokens.is_empty() {
+            anyhow::bail!("empty prompt");
+        }
+        if seq != 0 {
+            self.swap_slot_with_zero(seq);
+        }
+        let res = (|| -> Result<(i32, Vec<f32>, usize)> {
+            self.reset();
+            let total = tokens.len();
+            let tail_start = total.saturating_sub(tail_window);
+            let tail_n = total - tail_start;
+            let n_cap = self.anchor_tap_layers.len();
+            let n_embd = self.cfg.n_embd;
+            let mut tail_feats = vec![0.0f32; tail_n * n_cap * n_embd];
+            let mut off = 0usize;
+            while off < total {
+                let chunk = (total - off).min(self.max_batch);
+                let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
+                let is_last = off + chunk == total;
+                self.skip_last_layer_tail = if !is_last { 2 } else { 1 };
+                if off + chunk > tail_start {
+                    let mut cap: Vec<(usize, Vec<f32>)> = self
+                        .anchor_tap_layers
+                        .iter()
+                        .map(|&lid| (lid + 1, Vec::new()))
+                        .collect();
+                    self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+                    let r0 = tail_start.saturating_sub(off);
+                    for r in r0..chunk {
+                        let dst_tok = (off + r) - tail_start;
+                        let dst_base = dst_tok * n_cap * n_embd;
+                        for (ci, (_, buf)) in cap.iter().enumerate() {
+                            if buf.len() >= (r + 1) * n_embd {
+                                tail_feats[dst_base + ci * n_embd..dst_base + (ci + 1) * n_embd]
+                                    .copy_from_slice(&buf[r * n_embd..(r + 1) * n_embd]);
+                            }
+                        }
+                    }
+                    if is_last {
+                        if let Some(ref mut dst) = self.d_anchor_taps {
+                            let last_base = (tail_n - 1) * n_cap * n_embd;
+                            let slice = &tail_feats[last_base..last_base + n_cap * n_embd];
+                            let fb = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4) };
+                            dev_copy_from(dst, fb, Some(self.stream))?;
+                        }
+                    }
+                } else {
+                    self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
+                }
+                off += chunk;
+                self.pos = off;
+            }
+            let last_chunk_len = ((total - 1) % self.max_batch) + 1;
+            let tok = self.compute_last_logits_and_argmax(last_chunk_len - 1)?;
+            Ok((tok, tail_feats, tail_start))
+        })();
+        if seq != 0 {
+            self.swap_slot_with_zero(seq);
+        }
         res
     }
 
@@ -938,7 +1020,7 @@ impl StandardLlm {
                         hc_attn_q8_ready = hc.pre_sublayer(s, li, false, &self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, attn_needs_q8 && !attn_rot_in)?;
                     }
                 } else if !attn_rot_done {
-                    unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, delta_ptr, post_ptr, layer.attn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, 0); }
+                    unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, delta_ptr, post_ptr, layer.attn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, self.post_norm_flag()); }
                 }
                 let attn_x_ptr = if attn_rot_done {
                     self.rot_buf.ptr as *const f32
@@ -1539,8 +1621,12 @@ impl StandardLlm {
                             if !gqa_rot_fused {
                                 unsafe { ops_ext::rad_llm_elem_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, q_stride as i32, b as i32); }
                             }
-                        } else if gqa.attn_gate.is_some() {
-                            unsafe { ops_ext::rad_llm_head_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, self.xq_buf.ptr, self.cfg.n_head as i32, self.cfg.head_dim as i32, b as i32, 0); }
+                        } else if let Some(ref ag) = gqa.attn_gate {
+                            if ag.n_out == q_stride {
+                                unsafe { ops_ext::rad_llm_elem_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, q_stride as i32, b as i32); }
+                            } else {
+                                unsafe { ops_ext::rad_llm_head_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, self.xq_buf.ptr, self.cfg.n_head as i32, self.cfg.head_dim as i32, b as i32, 0); }
+                            }
                         }
                         if gqa_rot_fused {
                             gqa.wo.matmul(s, self.rot_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
@@ -1964,7 +2050,7 @@ impl StandardLlm {
                 if let Some(ref hc) = self.hc {
                     hc_ffn_q8_ready = hc.post_attn_pre_ffn(s, li, &self.proj_out, &self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, matches!(layer.ffn, StdFfn::MoeStacked(_)) || !ffn_rot_in)?;
                 } else if !ffn_rot_done {
-                    unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, pan_ptr, layer.ffn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, 0); }
+                    unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, pan_ptr, layer.ffn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, self.post_norm_flag()); }
                 }
                 ffn_q8_ready = hc_ffn_q8_ready;
                 ffn_rot_fused = ffn_rot_done;
@@ -2076,7 +2162,7 @@ impl StandardLlm {
                 pending_post_ffn = self.layers[li].post_ffn_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
             } else {
                 if let Some(ref pfn) = self.layers[li].post_ffn_norm {
-                    unsafe { ops_ext::rad_llm_rmsnorm(s, self.proj_out.ptr as *const f32, pfn.ptr as *const f32, self.proj_out.ptr as *mut f32, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset); }
+                    unsafe { ops_ext::rad_llm_rmsnorm(s, self.proj_out.ptr as *const f32, pfn.ptr as *const f32, self.proj_out.ptr as *mut f32, n_embd, b as i32, self.cfg.post_norm_eps, self.cfg.norm_weight_offset); }
                 }
                 unsafe { ops_ext::rad_llm_res_add_batch(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, n_embd, b as i32); }
             }

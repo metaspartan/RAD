@@ -1476,31 +1476,43 @@
     }
   }
 
-  function findHfJobForRepo(repo, aliasName) {
+  function findHfJobForRepo(repo, aliasName, primaryFile) {
     const jobs = (state.hf && state.hf.jobs) || [];
     const rLow = String(repo || '').toLowerCase();
     const aLow = String(aliasName || '').toLowerCase();
+    const pfLow = String(primaryFile || '').toLowerCase();
     return jobs.find((j) => {
       if (j.status !== 'downloading' && j.status !== 'queued') return false;
       const jr = String(j.repo_id || '').toLowerCase();
       const jd = String(j.dest_dir || '').toLowerCase();
+      const jf = Array.isArray(j.files) ? j.files.map((x) => String(x || '').toLowerCase()) : [];
+      if (pfLow && rLow && jr === rLow) {
+        return jf.some((x) => x.includes(pfLow));
+      }
       return (rLow && jr === rLow) || (aLow && (jd.endsWith('/' + aLow) || jd.endsWith('\\' + aLow)));
     }) || null;
   }
 
   function isCatalogInstalled(c, local) {
-    const list = local || (state.modelsData && state.modelsData.local) || [];
+    const allLocal = local || (state.modelsData && state.modelsData.local) || [];
+    const list = (c && c.modality === 'drafter')
+      ? allLocal.filter((m) => m.modality === 'drafter')
+      : allLocal;
     const aliasLow = String((c && c.name) || '').toLowerCase();
+    const pfLow = String((c && c.primary_file) || '').toLowerCase();
     const repoPart = String((c && c.repo) || '').split('/').pop().toLowerCase();
     return list.some((m) => {
       const mn = String(m.name || '').toLowerCase();
       const mp = String(m.path || '').toLowerCase();
+      if (pfLow) {
+        return mn.includes(pfLow) || mp.includes(pfLow) || (aliasLow && (mn === aliasLow || mn.includes(aliasLow)));
+      }
       return (aliasLow && (mn === aliasLow || mn.includes(aliasLow) || mp.includes(aliasLow)))
         || (repoPart && (mn === repoPart || mn.includes(repoPart) || mp.includes(repoPart)));
     });
   }
 
-  async function quickPullModel(repo, subdir, btnEl) {
+  async function quickPullModel(repo, subdir, btnEl, files) {
     if (!repo) return;
     const prevTxt = btnEl ? btnEl.textContent : '';
     if (btnEl) {
@@ -1513,7 +1525,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           repo_id: repo,
-          files: [],
+          files: Array.isArray(files) ? files : [],
           dest_subdir: subdir || null,
           revision: 'main',
         }),
@@ -1528,6 +1540,55 @@
         btnEl.disabled = false;
         btnEl.textContent = prevTxt || 'Pull';
       }
+    }
+  }
+
+  function renderDrafterQuickPull(data) {
+    const row = $('llmDrafterPullRow');
+    if (!row) return;
+    const local = (data && data.local) || (state.modelsData && state.modelsData.local) || [];
+    const catalog = (data && data.catalog) || (state.modelsData && state.modelsData.catalog) || [];
+    const featuredNames = [
+      'dstreamer-qwen3-4b-k4',
+      'dstreamer-qwen3-4b-gru-k16',
+      'dflash2-qwen4-35b-a3b',
+      'dflash2-muse-glimmer-1.5-30b',
+    ];
+    const items = [];
+    featuredNames.forEach((fn) => {
+      const entry = catalog.find((c) => c.name === fn);
+      if (entry) items.push(entry);
+    });
+    const missingOrPulling = items.filter((c) => {
+      const job = findHfJobForRepo(c.repo, c.name, c.primary_file);
+      return !!job || !isCatalogInstalled(c, local);
+    });
+    if (!missingOrPulling.length) {
+      row.classList.add('hidden');
+      row.innerHTML = '';
+      return;
+    }
+    row.classList.remove('hidden');
+    const html = '<span class="rt-pull-lbl">Pull Drafter:</span>' + missingOrPulling.map((c) => {
+      const job = findHfJobForRepo(c.repo, c.name, c.primary_file);
+      const tag = c.name.startsWith('dstreamer') ? 'dStreamer' : 'dStreamer / DFlash-2';
+      if (job) {
+        const pct = Math.min(100, Math.max(0, Number(job.progress_pct || 0))).toFixed(0);
+        const mbps = (Number(job.speed_bytes_per_sec || 0) / (1024 * 1024)).toFixed(1);
+        return '<span class="rt-pull-chip">'
+          + '<span class="c-ink">' + esc(c.name) + '</span>'
+          + '<span class="c-mint">' + pct + '% · ' + mbps + ' MB/s</span>'
+          + '</span>';
+      }
+      const filesAttr = esc(JSON.stringify(c.files || []));
+      return '<span class="rt-pull-chip">'
+        + '<span>' + esc(c.name) + ' <span class="c-dim">(' + esc(tag) + ')</span></span>'
+        + '<button type="button" class="btn-solid rt-pull-btn" data-repo="' + esc(c.repo) + '" data-subdir="' + esc(c.dest_subdir || c.name) + '" data-files="' + filesAttr + '">Pull</button>'
+        + '</span>';
+    }).join('');
+    if (row.dataset.lastHtml !== html) {
+      row.innerHTML = html;
+      row.dataset.lastHtml = html;
     }
   }
 
@@ -1582,7 +1643,7 @@
     const list = allLocal.filter((m) => {
       if (mod !== 'all') {
         if (mod === 'llm') {
-          if (m.modality !== 'llm' && m.modality !== 'drafter') return false;
+          if (m.modality !== 'llm') return false;
         } else if (mod === 'voice') {
           if (!isVoiceCapableModel(m)) return false;
         } else if (mod === 'music') {
@@ -1609,7 +1670,9 @@
             ? 'rad serve --video-model "' + m.path + '" --ui'
             : m.modality === 'audio'
               ? 'rad serve --audio-model "' + m.path + '" --ui'
-              : 'rad serve -m "' + m.path + '" --ui';
+              : m.modality === 'drafter'
+                ? 'rad serve -m "<model>" --dstreamer "' + m.path + '" --ui'
+                : 'rad serve -m "' + m.path + '" --ui';
       const canHotSwitch = m.modality === 'llm' || m.modality === 'image' || m.modality === 'audio' || m.modality === 'video' || m.modality === '3d';
       const swTarget = m.modality === '3d' ? 'mesh3d' : m.modality;
       const loadBtn = canHotSwitch
@@ -1801,16 +1864,67 @@
     const dSel = $('llmDrafterSelect');
     if (dSel) {
       const prevD = dSel.value;
-      const drafters = local.filter((m) => m.modality === 'drafter');
-      const dOpts = [
-        { value: 'auto', label: 'Auto-detect' },
-        { value: 'none', label: 'None (target only)' },
-      ].concat(drafters.map((d) => ({ value: d.path, label: d.name + (d.size_bytes ? ' · ' + fmtBytes(d.size_bytes) : '') })));
-      dSel.innerHTML = dOpts.map((o) => '<option value="' + esc(o.value) + '">' + esc(o.label) + '</option>').join('');
-      if (prevD && dOpts.some((o) => o.value === prevD)) {
+      const drafters = local.filter((m) => {
+        if (m.modality !== 'drafter') return false;
+        const low = (String(m.name || '') + ' ' + String(m.path || '')).toLowerCase();
+        return !low.includes('dinov') && !low.includes('upscaler') && !low.includes('lora');
+      });
+      const activeLlm = loaded.llm || null;
+      const activeDrPath = normP((activeLlm && activeLlm.drafter_path) || '').replace(/^dstreamer:/, '');
+      const activeIsDs = !!(activeLlm && activeLlm.spec_mode === 'dstreamer');
+      const baseOpts = [
+        { value: 'auto', label: 'Auto-detect (prefers dStreamer)', active: false },
+        { value: 'none', label: 'None (target only)', active: false },
+      ];
+      const installedOpts = [];
+      drafters.forEach((d) => {
+        const dLow = (String(d.name || '') + ' ' + String(d.path || '')).toLowerCase();
+        const sz = d.size_bytes ? ' · ' + fmtBytes(d.size_bytes) : '';
+        const dpNorm = normP(d.path);
+        const pathMatch = !!d.active || (activeDrPath && (activeDrPath === dpNorm || activeDrPath.startsWith(dpNorm + '/') || activeDrPath.startsWith(dpNorm + '\\')));
+        const isNativeDs = dLow.includes('dstreamer') || d.kind === 'pt';
+        const isDflash = dLow.includes('dflash') || dLow.includes('ubtree');
+        if (isNativeDs) {
+          const isAct = pathMatch && activeIsDs;
+          installedOpts.push({
+            value: 'dstreamer:' + d.path,
+            label: d.name + ' · [dStreamer]' + sz + (isAct ? ' [loaded]' : ''),
+            active: isAct,
+          });
+        } else if (isDflash) {
+          const isActDs = pathMatch && activeIsDs;
+          const isActDf = pathMatch && !activeIsDs;
+          installedOpts.push({
+            value: 'dstreamer:' + d.path,
+            label: d.name + ' · [dStreamer O(1) ring]' + sz + (isActDs ? ' [loaded]' : ''),
+            active: isActDs,
+          });
+          installedOpts.push({
+            value: d.path,
+            label: d.name + ' · [DFlash-2 / UBTree]' + sz + (isActDf ? ' [loaded]' : ''),
+            active: isActDf,
+          });
+        } else {
+          installedOpts.push({
+            value: d.path,
+            label: d.name + sz + (pathMatch ? ' [loaded]' : ''),
+            active: pathMatch,
+          });
+        }
+      });
+      const allVals = baseOpts.concat(installedOpts);
+      let dHtml = baseOpts.map((o) => '<option value="' + esc(o.value) + '">' + esc(o.label) + '</option>').join('');
+      if (installedOpts.length) {
+        dHtml += '<optgroup label="Installed Drafters">'
+          + installedOpts.map((o) => '<option value="' + esc(o.value) + '">' + esc(o.label) + '</option>').join('')
+          + '</optgroup>';
+      }
+      dSel.innerHTML = dHtml;
+      if (prevD && allVals.some((o) => o.value === prevD)) {
         dSel.value = prevD;
       } else {
-        dSel.value = 'auto';
+        const actDr = installedOpts.find((o) => o.active);
+        dSel.value = actDr ? actDr.value : 'auto';
       }
     }
     if ($('llmAliasInput') && document.activeElement !== $('llmAliasInput') && loaded.llm && loaded.llm.name) {
@@ -1918,6 +2032,7 @@
     renderLoadedPipelines(data);
     renderLocalModelsTable(local);
     populateModelSelectors(data);
+    renderDrafterQuickPull(data);
     renderVoiceQuickPull(data);
     renderCatalogTable(catalog);
   }
@@ -1946,8 +2061,8 @@
       const roleLbl = c.modality === 'audio' && c.audio_role
         ? (c.audio_role === 'duplex' ? 'voice · duplex' : c.audio_role === 'tts' ? 'voice · tts' : c.audio_role)
         : c.modality;
-      const typeCls = c.modality === 'image' ? 'c-slate' : c.audio_role === 'duplex' ? 'c-mint' : 'c-dim';
-      const activeJob = findHfJobForRepo(c.repo, c.name);
+      const typeCls = c.modality === 'image' ? 'c-slate' : c.modality === 'drafter' ? 'c-ochre' : c.audio_role === 'duplex' ? 'c-mint' : 'c-dim';
+      const activeJob = findHfJobForRepo(c.repo, c.name, c.primary_file);
       const installed = isCatalogInstalled(c, local);
       let pullCell = '';
       if (activeJob) {
@@ -1956,7 +2071,8 @@
       } else if (installed) {
         pullCell = '<span class="pill-installed">Installed</span>';
       } else {
-        pullCell = '<button class="btn-solid catalog-pull-btn" data-repo="' + esc(c.repo) + '" data-subdir="' + esc(c.name) + '">Pull</button>';
+        const filesAttr = esc(JSON.stringify(c.files || []));
+        pullCell = '<button class="btn-solid catalog-pull-btn" data-repo="' + esc(c.repo) + '" data-subdir="' + esc(c.dest_subdir || c.name) + '" data-files="' + filesAttr + '">Pull</button>';
       }
       return '<tr>'
         + '<td class="c-ink">' + esc(c.name) + '</td>'
@@ -2265,6 +2381,7 @@
       }
     }
     if (state.modelsData) {
+      renderDrafterQuickPull(state.modelsData);
       renderVoiceQuickPull(state.modelsData);
       renderCatalogTable(state.modelsData.catalog || []);
     }
@@ -4068,7 +4185,14 @@
       }
       const pbtn = e.target.closest('.catalog-pull-btn, .rt-pull-btn');
       if (pbtn) {
-        quickPullModel(pbtn.dataset.repo, pbtn.dataset.subdir, pbtn);
+        let files = [];
+        if (pbtn.dataset.files) {
+          try {
+            const parsed = JSON.parse(pbtn.dataset.files);
+            if (Array.isArray(parsed)) files = parsed;
+          } catch (_) {}
+        }
+        quickPullModel(pbtn.dataset.repo, pbtn.dataset.subdir, pbtn, files);
         return;
       }
       const dbtn = e.target.closest('.delete-model-btn');
@@ -4292,6 +4416,22 @@
         setTimeout(() => {
           if ($('llmModelSelect')) $('llmModelSelect').focus();
         }, 60);
+      });
+    }
+    if ($('btnBrowseDrafters')) {
+      $('btnBrowseDrafters').addEventListener('click', () => {
+        const modelsTab = document.querySelector('#tabBar .tab[data-tab="models"]');
+        if (modelsTab) modelsTab.click();
+        state.localModFilter = 'drafter';
+        state.catalogModFilter = 'drafter';
+        document.querySelectorAll('#localModTabs .f-btn').forEach((b) => b.classList.toggle('active', b.dataset.mod === 'drafter'));
+        document.querySelectorAll('#catalogModTabs .f-btn').forEach((b) => b.classList.toggle('active', b.dataset.cmod === 'drafter'));
+        if (state.modelsData) {
+          renderLocalModelsTable(state.modelsData.local || []);
+          renderCatalogTable(state.modelsData.catalog || []);
+        } else {
+          loadModels();
+        }
       });
     }
     if ($('btnLlmSwitch')) {

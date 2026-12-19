@@ -28,6 +28,19 @@ pub struct PendingMultiGdn {
     pub acc_lens: Vec<usize>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct TargetKvView {
+    pub k_ptr: *const core::ffi::c_void,
+    pub v_ptr: *const core::ffi::c_void,
+    pub kv_len: usize,
+    pub max_ctx: usize,
+    pub kv_tq_bits: i32,
+    pub rope_dim: i32,
+    pub rope_neox: i32,
+    pub rope_theta: f32,
+    pub swa_window: i32,
+}
+
 pub struct StdTreeState {
     pub max_nodes: usize,
     pub d_parent: DevBuf,
@@ -449,6 +462,64 @@ impl StandardLlm {
         if rc != 0 {
             anyhow::bail!("rad_llm_embed_lookup failed rc={rc}");
         }
+        if let Some(ref ones) = self.embed_norm_ones {
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(
+                    stream,
+                    dst_f32 as *const f32,
+                    ones.ptr as *const f32,
+                    dst_f32,
+                    self.cfg.n_embd as i32,
+                    b as i32,
+                    self.cfg.rms_eps,
+                    0.0,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn embed_tokens_raw_into_dev_on(
+        &self,
+        stream: rad_hip::HipStream,
+        d_toks: *const i32,
+        dst_f32: *mut f32,
+        b: usize,
+    ) -> Result<()> {
+        if let Some(ref he) = self.host_embd {
+            let mut host_toks = vec![0i32; b];
+            unsafe {
+                let rc_s = rad_hip::hipStreamSynchronize(stream);
+                if rc_s != rad_hip::HIP_SUCCESS {
+                    anyhow::bail!("embed_tokens_raw_into_dev_on sync failed rc={rc_s}");
+                }
+                let rc_c = rad_hip::hipMemcpy(
+                    host_toks.as_mut_ptr() as *mut core::ffi::c_void,
+                    d_toks as *const core::ffi::c_void,
+                    b * 4,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                );
+                if rc_c != rad_hip::HIP_SUCCESS {
+                    anyhow::bail!("embed_tokens_raw_into_dev_on d2h failed rc={rc_c}");
+                }
+            }
+            return he.lookup_batch_to_raw_dev(stream, &host_toks, dst_f32);
+        }
+        let rc = unsafe {
+            ops_ext::rad_llm_embed_lookup(
+                stream,
+                self.tok_embd.ptr as *const u8,
+                d_toks,
+                dst_f32,
+                self.cfg.n_embd as i32,
+                b as i32,
+                self.tok_embd_fmt,
+                self.cfg.embd_scale,
+            )
+        };
+        if rc != 0 {
+            anyhow::bail!("rad_llm_embed_lookup failed rc={rc}");
+        }
         Ok(())
     }
 
@@ -547,6 +618,16 @@ impl StandardLlm {
             anyhow::bail!("tree verify exceeds max_ctx");
         }
         self.ensure_tree_state(b)?;
+        let owned_taps: Vec<usize> = if target_layer_ids.is_empty() && !self.anchor_tap_layers.is_empty() {
+            self.anchor_tap_layers.clone()
+        } else {
+            Vec::new()
+        };
+        let target_layer_ids: &[usize] = if !owned_taps.is_empty() {
+            &owned_taps
+        } else {
+            target_layer_ids
+        };
         let pos0 = self.pos;
         let s = self.stream;
         let n_embd = self.cfg.n_embd;
@@ -928,7 +1009,7 @@ impl StandardLlm {
                         b as i32,
                         self.cfg.rms_eps,
                         self.cfg.norm_weight_offset,
-                        attn_fuse_q8,
+                        attn_fuse_q8 | self.post_norm_flag(),
                     );
                 }
             }
@@ -1163,7 +1244,47 @@ impl StandardLlm {
                     let max_qkv_b = if cfg!(target_os = "macos") { 64 } else { 128 };
                     let min_qkv_b = if gqa.wq.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
                     let mut qkv_done = false;
-                    if b >= min_qkv_b && b <= max_qkv_b && matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gqa.wq.fmt == gqa.wk.fmt && gqa.wq.fmt == gqa.wv.fmt && gqa.wq.bias.is_none() && gqa.wk.bias.is_none() && gqa.wv.bias.is_none() {
+                    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                    let mut attn_gate_done = false;
+                    #[cfg(target_os = "macos")]
+                    if !gqa.q_has_gate
+                        && b >= 2
+                        && b <= 64
+                        && gqa.wq.fmt == LinearFormat::Q4_0
+                        && gqa.wk.fmt == LinearFormat::Q4_0
+                        && gqa.wv.fmt == LinearFormat::Q4_0
+                        && gqa.wq.bias.is_none()
+                        && gqa.wk.bias.is_none()
+                        && gqa.wv.bias.is_none()
+                    {
+                        if let Some(ref ag) = gqa.attn_gate {
+                            if ag.fmt == LinearFormat::Q4_0 && ag.bias.is_none() && ag.n_in == gqa.wq.n_in {
+                                attn_gate_done = unsafe {
+                                    ops_ext::rad_llm_qkvg_q4_b4(
+                                        s,
+                                        gqa.wq.w.ptr as *const u8,
+                                        gqa.wk.w.ptr as *const u8,
+                                        gqa.wv.w.ptr as *const u8,
+                                        ag.w.ptr as *const u8,
+                                        self.xq_buf.ptr,
+                                        q_proj_dst,
+                                        self.k_buf.ptr as *mut f32,
+                                        self.v_buf.ptr as *mut f32,
+                                        self.head_gate_buf.ptr as *mut f32,
+                                        gqa.wq.n_out as i32,
+                                        gqa.wk.n_out as i32,
+                                        ag.n_out as i32,
+                                        gqa.wq.n_in as i32,
+                                        b as i32,
+                                    ) == 0
+                                };
+                                if attn_gate_done {
+                                    qkv_done = true;
+                                }
+                            }
+                        }
+                    }
+                    if !qkv_done && b >= min_qkv_b && b <= max_qkv_b && matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gqa.wq.fmt == gqa.wk.fmt && gqa.wq.fmt == gqa.wv.fmt && gqa.wq.bias.is_none() && gqa.wk.bias.is_none() && gqa.wv.bias.is_none() {
                         let k_arg = if gqa.wq.fmt == LinearFormat::Q8_0 { -(gqa.wq.n_in as i32) } else { gqa.wq.n_in as i32 };
                         qkv_done = unsafe { ops_ext::rad_llm_qkv_q4_b4(s, gqa.wq.w.ptr as *const u8, gqa.wk.w.ptr as *const u8, gqa.wv.w.ptr as *const u8, self.xq_buf.ptr, q_proj_dst, self.k_buf.ptr as *mut f32, self.v_buf.ptr as *mut f32, gqa.wq.n_out as i32, gqa.wk.n_out as i32, k_arg, b as i32) == 0 };
                     }
@@ -1184,8 +1305,10 @@ impl StandardLlm {
                                 b as i32,
                             );
                         }
-                    } else if let Some(ref ag) = gqa.attn_gate {
-                        ag.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.head_gate_buf.ptr as *mut f32, b)?;
+                    } else if !attn_gate_done {
+                        if let Some(ref ag) = gqa.attn_gate {
+                            ag.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.head_gate_buf.ptr as *mut f32, b)?;
+                        }
                     }
                     let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                     let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
@@ -1386,17 +1509,40 @@ impl StandardLlm {
                                     );
                                 }
                             }
-                        } else if gqa.attn_gate.is_some() {
-                            ops_ext::rad_llm_head_gate_mul(
-                                s,
-                                self.attn_out.ptr as *mut f32,
-                                self.head_gate_buf.ptr as *const f32,
-                                self.xq_buf.ptr,
-                                self.cfg.n_head as i32,
-                                self.cfg.head_dim as i32,
-                                b as i32,
-                                0,
-                            );
+                        } else if let Some(ref ag) = gqa.attn_gate {
+                            if ag.n_out == self.cfg.n_head * self.cfg.head_dim {
+                                #[cfg(target_os = "macos")]
+                                if !gqa.rot_o && matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                                    gqa_wo_q8_ready = ops_ext::rad_llm_elem_gate_mul_q8(
+                                        s,
+                                        self.attn_out.ptr as *const f32,
+                                        self.head_gate_buf.ptr as *const f32,
+                                        self.xq_buf.ptr,
+                                        (self.cfg.n_head * self.cfg.head_dim) as i32,
+                                        b as i32,
+                                    ) == 0;
+                                }
+                                if !gqa_wo_q8_ready {
+                                    ops_ext::rad_llm_elem_gate_mul(
+                                        s,
+                                        self.attn_out.ptr as *mut f32,
+                                        self.head_gate_buf.ptr as *const f32,
+                                        (self.cfg.n_head * self.cfg.head_dim) as i32,
+                                        b as i32,
+                                    );
+                                }
+                            } else {
+                                ops_ext::rad_llm_head_gate_mul(
+                                    s,
+                                    self.attn_out.ptr as *mut f32,
+                                    self.head_gate_buf.ptr as *const f32,
+                                    self.xq_buf.ptr,
+                                    self.cfg.n_head as i32,
+                                    self.cfg.head_dim as i32,
+                                    b as i32,
+                                    0,
+                                );
+                            }
                         }
                         if gqa_wo_q8_ready {
                             gqa.wo.matmul_prequant(s, self.xq_buf.ptr, self.attn_out.ptr as *const f32, self.proj_out.ptr as *mut f32, b)?;
@@ -1482,7 +1628,7 @@ impl StandardLlm {
                         b as i32,
                         self.cfg.rms_eps,
                         self.cfg.norm_weight_offset,
-                        ffn_fuse_q8,
+                        ffn_fuse_q8 | self.post_norm_flag(),
                     );
                 }
             }
@@ -1639,7 +1785,7 @@ impl StandardLlm {
                 } else {
                     if let Some(ref pfn) = layer.post_ffn_norm {
                         unsafe {
-                            ops_ext::rad_llm_rmsnorm(s, self.proj_out.ptr as *const f32, pfn.ptr as *const f32, self.proj_out.ptr as *mut f32, n_embd_i, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset);
+                            ops_ext::rad_llm_rmsnorm(s, self.proj_out.ptr as *const f32, pfn.ptr as *const f32, self.proj_out.ptr as *mut f32, n_embd_i, b as i32, self.cfg.post_norm_eps, self.cfg.norm_weight_offset);
                         }
                     }
                     unsafe {
@@ -1803,6 +1949,61 @@ impl StandardLlm {
         self.stream
     }
 
+    pub fn seq_anchor_hidden_ptr(&self, seq: usize) -> Result<*const f32> {
+        if seq == 0 {
+            Ok(self.d_anchor_h.ptr as *const f32)
+        } else {
+            let m = self.multi.as_ref().ok_or_else(|| anyhow::anyhow!("multi slots not allocated"))?;
+            let slot = m.extra.get(seq - 1).ok_or_else(|| anyhow::anyhow!("invalid seq {seq}"))?;
+            Ok(slot.d_anchor_h.ptr as *const f32)
+        }
+    }
+
+    pub fn set_anchor_tap_layers(&mut self, layers: &[usize]) -> Result<()> {
+        if self.anchor_tap_layers.as_slice() == layers && (layers.is_empty() || self.d_anchor_taps.is_some()) {
+            return Ok(());
+        }
+        for &li in layers {
+            if li + 1 >= self.layers.len() {
+                anyhow::bail!("anchor tap layer {li} out of range (n_layers={})", self.layers.len());
+            }
+        }
+        self.anchor_tap_layers = layers.to_vec();
+        if layers.is_empty() {
+            self.d_anchor_taps = None;
+            if let Some(ref mut m) = self.multi {
+                for slot in &mut m.extra {
+                    slot.d_anchor_taps = None;
+                }
+            }
+            return Ok(());
+        }
+        let bytes = layers.len() * self.cfg.n_embd * 4;
+        self.d_anchor_taps = Some(dev_alloc(bytes)?);
+        if let Some(ref mut m) = self.multi {
+            for slot in &mut m.extra {
+                slot.d_anchor_taps = Some(dev_alloc(bytes)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn seq_anchor_taps_ptr(&self, seq: usize) -> Result<*const f32> {
+        if seq == 0 {
+            self.d_anchor_taps
+                .as_ref()
+                .map(|b| b.ptr as *const f32)
+                .ok_or_else(|| anyhow::anyhow!("anchor taps not configured"))
+        } else {
+            let m = self.multi.as_ref().ok_or_else(|| anyhow::anyhow!("multi slots not allocated"))?;
+            let slot = m.extra.get(seq - 1).ok_or_else(|| anyhow::anyhow!("invalid seq {seq}"))?;
+            slot.d_anchor_taps
+                .as_ref()
+                .map(|b| b.ptr as *const f32)
+                .ok_or_else(|| anyhow::anyhow!("slot anchor taps not configured"))
+        }
+    }
+
     pub fn last_hidden_dev_ptr(&self) -> *const f32 {
         if let Some(ref hc) = self.hc {
             hc.streams.ptr as *const f32
@@ -1811,20 +2012,89 @@ impl StandardLlm {
         }
     }
 
+    pub fn kv_layer_indices(&self) -> Vec<usize> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter_map(|(li, l)| match l.attn {
+                StdAttn::Gqa(_) => Some(li),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn target_kv_view(&self, seq: usize, layer_idx: usize) -> Result<TargetKvView> {
+        if layer_idx >= self.layers.len() {
+            anyhow::bail!("dstreamer target layer_idx {layer_idx} >= {}", self.layers.len());
+        }
+        if !matches!(self.layers[layer_idx].attn, StdAttn::Gqa(_)) {
+            anyhow::bail!("dstreamer target layer {layer_idx} does not have a GQA KV cache");
+        }
+        let kv_idx = if self.kv.len() == 1 { 0 } else { layer_idx };
+        let (k_ptr, v_ptr, kv_len, max_ctx) = if seq == 0 {
+            (
+                self.kv[kv_idx].k.ptr as *const core::ffi::c_void,
+                self.kv[kv_idx].v.ptr as *const core::ffi::c_void,
+                self.pos,
+                self.max_ctx,
+            )
+        } else {
+            let m = self.multi.as_ref().ok_or_else(|| anyhow::anyhow!("multi state not enabled for seq {seq}"))?;
+            let slot = m.extra.get(seq - 1).ok_or_else(|| anyhow::anyhow!("invalid seq {seq}"))?;
+            (
+                slot.kv[kv_idx].k.ptr as *const core::ffi::c_void,
+                slot.kv[kv_idx].v.ptr as *const core::ffi::c_void,
+                slot.pos,
+                slot.max_ctx,
+            )
+        };
+        let global_li = self.layer_offset + layer_idx;
+        let is_swa = self.cfg.layer_is_swa.get(global_li).copied().unwrap_or(false);
+        let swa_window = if is_swa { self.cfg.swa_window as i32 } else { 0 };
+        let no_rope = self.cfg.layer_no_rope.get(global_li).copied().unwrap_or(false);
+        let rope_dim = if no_rope {
+            0
+        } else if !is_swa && self.cfg.rope_full_head_split {
+            self.cfg.rope_dim_full as i32
+        } else {
+            self.cfg.rope_dim as i32
+        };
+        let neox = if self.cfg.rope_neox { 1 } else { 0 };
+        let rope_neox = if !is_swa && self.cfg.rope_full_head_split { 2 } else { neox };
+        let rope_theta = if is_swa { self.cfg.rope_theta_local } else { self.cfg.rope_theta };
+        Ok(TargetKvView {
+            k_ptr,
+            v_ptr,
+            kv_len,
+            max_ctx,
+            kv_tq_bits: self.kv_tq_bits,
+            rope_dim,
+            rope_neox,
+            rope_theta,
+            swa_window,
+        })
+    }
+
     pub fn build_q4_draft_lm_head(&self) -> Result<Option<crate::weights::GpuLinear>> {
         let n_out = self.cfg.vocab_size;
         let n_in = self.cfg.n_embd;
         if (n_in & 31) != 0 {
             return Ok(None);
         }
-        let src_ptr = if let Some(ref h) = self.lm_head {
-            if h.fmt == LinearFormat::Q8_0 {
-                h.w.ptr as *const u8
-            } else {
-                return Ok(None);
+        enum SrcKind {
+            Q8(*const u8),
+            Bf16(*const u16),
+        }
+        let src = if let Some(ref h) = self.lm_head {
+            match h.fmt {
+                LinearFormat::Q8_0 => SrcKind::Q8(h.w.ptr as *const u8),
+                LinearFormat::Bf16 => SrcKind::Bf16(h.w.ptr as *const u16),
+                _ => return Ok(None),
             }
         } else if self.tok_embd_fmt == 8 {
-            self.tok_embd.ptr as *const u8
+            SrcKind::Q8(self.tok_embd.ptr as *const u8)
+        } else if self.tok_embd_fmt == 30 {
+            SrcKind::Bf16(self.tok_embd.ptr as *const u16)
         } else {
             return Ok(None);
         };
@@ -1832,13 +2102,22 @@ impl StandardLlm {
         let dst_bytes = n_out * crate::weights::q4_soa_row_bytes(nblk);
         let dst = dev_alloc(dst_bytes.max(16))?;
         unsafe {
-            let rc = ops::rad_q8_0_to_q4_0(
-                self.stream,
-                src_ptr,
-                dst.ptr as *mut u8,
-                n_out,
-                nblk as i32,
-            );
+            let rc = match src {
+                SrcKind::Q8(ptr) => ops::rad_q8_0_to_q4_0(
+                    self.stream,
+                    ptr,
+                    dst.ptr as *mut u8,
+                    n_out,
+                    nblk as i32,
+                ),
+                SrcKind::Bf16(ptr) => ops::rad_bf16_to_q4_0(
+                    self.stream,
+                    ptr,
+                    dst.ptr as *mut u8,
+                    n_out,
+                    nblk as i32,
+                ),
+            };
             if rc != 0 {
                 return Ok(None);
             }
@@ -1987,6 +2266,12 @@ impl StandardLlm {
         } else {
             let n_embd = self.cfg.n_embd as i32;
             match self.tok_embd_fmt {
+                41 => unsafe {
+                    ops_ext::rad_llm_gemm_q1_0(s, self.tok_embd.ptr as *const u8, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                42 => unsafe {
+                    ops_ext::rad_llm_gemm_q2_0(s, self.tok_embd.ptr as *const u8, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
                 8 => unsafe {
                     ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, n_rows as i32);
                     ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd, n_rows as i32);
@@ -2035,6 +2320,76 @@ impl StandardLlm {
         let raw = unsafe { std::slice::from_raw_parts_mut(toks.as_mut_ptr() as *mut u8, n_rows * 4) };
         dev_copy_to_host(&st.d_out_toks, raw)?;
         Ok(toks)
+    }
+
+    pub fn lm_head_logits_into_tree_buf(
+        &mut self,
+        q4_head: Option<&crate::weights::GpuLinear>,
+        hidden_f32: *const f32,
+        n_rows: usize,
+    ) -> Result<*const f32> {
+        self.ensure_tree_state(n_rows.max(16))?;
+        let s = self.stream;
+        let vocab = self.cfg.vocab_size;
+        let logits_ptr = self.tree_state.as_ref().unwrap().d_tree_logits.ptr as *mut f32;
+        if let Some(q4h) = q4_head {
+            q4h.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, n_rows)?;
+        } else if let Some(ref head) = self.lm_head {
+            head.matmul(s, hidden_f32, self.xq_buf.ptr, logits_ptr, n_rows)?;
+        } else {
+            let n_embd = self.cfg.n_embd as i32;
+            match self.tok_embd_fmt {
+                41 => unsafe {
+                    ops_ext::rad_llm_gemm_q1_0(s, self.tok_embd.ptr as *const u8, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                42 => unsafe {
+                    ops_ext::rad_llm_gemm_q2_0(s, self.tok_embd.ptr as *const u8, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                8 => unsafe {
+                    ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, n_rows as i32);
+                    ops::rad_gemm_q8_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                2 => unsafe {
+                    ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, n_embd, n_rows as i32);
+                    ops::rad_gemm_q4_0_sudot4(s, self.tok_embd.ptr as *const u8, self.xq_buf.ptr, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                30 => unsafe {
+                    ops::rad_gemm_bf16(s, self.tok_embd.ptr as *const u16, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+                _ => unsafe {
+                    ops::rad_gemm_f32(s, self.tok_embd.ptr as *const f32, hidden_f32, logits_ptr, vocab as i32, n_embd, n_rows as i32);
+                },
+            }
+        }
+        Ok(logits_ptr as *const f32)
+    }
+
+    pub fn shortlist_lm_head_params(
+        &self,
+        q4_head: Option<&crate::weights::GpuLinear>,
+    ) -> Option<(*const u8, *const u16, i32, f32)> {
+        let cap = self.cfg.final_logit_softcap;
+        if let Some(q4h) = q4_head {
+            if matches!(q4h.fmt, LinearFormat::Q4_0) {
+                return Some((q4h.w.ptr as *const u8, std::ptr::null(), 1, cap));
+            }
+            if matches!(q4h.fmt, LinearFormat::Bf16) {
+                return Some((std::ptr::null(), q4h.w.ptr as *const u16, 0, cap));
+            }
+        }
+        if let Some(ref head) = self.lm_head {
+            if matches!(head.fmt, LinearFormat::Q4_0) {
+                return Some((head.w.ptr as *const u8, std::ptr::null(), 1, cap));
+            }
+            if matches!(head.fmt, LinearFormat::Bf16) {
+                return Some((std::ptr::null(), head.w.ptr as *const u16, 0, cap));
+            }
+        } else if self.tok_embd_fmt == 2 {
+            return Some((self.tok_embd.ptr as *const u8, std::ptr::null(), 1, cap));
+        } else if self.tok_embd_fmt == 30 {
+            return Some((std::ptr::null(), self.tok_embd.ptr as *const u16, 0, cap));
+        }
+        None
     }
 
     pub fn prefill_for_mtp(&mut self, tokens: &[i32]) -> Result<(i32, DevBuf)> {
@@ -2207,4 +2562,411 @@ impl StandardLlm {
         let anc: Vec<u64> = (0..b).map(|i| (1u64 << (i + 1)) - 1).collect();
         self.verify_ubtree_ext(chain_tokens, &parents, &depths, &anc, &[], sample_cfg)
     }
+
+    pub fn prefill_export_dstreamer_trace(
+        &mut self,
+        tokens: &[i32],
+        kv_layers: &[usize],
+        tap_layers: &[usize],
+    ) -> Result<(Vec<u16>, Vec<u16>, Vec<Vec<u16>>, Vec<Vec<u16>>)> {
+        if tokens.is_empty() {
+            anyhow::bail!("empty token sequence for dStreamer trace export");
+        }
+        if self.kv_tq_bits != 0 {
+            anyhow::bail!("dStreamer trace export requires f16 target KV cache");
+        }
+        self.reset();
+        let total = tokens.len();
+        let n_embd = self.cfg.n_embd;
+        let n_embd_i = n_embd as i32;
+        let s = self.stream;
+        let hc_has_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
+        let mut h_tgt_f16 = Vec::with_capacity(total * n_embd);
+        let mut taps_f16 = Vec::with_capacity(total * tap_layers.len() * n_embd);
+        let mut chunk_f32 = vec![0.0f32; self.max_batch * n_embd];
+        let mut off = 0usize;
+        while off < total {
+            let chunk = (total - off).min(self.max_batch);
+            let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
+            if !tap_layers.is_empty() {
+                let mut cap: Vec<(usize, Vec<f32>)> = tap_layers
+                    .iter()
+                    .map(|&lid| (lid + 1, Vec::new()))
+                    .collect();
+                self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+                for t in 0..chunk {
+                    for (_, buf) in &cap {
+                        if buf.len() >= (t + 1) * n_embd {
+                            for &v in &buf[t * n_embd..(t + 1) * n_embd] {
+                                taps_f16.push(f32_to_f16_bits_std(v));
+                            }
+                        } else {
+                            for _ in 0..n_embd {
+                                taps_f16.push(0);
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
+            }
+            let base_ptr = if hc_has_out_norm {
+                self.cur.ptr as *const f32
+            } else {
+                unsafe {
+                    ops_ext::rad_llm_rmsnorm(
+                        s,
+                        self.cur.ptr as *const f32,
+                        self.out_norm.ptr as *const f32,
+                        self.norm_buf.ptr as *mut f32,
+                        n_embd_i,
+                        chunk as i32,
+                        self.cfg.rms_eps,
+                        self.cfg.norm_weight_offset,
+                    );
+                }
+                self.norm_buf.ptr as *const f32
+            };
+            let head_ptr = if self.rot_lm_head {
+                if let Some(ref h) = self.hadamard {
+                    unsafe {
+                        ops_ext::rad_llm_fwht(
+                            s,
+                            base_ptr,
+                            h.signs_ptr(n_embd),
+                            self.rot_buf.ptr as *mut f32,
+                            n_embd_i,
+                            chunk as i32,
+                            h.block_size as i32,
+                            h.fwd_mode(),
+                            0,
+                            0,
+                            0,
+                        );
+                    }
+                    self.rot_buf.ptr as *const f32
+                } else {
+                    base_ptr
+                }
+            } else {
+                base_ptr
+            };
+            unsafe {
+                rad_hip::hipStreamSynchronize(s);
+                let rc = rad_hip::hipMemcpy(
+                    chunk_f32.as_mut_ptr() as *mut core::ffi::c_void,
+                    head_ptr as *const core::ffi::c_void,
+                    chunk * n_embd * 4,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                );
+                if rc != rad_hip::HIP_SUCCESS {
+                    anyhow::bail!("dStreamer trace h_tgt memcpy failed rc={rc}");
+                }
+            }
+            for &v in &chunk_f32[..chunk * n_embd] {
+                h_tgt_f16.push(f32_to_f16_bits_std(v));
+            }
+            off += chunk;
+            self.pos = off;
+        }
+        unsafe { rad_hip::hipStreamSynchronize(s); }
+        let kv_elems = total * self.cfg.n_head_kv * self.cfg.head_dim;
+        let mut ks = Vec::with_capacity(kv_layers.len());
+        let mut vs = Vec::with_capacity(kv_layers.len());
+        for &li in kv_layers {
+            let kv = self.target_kv_view(0, li)?;
+            let mut k_host = vec![0u16; kv_elems];
+            let mut v_host = vec![0u16; kv_elems];
+            unsafe {
+                let rck = rad_hip::hipMemcpy(
+                    k_host.as_mut_ptr() as *mut core::ffi::c_void,
+                    kv.k_ptr,
+                    kv_elems * 2,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                );
+                let rcv = rad_hip::hipMemcpy(
+                    v_host.as_mut_ptr() as *mut core::ffi::c_void,
+                    kv.v_ptr,
+                    kv_elems * 2,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                );
+                if rck != rad_hip::HIP_SUCCESS || rcv != rad_hip::HIP_SUCCESS {
+                    anyhow::bail!("dStreamer trace KV memcpy failed layer={li} rck={rck} rcv={rcv}");
+                }
+            }
+            ks.push(k_host);
+            vs.push(v_host);
+        }
+        Ok((h_tgt_f16, taps_f16, ks, vs))
+    }
+
+    pub fn export_embed_and_lm_head_f16(&mut self, token_ids: &[i32]) -> Result<(Vec<u16>, Vec<u16>)> {
+        let use_full = token_ids.is_empty();
+        let n_embd = self.cfg.n_embd;
+        let vocab = self.cfg.vocab_size;
+        let n_sub = if use_full { vocab } else { token_ids.len() };
+        let s = self.stream;
+
+        let mut emb_f16 = vec![0u16; n_sub * n_embd];
+        let mut d_tok = dev_alloc(256 * 4)?;
+        let d_emb = dev_alloc(256 * n_embd * 4)?;
+        let mut emb_chunk = vec![0.0f32; 256 * n_embd];
+        let mut id_chunk = vec![0i32; 256];
+        let mut off = 0usize;
+        while off < n_sub {
+            let chunk = (n_sub - off).min(256);
+            let ids_slice: &[i32] = if use_full {
+                for r in 0..chunk {
+                    id_chunk[r] = (off + r) as i32;
+                }
+                &id_chunk[..chunk]
+            } else {
+                &token_ids[off..off + chunk]
+            };
+            let tb = unsafe { std::slice::from_raw_parts(ids_slice.as_ptr() as *const u8, chunk * 4) };
+            dev_copy_from(&mut d_tok, tb, Some(s))?;
+            self.embed_tokens_into_dev_on(s, d_tok.ptr as *const i32, d_emb.ptr as *mut f32, chunk)?;
+            unsafe { rad_hip::hipStreamSynchronize(s); }
+            let eraw = unsafe { std::slice::from_raw_parts_mut(emb_chunk.as_mut_ptr() as *mut u8, chunk * n_embd * 4) };
+            dev_copy_to_host(&d_emb, eraw)?;
+            for i in 0..(chunk * n_embd) {
+                emb_f16[off * n_embd + i] = f32_to_f16_bits_std(emb_chunk[i]);
+            }
+            off += chunk;
+        }
+
+        let mut lm_f16 = vec![0u16; n_sub * n_embd];
+        let b_step = 32usize;
+        self.ensure_tree_state(b_step)?;
+        let mut d_eye = dev_alloc(b_step * n_embd * 4)?;
+        let mut eye_host = vec![0.0f32; b_step * n_embd];
+        let mut logits_host = vec![0.0f32; b_step * vocab];
+        let mut d0 = 0usize;
+        while d0 < n_embd {
+            let chunk = (n_embd - d0).min(b_step);
+            eye_host[..chunk * n_embd].fill(0.0);
+            for r in 0..chunk {
+                eye_host[r * n_embd + d0 + r] = 1.0;
+            }
+            let eb = unsafe { std::slice::from_raw_parts(eye_host.as_ptr() as *const u8, chunk * n_embd * 4) };
+            dev_copy_from(&mut d_eye, eb, Some(s))?;
+            let logits_ptr = self.lm_head_logits_into_tree_buf(None, d_eye.ptr as *const f32, chunk)?;
+            unsafe {
+                rad_hip::hipStreamSynchronize(s);
+                let rc = rad_hip::hipMemcpy(
+                    logits_host.as_mut_ptr() as *mut core::ffi::c_void,
+                    logits_ptr as *const core::ffi::c_void,
+                    chunk * vocab * 4,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                );
+                if rc != rad_hip::HIP_SUCCESS {
+                    anyhow::bail!("dStreamer export lm_head memcpy failed rc={rc}");
+                }
+            }
+            for r in 0..chunk {
+                let row = &logits_host[r * vocab..(r + 1) * vocab];
+                let col = d0 + r;
+                if use_full {
+                    for vid in 0..vocab {
+                        lm_f16[vid * n_embd + col] = f32_to_f16_bits_std(row[vid]);
+                    }
+                } else {
+                    for (si, &tid) in token_ids.iter().enumerate() {
+                        let v = row.get(tid as usize).copied().unwrap_or(0.0);
+                        lm_f16[si * n_embd + col] = f32_to_f16_bits_std(v);
+                    }
+                }
+            }
+            d0 += chunk;
+        }
+        Ok((emb_f16, lm_f16))
+    }
+
+    fn probe_linear_f32(&mut self, lin: &crate::weights::GpuLinear) -> Result<Vec<f32>> {
+        let n_out = lin.n_out;
+        let n_in = lin.n_in;
+        let s = self.stream;
+        let b_step = 64usize;
+        let mut d_eye = dev_alloc(b_step * n_in * 4)?;
+        let d_out = dev_alloc(b_step * n_out * 4)?;
+        let d_xq = dev_alloc(b_step * ((n_in + 31) / 32) * 40 + 64)?;
+        let mut eye_host = vec![0.0f32; b_step * n_in];
+        let mut out_host = vec![0.0f32; b_step * n_out];
+        let mut mat = vec![0.0f32; n_out * n_in];
+        let mut d0 = 0usize;
+        while d0 < n_in {
+            let chunk = (n_in - d0).min(b_step);
+            eye_host[..chunk * n_in].fill(0.0);
+            for r in 0..chunk {
+                eye_host[r * n_in + d0 + r] = 1.0;
+            }
+            let eb = unsafe { std::slice::from_raw_parts(eye_host.as_ptr() as *const u8, chunk * n_in * 4) };
+            dev_copy_from(&mut d_eye, eb, Some(s))?;
+            lin.matmul(s, d_eye.ptr as *const f32, d_xq.ptr, d_out.ptr as *mut f32, chunk)?;
+            unsafe { rad_hip::hipStreamSynchronize(s); }
+            let ob = unsafe { std::slice::from_raw_parts_mut(out_host.as_mut_ptr() as *mut u8, chunk * n_out * 4) };
+            dev_copy_to_host(&d_out, ob)?;
+            for r in 0..chunk {
+                let col = d0 + r;
+                let src = &out_host[r * n_out..(r + 1) * n_out];
+                for o in 0..n_out {
+                    mat[o * n_in + col] = src[o];
+                }
+            }
+            d0 += chunk;
+        }
+        Ok(mat)
+    }
+
+    pub fn export_pretrained_dstreamer_init(
+        &mut self,
+        kv_layers: &[usize],
+        out_safetensors: &std::path::Path,
+    ) -> Result<(usize, usize)> {
+        let n_embd = self.cfg.n_embd;
+        let n_head = self.cfg.n_head;
+        let n_kv = self.cfg.n_head_kv;
+        let dh = self.cfg.head_dim;
+        let off = self.cfg.norm_weight_offset;
+        let read_norm = |buf: &DevBuf, len: usize| -> Result<Vec<f32>> {
+            let mut v = vec![0.0f32; len];
+            let raw = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, len * 4) };
+            dev_copy_to_host(buf, raw)?;
+            if off != 0.0 {
+                for x in &mut v {
+                    *x += off;
+                }
+            }
+            Ok(v)
+        };
+        let mut owned: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        let mut mlp_rank_out = 512usize;
+        for (i, &li) in kv_layers.iter().enumerate() {
+            let p = format!("model.adapter_layers.{i}");
+            let (in_norm, pa_norm, qn, kn, q_has_gate, wq_raw, wk_raw, wv_raw, wo_raw, gu_raw, dn_raw, rank) = {
+                let layer = &self.layers[li];
+                let in_n = if self.hc.is_some() {
+                    vec![1.0f32; n_embd]
+                } else {
+                    read_norm(&layer.attn_norm, n_embd)?
+                };
+                let pa_n = if self.hc.is_some() {
+                    vec![1.0f32; n_embd]
+                } else {
+                    read_norm(&layer.ffn_norm, n_embd)?
+                };
+                let qn = match layer.q_norm {
+                    Some(ref b) => read_norm(b, dh)?,
+                    None => vec![1.0f32; dh],
+                };
+                let kn = match layer.k_norm {
+                    Some(ref b) => read_norm(b, dh)?,
+                    None => vec![1.0f32; dh],
+                };
+                let gqa = match &layer.attn {
+                    StdAttn::Gqa(g) => g,
+                    _ => anyhow::bail!("layer {li} is not GQA"),
+                };
+                let wq_p = &gqa.wq as *const crate::weights::GpuLinear;
+                let wk_p = &gqa.wk as *const crate::weights::GpuLinear;
+                let wv_p = &gqa.wv as *const crate::weights::GpuLinear;
+                let wo_p = &gqa.wo as *const crate::weights::GpuLinear;
+                let qhg = gqa.q_has_gate;
+                let mlp_ptrs: Option<(*const crate::weights::GpuLinear, *const crate::weights::GpuLinear, *const crate::weights::GpuLinear)> = match &layer.ffn {
+                    StdFfn::Dense(d) => Some((&d.w_gate, &d.w_up, &d.w_down)),
+                    StdFfn::MoeStacked(m) => m.shared.as_ref().map(|d| (&d.w_gate as *const _, &d.w_up as *const _, &d.w_down as *const _)),
+                    StdFfn::Moe(m) => m.shared.as_ref().map(|d| (&d.w_gate as *const _, &d.w_up as *const _, &d.w_down as *const _)),
+                };
+                let wq_r = unsafe { self.probe_linear_f32(&*wq_p)? };
+                let wk_r = unsafe { self.probe_linear_f32(&*wk_p)? };
+                let wv_r = unsafe { self.probe_linear_f32(&*wv_p)? };
+                let wo_r = unsafe { self.probe_linear_f32(&*wo_p)? };
+                let (gu_r, dn_r, rk) = if let Some((gp, up, dp)) = mlp_ptrs {
+                    let g_r = unsafe { self.probe_linear_f32(&*gp)? };
+                    let u_r = unsafe { self.probe_linear_f32(&*up)? };
+                    let d_r = unsafe { self.probe_linear_f32(&*dp)? };
+                    let rk = unsafe { (*gp).n_out };
+                    let mut gu = Vec::with_capacity(2 * rk * n_embd);
+                    gu.extend_from_slice(&g_r);
+                    gu.extend_from_slice(&u_r);
+                    (gu, d_r, rk)
+                } else {
+                    (vec![0.0f32; 2 * 512 * n_embd], vec![0.0f32; n_embd * 512], 512)
+                };
+                (in_n, pa_n, qn, kn, qhg, wq_r, wk_r, wv_r, wo_r, gu_r, dn_r, rk)
+            };
+            let wq_clean = if q_has_gate {
+                let mut q = vec![0.0f32; n_head * dh * n_embd];
+                for h in 0..n_head {
+                    let src_r0 = h * 2 * dh;
+                    let dst_r0 = h * dh;
+                    for d in 0..dh {
+                        let s0 = (src_r0 + d) * n_embd;
+                        let d0 = (dst_r0 + d) * n_embd;
+                        q[d0..d0 + n_embd].copy_from_slice(&wq_raw[s0..s0 + n_embd]);
+                    }
+                }
+                q
+            } else {
+                wq_raw
+            };
+            mlp_rank_out = rank;
+            owned.push((format!("{p}.input_layernorm.weight"), vec![n_embd], in_norm));
+            owned.push((format!("{p}.post_attention_layernorm.weight"), vec![n_embd], pa_norm));
+            owned.push((format!("{p}.q_norm.weight"), vec![dh], qn));
+            owned.push((format!("{p}.k_norm.weight"), vec![dh], kn));
+            owned.push((format!("{p}.q_proj.weight"), vec![n_head * dh, n_embd], wq_clean));
+            owned.push((format!("{p}.k_proj.weight"), vec![n_kv * dh, n_embd], wk_raw));
+            owned.push((format!("{p}.v_proj.weight"), vec![n_kv * dh, n_embd], wv_raw));
+            owned.push((format!("{p}.o_proj.weight"), vec![n_embd, n_head * dh], wo_raw));
+            owned.push((format!("{p}.gate_up_proj.weight"), vec![2 * rank, n_embd], gu_raw));
+            owned.push((format!("{p}.down_proj.weight"), vec![n_embd, rank], dn_raw));
+        }
+        let out_n = if let Some(ref hc) = self.hc {
+            if let Some(ref nb) = hc.out_norm {
+                read_norm(nb, n_embd)?
+            } else {
+                read_norm(&self.out_norm, n_embd)?
+            }
+        } else {
+            read_norm(&self.out_norm, n_embd)?
+        };
+        owned.push(("model.adapter_norm.weight".to_string(), vec![n_embd], out_n));
+        let refs: Vec<(&str, &[usize], &[f32])> = owned
+            .iter()
+            .map(|(k, s, v)| (k.as_str(), s.as_slice(), v.as_slice()))
+            .collect();
+        crate::pt_loader::write_safetensors_bf16(out_safetensors, &refs)?;
+        Ok((n_head, mlp_rank_out))
+    }
+}
+
+fn f32_to_f16_bits_std(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x7FFFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (frac | 0x800000) >> (1 - e + 13);
+        return sign | (m as u16);
+    }
+    let f = (frac + 0x1000) >> 13;
+    if f >= 0x400 {
+        let e2 = e + 1;
+        if e2 >= 31 {
+            return sign | 0x7C00;
+        }
+        return sign | ((e2 as u16) << 10);
+    }
+    sign | ((e as u16) << 10) | (f as u16)
 }

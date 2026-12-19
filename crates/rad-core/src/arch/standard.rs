@@ -110,6 +110,7 @@ pub struct StandardLlm {
     pub(super) ar_host_buf: Vec<f32>,
     pub(super) tok_embd: DevBuf,
     pub(super) tok_embd_fmt: i32,
+    pub(super) embed_norm_ones: Option<DevBuf>,
     pub(super) out_norm: DevBuf,
     pub(super) lm_head: Option<GpuLinear>,
     pub(super) hadamard: Option<HadamardCtx>,
@@ -150,6 +151,9 @@ pub struct StandardLlm {
     pub(super) logits_screened: bool,
     pub(super) decode_graph_screened: bool,
     pub(super) last_head_idx: usize,
+    pub(super) d_anchor_h: DevBuf,
+    pub(super) anchor_tap_layers: Vec<usize>,
+    pub(super) d_anchor_taps: Option<DevBuf>,
     pub(super) d_toks: DevBuf,
     pub(super) d_pos: DevBuf,
     pub(super) d_kv_pos: DevBuf,
@@ -464,6 +468,11 @@ impl StandardLlm {
             };
             (emb_lin.w, f, None)
         };
+        let embed_norm_ones = if cfg.embed_rms_norm {
+            Some(crate::weights::upload_f32(&vec![1.0f32; cfg.n_embd])?)
+        } else {
+            None
+        };
         let out_norm = if load_lm_head {
             src.load_f32_dev_first(&[
                 "output_norm.weight",
@@ -481,7 +490,8 @@ impl StandardLlm {
                 "lm_head.weight",
                 "language_model.lm_head.weight",
             ]) {
-                Some(src.load_linear_gpu(hn, None, if auto_ssd || (tight_vram_moe && prefer_q4) { emb_fmt } else { LinearFormat::Q8_0 })?)
+                let lm_fmt = if auto_ssd || (tight_vram_moe && prefer_q4) { emb_fmt } else { LinearFormat::Q8_0 };
+                Some(src.load_linear_gpu_scaled(hn, None, lm_fmt, cfg.logit_scale)?)
             } else {
                 None
             }
@@ -549,7 +559,10 @@ impl StandardLlm {
                     let qn = format!("{p}.attn_q.weight");
                     let on = format!("{p}.attn_output.weight");
                     let attn_gate = if src.has_tensor(&format!("{p}.attn_gate.weight")) {
-                        Some(src.load_linear_gpu(&format!("{p}.attn_gate.weight"), None, LinearFormat::F32)?)
+                        let ag_n = format!("{p}.attn_gate.weight");
+                        let ag_out = src.tensor_shape(&ag_n).ok().and_then(|s| s.first().copied()).unwrap_or(0);
+                        let ag_fmt = if ag_out > cfg.n_head { lin_fmt } else { LinearFormat::F32 };
+                        Some(src.load_linear_gpu(&ag_n, None, ag_fmt)?)
                     } else {
                         None
                     };
@@ -612,29 +625,40 @@ impl StandardLlm {
                 let is_hc_layer = src.has_tensor(&format!("{p}.attn_hyper_connection.hc_norm.weight"));
                 let has_pre_ff = src.has_tensor(&format!("{p}.pre_feedforward_layernorm.weight"));
                 let has_op_norm = src.has_tensor(&format!("{p}.operator_norm.weight")) || src.has_tensor(&format!("{p}.attention_norm.weight"));
+                let load_hf_norm = |name: &str| -> Result<DevBuf> {
+                    if cfg.arch == crate::arch::config::ArchKind::MuseGlimmer {
+                        let mut v = src.load_f32(name)?;
+                        for x in &mut v {
+                            *x += 1.0;
+                        }
+                        crate::weights::upload_f32(&v)
+                    } else {
+                        src.load_f32_dev(name)
+                    }
+                };
                 let (post_attn_norm, ffn_norm) = if is_hc_layer {
                     (None, crate::weights::upload_f32(&vec![1.0f32; cfg.n_embd])?)
                 } else if has_op_norm {
                     (
                         if src.has_tensor(&format!("{p}.post_operator_norm.weight")) {
-                            Some(src.load_f32_dev(&format!("{p}.post_operator_norm.weight"))?)
+                            Some(load_hf_norm(&format!("{p}.post_operator_norm.weight"))?)
                         } else {
                             None
                         },
-                        src.load_f32_dev(&format!("{p}.ffn_norm.weight"))?,
+                        load_hf_norm(&format!("{p}.ffn_norm.weight"))?,
                     )
                 } else if has_pre_ff {
                     (
-                        Some(src.load_f32_dev(&format!("{p}.post_attention_layernorm.weight"))?),
-                        src.load_f32_dev(&format!("{p}.pre_feedforward_layernorm.weight"))?,
+                        Some(load_hf_norm(&format!("{p}.post_attention_layernorm.weight"))?),
+                        load_hf_norm(&format!("{p}.pre_feedforward_layernorm.weight"))?,
                     )
                 } else {
-                    (None, src.load_f32_dev(&format!("{p}.post_attention_layernorm.weight"))?)
+                    (None, load_hf_norm(&format!("{p}.post_attention_layernorm.weight"))?)
                 };
                 let post_ffn_norm = if src.has_tensor(&format!("{p}.post_feedforward_layernorm.weight")) {
-                    Some(src.load_f32_dev(&format!("{p}.post_feedforward_layernorm.weight"))?)
+                    Some(load_hf_norm(&format!("{p}.post_feedforward_layernorm.weight"))?)
                 } else if src.has_tensor(&format!("{p}.post_ffn_norm.weight")) {
-                    Some(src.load_f32_dev(&format!("{p}.post_ffn_norm.weight"))?)
+                    Some(load_hf_norm(&format!("{p}.post_ffn_norm.weight"))?)
                 } else {
                     None
                 };
@@ -726,7 +750,10 @@ impl StandardLlm {
                     StdAttn::Mla(mla::load_mla_attn(&src, &cfg, i, false, lin_fmt)?)
                 } else {
                     let attn_gate = if src.has_tensor(&format!("{p}.self_attn.gate_proj.weight")) {
-                        Some(src.load_linear_gpu(&format!("{p}.self_attn.gate_proj.weight"), None, LinearFormat::F32)?)
+                        let ag_n = format!("{p}.self_attn.gate_proj.weight");
+                        let ag_out = src.tensor_shape(&ag_n).ok().and_then(|s| s.first().copied()).unwrap_or(0);
+                        let ag_fmt = if ag_out > cfg.n_head { gqa_fmt } else { LinearFormat::F32 };
+                        Some(src.load_linear_gpu(&ag_n, None, ag_fmt)?)
                     } else {
                         None
                     };
@@ -762,6 +789,8 @@ impl StandardLlm {
                 StdLayer {
                     attn_norm: if is_hc_layer {
                         crate::weights::upload_f32(&vec![1.0f32; cfg.n_embd])?
+                    } else if cfg.arch == crate::arch::config::ArchKind::MuseGlimmer {
+                        load_hf_norm(&format!("{p}.input_layernorm.weight"))?
                     } else {
                         src.load_f32_dev_first(&[
                             &format!("{p}.input_layernorm.weight"),
@@ -772,11 +801,15 @@ impl StandardLlm {
                     attn,
                     q_norm: if src.has_tensor(&format!("{p}.self_attn.q_norm.weight")) {
                         Some(src.load_f32_dev(&format!("{p}.self_attn.q_norm.weight"))?)
+                    } else if cfg.arch == crate::arch::config::ArchKind::MuseGlimmer {
+                        Some(crate::weights::upload_f32(&vec![cfg.qk_scale_factor; cfg.head_dim])?)
                     } else {
                         None
                     },
                     k_norm: if src.has_tensor(&format!("{p}.self_attn.k_norm.weight")) {
                         Some(src.load_f32_dev(&format!("{p}.self_attn.k_norm.weight"))?)
+                    } else if cfg.arch == crate::arch::config::ArchKind::MuseGlimmer {
+                        Some(crate::weights::upload_f32(&vec![1.0f32; cfg.head_dim])?)
                     } else {
                         None
                     },
@@ -799,7 +832,7 @@ impl StandardLlm {
         let mut gdn_conv_dim = 0usize;
         let mut gdn_v_dim = 0usize;
         let mut gdn_v_heads = 0usize;
-        let mut has_attn_gate = false;
+        let mut max_attn_gate_out = 0usize;
         let mut has_q_gate = false;
         for layer in &layers {
             match &layer.attn {
@@ -830,8 +863,8 @@ impl StandardLlm {
                     gdn_ssm_states.push(Some(s_buf));
                 }
                 StdAttn::Gqa(g) => {
-                    if g.attn_gate.is_some() {
-                        has_attn_gate = true;
+                    if let Some(ref ag) = g.attn_gate {
+                        max_attn_gate_out = max_attn_gate_out.max(ag.n_out);
                     }
                     if g.q_has_gate {
                         has_q_gate = true;
@@ -889,7 +922,7 @@ impl StandardLlm {
             None
         };
         let moe_n = cfg.n_expert.max(1);
-        let gate_elems = if has_q_gate { q_dim } else if has_attn_gate { cfg.n_head } else { 0 };
+        let gate_elems = if has_q_gate { q_dim } else { max_attn_gate_out };
 
         let mut stream: HipStream = std::ptr::null_mut();
         unsafe {
@@ -938,6 +971,9 @@ impl StandardLlm {
             logits_screened: false,
             decode_graph_screened: false,
             last_head_idx: 0,
+            d_anchor_h: dev_alloc(cfg.n_embd * 4)?,
+            anchor_tap_layers: Vec::new(),
+            d_anchor_taps: None,
             d_toks: dev_alloc(max_batch * 4)?,
             d_pos: dev_alloc(max_batch * 4)?,
             d_kv_pos: dev_alloc(max_batch * 4)?,
@@ -952,6 +988,7 @@ impl StandardLlm {
             ar_host_buf: Vec::new(),
             tok_embd,
             tok_embd_fmt,
+            embed_norm_ones,
             out_norm,
             lm_head,
             hadamard,
@@ -1305,6 +1342,10 @@ impl StandardLlm {
         Ok((n, first_tok))
     }
 
+    pub(super) fn post_norm_flag(&self) -> i32 {
+        if (self.cfg.post_norm_eps - self.cfg.rms_eps).abs() > 1e-12 { 2 } else { 0 }
+    }
+
     pub fn is_eos(&self, tok: i32) -> bool {
         self.cfg.eos_token_ids.contains(&tok)
     }
@@ -1462,13 +1503,13 @@ impl StandardLlm {
         }
         if !gu_pair_done {
             #[cfg(target_os = "macos")]
-            if b >= 512 && !mlp.rot_down && act_i != 2 && act_i != 4 && (n_ff & 255) == 0 && n_ff <= 4096 {
+            if b >= 512 && !mlp.rot_down && act_i != 2 && act_i != 4 && (n_ff & 255) == 0 && n_ff <= 32768 {
                 unsafe { ops_ext::rad_mtl_expect_f16_out(gate_buf as *const core::ffi::c_void); }
             }
             mlp.w_gate.matmul_prequant(s, x_q8, x_f32, gate_buf, b)?;
             if act_i != 4 {
                 #[cfg(target_os = "macos")]
-                if b >= 512 && !mlp.rot_down && act_i != 2 && (n_ff & 255) == 0 && n_ff <= 4096 {
+                if b >= 512 && !mlp.rot_down && act_i != 2 && (n_ff & 255) == 0 && n_ff <= 32768 {
                     unsafe { ops_ext::rad_mtl_expect_f16_out(up_buf as *const core::ffi::c_void); }
                 }
                 mlp.w_up.matmul_prequant(s, x_q8, x_f32, up_buf, b)?;
@@ -1652,6 +1693,20 @@ impl StandardLlm {
                     if rc != 0 {
                         anyhow::bail!("rad_llm_embed_lookup failed rc={rc}");
                     }
+                }
+            }
+            if let Some(ref ones) = self.embed_norm_ones {
+                unsafe {
+                    ops_ext::rad_llm_rmsnorm(
+                        s,
+                        self.cur.ptr as *const f32,
+                        ones.ptr as *const f32,
+                        self.cur.ptr as *mut f32,
+                        n_embd,
+                        b as i32,
+                        self.cfg.rms_eps,
+                        0.0,
+                    );
                 }
             }
             unsafe {
@@ -1878,7 +1933,7 @@ impl StandardLlm {
                         self.maybe_capture_layer(global_li, b, true, &mut capture_layers)?;
                     }
                 } else if !attn_rot_done {
-                    unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, delta_ptr, post_ptr, layer.attn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, attn_fuse_q8); }
+                    unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, delta_ptr, post_ptr, layer.attn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, attn_fuse_q8 | self.post_norm_flag()); }
                 }
                 let attn_x_ptr = if attn_rot_done {
                     self.rot_buf.ptr as *const f32
@@ -2187,8 +2242,12 @@ impl StandardLlm {
                             }
                             if gqa.q_has_gate {
                                 unsafe { ops_ext::rad_llm_elem_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, (self.cfg.n_head * self.cfg.head_dim) as i32, 1); }
-                            } else if gqa.attn_gate.is_some() {
-                                unsafe { ops_ext::rad_llm_head_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, self.xq_buf.ptr, self.cfg.n_head as i32, self.cfg.head_dim as i32, 1, 0); }
+                            } else if let Some(ref ag) = gqa.attn_gate {
+                                if ag.n_out == self.cfg.n_head * self.cfg.head_dim {
+                                    unsafe { ops_ext::rad_llm_elem_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, (self.cfg.n_head * self.cfg.head_dim) as i32, 1); }
+                                } else {
+                                    unsafe { ops_ext::rad_llm_head_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, self.xq_buf.ptr, self.cfg.n_head as i32, self.cfg.head_dim as i32, 1, 0); }
+                                }
                             }
                             gqa.wo.matmul(s, self.attn_out.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, 1)?;
                             if let Some(ref hc) = self.hc {
@@ -2257,7 +2316,64 @@ impl StandardLlm {
                         } else {
                             self.q_buf.ptr as *mut f32
                         };
-                        if b == 1
+                        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                        let mut attn_gate_done = false;
+                        #[cfg(target_os = "macos")]
+                        if !gqa.q_has_gate
+                            && gqa.wq.fmt == LinearFormat::Q4_0
+                            && gqa.wk.fmt == LinearFormat::Q4_0
+                            && gqa.wv.fmt == LinearFormat::Q4_0
+                            && gqa.wq.bias.is_none()
+                            && gqa.wk.bias.is_none()
+                            && gqa.wv.bias.is_none()
+                        {
+                            if let Some(ref ag) = gqa.attn_gate {
+                                if ag.fmt == LinearFormat::Q4_0 && ag.bias.is_none() && ag.n_in == gqa.wq.n_in {
+                                    if b == 1 {
+                                        attn_gate_done = unsafe {
+                                            ops_ext::rad_llm_qkvg_q4_b1(
+                                                s,
+                                                gqa.wq.w.ptr as *const u8,
+                                                gqa.wk.w.ptr as *const u8,
+                                                gqa.wv.w.ptr as *const u8,
+                                                ag.w.ptr as *const u8,
+                                                self.xq_buf.ptr,
+                                                q_proj_dst,
+                                                self.k_buf.ptr as *mut f32,
+                                                self.v_buf.ptr as *mut f32,
+                                                self.head_gate_buf.ptr as *mut f32,
+                                                gqa.wq.n_out as i32,
+                                                gqa.wk.n_out as i32,
+                                                ag.n_out as i32,
+                                                gqa.wq.n_in as i32,
+                                            ) == 0
+                                        };
+                                    } else if b >= 2 && b <= 64 {
+                                        attn_gate_done = unsafe {
+                                            ops_ext::rad_llm_qkvg_q4_b4(
+                                                s,
+                                                gqa.wq.w.ptr as *const u8,
+                                                gqa.wk.w.ptr as *const u8,
+                                                gqa.wv.w.ptr as *const u8,
+                                                ag.w.ptr as *const u8,
+                                                self.xq_buf.ptr,
+                                                q_proj_dst,
+                                                self.k_buf.ptr as *mut f32,
+                                                self.v_buf.ptr as *mut f32,
+                                                self.head_gate_buf.ptr as *mut f32,
+                                                gqa.wq.n_out as i32,
+                                                gqa.wk.n_out as i32,
+                                                ag.n_out as i32,
+                                                gqa.wq.n_in as i32,
+                                                b as i32,
+                                            ) == 0
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        if attn_gate_done {
+                        } else if b == 1
                             && gqa.wq.fmt == LinearFormat::Q4_0
                             && gqa.wk.fmt == LinearFormat::Q4_0
                             && gqa.wv.fmt == LinearFormat::Q4_0
@@ -2341,8 +2457,10 @@ impl StandardLlm {
                                 );
                             }
                         }
-                        if let Some(ref ag) = gqa.attn_gate {
-                            ag.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.head_gate_buf.ptr as *mut f32, b)?;
+                        if !attn_gate_done {
+                            if let Some(ref ag) = gqa.attn_gate {
+                                ag.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.head_gate_buf.ptr as *mut f32, b)?;
+                            }
                         }
                         let qn_ptr = layer.q_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                         let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
@@ -2392,10 +2510,27 @@ impl StandardLlm {
                                         ops_ext::rad_llm_elem_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, (self.cfg.n_head * self.cfg.head_dim) as i32, b as i32);
                                     }
                                 }
-                            } else if gqa.attn_gate.is_some() {
-                                let hg_q8 = if b == 1 && !gqa.rot_o && matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && ((self.cfg.n_head * self.cfg.head_dim) & 31) == 0 { 1 } else { 0 };
-                                ops_ext::rad_llm_head_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, self.xq_buf.ptr, self.cfg.n_head as i32, self.cfg.head_dim as i32, b as i32, hg_q8);
-                                wo_q8_ready = hg_q8 != 0;
+                            } else if let Some(ref ag) = gqa.attn_gate {
+                                if ag.n_out == self.cfg.n_head * self.cfg.head_dim {
+                                    #[cfg(target_os = "macos")]
+                                    if !gqa.rot_o && matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                                        wo_q8_ready = ops_ext::rad_llm_elem_gate_mul_q8(
+                                            s,
+                                            self.attn_out.ptr as *const f32,
+                                            self.head_gate_buf.ptr as *const f32,
+                                            self.xq_buf.ptr,
+                                            (self.cfg.n_head * self.cfg.head_dim) as i32,
+                                            b as i32,
+                                        ) == 0;
+                                    }
+                                    if !wo_q8_ready {
+                                        ops_ext::rad_llm_elem_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, (self.cfg.n_head * self.cfg.head_dim) as i32, b as i32);
+                                    }
+                                } else {
+                                    let hg_q8 = if b == 1 && !gqa.rot_o && matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && ((self.cfg.n_head * self.cfg.head_dim) & 31) == 0 { 1 } else { 0 };
+                                    ops_ext::rad_llm_head_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, self.xq_buf.ptr, self.cfg.n_head as i32, self.cfg.head_dim as i32, b as i32, hg_q8);
+                                    wo_q8_ready = hg_q8 != 0;
+                                }
                             }
                             if gqa_rot_fused {
                                 gqa.wo.matmul(s, self.rot_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
@@ -2511,7 +2646,7 @@ impl StandardLlm {
                     let ffn_skip_f32 = b >= 1024 && !ffn_rot_in && matches!(&layer.ffn, StdFfn::MoeStacked(m) if m.shared_gate.is_some() && m.w_gate_s2.is_some());
                     hc_ffn_q8_ready = hc.post_attn_pre_ffn_opt(s, li, &self.proj_out, &mut self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, want_ffn_q8 && !ffn_rot_in, ffn_skip_f32)?;
                 } else if !ffn_rot_done {
-                    unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, pan_ptr, layer.ffn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, ffn_fuse_q8); }
+                    unsafe { ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.cur.ptr as *mut f32, self.proj_out.ptr as *const f32, pan_ptr, layer.ffn_norm.ptr as *const f32, self.norm_buf.ptr as *mut f32, self.xq_buf.ptr, n_embd, b as i32, self.cfg.rms_eps, self.cfg.norm_weight_offset, ffn_fuse_q8 | self.post_norm_flag()); }
                 }
                 ffn_q8_ready = if self.dsv41_mhc.is_some() {
                     false
@@ -2858,7 +2993,7 @@ impl StandardLlm {
                                 self.proj_out.ptr as *mut f32,
                                 n_embd,
                                 b as i32,
-                                self.cfg.rms_eps,
+                                self.cfg.post_norm_eps,
                                 self.cfg.norm_weight_offset,
                             );
                         }
@@ -2893,12 +3028,36 @@ impl StandardLlm {
     pub fn prefill(&mut self, tokens: &[i32]) -> Result<i32> {
         if tokens.is_empty() { anyhow::bail!("empty prompt"); }
         self.reset();
+        let has_taps = !self.anchor_tap_layers.is_empty();
         let mut off = 0usize;
         while off < tokens.len() {
             let chunk = (tokens.len() - off).min(self.max_batch);
             let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
-            self.skip_last_layer_tail = if off + chunk < tokens.len() { 2 } else { 1 };
-            self.forward_chunk(&tokens[off..off + chunk], &pos_ids, off, None, None)?;
+            let is_last = off + chunk == tokens.len();
+            self.skip_last_layer_tail = if !is_last { 2 } else { 1 };
+            if has_taps && is_last {
+                let mut cap: Vec<(usize, Vec<f32>)> = self
+                    .anchor_tap_layers
+                    .iter()
+                    .map(|&lid| (lid + 1, Vec::new()))
+                    .collect();
+                self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+                let n_embd = self.cfg.n_embd;
+                let last_r = chunk - 1;
+                let mut flat = vec![0.0f32; cap.len() * n_embd];
+                for (ci, (_, buf)) in cap.iter().enumerate() {
+                    if buf.len() >= (last_r + 1) * n_embd {
+                        flat[ci * n_embd..(ci + 1) * n_embd]
+                            .copy_from_slice(&buf[last_r * n_embd..(last_r + 1) * n_embd]);
+                    }
+                }
+                if let Some(ref mut dst) = self.d_anchor_taps {
+                    let fb = unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
+                    dev_copy_from(dst, fb, Some(self.stream))?;
+                }
+            } else {
+                self.forward_chunk(&tokens[off..off + chunk], &pos_ids, off, None, None)?;
+            }
             off += chunk;
             self.pos = off;
         }

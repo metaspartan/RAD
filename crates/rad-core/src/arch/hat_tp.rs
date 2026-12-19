@@ -156,6 +156,11 @@ impl StandardLlm {
         } else {
             (dev_alloc(16)?, 8)
         };
+        let embed_norm_ones = if cfg.embed_rms_norm {
+            Some(crate::weights::upload_f32(&vec![1.0f32; full_n_embd])?)
+        } else {
+            None
+        };
         let out_norm = if load_lm_head {
             src.load_f32_dev_first(&[
                 "output_norm.weight",
@@ -173,7 +178,7 @@ impl StandardLlm {
                 "lm_head.weight",
                 "language_model.lm_head.weight",
             ]) {
-                Some(src.load_linear_gpu(hn, None, LinearFormat::Q8_0)?)
+                Some(src.load_linear_gpu_scaled(hn, None, LinearFormat::Q8_0, cfg.logit_scale)?)
             } else {
                 None
             }
@@ -290,7 +295,10 @@ impl StandardLlm {
                     if spec.is_tp {
                         let wq_slice = if q_has_gate { qg_r.clone() } else { q_r.clone() };
                         let attn_gate = if src.has_tensor(&format!("{p}.attn_gate.weight")) {
-                            Some(src.load_linear_gpu_sliced(&format!("{p}.attn_gate.weight"), None, LinearFormat::F32, Some(&[ag_r.clone()]), None, true)?)
+                            let ag_n = format!("{p}.attn_gate.weight");
+                            let ag_out = src.tensor_shape(&ag_n).ok().and_then(|s| s.first().copied()).unwrap_or(0);
+                            let (ag_slice, ag_fmt) = if ag_out > full_n_head { (q_r.clone(), lin_fmt) } else { (ag_r.clone(), LinearFormat::F32) };
+                            Some(src.load_linear_gpu_sliced(&ag_n, None, ag_fmt, Some(&[ag_slice]), None, true)?)
                         } else {
                             None
                         };
@@ -306,7 +314,10 @@ impl StandardLlm {
                         })
                     } else {
                         let attn_gate = if src.has_tensor(&format!("{p}.attn_gate.weight")) {
-                            Some(src.load_linear_gpu(&format!("{p}.attn_gate.weight"), None, LinearFormat::F32)?)
+                            let ag_n = format!("{p}.attn_gate.weight");
+                            let ag_out = src.tensor_shape(&ag_n).ok().and_then(|s| s.first().copied()).unwrap_or(0);
+                            let ag_fmt = if ag_out > full_n_head { lin_fmt } else { LinearFormat::F32 };
+                            Some(src.load_linear_gpu(&ag_n, None, ag_fmt)?)
                         } else {
                             None
                         };
@@ -453,7 +464,10 @@ impl StandardLlm {
                     if spec.is_tp {
                         let wq_slice = if q_has_gate { qg_r.clone() } else { q_r.clone() };
                         let attn_gate = if src.has_tensor(&format!("{p}.self_attn.gate_proj.weight")) {
-                            Some(src.load_linear_gpu_sliced(&format!("{p}.self_attn.gate_proj.weight"), None, LinearFormat::F32, Some(&[ag_r.clone()]), None, true)?)
+                            let ag_n = format!("{p}.self_attn.gate_proj.weight");
+                            let ag_out = src.tensor_shape(&ag_n).ok().and_then(|s| s.first().copied()).unwrap_or(0);
+                            let (ag_slice, ag_fmt) = if ag_out > full_n_head { (q_r.clone(), lin_fmt) } else { (ag_r.clone(), LinearFormat::F32) };
+                            Some(src.load_linear_gpu_sliced(&ag_n, None, ag_fmt, Some(&[ag_slice]), None, true)?)
                         } else {
                             None
                         };
@@ -469,7 +483,10 @@ impl StandardLlm {
                         })
                     } else {
                         let attn_gate = if src.has_tensor(&format!("{p}.self_attn.gate_proj.weight")) {
-                            Some(src.load_linear_gpu(&format!("{p}.self_attn.gate_proj.weight"), None, LinearFormat::F32)?)
+                            let ag_n = format!("{p}.self_attn.gate_proj.weight");
+                            let ag_out = src.tensor_shape(&ag_n).ok().and_then(|s| s.first().copied()).unwrap_or(0);
+                            let ag_fmt = if ag_out > full_n_head { lin_fmt } else { LinearFormat::F32 };
+                            Some(src.load_linear_gpu(&ag_n, None, ag_fmt)?)
                         } else {
                             None
                         };
@@ -487,6 +504,17 @@ impl StandardLlm {
                         })
                     }
                 };
+                let load_hf_norm = |name: &str| -> Result<DevBuf> {
+                    if cfg.arch == crate::arch::config::ArchKind::MuseGlimmer {
+                        let mut v = src.load_f32(name)?;
+                        for x in &mut v {
+                            *x += 1.0;
+                        }
+                        crate::weights::upload_f32(&v)
+                    } else {
+                        src.load_f32_dev(name)
+                    }
+                };
                 let has_op_norm = src.has_tensor(&format!("{p}.operator_norm.weight"));
                 let has_pre_ff = src.has_tensor(&format!("{p}.pre_feedforward_layernorm.weight"));
                 let (post_attn_norm, ffn_norm) = if is_hc_layer {
@@ -494,30 +522,32 @@ impl StandardLlm {
                 } else if has_op_norm {
                     (
                         if src.has_tensor(&format!("{p}.post_operator_norm.weight")) {
-                            Some(src.load_f32_dev(&format!("{p}.post_operator_norm.weight"))?)
+                            Some(load_hf_norm(&format!("{p}.post_operator_norm.weight"))?)
                         } else {
                             None
                         },
-                        src.load_f32_dev(&format!("{p}.ffn_norm.weight"))?,
+                        load_hf_norm(&format!("{p}.ffn_norm.weight"))?,
                     )
                 } else if has_pre_ff {
                     (
-                        Some(src.load_f32_dev(&format!("{p}.post_attention_layernorm.weight"))?),
-                        src.load_f32_dev(&format!("{p}.pre_feedforward_layernorm.weight"))?,
+                        Some(load_hf_norm(&format!("{p}.post_attention_layernorm.weight"))?),
+                        load_hf_norm(&format!("{p}.pre_feedforward_layernorm.weight"))?,
                     )
                 } else {
-                    (None, src.load_f32_dev(&format!("{p}.post_attention_layernorm.weight"))?)
+                    (None, load_hf_norm(&format!("{p}.post_attention_layernorm.weight"))?)
                 };
                 let post_ffn_norm = if src.has_tensor(&format!("{p}.post_feedforward_layernorm.weight")) {
-                    Some(src.load_f32_dev(&format!("{p}.post_feedforward_layernorm.weight"))?)
+                    Some(load_hf_norm(&format!("{p}.post_feedforward_layernorm.weight"))?)
                 } else if src.has_tensor(&format!("{p}.post_ffn_norm.weight")) {
-                    Some(src.load_f32_dev(&format!("{p}.post_ffn_norm.weight"))?)
+                    Some(load_hf_norm(&format!("{p}.post_ffn_norm.weight"))?)
                 } else {
                     None
                 };
                 layers.push(StdLayer {
                     attn_norm: if is_hc_layer {
                         crate::weights::upload_f32(&vec![1.0f32; full_n_embd])?
+                    } else if cfg.arch == crate::arch::config::ArchKind::MuseGlimmer {
+                        load_hf_norm(&format!("{p}.input_layernorm.weight"))?
                     } else {
                         src.load_f32_dev_first(&[
                             &format!("{p}.input_layernorm.weight"),
@@ -527,11 +557,15 @@ impl StandardLlm {
                     attn,
                     q_norm: if src.has_tensor(&format!("{p}.self_attn.q_norm.weight")) {
                         Some(src.load_f32_dev(&format!("{p}.self_attn.q_norm.weight"))?)
+                    } else if cfg.arch == crate::arch::config::ArchKind::MuseGlimmer {
+                        Some(crate::weights::upload_f32(&vec![cfg.qk_scale_factor; dh])?)
                     } else {
                         None
                     },
                     k_norm: if src.has_tensor(&format!("{p}.self_attn.k_norm.weight")) {
                         Some(src.load_f32_dev(&format!("{p}.self_attn.k_norm.weight"))?)
+                    } else if cfg.arch == crate::arch::config::ArchKind::MuseGlimmer {
+                        Some(crate::weights::upload_f32(&vec![1.0f32; dh])?)
                     } else {
                         None
                     },
@@ -554,7 +588,7 @@ impl StandardLlm {
         let mut gdn_conv_dim = 0usize;
         let mut gdn_v_dim = 0usize;
         let mut gdn_v_heads = 0usize;
-        let mut has_attn_gate = false;
+        let mut max_attn_gate_out = 0usize;
         let mut has_q_gate = false;
         for layer in &layers {
             match &layer.attn {
@@ -587,8 +621,8 @@ impl StandardLlm {
                     kv.push(StdKvLayer { k: dev_alloc(16)?, v: dev_alloc(16)? });
                 }
                 StdAttn::Gqa(g) => {
-                    if g.attn_gate.is_some() {
-                        has_attn_gate = true;
+                    if let Some(ref ag) = g.attn_gate {
+                        max_attn_gate_out = max_attn_gate_out.max(ag.n_out);
                     }
                     if g.q_has_gate {
                         has_q_gate = true;
@@ -628,7 +662,7 @@ impl StandardLlm {
             None
         };
         let moe_n = cfg.n_expert.max(1);
-        let gate_elems = if has_q_gate { q_dim } else if has_attn_gate { cfg.n_head } else { 0 };
+        let gate_elems = if has_q_gate { q_dim } else { max_attn_gate_out };
         let mut stream: rad_hip::HipStream = std::ptr::null_mut();
         unsafe {
             let rc = rad_hip::hipStreamCreate(&mut stream);
@@ -669,6 +703,9 @@ impl StandardLlm {
             logits_screened: false,
             decode_graph_screened: false,
             last_head_idx: 0,
+            d_anchor_h: dev_alloc(full_n_embd * 4)?,
+            anchor_tap_layers: Vec::new(),
+            d_anchor_taps: None,
             d_toks: dev_alloc(max_batch * 4)?,
             d_pos: dev_alloc(max_batch * 4)?,
             d_kv_pos: dev_alloc(max_batch * 4)?,
@@ -683,6 +720,7 @@ impl StandardLlm {
             ar_host_buf: vec![0.0f32; max_batch * full_n_embd],
             tok_embd,
             tok_embd_fmt,
+            embed_norm_ones,
             out_norm,
             lm_head,
             hadamard,
@@ -917,6 +955,15 @@ impl StandardLlm {
             base_norm_ptr
         };
         self.last_head_idx = last_idx;
+        unsafe {
+            rad_hip::hipMemcpyAsync(
+                self.d_anchor_h.ptr,
+                head_x_ptr as *const core::ffi::c_void,
+                self.cfg.n_embd * 4,
+                rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                s,
+            );
+        }
         if self.can_screen_lm_head(1) {
             if let Some(ref head) = self.lm_head {
                 let rc = unsafe {
@@ -1386,6 +1433,39 @@ impl StandardLlm {
             return Ok(());
         }
         let s = self.stream;
+        let last_nid = path[n_acc - 1] as usize;
+        let n_embd = self.cfg.n_embd;
+        unsafe {
+            let src = self.verify_head_x_ptr().add(last_nid * n_embd) as *const core::ffi::c_void;
+            rad_hip::hipMemcpyAsync(
+                self.d_anchor_h.ptr,
+                src,
+                n_embd * 4,
+                rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                s,
+            );
+            if !self.anchor_tap_layers.is_empty() {
+                if let (Some(ref dst_taps), Some(ref st)) = (&self.d_anchor_taps, &self.tree_state) {
+                    if let Some(ref cap_buf) = st.d_cap_feats {
+                        let n_taps = self.anchor_tap_layers.len();
+                        let cap_b = st.cap_b;
+                        if st.cap_n_layers >= n_taps && last_nid < cap_b {
+                            let base_src = cap_buf.ptr as *const f32;
+                            let base_dst = dst_taps.ptr as *mut f32;
+                            for ci in 0..n_taps {
+                                rad_hip::hipMemcpyAsync(
+                                    base_dst.add(ci * n_embd) as *mut core::ffi::c_void,
+                                    base_src.add((ci * cap_b + last_nid) * n_embd) as *const core::ffi::c_void,
+                                    n_embd * 4,
+                                    rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                    s,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let needs_compact = path.iter().enumerate().any(|(d, &n)| n as usize != d);
         let has_shortconv = self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)));
         let lazy_gdn = !needs_compact

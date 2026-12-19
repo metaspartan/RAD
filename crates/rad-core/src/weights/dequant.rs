@@ -1210,6 +1210,73 @@ pub fn dequant_nvfp4_st_to_f32(
     out
 }
 
+pub fn dequant_fractional_q4_to_f32(
+    packed: &[u8],
+    scales: &[f32],
+    offsets: &[f32],
+    rows: usize,
+    cols: usize,
+    group_size: usize,
+    is_min_additive: bool,
+) -> Vec<f32> {
+    let gs = group_size.max(2);
+    let ng = cols / gs;
+    let half_gs = gs / 2;
+    let half_cols = cols / 2;
+    let mut out = vec![0.0f32; rows * cols];
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16)
+        .max(1);
+    let rows_per_t = (rows + n_threads - 1) / n_threads;
+    std::thread::scope(|sc| {
+        for (ti, dst_chunk) in out.chunks_mut(rows_per_t * cols).enumerate() {
+            let r0 = ti * rows_per_t;
+            let rc = dst_chunk.len() / cols;
+            sc.spawn(move || {
+                for dr in 0..rc {
+                    let r = r0 + dr;
+                    let prow = &packed[r * half_cols..(r + 1) * half_cols];
+                    let orow = &mut dst_chunk[dr * cols..(dr + 1) * cols];
+                    for g in 0..ng {
+                        let s = scales[r * ng + g];
+                        let o = offsets[r * ng + g];
+                        let pblk = &prow[g * half_gs..(g + 1) * half_gs];
+                        let base = g * gs;
+                        if is_min_additive {
+                            for j in 0..half_gs {
+                                let b = pblk[j];
+                                orow[base + j * 2] = ((b & 0x0f) as f32) * s + o;
+                                orow[base + j * 2 + 1] = ((b >> 4) as f32) * s + o;
+                            }
+                        } else {
+                            for j in 0..half_gs {
+                                let b = pblk[j];
+                                orow[base + j * 2] = (((b & 0x0f) as f32) + o) * s;
+                                orow[base + j * 2 + 1] = (((b >> 4) as f32) + o) * s;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+pub fn scale_q8_0_in_place(q8: &mut [u8], factor: f32) {
+    if (factor - 1.0).abs() <= 1e-7 {
+        return;
+    }
+    for blk in q8.chunks_exact_mut(34) {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * factor;
+        let dh = f32_to_f16(d).to_le_bytes();
+        blk[0] = dh[0];
+        blk[1] = dh[1];
+    }
+}
+
 pub fn quantize_f32_rows_to_q(vals: &[f32], to_q4: bool) -> Vec<u8> {
     let nblk = vals.len() / 32;
     let blk_out = if to_q4 { 18usize } else { 34usize };

@@ -284,6 +284,8 @@ fn is_weight_or_config(path: &str) -> bool {
     low.ends_with(".gguf")
         || low.ends_with(".gguf_file")
         || low.ends_with(".safetensors")
+        || low.ends_with(".pt")
+        || low.ends_with(".pth")
         || low.ends_with(".bin")
         || low.ends_with(".radlora")
         || low.ends_with("config.json")

@@ -1,6 +1,6 @@
 use rad_core::{
-    AdaptiveSuffixStats, ArchKind, MtpPrefixSnap, QwenMtpDrafter, StandardLlm, StdPrefixSnap,
-    SuffixCorpus, SuffixIndex, UBTreeDrafter, UbtPrefixSnap, VisionEncoder,
+    AdaptiveSuffixStats, ArchKind, DStreamerDrafter, MtpPrefixSnap, QwenMtpDrafter, StandardLlm,
+    StdPrefixSnap, SuffixCorpus, SuffixIndex, UBTreeDrafter, UbtPrefixSnap, VisionEncoder,
 };
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -309,7 +309,319 @@ pub(crate) fn format_prompt_for_arch_with_tools_effort(
             out.push_str("<start_of_turn>model\n");
             (out, images, Vec::new())
         }
+        ArchKind::MuseGlimmer => {
+            format_muse_glimmer_prompt(messages, tools, thinking, reasoning_effort, &mut images)
+        }
     }
+}
+
+fn mg_esc(s: &str) -> String {
+    s.replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+fn mg_esc_header(s: &str) -> String {
+    mg_esc(s).replace('\r', " ").replace('\n', " ")
+}
+
+fn mg_esc_attr(s: &str) -> String {
+    mg_esc_header(s)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn mg_render_content(val: &serde_json::Value, images: &mut Vec<String>) -> String {
+    match val {
+        serde_json::Value::String(s) => mg_esc(s),
+        serde_json::Value::Array(arr) => {
+            let mut out = String::new();
+            for part in arr {
+                let pt = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(pt, "image" | "input_image" | "image_url") {
+                    if let Some(u) = part
+                        .get("image_url")
+                        .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(|x| x.as_str())))
+                        .or_else(|| part.get("url").and_then(|v| v.as_str()))
+                        .or_else(|| part.get("image").and_then(|v| v.as_str()))
+                    {
+                        images.push(u.to_string());
+                    }
+                    out.push_str("<|patch|>");
+                } else if matches!(pt, "video" | "input_video" | "video_url") {
+                    out.push_str("<|video|>");
+                } else if matches!(pt, "text" | "input_text" | "output_text") {
+                    if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                        out.push_str(&mg_esc(t));
+                    }
+                }
+            }
+            out
+        }
+        serde_json::Value::Null => String::new(),
+        other => mg_esc(&other.to_string()),
+    }
+}
+
+fn mg_render_atem_call(tc: &serde_json::Value) -> String {
+    let f = tc.get("function").unwrap_or(tc);
+    let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+    let args_val = match f.get("arguments") {
+        Some(serde_json::Value::String(s)) => serde_json::from_str::<serde_json::Value>(s).unwrap_or(serde_json::json!({})),
+        Some(v) => v.clone(),
+        None => serde_json::json!({}),
+    };
+    let mut out = format!("<atem:function_calls>\n<atem:invoke name=\"{}\">\n", mg_esc_attr(name));
+    if let Some(obj) = args_val.as_object() {
+        for (k, v) in obj {
+            out.push_str("<atem:parameter name=\"");
+            out.push_str(&mg_esc_attr(k));
+            out.push_str("\">");
+            match v {
+                serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                serde_json::Value::Null => out.push_str("null"),
+                serde_json::Value::String(s) => out.push_str(&mg_esc(s)),
+                serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+                _ => out.push_str(&mg_esc(&serde_json::to_string(v).unwrap_or_default())),
+            }
+            out.push_str("</atem:parameter>\n");
+        }
+    }
+    out.push_str("</atem:invoke>\n</atem:function_calls>");
+    out
+}
+
+fn format_muse_glimmer_prompt(
+    messages: &[ChatMessage],
+    tools: Option<&[serde_json::Value]>,
+    thinking: bool,
+    reasoning_effort: Option<&str>,
+    images: &mut Vec<String>,
+) -> (String, Vec<String>, Vec<String>) {
+    let mut allowed = Vec::new();
+    let strength: u32 = if !thinking {
+        8
+    } else {
+        match reasoning_effort.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("low") => 8,
+            Some("medium") => 32,
+            Some("high") => 256,
+            Some("xhigh") => 512,
+            Some("off") | Some("none") => 8,
+            _ => 256,
+        }
+    };
+
+    let mut instructions: Option<String> = None;
+    let rest: &[ChatMessage] = if let Some(first) = messages.first() {
+        if first.role == "system" || first.role == "developer" {
+            let s = mg_render_content(&first.content, images)
+                .replace("Reasoning effort", "Reasoning strength")
+                .replace("Reasoning Effort", "Reasoning Strength")
+                .replace("reasoning effort", "reasoning strength")
+                .replace("REASONING EFFORT", "REASONING STRENGTH");
+            if !s.is_empty() {
+                instructions = Some(s);
+            }
+            &messages[1..]
+        } else {
+            messages
+        }
+    } else {
+        messages
+    };
+
+    let mut sys_parts: Vec<String> = vec![
+        "You are an open source large language model trained by Meta Superintelligence Labs".to_string(),
+        "Knowledge cutoff: 2026-02-28.".to_string(),
+    ];
+    if let Some(ref inst) = instructions {
+        sys_parts.push(inst.clone());
+    }
+
+    let mut first_fn_name: Option<String> = None;
+    if let Some(ts) = tools {
+        if !ts.is_empty() {
+            let mut tb = String::new();
+            tb.push_str("In this environment you have access to a set of tools you can use to answer the user's question.\n\n");
+            tb.push_str("You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n");
+            tb.push_str("<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n");
+            tb.push_str("String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n");
+            tb.push_str("Here are the functions available in JSONSchema format:\n");
+            tb.push_str("\x2f\x2f Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n\x2f\x2f Function schemas");
+            for t in ts {
+                let f = t.get("function").unwrap_or(t);
+                let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if !name.is_empty() {
+                    if first_fn_name.is_none() {
+                        first_fn_name = Some(name.clone());
+                    }
+                    allowed.push(name.clone());
+                }
+                let desc = f.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                let mut params = f.get("parameters").cloned().unwrap_or_else(|| {
+                    serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
+                });
+                if let Some(obj) = params.as_object_mut() {
+                    if obj.is_empty() {
+                        obj.insert("type".to_string(), serde_json::json!("object"));
+                        obj.insert("properties".to_string(), serde_json::json!({}));
+                        obj.insert("additionalProperties".to_string(), serde_json::json!(false));
+                    } else if !obj.contains_key("additionalProperties") {
+                        obj.insert("additionalProperties".to_string(), serde_json::json!(false));
+                    }
+                }
+                let name_j = serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".to_string());
+                let desc_j = serde_json::to_string(desc).unwrap_or_else(|_| "\"\"".to_string());
+                let params_j = serde_json::to_string(&params).unwrap_or_else(|_| "{}".to_string());
+                tb.push_str(&format!(
+                    "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+                    mg_esc(&name_j),
+                    mg_esc(&desc_j),
+                    mg_esc(&params_j)
+                ));
+            }
+            tb.push_str("\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n");
+            tb.push_str("(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n");
+            tb.push_str("to=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n");
+            tb.push_str("Tool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.");
+            sys_parts.push(tb);
+        }
+    }
+
+    let has_strength = instructions
+        .as_deref()
+        .map(|s| s.to_ascii_lowercase().contains("reasoning strength:"))
+        .unwrap_or(false);
+    if !has_strength {
+        sys_parts.push(format!("Reasoning strength: {strength}."));
+    }
+
+    let mut recips = vec!["\"self\"".to_string(), "\"commentary\"".to_string()];
+    let mut rec_block = String::from(
+        "Use the appropriate recipient for each message:\n\n\
+         - \"self\": private reasoning and tool planning.\n\
+         - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
+    );
+    if let Some(ref fname) = first_fn_name {
+        recips.push(format!("\"[func_name] (e.g., {})\"", mg_esc_header(fname)));
+        rec_block.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    recips.push("\"user\"".to_string());
+    rec_block.push_str("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: ");
+    rec_block.push_str(&recips.join(", "));
+    rec_block.push('.');
+    sys_parts.push(rec_block);
+
+    let mut out = String::from("<|begin_of_text|><|start|>system<|message|>");
+    out.push_str(&sys_parts.join("\n\n"));
+    out.push_str("<|eot|>");
+
+    for (idx, m) in rest.iter().enumerate() {
+        let role = m.role.as_str();
+        let end_tok = if idx + 1 < rest.len() && rest[idx + 1].role == role {
+            "<|eom|>"
+        } else {
+            "<|eot|>"
+        };
+        match role {
+            "system" | "developer" => {
+                out.push_str("<|start|>");
+                out.push_str(role);
+                out.push_str("<|message|>");
+                out.push_str(&mg_render_content(&m.content, images));
+                out.push_str("<|eot|>");
+            }
+            "user" => {
+                out.push_str("<|start|>user<|message|>");
+                out.push_str(&mg_render_content(&m.content, images));
+                out.push_str("<|eot|>");
+            }
+            "tool" => {
+                let tname = m
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        let tcid = m.tool_call_id.as_deref()?;
+                        for prev in messages {
+                            if let Some(ref tcs) = prev.tool_calls {
+                                for tc in tcs {
+                                    if tc.get("id").and_then(|v| v.as_str()) == Some(tcid) {
+                                        if let Some(n) = tc.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()) {
+                                            return Some(n.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(tcid.to_string())
+                    })
+                    .unwrap_or_else(|| "tool".to_string());
+                out.push_str("<|start|>tool ");
+                out.push_str(&mg_esc_header(&tname));
+                out.push_str("<|message|><tool_output name=\"");
+                out.push_str(&mg_esc_attr(&tname));
+                out.push_str("\">\n");
+                out.push_str(&mg_render_content(&m.content, images));
+                out.push_str("\n</tool_output><|eot|>");
+            }
+            "assistant" => {
+                let reasoning = m.reasoning_content.as_deref().unwrap_or("");
+                if !reasoning.is_empty() {
+                    out.push_str("<|start|>assistant to=self<|message|>");
+                    out.push_str(&mg_esc(reasoning));
+                    out.push_str("<|eom|>");
+                }
+                let body = mg_render_content(&m.content, images);
+                if let Some(ref tcs) = m.tool_calls {
+                    if !tcs.is_empty() {
+                        if !body.is_empty() {
+                            out.push_str("<|start|>assistant to=commentary<|message|>");
+                            out.push_str(&body);
+                            out.push_str("<|eom|>");
+                        }
+                        for (ti, tc) in tcs.iter().enumerate() {
+                            let fname = tc
+                                .get("function")
+                                .and_then(|f| f.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tool");
+                            out.push_str("<|start|>assistant to=");
+                            out.push_str(&mg_esc_header(fname));
+                            out.push_str("<|message|>");
+                            out.push_str(&mg_render_atem_call(tc));
+                            out.push_str(if ti + 1 == tcs.len() { end_tok } else { "<|eom|>" });
+                        }
+                        continue;
+                    }
+                }
+                if !body.is_empty() || reasoning.is_empty() {
+                    out.push_str("<|start|>assistant to=user<|message|>");
+                    out.push_str(&body);
+                    out.push_str("<|eot|>");
+                }
+            }
+            other => {
+                out.push_str("<|start|>");
+                out.push_str(&mg_esc_header(other));
+                out.push_str("<|message|>");
+                out.push_str(&mg_render_content(&m.content, images));
+                out.push_str("<|eot|>");
+            }
+        }
+    }
+
+    if thinking || !allowed.is_empty() {
+        out.push_str("<|start|>assistant");
+    } else {
+        out.push_str("<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>");
+    }
+    (out, images.clone(), allowed)
 }
 
 struct StdActiveSlot {
@@ -458,6 +770,8 @@ pub(crate) struct StdReloadSpec {
     pub(crate) prefer_q4: bool,
     pub(crate) use_spec: bool,
     pub(crate) ubt_path: Option<String>,
+    pub(crate) dstreamer_path: Option<String>,
+    pub(crate) dstreamer_window: usize,
     pub(crate) mtp_path: Option<String>,
     pub(crate) mmproj_path: Option<String>,
     pub(crate) lora_path: Option<String>,
@@ -468,6 +782,7 @@ pub(crate) struct StdReloadSpec {
 struct LoadedStdEngine {
     engine: StandardLlm,
     ubtree: Option<UBTreeDrafter>,
+    dstreamer: Option<DStreamerDrafter>,
     mtp: Option<QwenMtpDrafter>,
     vision: Option<VisionEncoder>,
     max_seqs: usize,
@@ -484,7 +799,22 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
         spec.lora_path.as_deref(),
         spec.loop_opts.as_ref(),
     )?;
-    let mut ubtree = if spec.use_spec {
+    let dstreamer = if spec.use_spec {
+        if let Some(ref dp) = spec.dstreamer_path {
+            if std::path::Path::new(dp).exists() {
+                let ds = DStreamerDrafter::load(std::path::Path::new(dp), &engine, spec.prefer_q4)?;
+                ds.configure_target(&mut engine)?;
+                Some(ds)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut ubtree = if spec.use_spec && dstreamer.is_none() {
         if let Some(ref up) = spec.ubt_path {
             if std::path::Path::new(up).exists() {
                 Some(UBTreeDrafter::load(std::path::Path::new(up), spec.ctx, spec.prefer_q4)?)
@@ -497,7 +827,7 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
     } else {
         None
     };
-    let mtp = if spec.use_spec && ubtree.is_none() {
+    let mtp = if spec.use_spec && dstreamer.is_none() && ubtree.is_none() {
         if let Some(ref mp) = spec.mtp_path {
             if std::path::Path::new(mp).exists() {
                 QwenMtpDrafter::load(std::path::Path::new(mp), &engine, spec.prefer_q4).ok()
@@ -520,7 +850,8 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
         None
     };
     let force_suffix = std::env::var("RAD_SUFFIX_SPEC").map(|v| v == "1").unwrap_or(false);
-    let suffix_enabled = ubtree.is_none()
+    let suffix_enabled = dstreamer.is_none()
+        && ubtree.is_none()
         && mtp.is_none()
         && engine.supports_suffix_spec()
         && (spec.use_spec || force_suffix)
@@ -543,7 +874,7 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
             engine.warm_multi_verify_graphs(dr, &[(1, 3), (1, 4), (1, 8), (2, 8), (3, 8), (4, 8), (5, 6), (6, 5), (7, 3), (8, 3), (7, 4), (8, 4), (2, 4), (3, 4), (4, 4), (5, 4), (6, 4)]);
         }
     }
-    Ok(LoadedStdEngine { engine, ubtree, mtp, vision, max_seqs, suffix_enabled })
+    Ok(LoadedStdEngine { engine, ubtree, dstreamer, mtp, vision, max_seqs, suffix_enabled })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -551,6 +882,7 @@ pub(crate) fn run_standard_worker(
     mut engine: StandardLlm,
     mut ubtree: Option<UBTreeDrafter>,
     ubtree_nodes: usize,
+    dstreamer: Option<DStreamerDrafter>,
     mtp: Option<QwenMtpDrafter>,
     mtp_depth: usize,
     vision: Option<VisionEncoder>,
@@ -582,7 +914,8 @@ pub(crate) fn run_standard_worker(
         .unwrap_or(16)
         .clamp(1, 256);
     let force_suffix = std::env::var("RAD_SUFFIX_SPEC").map(|v| v == "1").unwrap_or(false);
-    let suffix_enabled = ubtree.is_none()
+    let suffix_enabled = dstreamer.is_none()
+        && ubtree.is_none()
         && mtp.is_none()
         && engine.supports_suffix_spec()
         && (reload_spec.use_spec || force_suffix)
@@ -618,6 +951,7 @@ pub(crate) fn run_standard_worker(
     let mut loaded: Option<LoadedStdEngine> = Some(LoadedStdEngine {
         engine,
         ubtree,
+        dstreamer,
         mtp,
         vision,
         max_seqs,
@@ -645,6 +979,9 @@ pub(crate) fn run_standard_worker(
     };
     let mut suffix_corpus: Option<SuffixCorpus> = SuffixCorpus::from_env();
     let mut suffix_stats = AdaptiveSuffixStats::new();
+    let mut ds_multi_acc_ema: f32 = 2.0;
+    let mut ds_multi_rounds: u64 = 0;
+    let mut ds_multi_cooldown: u32 = 0;
     let mut last_active = Instant::now();
     let mut last_multi_at: Option<Instant> = None;
 
@@ -838,6 +1175,7 @@ pub(crate) fn run_standard_worker(
         };
         let mut engine = &mut le.engine;
         let ubtree = &mut le.ubtree;
+        let dstreamer = &mut le.dstreamer;
         let mtp = &mut le.mtp;
         let vision = &mut le.vision;
         let suffix_enabled = le.suffix_enabled;
@@ -1600,6 +1938,32 @@ pub(crate) fn run_standard_worker(
                         continue;
                     }
                 }
+            } else if dstreamer.as_ref().map(|d| d.has_tap_ring()).unwrap_or(false) && tp_ref.is_none() {
+                let ds = dstreamer.as_mut().unwrap();
+                ds.reset_ring_seq(seq);
+                match engine.prefill_tail_capture_seq(seq, &job.prompt_ids, ds.tap_ring_window()) {
+                    Ok((t, t_feats, t_start)) => {
+                        if let Err(e) = ds.inject_ring_taps_seq(seq, engine, &t_feats, t_start, prompt_n - t_start) {
+                            let msg = format!("dstreamer ring prefill error: {e}");
+                            metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                            ui.on_slot_error(seq, &msg);
+                            let _ = job.tx.send(GenEvent::Error(msg));
+                            engine.reset_seq(seq);
+                            free_seqs.push(seq);
+                            continue;
+                        }
+                        t
+                    }
+                    Err(e) => {
+                        let msg = format!("prefill error: {e}");
+                        metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                        ui.on_slot_error(seq, &msg);
+                        let _ = job.tx.send(GenEvent::Error(msg));
+                        engine.reset_seq(seq);
+                        free_seqs.push(seq);
+                        continue;
+                    }
+                }
             } else if seq == 0 && active.is_empty() && prefix_cache_enabled {
                 let mut start_pos = 0usize;
                 let mut _mf_guard: Option<Arc<rad_core::SnapBundle>> = None;
@@ -1932,7 +2296,9 @@ pub(crate) fn run_standard_worker(
             let pc_toks: usize = sys_snaps.iter().map(|e| e.target.tokens.len()).sum::<usize>()
                 + last_snap.as_ref().map(|e| e.target.tokens.len()).unwrap_or(0);
             ui.set_prefix_cache_stats(pc_entries, pc_toks);
-            let slot_spec = if ubtree_synced {
+            let slot_spec = if dstreamer.is_some() && runtime_spec_enabled {
+                "dstreamer"
+            } else if ubtree_synced {
                 "dflash"
             } else if mtp_synced {
                 "mtp"
@@ -1942,6 +2308,11 @@ pub(crate) fn run_standard_worker(
                 "none"
             };
             ui.on_slot_prefill_done(seq, prompt_n, cached_n, pp_ms, slot_spec);
+            if seq == 0 {
+                if let Some(ref mut ds) = dstreamer {
+                    ds.index_prompt(&job.prompt_ids, cur_tok);
+                }
+            }
             let suffix = if runtime_spec_enabled && grammar.is_none() {
                 let mut si = SuffixIndex::new();
                 si.index_prompt(&job.prompt_ids);
@@ -2026,8 +2397,13 @@ pub(crate) fn run_standard_worker(
                     metrics.prompt_tokens_total.fetch_add(prompt_n as u64, Ordering::Relaxed);
                     metrics.prefill_us_total.fetch_add((pp_s * 1e6) as u64, Ordering::Relaxed);
                     metrics.observe_ttft(pp_s);
-                    let slot_spec = if pf.use_ubt && ubtree.is_some() { "dflash" } else if suffix_enabled { "suffix" } else { "none" };
+                    let slot_spec = if dstreamer.is_some() && runtime_spec_enabled { "dstreamer" } else if pf.use_ubt && ubtree.is_some() { "dflash" } else if suffix_enabled { "suffix" } else { "none" };
                     ui.on_slot_prefill_done(pf.seq, prompt_n, pf.cached_n, pp_ms, slot_spec);
+                    if pf.seq == 0 {
+                        if let Some(ref mut ds) = dstreamer {
+                            ds.index_prompt(&pf.job.prompt_ids, cur_tok);
+                        }
+                    }
                     let suffix = if suffix_enabled && runtime_spec_enabled && pf.grammar.is_none() {
                         let mut si = SuffixIndex::new();
                         si.index_prompt(&pf.job.prompt_ids);
@@ -2454,6 +2830,180 @@ pub(crate) fn run_standard_worker(
         }
         if !pending.is_empty() && !free_seqs.is_empty() {
             continue;
+        }
+        if active.len() == 1
+            && active[0].seq == 0
+            && runtime_spec_enabled
+            && dstreamer.is_some()
+            && active[0].grammar.is_none()
+            && (active[0].greedy || (active[0].job.sampling.repetition_penalty - 1.0).abs() < 1e-4)
+            && (pending.is_empty() || free_seqs.is_empty())
+        {
+            let ds = dstreamer.as_mut().unwrap();
+            let slot = &mut active[0];
+            let base_k = if reload_spec.dstreamer_window >= 2 {
+                reload_spec.dstreamer_window
+            } else {
+                ds.window_size()
+            };
+            let avail_ctx = engine.max_ctx.saturating_sub(engine.pos + 2);
+            let rem_tok = slot.job.max_tokens.saturating_sub(slot.emitted);
+            if avail_ctx >= 2 && rem_tok >= 2 {
+                let eff_k = base_k.min(ds.cfg.n_mask).min(avail_ctx).min(rem_tok).max(2);
+                let sample_cfg = if slot.greedy {
+                    None
+                } else {
+                    let sd = slot.job.sampling.seed;
+                    slot.job.sampling.seed = sd.wrapping_add(eff_k as u64 + 8);
+                    Some((
+                        slot.job.sampling.temperature,
+                        slot.job.sampling.top_k as i32,
+                        slot.job.sampling.top_p,
+                        slot.job.sampling.min_p,
+                        sd,
+                    ))
+                };
+                let step_res = (|| -> anyhow::Result<(Vec<i32>, i32, bool)> {
+                    let mut used_suffix = false;
+                    let is_gdn = engine.has_gdn();
+                    let max_lin = if is_gdn && cfg!(target_os = "macos") { 48 } else { 160 };
+                    let suf_cap = max_lin
+                        .min(avail_ctx)
+                        .min(rem_tok.max(2))
+                        .saturating_sub(1);
+                    let prop = if let Some(sp) = ds.propose_suffix_adaptive(
+                        slot.cur_tok,
+                        suffix_corpus.as_ref(),
+                        &suffix_stats,
+                        suf_cap,
+                    ) {
+                        used_suffix = true;
+                        sp
+                    } else {
+                        let mut dp = ds.draft_tree_seq(0, slot.cur_tok, &mut engine, Some(eff_k))?;
+                        let graft_max = max_lin.min(avail_ctx).min(rem_tok.max(2));
+                        ds.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
+                        dp
+                    };
+                    let pos0 = engine.pos;
+                    let preds = tp_exec(
+                        tp_ref,
+                        || TpCmd::VerifyUbtree {
+                            tokens: prop.tokens.clone(),
+                            parents: prop.parents.clone(),
+                            depths: prop.depths.clone(),
+                            anc: prop.anc.clone(),
+                        },
+                        || engine.verify_ubtree_sampled(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &[], sample_cfg),
+                    )?;
+                    let mut path: Vec<i32> = Vec::with_capacity(prop.tokens.len());
+                    let mut extra: Vec<i32> = Vec::with_capacity(prop.tokens.len());
+                    path.push(0);
+                    let mut cur = 0usize;
+                    let last_pred;
+                    loop {
+                        let pred = preds[cur];
+                        if !slot.job.ignore_eos && engine.is_eos(pred) {
+                            last_pred = pred;
+                            break;
+                        }
+                        if slot.emitted + extra.len() + 1 >= slot.job.max_tokens
+                            || pos0 + path.len() + 1 >= engine.max_ctx
+                        {
+                            last_pred = pred;
+                            break;
+                        }
+                        if let Some(ch) = (1..prop.tokens.len()).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
+                            cur = ch;
+                            path.push(cur as i32);
+                            extra.push(pred);
+                        } else {
+                            last_pred = pred;
+                            break;
+                        }
+                    }
+                    let mut cancelled_early = false;
+                    for &tok in &extra {
+                        if slot.job.tx.send(GenEvent::Token(tok as u32)).is_err() {
+                            cancelled_early = true;
+                            break;
+                        }
+                    }
+                    if !cancelled_early
+                        && (slot.job.ignore_eos || !engine.is_eos(last_pred))
+                        && slot.emitted + extra.len() < slot.job.max_tokens
+                    {
+                        if slot.job.tx.send(GenEvent::Token(last_pred as u32)).is_err() {
+                            cancelled_early = true;
+                        }
+                    }
+                    tp_exec(tp_ref, || TpCmd::CommitUbtree { path: path.clone() }, || engine.commit_ubtree_async(&path))?;
+                    ds.inject_ring_accepted_dev(0, &engine, &path, pos0)?;
+                    if used_suffix {
+                        ds.observe_suffix_verdict(&mut suffix_stats, extra.len());
+                    }
+                    ds.observe_tokens(&extra);
+                    ds.observe_tokens(&[last_pred]);
+                    Ok((extra, last_pred, cancelled_early))
+                })();
+                match step_res {
+                    Ok((extra, last_pred, cancelled)) => {
+                        let round_acc = (extra.len() + 1) as u64;
+                        metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
+                        metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
+                        for tok in extra {
+                            if Some(tok) == think_open_id {
+                                slot.in_thinking = true;
+                                slot.think_toks = 0;
+                            } else if Some(tok) == think_close_id {
+                                slot.in_thinking = false;
+                            } else if slot.in_thinking {
+                                slot.think_toks += 1;
+                            }
+                            slot.recent.push(tok);
+                            slot.emitted += 1;
+                            metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                        if cancelled {
+                            metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
+                            ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
+                            let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
+                            tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
+                            free_seqs.push(slot.seq);
+                            active.clear();
+                        } else {
+                            ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
+                            if Some(last_pred) == think_open_id {
+                                slot.in_thinking = true;
+                                slot.think_toks = 0;
+                            } else if Some(last_pred) == think_close_id {
+                                slot.in_thinking = false;
+                            } else if slot.in_thinking {
+                                slot.think_toks += 1;
+                            }
+                            let sent_last = (slot.job.ignore_eos || !engine.is_eos(last_pred)) && slot.emitted < slot.job.max_tokens;
+                            if sent_last {
+                                slot.recent.push(last_pred);
+                                slot.emitted += 1;
+                                metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
+                                slot.first_emitted = true;
+                            }
+                            slot.cur_tok = last_pred;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = slot.job.tx.send(GenEvent::Error(format!("dstreamer decode error: {e}")));
+                        let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                        ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
+                        let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
+                        tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
+                        free_seqs.push(slot.seq);
+                        active.clear();
+                    }
+                }
+                continue;
+            }
         }
 
         if active.len() == 1 && active[0].seq == 0 && active[0].ubtree_synced && ubtree.is_some() && (pending.is_empty() || free_seqs.is_empty()) {
@@ -2916,6 +3466,200 @@ pub(crate) fn run_standard_worker(
 
         let long_k = std::env::var("RAD_MULTI_SPEC_LONG_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
         let is_long_multi = active.len() >= 3 && active.iter().any(|slot| engine.seq_pos(slot.seq) >= 4096);
+        let ds_multi_min_acc = std::env::var("RAD_DSTREAMER_MULTI_MIN_ACC")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or_else(|| if engine.cfg.n_expert > 0 && active.len() >= 4 { 1.35 } else { 0.0 });
+        let ds_multi_allowed = if ds_multi_min_acc <= 0.0 {
+            true
+        } else if ds_multi_cooldown > 0 {
+            ds_multi_cooldown -= 1;
+            if ds_multi_cooldown == 0 {
+                ds_multi_rounds = 0;
+                ds_multi_acc_ema = 2.0;
+            }
+            false
+        } else {
+            true
+        };
+        let want_multi_ds = runtime_spec_enabled
+            && ds_multi_allowed
+            && engine.supports_multi_spec()
+            && (pending.is_empty() || free_seqs.is_empty())
+            && active.len() <= max_multi_spec_users
+            && (active.len() >= 2 || (active.len() == 1 && active[0].seq != 0))
+            && dstreamer
+                .as_ref()
+                .map(|ds| {
+                    let k_need = if reload_spec.dstreamer_window >= 2 {
+                        reload_spec.dstreamer_window.min(ds.cfg.n_mask)
+                    } else {
+                        ds.window_size()
+                    };
+                    active.iter().any(|slot| slot.emitted + 1 < slot.job.max_tokens)
+                        && active.iter().all(|slot| {
+                            slot.grammar.is_none()
+                                && (slot.greedy || (slot.job.sampling.repetition_penalty - 1.0).abs() < 1e-4)
+                                && engine.seq_pos(slot.seq) + k_need + 2 < engine.slot_max_ctx(slot.seq)
+                        })
+                })
+                .unwrap_or(false);
+        if want_multi_ds {
+            active.sort_unstable_by_key(|s| s.seq);
+            let ds = dstreamer.as_mut().unwrap();
+            let n_u = active.len();
+            let base_k = if reload_spec.dstreamer_window >= 2 {
+                reload_spec.dstreamer_window
+            } else {
+                ds.window_size()
+            };
+            let env_mk = std::env::var("RAD_DSTREAMER_MULTI_K").ok().and_then(|s| s.parse::<usize>().ok());
+            let default_mk = if ds.has_tap_ring() {
+                if n_u >= 8 { base_k.min(4) } else { base_k.min(6) }
+            } else if engine.cfg.n_expert > 0 && n_u >= 4 {
+                base_k.min(2)
+            } else {
+                base_k
+            };
+            let max_k = env_mk.unwrap_or(default_mk).min(ds.cfg.n_mask).max(2);
+            let seqs: Vec<usize> = active.iter().map(|s| s.seq).collect();
+            let anchor_toks: Vec<i32> = active.iter().map(|s| s.cur_tok).collect();
+            let pos0s: Vec<usize> = seqs.iter().map(|&sq| engine.seq_pos(sq)).collect();
+            let sample_cfgs: Vec<Option<(f32, i32, f32, f32, u64)>> = active
+                .iter_mut()
+                .map(|slot| {
+                    if slot.greedy {
+                        None
+                    } else {
+                        let sd = slot.job.sampling.seed;
+                        slot.job.sampling.seed = sd.wrapping_add(max_k as u64 + 8);
+                        Some((
+                            slot.job.sampling.temperature,
+                            slot.job.sampling.top_k as i32,
+                            slot.job.sampling.top_p,
+                            slot.job.sampling.min_p,
+                            sd,
+                        ))
+                    }
+                })
+                .collect();
+            let mres = (|| -> anyhow::Result<(Vec<Vec<i32>>, Vec<i32>)> {
+                let mut chains = ds.draft_multi(&seqs, &anchor_toks, &mut engine, max_k)?;
+                let mut offsets = Vec::with_capacity(n_u);
+                let mut cur_off = 0usize;
+                for u in 0..n_u {
+                    let avail = engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2).max(1);
+                    let lim = avail.min(chains[u].len()).max(1);
+                    chains[u].truncate(lim);
+                    offsets.push(cur_off);
+                    cur_off += chains[u].len();
+                }
+                let preds = tp_exec(
+                    tp_ref,
+                    || TpCmd::VerifyMulti { seqs: seqs.clone(), chains: chains.clone() },
+                    || engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs),
+                )?;
+                let mut acc_lens = Vec::with_capacity(n_u);
+                let mut acc_tokens: Vec<Vec<i32>> = Vec::with_capacity(n_u);
+                let mut extras: Vec<Vec<i32>> = Vec::with_capacity(n_u);
+                let mut last_preds = Vec::with_capacity(n_u);
+                for u in 0..n_u {
+                    let slot = &active[u];
+                    let ch = &chains[u];
+                    let pr = &preds[u];
+                    let mut n_acc = 1usize;
+                    let mut ex = Vec::with_capacity(ch.len());
+                    for j in 0..ch.len() - 1 {
+                        let p = pr[j];
+                        if p == ch[j + 1]
+                            && (slot.job.ignore_eos || !engine.is_eos(p))
+                            && slot.emitted + ex.len() + 1 < slot.job.max_tokens
+                            && pos0s[u] + n_acc + 1 < engine.slot_max_ctx(seqs[u])
+                        {
+                            ex.push(p);
+                            n_acc += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    last_preds.push(pr[n_acc - 1]);
+                    acc_lens.push(n_acc);
+                    acc_tokens.push(ch[..n_acc].to_vec());
+                    extras.push(ex);
+                }
+                tp_exec(
+                    tp_ref,
+                    || TpCmd::CommitMulti {
+                        seqs: seqs.clone(),
+                        offsets: offsets.clone(),
+                        acc_lens: acc_lens.clone(),
+                        acc_tokens: acc_tokens.clone(),
+                    },
+                    || engine.commit_multi_chains_async(&seqs, &offsets, &acc_lens, &acc_tokens),
+                )?;
+                ds.inject_ring_accepted_multi_dev(&engine, &seqs, &offsets, &acc_lens, &pos0s)?;
+                Ok((extras, last_preds))
+            })();
+            match mres {
+                Ok((extras, last_preds)) => {
+                    let mut sum_acc = 0usize;
+                    for ex in &extras {
+                        sum_acc += ex.len() + 1;
+                    }
+                    let batch_acc = sum_acc as f32 / n_u.max(1) as f32;
+                    ds_multi_rounds = ds_multi_rounds.saturating_add(1);
+                    ds_multi_acc_ema = if ds_multi_rounds == 1 {
+                        batch_acc
+                    } else {
+                        ds_multi_acc_ema * 0.70 + batch_acc * 0.30
+                    };
+                    if ds_multi_min_acc > 0.0 && ds_multi_rounds >= 4 && ds_multi_acc_ema < ds_multi_min_acc {
+                        ds_multi_cooldown = 24;
+                    }
+                    let mut next_active = Vec::with_capacity(n_u);
+                    for ((mut slot, ex), last_pred) in active.drain(..).zip(extras.into_iter()).zip(last_preds.into_iter()) {
+                        let round_acc = (ex.len() + 1) as u64;
+                        metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
+                        metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
+                        let mut cancelled = false;
+                        for tok in ex {
+                            if slot.job.tx.send(GenEvent::Token(tok as u32)).is_err() {
+                                cancelled = true;
+                                break;
+                            }
+                            slot.recent.push(tok);
+                            slot.emitted += 1;
+                            metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                        if cancelled {
+                            metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
+                            ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
+                            let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
+                            tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
+                            free_seqs.push(slot.seq);
+                        } else {
+                            ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
+                            if Some(last_pred) == think_open_id {
+                                slot.in_thinking = true;
+                                slot.think_toks = 0;
+                            } else if Some(last_pred) == think_close_id {
+                                slot.in_thinking = false;
+                            } else if slot.in_thinking {
+                                slot.think_toks += 1;
+                            }
+                            slot.cur_tok = last_pred;
+                            next_active.push(slot);
+                        }
+                    }
+                    active = next_active;
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("multi dstreamer spec fallback: {e}");
+                }
+            }
+        }
         let want_multi_ubt = runtime_spec_enabled
             && engine.supports_multi_spec()
             && (pending.is_empty() || free_seqs.is_empty())

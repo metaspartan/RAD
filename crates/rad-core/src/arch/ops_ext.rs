@@ -173,6 +173,50 @@ extern "C" {
         n_kv: i32,
         k_dim: i32,
     ) -> i32;
+    #[cfg(target_os = "macos")]
+    pub fn rad_llm_qkvg_q4_b1(
+        s: HipStream,
+        wq: *const u8,
+        wk: *const u8,
+        wv: *const u8,
+        wg: *const u8,
+        xq: *const core::ffi::c_void,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        v_out: *mut f32,
+        g_out: *mut f32,
+        n_q: i32,
+        n_kv: i32,
+        n_g: i32,
+        k_dim: i32,
+    ) -> i32;
+    #[cfg(target_os = "macos")]
+    pub fn rad_llm_qkvg_q4_b4(
+        s: HipStream,
+        wq: *const u8,
+        wk: *const u8,
+        wv: *const u8,
+        wg: *const u8,
+        xq: *const core::ffi::c_void,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        v_out: *mut f32,
+        g_out: *mut f32,
+        n_q: i32,
+        n_kv: i32,
+        n_g: i32,
+        k_dim: i32,
+        b: i32,
+    ) -> i32;
+    #[cfg(target_os = "macos")]
+    pub fn rad_llm_elem_gate_mul_q8(
+        s: HipStream,
+        attn_in: *const f32,
+        gate: *const f32,
+        out_q8: *mut core::ffi::c_void,
+        n: i32,
+        b: i32,
+    ) -> i32;
     pub fn rad_llm_gu_act_q2_0_b1(
         s: HipStream,
         w_gate: *const u8,
@@ -2195,5 +2239,125 @@ extern "C" {
         yarn_orig: i32,
         yarn_factor: f32,
         scale: f32,
+    ) -> i32;
+    pub fn rad_dstreamer_attn_f16(
+        s: HipStream,
+        q: *const f32,
+        k_blk: *const f32,
+        v_blk: *const f32,
+        k_cache: *const u16,
+        v_cache: *const u16,
+        out: *mut f32,
+        kv_len: i32,
+        blk_len: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        max_ctx: i32,
+        attn_window: i32,
+    ) -> i32;
+    pub fn rad_dstreamer_attn_tq(
+        s: HipStream,
+        q: *const f32,
+        k_blk: *const f32,
+        v_blk: *const f32,
+        k_tq: *const u32,
+        v_tq: *const u32,
+        out: *mut f32,
+        kv_len: i32,
+        blk_len: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        max_ctx: i32,
+        attn_window: i32,
+        tq_bits: i32,
+    ) -> i32;
+    pub fn rad_dstreamer_gru_step(
+        s: HipStream,
+        ih: *const f32,
+        hh: *const f32,
+        b_ih: *const f32,
+        b_hh: *const f32,
+        g_in: *const f32,
+        g_out: *mut f32,
+        batch: i32,
+        gru_hidden: i32,
+    ) -> i32;
+    pub fn rad_dstreamer_swiglu_split(
+        s: HipStream,
+        gate_up: *const f32,
+        out: *mut f32,
+        batch: i32,
+        mlp_rank: i32,
+    ) -> i32;
+    pub fn rad_dstreamer_concat_f32(
+        s: HipStream,
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        batch: i32,
+        dim_a: i32,
+        dim_b: i32,
+    ) -> i32;
+    pub fn rad_dstreamer_attn_f16_dpos(
+        s: HipStream,
+        q: *const f32,
+        k_blk: *const f32,
+        v_blk: *const f32,
+        k_cache: *const u16,
+        v_cache: *const u16,
+        out: *mut f32,
+        d_kv_len: *const i32,
+        blk_len: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        dh: i32,
+        max_ctx: i32,
+        attn_window: i32,
+    ) -> i32;
+    pub fn rad_dstreamer_swiglu_q8(
+        s: HipStream,
+        gate_up: *const f32,
+        out_f32: *mut f32,
+        out_q8: *mut core::ffi::c_void,
+        batch: i32,
+        mlp_rank: i32,
+    ) -> i32;
+    pub fn rad_dstreamer_gru_step_split(
+        s: HipStream,
+        ih_slot: *const f32,
+        ih_emb: *const f32,
+        hh: *const f32,
+        b_ih: *const f32,
+        b_hh: *const f32,
+        g_in: *const f32,
+        g_out: *mut f32,
+        batch: i32,
+        gru_hidden: i32,
+        has_hh: i32,
+    ) -> i32;
+    pub fn rad_dstreamer_shortlist_extract(
+        s: HipStream,
+        logits: *const f32,
+        out_ids: *mut i32,
+        vocab: i32,
+        n_rows: i32,
+        n_cand: i32,
+    ) -> i32;
+    pub fn rad_dstreamer_shortlist_lm_head(
+        s: HipStream,
+        w_q4: *const u8,
+        w_bf16: *const u16,
+        is_q4: i32,
+        x_f32: *const f32,
+        x_q8: *const core::ffi::c_void,
+        cand_ids: *const i32,
+        out_top_ids: *mut i32,
+        out_top_vals: *mut f32,
+        batch: i32,
+        n_cand: i32,
+        k_dim: i32,
+        softcap: f32,
     ) -> i32;
 }
