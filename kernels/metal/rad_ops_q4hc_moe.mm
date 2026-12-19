@@ -5,6 +5,7 @@
 #include <string.h>
 #include <unordered_map>
 extern "C" int rad_mtl_is_tp_q4(const void* w);
+extern "C" void rad_mtl_invalidate_xf16(const void* xq);
 extern "C" void rad_mtl_set_xf16_from_f32(hipStream_t s, const float* x, const void* xq, int k, int b);
 extern "C" void* rad_mtl_alloc_xf16_for_f32(const void* xq, const float* x, int k, int b);
 extern "C" void* rad_mtl_swap_xf16_for_f32(const void* xq, const float* expected_prev_f32, const float* new_f32, int k, int b, void** out_prev_xh);

@@ -2535,8 +2535,8 @@ RAD_API int rad_dstreamer_attn_f16(
             float l = 0.0f;
             if (k_cache && v_cache && kv_len > lo) {
                 for (int pos = lo; pos < kv_len; ++pos) {
-                    const uint16_t* kp = k_cache + ((size_t)kh * max_ctx + pos) * dh;
-                    const uint16_t* vp = v_cache + ((size_t)kh * max_ctx + pos) * dh;
+                    const uint16_t* kp = k_cache + ((size_t)pos * n_head_kv + kh) * dh;
+                    const uint16_t* vp = v_cache + ((size_t)pos * n_head_kv + kh) * dh;
                     float dot = 0.0f;
                     for (int d = 0; d < dh; ++d) dot += qh[d] * rad_cpu::f16_to_f32(kp[d]);
                     dot *= scale;
