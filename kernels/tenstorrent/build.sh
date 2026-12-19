@@ -32,6 +32,14 @@ KERNELS=(
     compute_tq_kv_bh.cpp
     compute_swa_softcap_bh.cpp
     ccl_p150a_tp2_bh.cpp
+    compute_dit_adaln_bh.cpp
+    compute_mm_dit_attn_bh.cpp
+    compute_conv2d_vae_bh.cpp
+    compute_conv3d_vae_bh.cpp
+    compute_video_dit_3d_rope_bh.cpp
+    compute_audio_conv1d_snake_bh.cpp
+    compute_3d_sparse_dit_bh.cpp
+    compute_decision_pool_bh.cpp
 )
 
 for k in "${KERNELS[@]}"; do

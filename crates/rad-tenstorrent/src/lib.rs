@@ -1,5 +1,6 @@
 pub mod device;
 pub mod dstreamer_sram;
+pub mod modalities;
 pub mod ops;
 pub mod tile;
 pub mod tp2;
@@ -13,6 +14,10 @@ pub use dstreamer_sram::{
     DStreamerSramPlanner, DStreamerWeightFormat, ShardStrategy, SramResidencyMode,
     TensorShardPlacement, BLACKHOLE_L1_CB_SCRATCH_RESERVE, BLACKHOLE_L1_FW_STACK_RESERVE,
     DSTREAMER_DEFAULT_TAP_RING_WINDOW,
+};
+pub use modalities::{
+    apply_3d_rope_inplace, DecisionPoolMode, DitNormKind, ModalityKind, ModalityModelProfile,
+    ModalitySramPlan, ModalitySramPlanner,
 };
 pub use ops::{
     BlackholeEngine, DualBlackholeMesh, L1WeightFormat, MoeWeightFormat, P300x2DualMesh,
@@ -762,5 +767,275 @@ mod tests {
                 .unwrap();
             assert_eq!(t0[s], best);
         }
+    }
+
+    #[test]
+    fn image_dit_adaln_mrope_mmdit_ring_attn_and_vae_conv2d_parity() {
+        let eng = BlackholeEngine::new(BlackholeBoard::P150a);
+        let seq = 4usize;
+        let dim = 32usize;
+        let hd = 16usize;
+        let x: Vec<f32> = (0..seq * dim).map(|i| ((i as f32) * 0.13).sin() * 1.2).collect();
+        let shift: Vec<f32> = (0..dim).map(|i| (i as f32) * 0.01 - 0.15).collect();
+        let scale: Vec<f32> = (0..dim).map(|i| (i as f32) * 0.02 - 0.2).collect();
+        let gate = vec![0.5f32; dim];
+        let res = vec![1.0f32; seq * dim];
+        let cos = vec![1.0f32; seq * (hd / 2)];
+        let sin = vec![0.0f32; seq * (hd / 2)];
+
+        let out_ln = eng.dit_adaln_mrope(&x, Some(&shift), Some(&scale), Some(&gate), Some(&res), Some(&cos), Some(&sin), seq, dim, hd, DitNormKind::LayerNorm, 1e-6);
+        for s in 0..seq {
+            let row = &x[s * dim..(s + 1) * dim];
+            let mean = row.iter().sum::<f32>() / dim as f32;
+            let var = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / dim as f32;
+            let inv = 1.0 / (var + 1e-6).sqrt();
+            for i in 0..dim {
+                let exp_v = 1.0 + 0.5 * ((row[i] - mean) * inv * (1.0 + scale[i]) + shift[i]);
+                assert!((out_ln[s * dim + i] - exp_v).abs() < 1e-5);
+            }
+        }
+        let out_rms = eng.dit_adaln_mrope(&x, Some(&shift), Some(&scale), None, None, None, None, seq, dim, hd, DitNormKind::RmsNorm, 1e-6);
+        assert_eq!(out_rms.len(), seq * dim);
+        assert!(out_rms.iter().all(|v| v.is_finite()));
+
+        let seq_txt = 3usize;
+        let seq_img = 6usize;
+        let n_head = 2usize;
+        let dh = 16usize;
+        let qt: Vec<f32> = (0..seq_txt * n_head * dh).map(|i| ((i as f32) * 0.07).sin() * 0.4).collect();
+        let kt: Vec<f32> = (0..seq_txt * n_head * dh).map(|i| ((i as f32) * 0.11).cos() * 0.4).collect();
+        let vt: Vec<f32> = (0..seq_txt * n_head * dh).map(|i| ((i as f32) * 0.05).sin() * 0.6).collect();
+        let qi: Vec<f32> = (0..seq_img * n_head * dh).map(|i| ((i as f32) * 0.09).cos() * 0.4).collect();
+        let ki: Vec<f32> = (0..seq_img * n_head * dh).map(|i| ((i as f32) * 0.13).sin() * 0.4).collect();
+        let vi: Vec<f32> = (0..seq_img * n_head * dh).map(|i| ((i as f32) * 0.17).cos() * 0.6).collect();
+        let (ot, oi) = eng.mm_dit_attn(&qt, &kt, &vt, &qi, &ki, &vi, seq_txt, seq_img, n_head, dh);
+
+        let mesh = DualBlackholeMesh::p150a_pair();
+        let (r0, r1) = mesh.tp2_ring_attn(&qt, &kt, &vt, &qi, &ki, &vi, seq_txt, seq_img, n_head, dh);
+        let diff_txt = ot.iter().zip(r0.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let diff_img = oi.iter().zip(r1.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff_txt < 1e-6 && diff_img < 1e-6);
+
+        let c_in = 4usize;
+        let h = 4usize;
+        let w = 4usize;
+        let img: Vec<f32> = (0..c_in * h * w).map(|i| ((i as f32) * 0.19).sin()).collect();
+        let conv_w = vec![0.1f32; 2 * c_in * 3 * 3];
+        let conv_b = vec![0.05f32; 2];
+        let c2 = eng.vae_groupnorm_silu_conv2d(&img, None, None, &conv_w, Some(&conv_b), c_in, h, w, 2, 2, 3, 3, 1, 1, 1e-5, true);
+        assert_eq!(c2.len(), 2 * h * w);
+        assert!(c2.iter().all(|v| v.is_finite()));
+
+        let up_near = eng.vae_upsample2d(&[1.0, 2.0, 3.0, 4.0], 1, 2, 2, false);
+        assert_eq!(up_near.len(), 16);
+        assert_eq!(up_near[0], 1.0);
+        assert_eq!(up_near[1], 1.0);
+        assert_eq!(up_near[15], 4.0);
+        let up_bil = eng.vae_upsample2d(&[1.0, 2.0, 3.0, 4.0], 1, 2, 2, true);
+        assert_eq!(up_bil.len(), 16);
+        assert!((up_bil[5] - 2.0).abs() < 0.6 && up_bil.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn video_conv3d_vae_3d_rope_dit_and_tp2_ring_attn_parity() {
+        let eng = BlackholeEngine::new(BlackholeBoard::P150a);
+        let c_in = 2usize;
+        let t_len = 3usize;
+        let h = 3usize;
+        let w = 3usize;
+        let vid: Vec<f32> = (0..c_in * t_len * h * w).map(|i| ((i as f32) * 0.11).sin()).collect();
+        let w3d = vec![0.1f32; 2 * c_in * 2 * 3 * 3];
+        let out3d = eng.vae_conv3d_causal(&vid, None, None, &w3d, None, c_in, t_len, h, w, 1, 2, 2, 3, 3, 1, 1, 1e-5, true);
+        assert_eq!(out3d.len(), 2 * t_len * h * w);
+        assert!(out3d.iter().all(|v| v.is_finite()));
+
+        let mut vid_future = vid.clone();
+        for c in 0..c_in {
+            for p in 0..(h * w) {
+                vid_future[c * t_len * h * w + 2 * h * w + p] += 5.0;
+            }
+        }
+        let out3d_no_gn_a = eng.vae_conv3d_causal(&vid, Some(&[1.0, 1.0]), None, &w3d, None, c_in, t_len, h, w, 1, 2, 2, 3, 3, 1, 1, 1e-5, false);
+        let up3d = eng.vae_upsample3d(&vid, c_in, t_len, h, w, 2, 2);
+        assert_eq!(up3d.len(), c_in * (t_len * 2) * (h * 2) * (w * 2));
+        assert_eq!(up3d[0], vid[0]);
+        assert!(out3d_no_gn_a.iter().all(|v| v.is_finite()));
+
+        let n_head = 2usize;
+        let dh = 12usize;
+        let seq = 2 * 2 * 2;
+        let q: Vec<f32> = (0..seq * n_head * dh).map(|i| ((i as f32) * 0.09).sin() * 0.4).collect();
+        let k: Vec<f32> = (0..seq * n_head * dh).map(|i| ((i as f32) * 0.07).cos() * 0.4).collect();
+        let v: Vec<f32> = (0..seq * n_head * dh).map(|i| ((i as f32) * 0.05).sin() * 0.5).collect();
+        let full = eng.video_dit_3d_rope_attn(&q, &k, &v, 2, 2, 2, n_head, dh, 10000.0, 10000.0, 10000.0, false);
+        let fact = eng.video_dit_3d_rope_attn(&q, &k, &v, 2, 2, 2, n_head, dh, 10000.0, 10000.0, 10000.0, true);
+        assert_eq!(full.len(), q.len());
+        assert_eq!(fact.len(), q.len());
+        assert!(full.iter().all(|x| x.is_finite()) && fact.iter().all(|x| x.is_finite()));
+
+        let half_elems = 4 * n_head * dh;
+        let mesh = DualBlackholeMesh::p150a_pair();
+        let (v0, v1) = mesh.tp2_video_ring_attn(
+            &q[..half_elems], &k[..half_elems], &v[..half_elems],
+            &q[half_elems..], &k[half_elems..], &v[half_elems..],
+            1, 1, 4, n_head, dh,
+        );
+        let mut q_rot_none = vec![0.0f32; q.len()];
+        let (o_a, o_b) = eng.mm_dit_attn(
+            &q[..half_elems], &k[..half_elems], &v[..half_elems],
+            &q[half_elems..], &k[half_elems..], &v[half_elems..],
+            4, 4, n_head, dh,
+        );
+        q_rot_none[..half_elems].copy_from_slice(&o_a);
+        q_rot_none[half_elems..].copy_from_slice(&o_b);
+        let ring_err0 = v0.iter().zip(o_a.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let ring_err1 = v1.iter().zip(o_b.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(ring_err0 < 1e-6 && ring_err1 < 1e-6);
+    }
+
+    #[test]
+    fn audio_conv1d_snake_codec_streaming_and_l1_sram_residency() {
+        let eng = BlackholeEngine::new(BlackholeBoard::P150a);
+        let x = vec![0.5f32, -0.25, 1.0, 0.0, -0.75, 0.3];
+        let alpha = vec![2.0f32, 0.5];
+        let beta = vec![4.0f32, 2.0];
+        let sn = eng.audio_snake(&x, &alpha, None, 2, 3);
+        let sb = eng.audio_snake(&x, &alpha, Some(&beta), 2, 3);
+        for c in 0..2 {
+            for t in 0..3 {
+                let xv = x[c * 3 + t];
+                let exp_sn = xv + (1.0 / alpha[c]) * (alpha[c] * xv).sin().powi(2);
+                let exp_sb = xv + (1.0 / beta[c]) * (alpha[c] * xv).sin().powi(2);
+                assert!((sn[c * 3 + t] - exp_sn).abs() < 1e-6);
+                assert!((sb[c * 3 + t] - exp_sb).abs() < 1e-6);
+            }
+        }
+
+        let c_in = 2usize;
+        let c_out = 2usize;
+        let ksz = 3usize;
+        let dil = 2usize;
+        let full_sig: Vec<f32> = (0..c_in * 8).map(|i| ((i as f32) * 0.21).sin()).collect();
+        let w = vec![0.25f32; c_out * c_in * ksz];
+        let b = vec![0.1f32; c_out];
+        let batch_out = eng.audio_conv1d_causal(&full_sig, &w, Some(&b), None, c_in, c_out, 8, ksz, dil);
+
+        let mut st = vec![0.0f32; c_in * (ksz - 1) * dil];
+        let chunk0: Vec<f32> = (0..c_in).flat_map(|c| full_sig[c * 8..c * 8 + 4].iter().copied()).collect();
+        let chunk1: Vec<f32> = (0..c_in).flat_map(|c| full_sig[c * 8 + 4..c * 8 + 8].iter().copied()).collect();
+        let out0 = eng.audio_conv1d_causal(&chunk0, &w, Some(&b), Some(&mut st), c_in, c_out, 4, ksz, dil);
+        let out1 = eng.audio_conv1d_causal(&chunk1, &w, Some(&b), Some(&mut st), c_in, c_out, 4, ksz, dil);
+        for c in 0..c_out {
+            for t in 0..4 {
+                assert!((batch_out[c * 8 + t] - out0[c * 4 + t]).abs() < 1e-6);
+                assert!((batch_out[c * 8 + 4 + t] - out1[c * 4 + t]).abs() < 1e-6);
+            }
+        }
+
+        let wt = vec![0.5f32; c_in * c_out * 4];
+        let up = eng.audio_conv_transpose1d(&chunk0, &wt, Some(&[0.0, 0.0]), c_in, c_out, 4, 4, 2);
+        assert_eq!(up.len(), c_out * ((4 - 1) * 2 + 4));
+        assert!(up.iter().all(|v| v.is_finite()));
+
+        for prof in [
+            ModalityModelProfile::dac_oobleck_44khz(),
+            ModalityModelProfile::sophon_realtime_v2_codec(),
+            ModalityModelProfile::fish_realtime_codec(),
+        ] {
+            let plan = ModalitySramPlanner::plan(&prof, BlackholeBoard::P150a, 1, DStreamerWeightFormat::Bfp8);
+            println!("{}", plan.summary_line());
+            assert_eq!(plan.residency_mode, SramResidencyMode::AllL1Resident);
+            assert!(plan.zero_dram_weight_reads);
+        }
+    }
+
+    #[test]
+    fn sparse_3d_dit_sdf_flexicubes_and_decision_pooling_parity() {
+        let eng = BlackholeEngine::new(BlackholeBoard::P150a);
+        let n_active = 4usize;
+        let n_head = 2usize;
+        let dh = 12usize;
+        let q: Vec<f32> = (0..n_active * n_head * dh).map(|i| ((i as f32) * 0.11).sin() * 0.4).collect();
+        let k: Vec<f32> = (0..n_active * n_head * dh).map(|i| ((i as f32) * 0.13).cos() * 0.4).collect();
+        let v: Vec<f32> = (0..n_active * n_head * dh).map(|i| ((i as f32) * 0.07).sin() * 0.6).collect();
+        let coords = vec![0, 0, 0, 1, 0, 0, 0, 1, 0, 3, 3, 3];
+        let mask = vec![
+            1, 1, 1, 0,
+            1, 1, 0, 0,
+            1, 0, 1, 0,
+            0, 0, 0, 1,
+        ];
+        let sp = eng.sparse_3d_dit_attn(&q, &k, &v, &coords, Some(&mask), n_active, n_head, dh, 10000.0);
+        let last_off = 3 * n_head * dh;
+        for d in 0..(n_head * dh) {
+            assert!((sp[last_off + d] - v[last_off + d]).abs() < 1e-5);
+        }
+
+        let gx = 4usize;
+        let gy = 4usize;
+        let gz = 4usize;
+        let mut grid = vec![0.0f32; gx * gy * gz];
+        for z in 0..gz {
+            for y in 0..gy {
+                for x in 0..gx {
+                    grid[(z * gy + y) * gx + x] = 2.0 * x as f32 - 3.0 * y as f32 + 4.0 * z as f32 - 1.5;
+                }
+            }
+        }
+        let pts = vec![1.25f32, 2.5, 0.75, 0.5, 0.5, 2.0];
+        let (sdf, grad) = eng.sdf_flexicubes_eval(&grid, &pts, gx, gy, gz, 2);
+        let exp0 = 2.0 * 1.25 - 3.0 * 2.5 + 4.0 * 0.75 - 1.5;
+        let exp1 = 2.0 * 0.5 - 3.0 * 0.5 + 4.0 * 2.0 - 1.5;
+        assert!((sdf[0] - exp0).abs() < 1e-5);
+        assert!((sdf[1] - exp1).abs() < 1e-5);
+        assert!((grad[0] - 2.0).abs() < 1e-5 && (grad[1] + 3.0).abs() < 1e-5 && (grad[2] - 4.0).abs() < 1e-5);
+
+        let seq = 5usize;
+        let dim = n_head * dh;
+        let qd: Vec<f32> = (0..seq * dim).map(|i| ((i as f32) * 0.05).sin() * 0.4).collect();
+        let kd: Vec<f32> = (0..seq * dim).map(|i| ((i as f32) * 0.09).cos() * 0.4).collect();
+        let vd: Vec<f32> = (0..seq * dim).map(|i| ((i as f32) * 0.03).sin() * 0.6).collect();
+        let amask = vec![1, 1, 1, 1, 0];
+        let pquery = vec![0.25f32; dim];
+        let cls_w: Vec<f32> = (0..3 * dim).map(|i| ((i as f32) * 0.07).cos() * 0.3).collect();
+        let cls_b = vec![0.1f32, -0.2, 0.3];
+
+        for mode in [DecisionPoolMode::Mean, DecisionPoolMode::Cls, DecisionPoolMode::AttentionPool] {
+            let (pooled, logits) = eng.decision_bidir_pool_logits(
+                &qd, &kd, &vd, Some(&amask), Some(&pquery), &cls_w, Some(&cls_b),
+                seq, n_head, dh, mode, 3,
+            );
+            assert_eq!(pooled.len(), dim);
+            assert_eq!(logits.len(), 3);
+            for c in 0..3 {
+                let mut ref_l = cls_b[c];
+                for d in 0..dim {
+                    ref_l += pooled[d] * cls_w[c * dim + d];
+                }
+                assert!((logits[c] - ref_l).abs() < 1e-5);
+            }
+        }
+
+        for prof in [
+            ModalityModelProfile::jev_router(),
+            ModalityModelProfile::clef_2_encoder(),
+            ModalityModelProfile::laya_verifier(),
+            ModalityModelProfile::mirage_guard(),
+            ModalityModelProfile::needle_3_reranker(),
+        ] {
+            let plan = ModalitySramPlanner::plan(&prof, BlackholeBoard::P150a, 1, DStreamerWeightFormat::Bfp8);
+            println!("{}", plan.summary_line());
+            assert_eq!(plan.residency_mode, SramResidencyMode::AllL1Resident);
+            assert!(plan.zero_dram_weight_reads);
+        }
+        let needle_bf16_2x = ModalitySramPlanner::plan(
+            &ModalityModelProfile::needle_3_reranker(),
+            BlackholeBoard::P150a,
+            2,
+            DStreamerWeightFormat::Bf16,
+        );
+        println!("{}", needle_bf16_2x.summary_line());
+        assert_eq!(needle_bf16_2x.residency_mode, SramResidencyMode::AllL1Resident);
+        assert!(needle_bf16_2x.zero_dram_weight_reads);
     }
 }

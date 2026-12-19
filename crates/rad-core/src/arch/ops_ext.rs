@@ -2471,4 +2471,151 @@ pub mod tt_dispatch {
         let ccl = tt_tp2_collectives()?;
         Some(ccl.dstreamer_l1_draft_sync(logits_chip0, logits_chip1, n_spec, vocab_or_cand))
     }
+
+    pub fn dispatch_dit_adaln_mrope(
+        x: &[f32],
+        shift: Option<&[f32]>,
+        scale: Option<&[f32]>,
+        gate: Option<&[f32]>,
+        residual: Option<&[f32]>,
+        cos_tab: Option<&[f32]>,
+        sin_tab: Option<&[f32]>,
+        seq: usize,
+        dim: usize,
+        head_dim: usize,
+        norm_kind: rad_tenstorrent::DitNormKind,
+        eps: f32,
+    ) -> Option<Vec<f32>> {
+        if !tt_backend_active() {
+            return None;
+        }
+        Some(tt_engine().dit_adaln_mrope(
+            x, shift, scale, gate, residual, cos_tab, sin_tab, seq, dim, head_dim, norm_kind, eps,
+        ))
+    }
+
+    pub fn dispatch_mm_dit_attn(
+        q_txt: &[f32],
+        k_txt: &[f32],
+        v_txt: &[f32],
+        q_img: &[f32],
+        k_img: &[f32],
+        v_img: &[f32],
+        seq_txt: usize,
+        seq_img: usize,
+        n_head: usize,
+        dh: usize,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        if !tt_backend_active() {
+            return None;
+        }
+        Some(tt_engine().mm_dit_attn(q_txt, k_txt, v_txt, q_img, k_img, v_img, seq_txt, seq_img, n_head, dh))
+    }
+
+    pub fn dispatch_tp2_ring_attn(
+        q0: &[f32],
+        k0: &[f32],
+        v0: &[f32],
+        q1: &[f32],
+        k1: &[f32],
+        v1: &[f32],
+        seq0: usize,
+        seq1: usize,
+        n_head: usize,
+        dh: usize,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        let mesh = tt_dual_mesh()?;
+        Some(mesh.tp2_ring_attn(q0, k0, v0, q1, k1, v1, seq0, seq1, n_head, dh))
+    }
+
+    pub fn dispatch_video_dit_3d_rope_attn(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        t_len: usize,
+        h_len: usize,
+        w_len: usize,
+        n_head: usize,
+        dh: usize,
+        theta_t: f32,
+        theta_h: f32,
+        theta_w: f32,
+        factorized: bool,
+    ) -> Option<Vec<f32>> {
+        if !tt_backend_active() {
+            return None;
+        }
+        Some(tt_engine().video_dit_3d_rope_attn(
+            q, k, v, t_len, h_len, w_len, n_head, dh, theta_t, theta_h, theta_w, factorized,
+        ))
+    }
+
+    pub fn dispatch_audio_snake(
+        x: &[f32],
+        alpha: &[f32],
+        beta: Option<&[f32]>,
+        channels: usize,
+        length: usize,
+    ) -> Option<Vec<f32>> {
+        if !tt_backend_active() {
+            return None;
+        }
+        Some(tt_engine().audio_snake(x, alpha, beta, channels, length))
+    }
+
+    pub fn dispatch_audio_conv1d_causal(
+        x: &[f32],
+        weight: &[f32],
+        bias: Option<&[f32]>,
+        state: Option<&mut [f32]>,
+        c_in: usize,
+        c_out: usize,
+        length: usize,
+        kernel_size: usize,
+        dilation: usize,
+    ) -> Option<Vec<f32>> {
+        if !tt_backend_active() {
+            return None;
+        }
+        Some(tt_engine().audio_conv1d_causal(x, weight, bias, state, c_in, c_out, length, kernel_size, dilation))
+    }
+
+    pub fn dispatch_sparse_3d_dit_attn(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        coords_xyz: &[i32],
+        neighbor_mask: Option<&[i32]>,
+        n_active: usize,
+        n_head: usize,
+        dh: usize,
+        rope_theta: f32,
+    ) -> Option<Vec<f32>> {
+        if !tt_backend_active() {
+            return None;
+        }
+        Some(tt_engine().sparse_3d_dit_attn(q, k, v, coords_xyz, neighbor_mask, n_active, n_head, dh, rope_theta))
+    }
+
+    pub fn dispatch_decision_bidir_pool_logits(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        attn_mask: Option<&[i32]>,
+        pool_query: Option<&[f32]>,
+        cls_w: &[f32],
+        cls_b: Option<&[f32]>,
+        seq: usize,
+        n_head: usize,
+        dh: usize,
+        pool_mode: rad_tenstorrent::DecisionPoolMode,
+        n_classes: usize,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        if !tt_backend_active() {
+            return None;
+        }
+        Some(tt_engine().decision_bidir_pool_logits(
+            q, k, v, attn_mask, pool_query, cls_w, cls_b, seq, n_head, dh, pool_mode, n_classes,
+        ))
+    }
 }

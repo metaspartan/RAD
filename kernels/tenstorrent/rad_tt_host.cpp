@@ -1777,4 +1777,855 @@ int rad_tt_tp2_dstreamer_draft_sync_dev(
     return 0;
 }
 
+int rad_tt_dit_adaln_mrope_dev(
+    int dev_id,
+    const float* x,
+    const float* shift,
+    const float* scale,
+    const float* gate,
+    const float* residual,
+    const float* cos_tab,
+    const float* sin_tab,
+    float* out,
+    int seq,
+    int dim,
+    int head_dim,
+    int norm_kind,
+    float eps
+) {
+    (void)dev_id;
+    if (!x || !out || seq <= 0 || dim <= 0 || head_dim <= 0) return -1;
+    int n_heads = dim / head_dim;
+    int half = head_dim / 2;
+    for (int s = 0; s < seq; ++s) {
+        const float* xr = x + static_cast<size_t>(s) * dim;
+        float* orow = out + static_cast<size_t>(s) * dim;
+        float mean = 0.0f;
+        if (norm_kind == 0) {
+            for (int i = 0; i < dim; ++i) mean += xr[i];
+            mean /= static_cast<float>(dim);
+        }
+        float var = 0.0f;
+        for (int i = 0; i < dim; ++i) {
+            float d = xr[i] - mean;
+            var += d * d;
+        }
+        float inv = 1.0f / std::sqrt(var / static_cast<float>(dim) + eps);
+        for (int i = 0; i < dim; ++i) {
+            float v = (xr[i] - mean) * inv;
+            float sc = scale ? (1.0f + scale[i]) : 1.0f;
+            float sh = shift ? shift[i] : 0.0f;
+            v = v * sc + sh;
+            if (gate && residual) {
+                v = residual[static_cast<size_t>(s) * dim + i] + gate[i] * v;
+            }
+            orow[i] = v;
+        }
+        if (cos_tab && sin_tab) {
+            const float* cs = cos_tab + static_cast<size_t>(s) * half;
+            const float* sn = sin_tab + static_cast<size_t>(s) * half;
+            for (int h = 0; h < n_heads; ++h) {
+                float* hr = orow + static_cast<size_t>(h) * head_dim;
+                for (int i = 0; i < half; ++i) {
+                    float a = hr[i];
+                    float b = hr[i + half];
+                    hr[i] = a * cs[i] - b * sn[i];
+                    hr[i + half] = b * cs[i] + a * sn[i];
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static void tt_full_attn_range(
+    const float* q,
+    const float* k_a,
+    const float* v_a,
+    int seq_a,
+    const float* k_b,
+    const float* v_b,
+    int seq_b,
+    float* out,
+    int seq_q,
+    int n_head,
+    int dh
+) {
+    float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+    std::vector<float> acc(static_cast<size_t>(dh));
+    for (int qi = 0; qi < seq_q; ++qi) {
+        for (int h = 0; h < n_head; ++h) {
+            const float* qh = q + (static_cast<size_t>(qi) * n_head + h) * dh;
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            float m = -1e30f;
+            float l = 0.0f;
+            for (int kj = 0; kj < seq_a; ++kj) {
+                const float* kh = k_a + (static_cast<size_t>(kj) * n_head + h) * dh;
+                const float* vh = v_a + (static_cast<size_t>(kj) * n_head + h) * dh;
+                float dot = 0.0f;
+                for (int d = 0; d < dh; ++d) dot += qh[d] * kh[d];
+                dot *= scale;
+                float nm = std::max(m, dot);
+                float a = (m > -1e29f) ? std::exp(m - nm) : 0.0f;
+                float b = std::exp(dot - nm);
+                l = l * a + b;
+                m = nm;
+                for (int d = 0; d < dh; ++d) acc[d] = acc[d] * a + b * vh[d];
+            }
+            for (int kj = 0; kj < seq_b; ++kj) {
+                const float* kh = k_b + (static_cast<size_t>(kj) * n_head + h) * dh;
+                const float* vh = v_b + (static_cast<size_t>(kj) * n_head + h) * dh;
+                float dot = 0.0f;
+                for (int d = 0; d < dh; ++d) dot += qh[d] * kh[d];
+                dot *= scale;
+                float nm = std::max(m, dot);
+                float a = (m > -1e29f) ? std::exp(m - nm) : 0.0f;
+                float b = std::exp(dot - nm);
+                l = l * a + b;
+                m = nm;
+                for (int d = 0; d < dh; ++d) acc[d] = acc[d] * a + b * vh[d];
+            }
+            float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+            float* oh = out + (static_cast<size_t>(qi) * n_head + h) * dh;
+            for (int d = 0; d < dh; ++d) oh[d] = acc[d] * inv;
+        }
+    }
+}
+
+int rad_tt_mm_dit_attn_dev(
+    int dev_id,
+    const float* q_txt,
+    const float* k_txt,
+    const float* v_txt,
+    const float* q_img,
+    const float* k_img,
+    const float* v_img,
+    float* out_txt,
+    float* out_img,
+    int seq_txt,
+    int seq_img,
+    int n_head,
+    int dh
+) {
+    (void)dev_id;
+    if (!q_txt || !k_txt || !v_txt || !q_img || !k_img || !v_img || !out_txt || !out_img) return -1;
+    if (seq_txt <= 0 || seq_img <= 0 || n_head <= 0 || dh <= 0) return -1;
+    tt_full_attn_range(q_txt, k_txt, v_txt, seq_txt, k_img, v_img, seq_img, out_txt, seq_txt, n_head, dh);
+    tt_full_attn_range(q_img, k_txt, v_txt, seq_txt, k_img, v_img, seq_img, out_img, seq_img, n_head, dh);
+    return 0;
+}
+
+int rad_tt_tp2_ring_attn_dev(
+    int dev0,
+    int dev1,
+    const float* q0,
+    const float* k0,
+    const float* v0,
+    const float* q1,
+    const float* k1,
+    const float* v1,
+    float* out0,
+    float* out1,
+    int seq0,
+    int seq1,
+    int n_head,
+    int dh
+) {
+    (void)dev0;
+    (void)dev1;
+    if (!q0 || !k0 || !v0 || !q1 || !k1 || !v1 || !out0 || !out1) return -1;
+    if (seq0 <= 0 || seq1 <= 0 || n_head <= 0 || dh <= 0) return -1;
+    tt_full_attn_range(q0, k0, v0, seq0, k1, v1, seq1, out0, seq0, n_head, dh);
+    tt_full_attn_range(q1, k0, v0, seq0, k1, v1, seq1, out1, seq1, n_head, dh);
+    return 0;
+}
+
+int rad_tt_vae_groupnorm_silu_conv2d_dev(
+    int dev_id,
+    const float* x,
+    const float* gn_w,
+    const float* gn_b,
+    const float* conv_w,
+    const float* conv_b,
+    float* out,
+    int c_in,
+    int h,
+    int w,
+    int groups,
+    int c_out,
+    int kh,
+    int kw,
+    int stride,
+    int pad,
+    float eps,
+    int fuse_silu
+) {
+    (void)dev_id;
+    if (!x || !conv_w || !out || c_in <= 0 || h <= 0 || w <= 0 || groups <= 0 || c_out <= 0 || kh <= 0 || kw <= 0 || stride <= 0) return -1;
+    int hw = h * w;
+    std::vector<float> act(static_cast<size_t>(c_in) * hw);
+    int cpg = std::max(1, c_in / groups);
+    for (int g = 0; g < groups; ++g) {
+        int c0 = g * cpg;
+        int c1 = std::min(c0 + cpg, c_in);
+        int cnt = (c1 - c0) * hw;
+        float mean = 0.0f;
+        for (int c = c0; c < c1; ++c) {
+            const float* xc = x + static_cast<size_t>(c) * hw;
+            for (int p = 0; p < hw; ++p) mean += xc[p];
+        }
+        mean /= static_cast<float>(std::max(1, cnt));
+        float var = 0.0f;
+        for (int c = c0; c < c1; ++c) {
+            const float* xc = x + static_cast<size_t>(c) * hw;
+            for (int p = 0; p < hw; ++p) {
+                float d = xc[p] - mean;
+                var += d * d;
+            }
+        }
+        float inv = 1.0f / std::sqrt(var / static_cast<float>(std::max(1, cnt)) + eps);
+        for (int c = c0; c < c1; ++c) {
+            const float* xc = x + static_cast<size_t>(c) * hw;
+            float* ac = act.data() + static_cast<size_t>(c) * hw;
+            float gw = gn_w ? gn_w[c] : 1.0f;
+            float gb = gn_b ? gn_b[c] : 0.0f;
+            for (int p = 0; p < hw; ++p) {
+                float v = (xc[p] - mean) * inv * gw + gb;
+                ac[p] = fuse_silu ? silu_f(v) : v;
+            }
+        }
+    }
+    int oh = (h + 2 * pad - kh) / stride + 1;
+    int ow = (w + 2 * pad - kw) / stride + 1;
+    for (int oc = 0; oc < c_out; ++oc) {
+        float bv = conv_b ? conv_b[oc] : 0.0f;
+        for (int oy = 0; oy < oh; ++oy) {
+            for (int ox = 0; ox < ow; ++ox) {
+                float acc = bv;
+                for (int ic = 0; ic < c_in; ++ic) {
+                    const float* ac = act.data() + static_cast<size_t>(ic) * hw;
+                    const float* wc = conv_w + ((static_cast<size_t>(oc) * c_in + ic) * kh * kw);
+                    for (int ky = 0; ky < kh; ++ky) {
+                        int iy = oy * stride + ky - pad;
+                        if (iy < 0 || iy >= h) continue;
+                        for (int kx = 0; kx < kw; ++kx) {
+                            int ix = ox * stride + kx - pad;
+                            if (ix < 0 || ix >= w) continue;
+                            acc += ac[iy * w + ix] * wc[ky * kw + kx];
+                        }
+                    }
+                }
+                out[(static_cast<size_t>(oc) * oh + oy) * ow + ox] = acc;
+            }
+        }
+    }
+    return 0;
+}
+
+int rad_tt_vae_upsample2d_dev(
+    int dev_id,
+    const float* x,
+    float* out,
+    int c,
+    int h,
+    int w,
+    int bilinear
+) {
+    (void)dev_id;
+    if (!x || !out || c <= 0 || h <= 0 || w <= 0) return -1;
+    int oh = h * 2;
+    int ow = w * 2;
+    for (int ch = 0; ch < c; ++ch) {
+        const float* src = x + static_cast<size_t>(ch) * h * w;
+        float* dst = out + static_cast<size_t>(ch) * oh * ow;
+        for (int oy = 0; oy < oh; ++oy) {
+            for (int ox = 0; ox < ow; ++ox) {
+                if (!bilinear) {
+                    dst[oy * ow + ox] = src[(oy / 2) * w + (ox / 2)];
+                } else {
+                    float fy = (static_cast<float>(oy) + 0.5f) * 0.5f - 0.5f;
+                    float fx = (static_cast<float>(ox) + 0.5f) * 0.5f - 0.5f;
+                    int y0 = std::max(0, static_cast<int>(std::floor(fy)));
+                    int x0 = std::max(0, static_cast<int>(std::floor(fx)));
+                    int y1 = std::min(h - 1, y0 + 1);
+                    int x1 = std::min(w - 1, x0 + 1);
+                    float wy = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+                    float wx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+                    float v00 = src[y0 * w + x0];
+                    float v01 = src[y0 * w + x1];
+                    float v10 = src[y1 * w + x0];
+                    float v11 = src[y1 * w + x1];
+                    dst[oy * ow + ox] = (1.0f - wy) * ((1.0f - wx) * v00 + wx * v01)
+                                      + wy * ((1.0f - wx) * v10 + wx * v11);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int rad_tt_vae_conv3d_causal_dev(
+    int dev_id,
+    const float* x,
+    const float* gn_w,
+    const float* gn_b,
+    const float* conv_w,
+    const float* conv_b,
+    float* out,
+    int c_in,
+    int t_len,
+    int h,
+    int w,
+    int groups,
+    int c_out,
+    int kt,
+    int kh,
+    int kw,
+    int pad_h,
+    int pad_w,
+    float eps,
+    int fuse_silu
+) {
+    (void)dev_id;
+    if (!x || !conv_w || !out || c_in <= 0 || t_len <= 0 || h <= 0 || w <= 0 || groups <= 0 || c_out <= 0) return -1;
+    int thw = t_len * h * w;
+    std::vector<float> act(static_cast<size_t>(c_in) * thw);
+    int cpg = std::max(1, c_in / groups);
+    for (int g = 0; g < groups; ++g) {
+        int c0 = g * cpg;
+        int c1 = std::min(c0 + cpg, c_in);
+        int cnt = (c1 - c0) * thw;
+        float mean = 0.0f;
+        for (int c = c0; c < c1; ++c) {
+            const float* xc = x + static_cast<size_t>(c) * thw;
+            for (int p = 0; p < thw; ++p) mean += xc[p];
+        }
+        mean /= static_cast<float>(std::max(1, cnt));
+        float var = 0.0f;
+        for (int c = c0; c < c1; ++c) {
+            const float* xc = x + static_cast<size_t>(c) * thw;
+            for (int p = 0; p < thw; ++p) {
+                float d = xc[p] - mean;
+                var += d * d;
+            }
+        }
+        float inv = 1.0f / std::sqrt(var / static_cast<float>(std::max(1, cnt)) + eps);
+        for (int c = c0; c < c1; ++c) {
+            const float* xc = x + static_cast<size_t>(c) * thw;
+            float* ac = act.data() + static_cast<size_t>(c) * thw;
+            float gw = gn_w ? gn_w[c] : 1.0f;
+            float gb = gn_b ? gn_b[c] : 0.0f;
+            for (int p = 0; p < thw; ++p) {
+                float v = (xc[p] - mean) * inv * gw + gb;
+                ac[p] = fuse_silu ? silu_f(v) : v;
+            }
+        }
+    }
+    int oh = h + 2 * pad_h - kh + 1;
+    int ow = w + 2 * pad_w - kw + 1;
+    int pad_t_left = kt - 1;
+    for (int oc = 0; oc < c_out; ++oc) {
+        float bv = conv_b ? conv_b[oc] : 0.0f;
+        for (int ot = 0; ot < t_len; ++ot) {
+            for (int oy = 0; oy < oh; ++oy) {
+                for (int ox = 0; ox < ow; ++ox) {
+                    float acc = bv;
+                    for (int ic = 0; ic < c_in; ++ic) {
+                        const float* ac = act.data() + static_cast<size_t>(ic) * thw;
+                        const float* wc = conv_w + ((static_cast<size_t>(oc) * c_in + ic) * kt * kh * kw);
+                        for (int dt = 0; dt < kt; ++dt) {
+                            int it = ot + dt - pad_t_left;
+                            if (it < 0 || it >= t_len) continue;
+                            for (int dy = 0; dy < kh; ++dy) {
+                                int iy = oy + dy - pad_h;
+                                if (iy < 0 || iy >= h) continue;
+                                for (int dx = 0; dx < kw; ++dx) {
+                                    int ix = ox + dx - pad_w;
+                                    if (ix < 0 || ix >= w) continue;
+                                    acc += ac[(it * h + iy) * w + ix] * wc[(dt * kh + dy) * kw + dx];
+                                }
+                            }
+                        }
+                    }
+                    out[((static_cast<size_t>(oc) * t_len + ot) * oh + oy) * ow + ox] = acc;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int rad_tt_vae_upsample3d_dev(
+    int dev_id,
+    const float* x,
+    float* out,
+    int c,
+    int t_len,
+    int h,
+    int w,
+    int scale_t,
+    int scale_hw
+) {
+    (void)dev_id;
+    if (!x || !out || c <= 0 || t_len <= 0 || h <= 0 || w <= 0 || scale_t <= 0 || scale_hw <= 0) return -1;
+    int ot_len = t_len * scale_t;
+    int oh = h * scale_hw;
+    int ow = w * scale_hw;
+    for (int ch = 0; ch < c; ++ch) {
+        const float* src = x + static_cast<size_t>(ch) * t_len * h * w;
+        float* dst = out + static_cast<size_t>(ch) * ot_len * oh * ow;
+        for (int ot = 0; ot < ot_len; ++ot) {
+            int it = ot / scale_t;
+            for (int oy = 0; oy < oh; ++oy) {
+                int iy = oy / scale_hw;
+                for (int ox = 0; ox < ow; ++ox) {
+                    int ix = ox / scale_hw;
+                    dst[(ot * oh + oy) * ow + ox] = src[(it * h + iy) * w + ix];
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static void apply_3d_rope_vec(float* vec, int dh, float pos_t, float pos_h, float pos_w, float theta_t, float theta_h, float theta_w) {
+    int pairs = dh / 2;
+    int pt = pairs / 3;
+    int ph = pairs / 3;
+    int pw = pairs - pt - ph;
+    auto rot = [&](int pair_start, int count, float pos, float theta) {
+        for (int i = 0; i < count; ++i) {
+            float freq = 1.0f / std::pow(theta, (2.0f * static_cast<float>(i)) / static_cast<float>(std::max(2, count * 2)));
+            float ang = pos * freq;
+            float cs = std::cos(ang);
+            float sn = std::sin(ang);
+            int idx0 = (pair_start + i) * 2;
+            float a = vec[idx0];
+            float b = vec[idx0 + 1];
+            vec[idx0] = a * cs - b * sn;
+            vec[idx0 + 1] = b * cs + a * sn;
+        }
+    };
+    rot(0, pt, pos_t, theta_t);
+    rot(pt, ph, pos_h, theta_h);
+    rot(pt + ph, pw, pos_w, theta_w);
+}
+
+int rad_tt_video_dit_3d_rope_attn_dev(
+    int dev_id,
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    int t_len,
+    int h_len,
+    int w_len,
+    int n_head,
+    int dh,
+    float theta_t,
+    float theta_h,
+    float theta_w,
+    int factorized
+) {
+    (void)dev_id;
+    if (!q || !k || !v || !out || t_len <= 0 || h_len <= 0 || w_len <= 0 || n_head <= 0 || dh <= 0) return -1;
+    int seq = t_len * h_len * w_len;
+    std::vector<float> q_rot(q, q + static_cast<size_t>(seq) * n_head * dh);
+    std::vector<float> k_rot(k, k + static_cast<size_t>(seq) * n_head * dh);
+    for (int tt = 0; tt < t_len; ++tt) {
+        for (int yy = 0; yy < h_len; ++yy) {
+            for (int xx = 0; xx < w_len; ++xx) {
+                int tok = (tt * h_len + yy) * w_len + xx;
+                for (int h = 0; h < n_head; ++h) {
+                    apply_3d_rope_vec(q_rot.data() + (static_cast<size_t>(tok) * n_head + h) * dh, dh, static_cast<float>(tt), static_cast<float>(yy), static_cast<float>(xx), theta_t, theta_h, theta_w);
+                    apply_3d_rope_vec(k_rot.data() + (static_cast<size_t>(tok) * n_head + h) * dh, dh, static_cast<float>(tt), static_cast<float>(yy), static_cast<float>(xx), theta_t, theta_h, theta_w);
+                }
+            }
+        }
+    }
+    if (!factorized) {
+        tt_full_attn_range(q_rot.data(), k_rot.data(), v, seq, nullptr, nullptr, 0, out, seq, n_head, dh);
+        return 0;
+    }
+    int hw = h_len * w_len;
+    float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+    std::vector<float> acc(static_cast<size_t>(dh));
+    for (int tt = 0; tt < t_len; ++tt) {
+        int base_tok = tt * hw;
+        tt_full_attn_range(
+            q_rot.data() + static_cast<size_t>(base_tok) * n_head * dh,
+            k_rot.data() + static_cast<size_t>(base_tok) * n_head * dh,
+            v + static_cast<size_t>(base_tok) * n_head * dh,
+            hw,
+            nullptr,
+            nullptr,
+            0,
+            out + static_cast<size_t>(base_tok) * n_head * dh,
+            hw,
+            n_head,
+            dh
+        );
+    }
+    std::vector<float> spatial_out(out, out + static_cast<size_t>(seq) * n_head * dh);
+    for (int sp = 0; sp < hw; ++sp) {
+        for (int h = 0; h < n_head; ++h) {
+            for (int qt = 0; qt < t_len; ++qt) {
+                const float* qh = q_rot.data() + (static_cast<size_t>(qt * hw + sp) * n_head + h) * dh;
+                std::fill(acc.begin(), acc.end(), 0.0f);
+                float m = -1e30f;
+                float l = 0.0f;
+                for (int kt = 0; kt < t_len; ++kt) {
+                    const float* kh = k_rot.data() + (static_cast<size_t>(kt * hw + sp) * n_head + h) * dh;
+                    const float* vh = spatial_out.data() + (static_cast<size_t>(kt * hw + sp) * n_head + h) * dh;
+                    float dot = 0.0f;
+                    for (int d = 0; d < dh; ++d) dot += qh[d] * kh[d];
+                    dot *= scale;
+                    float nm = std::max(m, dot);
+                    float a = (m > -1e29f) ? std::exp(m - nm) : 0.0f;
+                    float b = std::exp(dot - nm);
+                    l = l * a + b;
+                    m = nm;
+                    for (int d = 0; d < dh; ++d) acc[d] = acc[d] * a + b * vh[d];
+                }
+                float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+                float* oh = out + (static_cast<size_t>(qt * hw + sp) * n_head + h) * dh;
+                for (int d = 0; d < dh; ++d) oh[d] = acc[d] * inv;
+            }
+        }
+    }
+    return 0;
+}
+
+int rad_tt_tp2_video_ring_attn_dev(
+    int dev0,
+    int dev1,
+    const float* q0,
+    const float* k0,
+    const float* v0,
+    const float* q1,
+    const float* k1,
+    const float* v1,
+    float* out0,
+    float* out1,
+    int t0,
+    int t1,
+    int hw,
+    int n_head,
+    int dh
+) {
+    return rad_tt_tp2_ring_attn_dev(dev0, dev1, q0, k0, v0, q1, k1, v1, out0, out1, t0 * hw, t1 * hw, n_head, dh);
+}
+
+int rad_tt_audio_snake_dev(
+    int dev_id,
+    const float* x,
+    const float* alpha,
+    const float* beta,
+    float* out,
+    int channels,
+    int length,
+    int use_beta
+) {
+    (void)dev_id;
+    if (!x || !alpha || !out || channels <= 0 || length <= 0) return -1;
+    for (int c = 0; c < channels; ++c) {
+        float a = alpha[c];
+        float b = (use_beta && beta) ? beta[c] : a;
+        float inv_b = (std::fabs(b) > 1e-9f) ? (1.0f / b) : 0.0f;
+        const float* xc = x + static_cast<size_t>(c) * length;
+        float* oc = out + static_cast<size_t>(c) * length;
+        for (int t = 0; t < length; ++t) {
+            float s = std::sin(a * xc[t]);
+            oc[t] = xc[t] + inv_b * s * s;
+        }
+    }
+    return 0;
+}
+
+int rad_tt_audio_conv1d_causal_dev(
+    int dev_id,
+    const float* x,
+    const float* weight,
+    const float* bias,
+    float* state,
+    float* out,
+    int c_in,
+    int c_out,
+    int length,
+    int kernel_size,
+    int dilation,
+    int use_state
+) {
+    (void)dev_id;
+    if (!x || !weight || !out || c_in <= 0 || c_out <= 0 || length <= 0 || kernel_size <= 0 || dilation <= 0) return -1;
+    int hist = (kernel_size - 1) * dilation;
+    std::vector<float> buf(static_cast<size_t>(c_in) * (hist + length), 0.0f);
+    for (int ic = 0; ic < c_in; ++ic) {
+        float* dst = buf.data() + static_cast<size_t>(ic) * (hist + length);
+        if (use_state && state && hist > 0) {
+            std::memcpy(dst, state + static_cast<size_t>(ic) * hist, static_cast<size_t>(hist) * sizeof(float));
+        }
+        std::memcpy(dst + hist, x + static_cast<size_t>(ic) * length, static_cast<size_t>(length) * sizeof(float));
+        if (use_state && state && hist > 0) {
+            std::memcpy(state + static_cast<size_t>(ic) * hist, dst + length, static_cast<size_t>(hist) * sizeof(float));
+        }
+    }
+    for (int oc = 0; oc < c_out; ++oc) {
+        float bv = bias ? bias[oc] : 0.0f;
+        float* orow = out + static_cast<size_t>(oc) * length;
+        for (int t = 0; t < length; ++t) {
+            float acc = bv;
+            for (int ic = 0; ic < c_in; ++ic) {
+                const float* src = buf.data() + static_cast<size_t>(ic) * (hist + length);
+                const float* wc = weight + (static_cast<size_t>(oc) * c_in + ic) * kernel_size;
+                for (int k = 0; k < kernel_size; ++k) {
+                    acc += src[t + k * dilation] * wc[k];
+                }
+            }
+            orow[t] = acc;
+        }
+    }
+    return 0;
+}
+
+int rad_tt_audio_conv_transpose1d_dev(
+    int dev_id,
+    const float* x,
+    const float* weight,
+    const float* bias,
+    float* out,
+    int c_in,
+    int c_out,
+    int length,
+    int kernel_size,
+    int stride
+) {
+    (void)dev_id;
+    if (!x || !weight || !out || c_in <= 0 || c_out <= 0 || length <= 0 || kernel_size <= 0 || stride <= 0) return -1;
+    int out_len = (length - 1) * stride + kernel_size;
+    for (int oc = 0; oc < c_out; ++oc) {
+        float bv = bias ? bias[oc] : 0.0f;
+        float* orow = out + static_cast<size_t>(oc) * out_len;
+        std::fill(orow, orow + out_len, bv);
+        for (int ic = 0; ic < c_in; ++ic) {
+            const float* src = x + static_cast<size_t>(ic) * length;
+            const float* wc = weight + (static_cast<size_t>(ic) * c_out + oc) * kernel_size;
+            for (int t = 0; t < length; ++t) {
+                float xv = src[t];
+                int base = t * stride;
+                for (int k = 0; k < kernel_size; ++k) {
+                    orow[base + k] += xv * wc[k];
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int rad_tt_3d_sparse_dit_attn_dev(
+    int dev_id,
+    const float* q,
+    const float* k,
+    const float* v,
+    const int* coords_xyz,
+    const int* neighbor_mask,
+    float* out,
+    int n_active,
+    int n_head,
+    int dh,
+    float rope_theta,
+    int use_mask
+) {
+    (void)dev_id;
+    if (!q || !k || !v || !coords_xyz || !out || n_active <= 0 || n_head <= 0 || dh <= 0) return -1;
+    std::vector<float> q_rot(q, q + static_cast<size_t>(n_active) * n_head * dh);
+    std::vector<float> k_rot(k, k + static_cast<size_t>(n_active) * n_head * dh);
+    for (int i = 0; i < n_active; ++i) {
+        float cx = static_cast<float>(coords_xyz[i * 3]);
+        float cy = static_cast<float>(coords_xyz[i * 3 + 1]);
+        float cz = static_cast<float>(coords_xyz[i * 3 + 2]);
+        for (int h = 0; h < n_head; ++h) {
+            apply_3d_rope_vec(q_rot.data() + (static_cast<size_t>(i) * n_head + h) * dh, dh, cx, cy, cz, rope_theta, rope_theta, rope_theta);
+            apply_3d_rope_vec(k_rot.data() + (static_cast<size_t>(i) * n_head + h) * dh, dh, cx, cy, cz, rope_theta, rope_theta, rope_theta);
+        }
+    }
+    float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+    std::vector<float> acc(static_cast<size_t>(dh));
+    for (int qi = 0; qi < n_active; ++qi) {
+        for (int h = 0; h < n_head; ++h) {
+            const float* qh = q_rot.data() + (static_cast<size_t>(qi) * n_head + h) * dh;
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            float m = -1e30f;
+            float l = 0.0f;
+            for (int kj = 0; kj < n_active; ++kj) {
+                if (use_mask && neighbor_mask && neighbor_mask[qi * n_active + kj] == 0) continue;
+                const float* kh = k_rot.data() + (static_cast<size_t>(kj) * n_head + h) * dh;
+                const float* vh = v + (static_cast<size_t>(kj) * n_head + h) * dh;
+                float dot = 0.0f;
+                for (int d = 0; d < dh; ++d) dot += qh[d] * kh[d];
+                dot *= scale;
+                float nm = std::max(m, dot);
+                float a = (m > -1e29f) ? std::exp(m - nm) : 0.0f;
+                float b = std::exp(dot - nm);
+                l = l * a + b;
+                m = nm;
+                for (int d = 0; d < dh; ++d) acc[d] = acc[d] * a + b * vh[d];
+            }
+            float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+            float* oh = out + (static_cast<size_t>(qi) * n_head + h) * dh;
+            for (int d = 0; d < dh; ++d) oh[d] = acc[d] * inv;
+        }
+    }
+    return 0;
+}
+
+int rad_tt_3d_sdf_flexicubes_eval_dev(
+    int dev_id,
+    const float* sdf_grid,
+    const float* query_pts,
+    float* out_sdf,
+    float* out_grad,
+    int gx,
+    int gy,
+    int gz,
+    int n_pts
+) {
+    (void)dev_id;
+    if (!sdf_grid || !query_pts || !out_sdf || gx < 2 || gy < 2 || gz < 2 || n_pts <= 0) return -1;
+    auto at = [&](int x, int y, int z) -> float {
+        return sdf_grid[(static_cast<size_t>(z) * gy + y) * gx + x];
+    };
+    for (int i = 0; i < n_pts; ++i) {
+        float px = std::clamp(query_pts[i * 3], 0.0f, static_cast<float>(gx - 1));
+        float py = std::clamp(query_pts[i * 3 + 1], 0.0f, static_cast<float>(gy - 1));
+        float pz = std::clamp(query_pts[i * 3 + 2], 0.0f, static_cast<float>(gz - 1));
+        int x0 = std::min(static_cast<int>(std::floor(px)), gx - 2);
+        int y0 = std::min(static_cast<int>(std::floor(py)), gy - 2);
+        int z0 = std::min(static_cast<int>(std::floor(pz)), gz - 2);
+        float tx = px - static_cast<float>(x0);
+        float ty = py - static_cast<float>(y0);
+        float tz = pz - static_cast<float>(z0);
+        float c000 = at(x0, y0, z0), c100 = at(x0 + 1, y0, z0);
+        float c010 = at(x0, y0 + 1, z0), c110 = at(x0 + 1, y0 + 1, z0);
+        float c001 = at(x0, y0, z0 + 1), c101 = at(x0 + 1, y0, z0 + 1);
+        float c011 = at(x0, y0 + 1, z0 + 1), c111 = at(x0 + 1, y0 + 1, z0 + 1);
+        float c00 = c000 * (1.0f - tx) + c100 * tx;
+        float c10 = c010 * (1.0f - tx) + c110 * tx;
+        float c01 = c001 * (1.0f - tx) + c101 * tx;
+        float c11 = c011 * (1.0f - tx) + c111 * tx;
+        float c0 = c00 * (1.0f - ty) + c10 * ty;
+        float c1 = c01 * (1.0f - ty) + c11 * ty;
+        out_sdf[i] = c0 * (1.0f - tz) + c1 * tz;
+        if (out_grad) {
+            float dx0 = (c100 - c000) * (1.0f - ty) + (c110 - c010) * ty;
+            float dx1 = (c101 - c001) * (1.0f - ty) + (c111 - c011) * ty;
+            float dy0 = (c010 - c000) * (1.0f - tx) + (c110 - c100) * tx;
+            float dy1 = (c011 - c001) * (1.0f - tx) + (c111 - c101) * tx;
+            out_grad[i * 3] = dx0 * (1.0f - tz) + dx1 * tz;
+            out_grad[i * 3 + 1] = dy0 * (1.0f - tz) + dy1 * tz;
+            out_grad[i * 3 + 2] = c1 - c0;
+        }
+    }
+    return 0;
+}
+
+int rad_tt_decision_bidir_pool_logits_dev(
+    int dev_id,
+    const float* q,
+    const float* k,
+    const float* v,
+    const int* attn_mask,
+    const float* pool_query,
+    const float* cls_w,
+    const float* cls_b,
+    float* out_pooled,
+    float* out_logits,
+    int seq,
+    int n_head,
+    int dh,
+    int pool_mode,
+    int n_classes
+) {
+    (void)dev_id;
+    if (!q || !k || !v || !cls_w || !out_pooled || !out_logits || seq <= 0 || n_head <= 0 || dh <= 0 || n_classes <= 0) return -1;
+    int dim = n_head * dh;
+    float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+    std::vector<float> ctx(static_cast<size_t>(seq) * dim, 0.0f);
+    std::vector<float> acc(static_cast<size_t>(dh));
+    for (int qi = 0; qi < seq; ++qi) {
+        if (attn_mask && attn_mask[qi] == 0) continue;
+        for (int h = 0; h < n_head; ++h) {
+            const float* qh = q + (static_cast<size_t>(qi) * n_head + h) * dh;
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            float m = -1e30f;
+            float l = 0.0f;
+            for (int kj = 0; kj < seq; ++kj) {
+                if (attn_mask && attn_mask[kj] == 0) continue;
+                const float* kh = k + (static_cast<size_t>(kj) * n_head + h) * dh;
+                const float* vh = v + (static_cast<size_t>(kj) * n_head + h) * dh;
+                float dot = 0.0f;
+                for (int d = 0; d < dh; ++d) dot += qh[d] * kh[d];
+                dot *= scale;
+                float nm = std::max(m, dot);
+                float a = (m > -1e29f) ? std::exp(m - nm) : 0.0f;
+                float b = std::exp(dot - nm);
+                l = l * a + b;
+                m = nm;
+                for (int d = 0; d < dh; ++d) acc[d] = acc[d] * a + b * vh[d];
+            }
+            float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+            float* oh = ctx.data() + (static_cast<size_t>(qi) * n_head + h) * dh;
+            for (int d = 0; d < dh; ++d) oh[d] = acc[d] * inv;
+        }
+    }
+    std::fill(out_pooled, out_pooled + dim, 0.0f);
+    if (pool_mode == 1) {
+        std::memcpy(out_pooled, ctx.data(), static_cast<size_t>(dim) * sizeof(float));
+    } else if (pool_mode == 2 && pool_query) {
+        std::vector<float> wts(static_cast<size_t>(seq), 0.0f);
+        float mx = -1e30f;
+        float pscale = 1.0f / std::sqrt(static_cast<float>(dim));
+        for (int t = 0; t < seq; ++t) {
+            if (attn_mask && attn_mask[t] == 0) continue;
+            float dot = 0.0f;
+            const float* ct = ctx.data() + static_cast<size_t>(t) * dim;
+            for (int d = 0; d < dim; ++d) dot += ct[d] * pool_query[d];
+            wts[t] = dot * pscale;
+            if (wts[t] > mx) mx = wts[t];
+        }
+        float sum = 0.0f;
+        for (int t = 0; t < seq; ++t) {
+            if (attn_mask && attn_mask[t] == 0) {
+                wts[t] = 0.0f;
+            } else {
+                wts[t] = std::exp(wts[t] - mx);
+                sum += wts[t];
+            }
+        }
+        float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+        for (int t = 0; t < seq; ++t) {
+            float wt = wts[t] * inv;
+            const float* ct = ctx.data() + static_cast<size_t>(t) * dim;
+            for (int d = 0; d < dim; ++d) out_pooled[d] += wt * ct[d];
+        }
+    } else {
+        int valid = 0;
+        for (int t = 0; t < seq; ++t) {
+            if (attn_mask && attn_mask[t] == 0) continue;
+            ++valid;
+            const float* ct = ctx.data() + static_cast<size_t>(t) * dim;
+            for (int d = 0; d < dim; ++d) out_pooled[d] += ct[d];
+        }
+        float inv = (valid > 0) ? (1.0f / static_cast<float>(valid)) : 0.0f;
+        for (int d = 0; d < dim; ++d) out_pooled[d] *= inv;
+    }
+    for (int c = 0; c < n_classes; ++c) {
+        float acc_c = cls_b ? cls_b[c] : 0.0f;
+        const float* wr = cls_w + static_cast<size_t>(c) * dim;
+        for (int d = 0; d < dim; ++d) acc_c += out_pooled[d] * wr[d];
+        out_logits[c] = acc_c;
+    }
+    return 0;
+}
+
 }
