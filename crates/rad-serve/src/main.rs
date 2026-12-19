@@ -1515,7 +1515,12 @@ pub(crate) fn spawn_llm_runtime_from_path(
                 if let Some(ref dp) = drafter_path {
                     let p = Path::new(dp);
                     if p.exists() && is_dstreamer_checkpoint(p) {
-                        DStreamerDrafter::load(p, &engine, prefer_q4).ok()
+                        if let Ok(ds) = DStreamerDrafter::load(p, &engine, prefer_q4) {
+                            let _ = ds.configure_target(&mut engine);
+                            Some(ds)
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -1829,7 +1834,9 @@ async fn async_main() -> anyhow::Result<()> {
             let mut engine = load_standard_with_adapters(&opts.model, opts.ctx, opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?;
             let mut ds_drafter = if opts.use_spec && loop_opts.is_none() {
                 if let Some(ref dp) = opts.dstreamer {
-                    Some(DStreamerDrafter::load(Path::new(dp), &engine, opts.prefer_q4)?)
+                    let ds = DStreamerDrafter::load(Path::new(dp), &engine, opts.prefer_q4)?;
+                    ds.configure_target(&mut engine)?;
+                    Some(ds)
                 } else {
                     None
                 }
@@ -2446,7 +2453,9 @@ async fn async_main() -> anyhow::Result<()> {
                 };
                 let ds_drafter = if opts.use_spec && loop_opts.is_none() {
                     if let Some(ref dp) = opts.dstreamer {
-                        Some(DStreamerDrafter::load(Path::new(dp), &engine, opts.prefer_q4)?)
+                        let ds = DStreamerDrafter::load(Path::new(dp), &engine, opts.prefer_q4)?;
+                        ds.configure_target(&mut engine)?;
+                        Some(ds)
                     } else {
                         None
                     }

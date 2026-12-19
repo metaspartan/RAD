@@ -488,7 +488,9 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
     let dstreamer = if spec.use_spec {
         if let Some(ref dp) = spec.dstreamer_path {
             if std::path::Path::new(dp).exists() {
-                Some(DStreamerDrafter::load(std::path::Path::new(dp), &engine, spec.prefer_q4)?)
+                let ds = DStreamerDrafter::load(std::path::Path::new(dp), &engine, spec.prefer_q4)?;
+                ds.configure_target(&mut engine)?;
+                Some(ds)
             } else {
                 None
             }
@@ -657,6 +659,9 @@ pub(crate) fn run_standard_worker(
     };
     let mut suffix_corpus: Option<SuffixCorpus> = SuffixCorpus::from_env();
     let mut suffix_stats = AdaptiveSuffixStats::new();
+    let mut ds_multi_acc_ema: f32 = 2.0;
+    let mut ds_multi_rounds: u64 = 0;
+    let mut ds_multi_cooldown: u32 = 0;
     let mut last_active = Instant::now();
     let mut last_multi_at: Option<Instant> = None;
 
@@ -2177,7 +2182,27 @@ pub(crate) fn run_standard_worker(
                     ))
                 };
                 let step_res = (|| -> anyhow::Result<(Vec<i32>, i32, bool)> {
-                    let prop = ds.draft_tree_seq(0, slot.cur_tok, &mut engine, Some(eff_k))?;
+                    let mut used_suffix = false;
+                    let is_gdn = engine.has_gdn();
+                    let max_lin = if is_gdn && cfg!(target_os = "macos") { 48 } else { 160 };
+                    let suf_cap = max_lin
+                        .min(avail_ctx)
+                        .min(rem_tok.max(2))
+                        .saturating_sub(1);
+                    let prop = if let Some(sp) = ds.propose_suffix_adaptive(
+                        slot.cur_tok,
+                        suffix_corpus.as_ref(),
+                        &suffix_stats,
+                        suf_cap,
+                    ) {
+                        used_suffix = true;
+                        sp
+                    } else {
+                        let mut dp = ds.draft_tree_seq(0, slot.cur_tok, &mut engine, Some(eff_k))?;
+                        let graft_max = max_lin.min(avail_ctx).min(rem_tok.max(2));
+                        ds.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
+                        dp
+                    };
                     let pos0 = engine.pos;
                     let preds = tp_exec(
                         tp_ref,
@@ -2231,6 +2256,9 @@ pub(crate) fn run_standard_worker(
                         }
                     }
                     tp_exec(tp_ref, || TpCmd::CommitUbtree { path: path.clone() }, || engine.commit_ubtree_async(&path))?;
+                    if used_suffix {
+                        ds.observe_suffix_verdict(&mut suffix_stats, extra.len());
+                    }
                     ds.observe_tokens(&extra);
                     ds.observe_tokens(&[last_pred]);
                     Ok((extra, last_pred, cancelled_early))
@@ -2742,7 +2770,24 @@ pub(crate) fn run_standard_worker(
 
         let long_k = std::env::var("RAD_MULTI_SPEC_LONG_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
         let is_long_multi = active.len() >= 3 && active.iter().any(|slot| engine.seq_pos(slot.seq) >= 4096);
+        let ds_multi_min_acc = std::env::var("RAD_DSTREAMER_MULTI_MIN_ACC")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or_else(|| if engine.cfg.n_expert > 0 && active.len() >= 4 { 1.35 } else { 0.0 });
+        let ds_multi_allowed = if ds_multi_min_acc <= 0.0 {
+            true
+        } else if ds_multi_cooldown > 0 {
+            ds_multi_cooldown -= 1;
+            if ds_multi_cooldown == 0 {
+                ds_multi_rounds = 0;
+                ds_multi_acc_ema = 2.0;
+            }
+            false
+        } else {
+            true
+        };
         let want_multi_ds = runtime_spec_enabled
+            && ds_multi_allowed
             && engine.supports_multi_spec()
             && (pending.is_empty() || free_seqs.is_empty())
             && active.len() <= max_multi_spec_users
@@ -2772,7 +2817,13 @@ pub(crate) fn run_standard_worker(
             } else {
                 ds.window_size()
             };
-            let max_k = base_k.min(ds.cfg.n_mask).max(2);
+            let env_mk = std::env::var("RAD_DSTREAMER_MULTI_K").ok().and_then(|s| s.parse::<usize>().ok());
+            let default_mk = if engine.cfg.n_expert > 0 && n_u >= 4 {
+                base_k.min(2)
+            } else {
+                base_k
+            };
+            let max_k = env_mk.unwrap_or(default_mk).min(ds.cfg.n_mask).max(2);
             let seqs: Vec<usize> = active.iter().map(|s| s.seq).collect();
             let anchor_toks: Vec<i32> = active.iter().map(|s| s.cur_tok).collect();
             let pos0s: Vec<usize> = seqs.iter().map(|&sq| engine.seq_pos(sq)).collect();
@@ -2852,6 +2903,20 @@ pub(crate) fn run_standard_worker(
             })();
             match mres {
                 Ok((extras, last_preds)) => {
+                    let mut sum_acc = 0usize;
+                    for ex in &extras {
+                        sum_acc += ex.len() + 1;
+                    }
+                    let batch_acc = sum_acc as f32 / n_u.max(1) as f32;
+                    ds_multi_rounds = ds_multi_rounds.saturating_add(1);
+                    ds_multi_acc_ema = if ds_multi_rounds == 1 {
+                        batch_acc
+                    } else {
+                        ds_multi_acc_ema * 0.70 + batch_acc * 0.30
+                    };
+                    if ds_multi_min_acc > 0.0 && ds_multi_rounds >= 4 && ds_multi_acc_ema < ds_multi_min_acc {
+                        ds_multi_cooldown = 24;
+                    }
                     let mut next_active = Vec::with_capacity(n_u);
                     for ((mut slot, ex), last_pred) in active.drain(..).zip(extras.into_iter()).zip(last_preds.into_iter()) {
                         let round_acc = (ex.len() + 1) as u64;

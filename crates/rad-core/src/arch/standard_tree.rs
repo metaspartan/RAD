@@ -533,6 +533,16 @@ impl StandardLlm {
             anyhow::bail!("tree verify exceeds max_ctx");
         }
         self.ensure_tree_state(b)?;
+        let owned_taps: Vec<usize> = if target_layer_ids.is_empty() && !self.anchor_tap_layers.is_empty() {
+            self.anchor_tap_layers.clone()
+        } else {
+            Vec::new()
+        };
+        let target_layer_ids: &[usize] = if !owned_taps.is_empty() {
+            &owned_taps
+        } else {
+            target_layer_ids
+        };
         let pos0 = self.pos;
         let s = self.stream;
         let n_embd = self.cfg.n_embd;
@@ -1671,6 +1681,51 @@ impl StandardLlm {
         }
     }
 
+    pub fn set_anchor_tap_layers(&mut self, layers: &[usize]) -> Result<()> {
+        if self.anchor_tap_layers.as_slice() == layers && (layers.is_empty() || self.d_anchor_taps.is_some()) {
+            return Ok(());
+        }
+        for &li in layers {
+            if li + 1 >= self.layers.len() {
+                anyhow::bail!("anchor tap layer {li} out of range (n_layers={})", self.layers.len());
+            }
+        }
+        self.anchor_tap_layers = layers.to_vec();
+        if layers.is_empty() {
+            self.d_anchor_taps = None;
+            if let Some(ref mut m) = self.multi {
+                for slot in &mut m.extra {
+                    slot.d_anchor_taps = None;
+                }
+            }
+            return Ok(());
+        }
+        let bytes = layers.len() * self.cfg.n_embd * 4;
+        self.d_anchor_taps = Some(dev_alloc(bytes)?);
+        if let Some(ref mut m) = self.multi {
+            for slot in &mut m.extra {
+                slot.d_anchor_taps = Some(dev_alloc(bytes)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn seq_anchor_taps_ptr(&self, seq: usize) -> Result<*const f32> {
+        if seq == 0 {
+            self.d_anchor_taps
+                .as_ref()
+                .map(|b| b.ptr as *const f32)
+                .ok_or_else(|| anyhow::anyhow!("anchor taps not configured"))
+        } else {
+            let m = self.multi.as_ref().ok_or_else(|| anyhow::anyhow!("multi slots not allocated"))?;
+            let slot = m.extra.get(seq - 1).ok_or_else(|| anyhow::anyhow!("invalid seq {seq}"))?;
+            slot.d_anchor_taps
+                .as_ref()
+                .map(|b| b.ptr as *const f32)
+                .ok_or_else(|| anyhow::anyhow!("slot anchor taps not configured"))
+        }
+    }
+
     pub fn last_hidden_dev_ptr(&self) -> *const f32 {
         if let Some(ref hc) = self.hc {
             hc.streams.ptr as *const f32
@@ -2234,7 +2289,8 @@ impl StandardLlm {
         &mut self,
         tokens: &[i32],
         kv_layers: &[usize],
-    ) -> Result<(Vec<u16>, Vec<Vec<u16>>, Vec<Vec<u16>>)> {
+        tap_layers: &[usize],
+    ) -> Result<(Vec<u16>, Vec<u16>, Vec<Vec<u16>>, Vec<Vec<u16>>)> {
         if tokens.is_empty() {
             anyhow::bail!("empty token sequence for dStreamer trace export");
         }
@@ -2248,12 +2304,34 @@ impl StandardLlm {
         let s = self.stream;
         let hc_has_out_norm = self.hc.as_ref().map(|h| h.out_norm.is_some()).unwrap_or(false);
         let mut h_tgt_f16 = Vec::with_capacity(total * n_embd);
+        let mut taps_f16 = Vec::with_capacity(total * tap_layers.len() * n_embd);
         let mut chunk_f32 = vec![0.0f32; self.max_batch * n_embd];
         let mut off = 0usize;
         while off < total {
             let chunk = (total - off).min(self.max_batch);
             let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
-            self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
+            if !tap_layers.is_empty() {
+                let mut cap: Vec<(usize, Vec<f32>)> = tap_layers
+                    .iter()
+                    .map(|&lid| (lid + 1, Vec::new()))
+                    .collect();
+                self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+                for t in 0..chunk {
+                    for (_, buf) in &cap {
+                        if buf.len() >= (t + 1) * n_embd {
+                            for &v in &buf[t * n_embd..(t + 1) * n_embd] {
+                                taps_f16.push(f32_to_f16_bits_std(v));
+                            }
+                        } else {
+                            for _ in 0..n_embd {
+                                taps_f16.push(0);
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
+            }
             let base_ptr = if hc_has_out_norm {
                 self.cur.ptr as *const f32
             } else {
@@ -2341,7 +2419,7 @@ impl StandardLlm {
             ks.push(k_host);
             vs.push(v_host);
         }
-        Ok((h_tgt_f16, ks, vs))
+        Ok((h_tgt_f16, taps_f16, ks, vs))
     }
 
     pub fn export_embed_and_lm_head_f16(&mut self, token_ids: &[i32]) -> Result<(Vec<u16>, Vec<u16>)> {

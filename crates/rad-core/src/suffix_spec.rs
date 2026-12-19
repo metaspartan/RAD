@@ -391,6 +391,8 @@ pub struct SuffixIndex {
     map2: HashMap<u64, Vec<usize>>,
     last_draft_bucket: Option<usize>,
     last_draft_len: usize,
+    last_prompt_cursor: usize,
+    pending_prompt_pos: Option<usize>,
 }
 
 impl Default for SuffixIndex {
@@ -414,6 +416,8 @@ impl SuffixIndex {
             map2: HashMap::new(),
             last_draft_bucket: None,
             last_draft_len: 0,
+            last_prompt_cursor: 0,
+            pending_prompt_pos: None,
         }
     }
 
@@ -424,6 +428,8 @@ impl SuffixIndex {
         self.map2.clear();
         self.last_draft_bucket = None;
         self.last_draft_len = 0;
+        self.last_prompt_cursor = 0;
+        self.pending_prompt_pos = None;
     }
 
     pub fn tokens(&self) -> &[i32] {
@@ -487,6 +493,154 @@ impl SuffixIndex {
         for &t in toks {
             self.push(t);
         }
+    }
+
+    pub(crate) fn prompt_len(&self) -> usize {
+        self.prompt_len
+    }
+
+    #[inline]
+    fn is_better_prompt_pos(pos: usize, best_pos: usize, cursor: usize) -> bool {
+        let p_fwd = pos >= cursor;
+        let b_fwd = best_pos >= cursor;
+        if p_fwd != b_fwd {
+            p_fwd
+        } else {
+            pos < best_pos
+        }
+    }
+
+    pub(crate) fn observe_prompt_verdict(&mut self, num_accepted: usize) {
+        if let Some(p) = self.pending_prompt_pos.take() {
+            if num_accepted >= 2 {
+                self.last_prompt_cursor = (p + num_accepted).min(self.prompt_len);
+            }
+        }
+    }
+
+    pub(crate) fn match_local_prompt(&mut self, max_len: usize, allow_m2: bool, max_m2_hits: usize) -> Option<(usize, bool, Vec<i32>)> {
+        let n = self.tokens.len();
+        if n < 3 || self.prompt_len < 4 || max_len == 0 {
+            return None;
+        }
+        let cursor = self.last_prompt_cursor;
+        let (h2, h4) = hash_tail(&self.tokens, n);
+        let mut best_len = 0usize;
+        let mut best_pos = 0usize;
+        let eval_pos = |pos: usize, best_len: &mut usize, best_pos: &mut usize| {
+            if pos == 0 || pos >= self.prompt_len {
+                return;
+            }
+            let max_d = self.max_depth.min(pos).min(n - 1);
+            let mut mlen = 0usize;
+            while mlen < max_d && self.tokens[pos - 1 - mlen] == self.tokens[n - 1 - mlen] {
+                mlen += 1;
+            }
+            if mlen > *best_len || (mlen == *best_len && mlen > 0 && Self::is_better_prompt_pos(pos, *best_pos, cursor)) {
+                *best_len = mlen;
+                *best_pos = pos;
+            }
+        };
+        if n >= 4 {
+            if let Some(positions) = self.map4.get(&h4) {
+                for &p in positions.iter().rev() {
+                    if p < self.prompt_len {
+                        eval_pos(p, &mut best_len, &mut best_pos);
+                    }
+                }
+            }
+        }
+        if best_len < 4 {
+            if let Some(positions) = self.map2.get(&h2) {
+                let p_hits = positions.iter().filter(|&&p| p < self.prompt_len).count();
+                for &p in positions.iter().rev() {
+                    if p < self.prompt_len {
+                        eval_pos(p, &mut best_len, &mut best_pos);
+                    }
+                }
+                if best_len == 2 && (!allow_m2 || p_hits > max_m2_hits) {
+                    return None;
+                }
+            }
+        }
+        let min_need = if allow_m2 { 2 } else { 3 };
+        if best_len < min_need {
+            return None;
+        }
+        let avail = (self.prompt_len - best_pos).min(max_len);
+        if avail == 0 {
+            return None;
+        }
+        let is_forward = best_pos >= cursor;
+        self.pending_prompt_pos = Some(best_pos);
+        Some((best_len, is_forward, self.tokens[best_pos..best_pos + avail].to_vec()))
+    }
+
+    pub(crate) fn match_after_tail_prompt(&self, extra_tail: &[i32], max_len: usize, allow_m2: bool, max_m2_hits: usize) -> Option<(usize, Vec<i32>)> {
+        let n = self.tokens.len();
+        let ext_n = extra_tail.len();
+        let tot = n + ext_n;
+        if n < 3 || self.prompt_len < 4 || tot < 4 || max_len == 0 {
+            return None;
+        }
+        let cursor = self.last_prompt_cursor;
+        let get_tok = |idx: usize| -> i32 {
+            if idx < n { self.tokens[idx] } else { extra_tail[idx - n] }
+        };
+        let mut hv = 0u64;
+        let mut h2 = 0u64;
+        for d in 0..4usize {
+            let tok = if tot > d { get_tok(tot - 1 - d) as i64 as u64 } else { 0u64 };
+            hv = (hv ^ tok).wrapping_mul(HASH_MUL);
+            if d == 1 {
+                h2 = hv;
+            }
+        }
+        let mut best_len = 0usize;
+        let mut best_pos = 0usize;
+        let eval_pos = |pos: usize, best_len: &mut usize, best_pos: &mut usize| {
+            if pos == 0 || pos >= self.prompt_len {
+                return;
+            }
+            let max_d = self.max_depth.min(pos).min(tot - 1);
+            let mut mlen = 0usize;
+            while mlen < max_d && self.tokens[pos - 1 - mlen] == get_tok(tot - 1 - mlen) {
+                mlen += 1;
+            }
+            if mlen > *best_len || (mlen == *best_len && mlen > 0 && Self::is_better_prompt_pos(pos, *best_pos, cursor)) {
+                *best_len = mlen;
+                *best_pos = pos;
+            }
+        };
+        if let Some(positions) = self.map4.get(&hv) {
+            for &p in positions.iter().rev() {
+                if p < self.prompt_len {
+                    eval_pos(p, &mut best_len, &mut best_pos);
+                }
+            }
+        }
+        if best_len < 4 {
+            if let Some(positions) = self.map2.get(&h2) {
+                let p_hits = positions.iter().filter(|&&p| p < self.prompt_len).count();
+                for &p in positions.iter().rev() {
+                    if p < self.prompt_len {
+                        eval_pos(p, &mut best_len, &mut best_pos);
+                    }
+                }
+                if best_len == 2 && (!allow_m2 || p_hits > max_m2_hits) {
+                    return None;
+                }
+            }
+        }
+        let min_need = if allow_m2 { 2 } else { 3 };
+        if best_len < min_need {
+            return None;
+        }
+        let avail = (self.prompt_len - best_pos).min(max_len);
+        if avail == 0 {
+            return None;
+        }
+        Some((best_len, self.tokens[best_pos..best_pos + avail].to_vec()))
     }
 
     pub(crate) fn match_local(&self, max_len: usize) -> Option<(usize, Vec<i32>)> {

@@ -23,7 +23,9 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
     let mut engine = load_standard_with_adapters(&opts.model, opts.ctx.max(4096), opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?;
     let mut ds_drafter = if opts.use_spec && loop_opts.is_none() {
         if let Some(ref dp) = opts.dstreamer {
-            Some(DStreamerDrafter::load(Path::new(dp), &engine, opts.prefer_q4)?)
+            let ds = DStreamerDrafter::load(Path::new(dp), &engine, opts.prefer_q4)?;
+            ds.configure_target(&mut engine)?;
+            Some(ds)
         } else {
             None
         }
@@ -224,11 +226,28 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             let mut d_ms = 0.0f64;
             let mut v_ms = 0.0f64;
             let mut c_ms = 0.0f64;
+            let mut suf_stats = rad_core::AdaptiveSuffixStats::new();
+            let default_max_lin = if engine.has_gdn() && cfg!(target_os = "macos") { 48 } else { 160 };
+            let max_lin = std::env::var("RAD_DSTREAMER_MAX_LIN")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(default_max_lin)
+                .clamp(8, if engine.has_gdn() && cfg!(target_os = "macos") { 64 } else { 160 });
             let t1 = Instant::now();
             while gen < 160 {
                 if engine.is_eos(ct) { break; }
                 let td0 = Instant::now();
-                let prop = ds.draft_tree_seq(0, ct, &mut engine, Some(win_k))?;
+                let avail_c = engine.max_ctx.saturating_sub(engine.pos + 1);
+                let suf_cap = max_lin.min(avail_c).saturating_sub(1);
+                let mut used_suf = false;
+                let prop = if let Some(sp) = ds.propose_suffix_adaptive(ct, None, &suf_stats, suf_cap) {
+                    used_suf = true;
+                    sp
+                } else {
+                    let mut dp = ds.draft_tree_seq(0, ct, &mut engine, Some(win_k))?;
+                    ds.try_graft_suffix(&mut dp, None, &suf_stats, avail_c, max_lin.min(avail_c));
+                    dp
+                };
                 d_ms += td0.elapsed().as_secs_f64() * 1000.0;
                 let tv0 = Instant::now();
                 let preds = engine.verify_ubtree(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &[])?;
@@ -255,6 +274,9 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                 }
                 let tc0 = Instant::now();
                 engine.commit_ubtree_async(&path)?;
+                if used_suf {
+                    ds.observe_suffix_verdict(&mut suf_stats, path.len().saturating_sub(1));
+                }
                 obs.push(next_tok);
                 ds.observe_tokens(&obs);
                 c_ms += tc0.elapsed().as_secs_f64() * 1000.0;
@@ -738,7 +760,13 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
 
             if let Some(ref mut ds) = ds_drafter {
                 let win_k = if opts.dstreamer_window >= 2 { opts.dstreamer_window } else { ds.window_size() };
-                let mk = win_k.min(ds.cfg.n_mask).min(8).max(2);
+                let env_mk = std::env::var("RAD_DSTREAMER_MULTI_K").ok().and_then(|s| s.parse::<usize>().ok());
+                let default_mk = if engine.cfg.n_expert > 0 && b >= 4 {
+                    win_k.min(2)
+                } else {
+                    win_k.min(8)
+                };
+                let mk = env_mk.unwrap_or(default_mk).min(ds.cfg.n_mask).max(2);
                 let mut cur_s = vec![0i32; b];
                 for u in 0..b {
                     engine.reset_seq(u);

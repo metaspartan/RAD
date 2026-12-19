@@ -18,6 +18,7 @@ pub(super) struct StdSeqSlot {
     pub(super) ple_prev_tokens: Vec<i32>,
     pub(super) ple_conv_states: Vec<DevBuf>,
     pub(super) d_anchor_h: DevBuf,
+    pub(super) d_anchor_taps: Option<DevBuf>,
 }
 
 pub(super) struct StdMultiState {
@@ -89,7 +90,12 @@ impl StandardLlm {
             Vec::new()
         };
         let d_anchor_h = dev_alloc(self.cfg.n_embd * 4)?;
-        Ok(StdSeqSlot { pos: 0, max_ctx: slot_ctx, kv, qsa_kv, conv_states, gdn_ssm_states, ple_prev_tokens, ple_conv_states, d_anchor_h })
+        let d_anchor_taps = if !self.anchor_tap_layers.is_empty() {
+            Some(dev_alloc(self.anchor_tap_layers.len() * self.cfg.n_embd * 4)?)
+        } else {
+            None
+        };
+        Ok(StdSeqSlot { pos: 0, max_ctx: slot_ctx, kv, qsa_kv, conv_states, gdn_ssm_states, ple_prev_tokens, ple_conv_states, d_anchor_h, d_anchor_taps })
     }
 
     fn slot_bytes_estimate_ctx(&self, slot_ctx: usize) -> usize {
@@ -254,6 +260,7 @@ impl StandardLlm {
                 std::mem::swap(&mut self.conv_states, &mut slot.conv_states);
                 std::mem::swap(&mut self.gdn_ssm_states, &mut slot.gdn_ssm_states);
                 std::mem::swap(&mut self.d_anchor_h, &mut slot.d_anchor_h);
+                std::mem::swap(&mut self.d_anchor_taps, &mut slot.d_anchor_taps);
                 if let Some(ref mut qsa) = self.qsa {
                     std::mem::swap(&mut qsa.kv, &mut slot.qsa_kv);
                 }

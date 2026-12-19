@@ -670,6 +670,8 @@ impl StandardLlm {
             decode_graph_screened: false,
             last_head_idx: 0,
             d_anchor_h: dev_alloc(full_n_embd * 4)?,
+            anchor_tap_layers: Vec::new(),
+            d_anchor_taps: None,
             d_toks: dev_alloc(max_batch * 4)?,
             d_pos: dev_alloc(max_batch * 4)?,
             d_kv_pos: dev_alloc(max_batch * 4)?,
@@ -1406,6 +1408,27 @@ impl StandardLlm {
                 rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
                 s,
             );
+            if !self.anchor_tap_layers.is_empty() {
+                if let (Some(ref dst_taps), Some(ref st)) = (&self.d_anchor_taps, &self.tree_state) {
+                    if let Some(ref cap_buf) = st.d_cap_feats {
+                        let n_taps = self.anchor_tap_layers.len();
+                        let cap_b = st.cap_b;
+                        if st.cap_n_layers >= n_taps && last_nid < cap_b {
+                            let base_src = cap_buf.ptr as *const f32;
+                            let base_dst = dst_taps.ptr as *mut f32;
+                            for ci in 0..n_taps {
+                                rad_hip::hipMemcpyAsync(
+                                    base_dst.add(ci * n_embd) as *mut core::ffi::c_void,
+                                    base_src.add((ci * cap_b + last_nid) * n_embd) as *const core::ffi::c_void,
+                                    n_embd * 4,
+                                    rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                    s,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
         let needs_compact = path.iter().enumerate().any(|(d, &n)| n as usize != d);
         let has_shortconv = self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)));

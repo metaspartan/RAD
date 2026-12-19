@@ -151,6 +151,8 @@ pub struct StandardLlm {
     pub(super) decode_graph_screened: bool,
     pub(super) last_head_idx: usize,
     pub(super) d_anchor_h: DevBuf,
+    pub(super) anchor_tap_layers: Vec<usize>,
+    pub(super) d_anchor_taps: Option<DevBuf>,
     pub(super) d_toks: DevBuf,
     pub(super) d_pos: DevBuf,
     pub(super) d_kv_pos: DevBuf,
@@ -939,6 +941,8 @@ impl StandardLlm {
             decode_graph_screened: false,
             last_head_idx: 0,
             d_anchor_h: dev_alloc(cfg.n_embd * 4)?,
+            anchor_tap_layers: Vec::new(),
+            d_anchor_taps: None,
             d_toks: dev_alloc(max_batch * 4)?,
             d_pos: dev_alloc(max_batch * 4)?,
             d_kv_pos: dev_alloc(max_batch * 4)?,
@@ -2841,12 +2845,36 @@ impl StandardLlm {
     pub fn prefill(&mut self, tokens: &[i32]) -> Result<i32> {
         if tokens.is_empty() { anyhow::bail!("empty prompt"); }
         self.reset();
+        let has_taps = !self.anchor_tap_layers.is_empty();
         let mut off = 0usize;
         while off < tokens.len() {
             let chunk = (tokens.len() - off).min(self.max_batch);
             let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
-            self.skip_last_layer_tail = if off + chunk < tokens.len() { 2 } else { 1 };
-            self.forward_chunk(&tokens[off..off + chunk], &pos_ids, off, None, None)?;
+            let is_last = off + chunk == tokens.len();
+            self.skip_last_layer_tail = if !is_last { 2 } else { 1 };
+            if has_taps && is_last {
+                let mut cap: Vec<(usize, Vec<f32>)> = self
+                    .anchor_tap_layers
+                    .iter()
+                    .map(|&lid| (lid + 1, Vec::new()))
+                    .collect();
+                self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+                let n_embd = self.cfg.n_embd;
+                let last_r = chunk - 1;
+                let mut flat = vec![0.0f32; cap.len() * n_embd];
+                for (ci, (_, buf)) in cap.iter().enumerate() {
+                    if buf.len() >= (last_r + 1) * n_embd {
+                        flat[ci * n_embd..(ci + 1) * n_embd]
+                            .copy_from_slice(&buf[last_r * n_embd..(last_r + 1) * n_embd]);
+                    }
+                }
+                if let Some(ref mut dst) = self.d_anchor_taps {
+                    let fb = unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
+                    dev_copy_from(dst, fb, Some(self.stream))?;
+                }
+            } else {
+                self.forward_chunk(&tokens[off..off + chunk], &pos_ids, off, None, None)?;
+            }
             off += chunk;
             self.pos = off;
         }

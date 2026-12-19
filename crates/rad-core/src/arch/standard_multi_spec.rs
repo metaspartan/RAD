@@ -167,6 +167,16 @@ impl StandardLlm {
         }
         self.ensure_tree_state(b.max(64))?;
 
+        let owned_taps: Vec<usize> = if target_layer_ids.is_empty() && !self.anchor_tap_layers.is_empty() {
+            self.anchor_tap_layers.clone()
+        } else {
+            Vec::new()
+        };
+        let target_layer_ids: &[usize] = if !owned_taps.is_empty() {
+            &owned_taps
+        } else {
+            target_layer_ids
+        };
         let n_embd = self.cfg.n_embd;
         let n_cap = target_layer_ids.len().max(1);
         let s = self.stream;
@@ -1189,6 +1199,13 @@ impl StandardLlm {
         let s = self.stream;
         let n_embd = self.cfg.n_embd;
         let head_base = self.verify_head_x_ptr();
+        let n_taps = self.anchor_tap_layers.len();
+        let cap_b = st.cap_b;
+        let cap_ptr_opt = if n_taps > 0 && st.cap_n_layers >= n_taps {
+            st.d_cap_feats.as_ref().map(|b| b.ptr as *const f32)
+        } else {
+            None
+        };
         for u in 0..n_users {
             if acc_lens[u] > 0 {
                 let nid = offsets[u] + acc_lens[u] - 1;
@@ -1206,6 +1223,26 @@ impl StandardLlm {
                         rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
                         s,
                     );
+                    if let Some(base_src) = cap_ptr_opt {
+                        let dst_taps_opt = if sq == 0 {
+                            self.d_anchor_taps.as_ref().map(|b| b.ptr as *mut f32)
+                        } else {
+                            self.multi.as_ref().unwrap().extra[sq - 1].d_anchor_taps.as_ref().map(|b| b.ptr as *mut f32)
+                        };
+                        if let Some(base_dst) = dst_taps_opt {
+                            if nid < cap_b {
+                                for ci in 0..n_taps {
+                                    rad_hip::hipMemcpyAsync(
+                                        base_dst.add(ci * n_embd) as *mut core::ffi::c_void,
+                                        base_src.add((ci * cap_b + nid) * n_embd) as *const core::ffi::c_void,
+                                        n_embd * 4,
+                                        rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                        s,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -682,6 +682,7 @@ pub fn train_dstreamer_adapter(
         gru_hidden: cfg.gru_hidden,
         feedback: cfg.feedback,
         step: Some(step_num as u64),
+        tap_layers: Vec::new(),
     };
     std::fs::write(out_dir.join("config.json"), serde_json::to_string_pretty(&ds_cfg)?)?;
 
@@ -863,7 +864,9 @@ pub fn export_dstreamer_distill_dataset(
 
     let mut all_tokens: Vec<i32> = Vec::new();
     let mut seq_lens: Vec<i32> = Vec::with_capacity(sequences.len());
+    let tap_layers: Vec<usize> = kv_layers.iter().copied().filter(|&li| li + 1 < engine.cfg.n_layer).collect();
     let mut h_file = std::io::BufWriter::new(std::fs::File::create(out_dir.join("h_tgt.f16"))?);
+    let mut tap_file = std::io::BufWriter::new(std::fs::File::create(out_dir.join("anchor_taps.f16"))?);
     let mut k_files: Vec<std::io::BufWriter<std::fs::File>> = Vec::with_capacity(kv_layers.len());
     let mut v_files: Vec<std::io::BufWriter<std::fs::File>> = Vec::with_capacity(kv_layers.len());
     for li in 0..kv_layers.len() {
@@ -873,9 +876,13 @@ pub fn export_dstreamer_distill_dataset(
 
     use std::io::Write;
     for (si, seq) in sequences.iter().enumerate() {
-        let (h_f16, ks, vs) = engine.prefill_export_dstreamer_trace(seq, &kv_layers)?;
+        let (h_f16, taps_f16, ks, vs) = engine.prefill_export_dstreamer_trace(seq, &kv_layers, &tap_layers)?;
         let hb = unsafe { std::slice::from_raw_parts(h_f16.as_ptr() as *const u8, h_f16.len() * 2) };
         h_file.write_all(hb)?;
+        if !taps_f16.is_empty() {
+            let tb = unsafe { std::slice::from_raw_parts(taps_f16.as_ptr() as *const u8, taps_f16.len() * 2) };
+            tap_file.write_all(tb)?;
+        }
         for li in 0..kv_layers.len() {
             let kb = unsafe { std::slice::from_raw_parts(ks[li].as_ptr() as *const u8, ks[li].len() * 2) };
             let vb = unsafe { std::slice::from_raw_parts(vs[li].as_ptr() as *const u8, vs[li].len() * 2) };
@@ -889,6 +896,7 @@ pub fn export_dstreamer_distill_dataset(
         }
     }
     h_file.flush()?;
+    tap_file.flush()?;
     for f in &mut k_files { f.flush()?; }
     for f in &mut v_files { f.flush()?; }
 
@@ -923,6 +931,7 @@ pub fn export_dstreamer_distill_dataset(
         "rms_eps": engine.cfg.rms_eps,
         "mask_id": mask_id,
         "kv_layers": kv_layers,
+        "tap_layers": tap_layers,
         "num_prefill_sequences": num_prefill_sequences,
         "num_sequences": sequences.len(),
         "total_tokens": all_tokens.len(),

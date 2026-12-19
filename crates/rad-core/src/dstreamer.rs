@@ -8,7 +8,7 @@ use crate::arch::standard::StandardLlm;
 use crate::ops;
 use crate::pt_loader::{f32_to_bf16_scalar, PtArchive};
 use crate::safetensors::SafetensorsFile;
-use crate::suffix_spec::SuffixIndex;
+use crate::suffix_spec::{AdaptiveSuffixStats, SuffixCorpus, SuffixIndex};
 use crate::ubtree::UBTreeProposal;
 use crate::weights::{
     convert_bf16_host_to_gpu_q4, dev_alloc, dev_copy_from, dev_copy_to_host, upload_bytes,
@@ -42,6 +42,8 @@ pub struct DStreamerConfig {
     pub gru_hidden: Option<usize>,
     pub feedback: GruFeedbackMode,
     pub step: Option<u64>,
+    #[serde(default)]
+    pub tap_layers: Vec<usize>,
 }
 
 pub fn default_depth_map_for_layers(n_adapter_layers: usize, kv_layers: &[usize]) -> Vec<usize> {
@@ -320,6 +322,8 @@ pub struct DStreamerDrafter {
     adapter_norm: DevBuf,
     anchor_norm: Option<DevBuf>,
     anchor_proj: Option<GpuLinear>,
+    tap_fc: Option<GpuLinear>,
+    tap_norm: Option<DevBuf>,
     slot_embed: Option<DevBuf>,
     gru: Option<DStreamerGruHead>,
     q4_draft_head: Option<GpuLinear>,
@@ -341,6 +345,7 @@ pub struct DStreamerDrafter {
     d_par_top2_vals: DevBuf,
     suffix: SuffixIndex,
     use_suffix: bool,
+    copy_mode_active: bool,
     adapter_graphs: HashMap<(usize, usize), CapturedGraph>,
     adapter_graph_warmed: HashMap<(usize, usize), bool>,
     adapter_graph_failed: HashMap<(usize, usize), bool>,
@@ -628,6 +633,24 @@ impl DStreamerDrafter {
         } else {
             (None, None)
         };
+        let tap_layers: Vec<usize> = file_cfg
+            .get("tap_layers")
+            .or_else(|| pt_cfg.get("tap_layers"))
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect())
+            .unwrap_or_default();
+        let tap_fc_keys = ["model.tap_fc.weight", "tap_fc.weight"];
+        let tap_n_keys = ["model.tap_norm.weight", "tap_norm.weight"];
+        let (tap_fc, tap_norm) = if !tap_layers.is_empty()
+            && adapter_src.find_key(&tap_fc_keys).is_some()
+            && adapter_src.find_key(&tap_n_keys).is_some()
+        {
+            let lin = load_linear_from_src(&adapter_src, &tap_fc_keys, &[], use_q4)?;
+            let (_, v) = adapter_src.load_f32(&tap_n_keys)?;
+            (Some(lin), Some(upload_f32(&v)?))
+        } else {
+            (None, None)
+        };
         let slot_keys = ["model.slot_embed.weight", "slot_embed.weight"];
         let slot_embed = if adapter_src.find_key(&slot_keys).is_some() {
             let (sh, v) = adapter_src.load_f32(&slot_keys)?;
@@ -735,10 +758,12 @@ impl DStreamerDrafter {
 
         let q_dim = adapter_q_heads * head_dim;
         let kv_dim = n_kv_heads * head_dim;
+        let tap_in_dim = tap_fc.as_ref().map(|l| l.n_in).unwrap_or(0);
         let max_k_dim = n_embd
             .max(q_dim)
             .max(adapter_mlp_rank)
             .max(2 * n_embd)
+            .max(tap_in_dim)
             .max(gru_hidden_cfg.unwrap_or(0));
         let xq_row_bytes = ((max_k_dim + 31) / 32) * 40;
 
@@ -755,6 +780,7 @@ impl DStreamerDrafter {
             gru_hidden: gru_hidden_cfg,
             feedback,
             step: get_u64(&["step"]),
+            tap_layers,
         };
 
         eprintln!(
@@ -784,6 +810,8 @@ impl DStreamerDrafter {
             adapter_norm,
             anchor_norm,
             anchor_proj,
+            tap_fc,
+            tap_norm,
             slot_embed,
             gru,
             q4_draft_head,
@@ -805,6 +833,7 @@ impl DStreamerDrafter {
             d_par_top2_vals: dev_alloc(n_mask * 2 * 4)?,
             suffix: SuffixIndex::new(),
             use_suffix,
+            copy_mode_active: false,
             adapter_graphs: HashMap::new(),
             adapter_graph_warmed: HashMap::new(),
             adapter_graph_failed: HashMap::new(),
@@ -859,15 +888,27 @@ impl DStreamerDrafter {
 
     pub fn reset_suffix(&mut self) {
         self.suffix.reset();
+        self.copy_mode_active = false;
+    }
+
+    pub fn configure_target(&self, target: &mut StandardLlm) -> Result<()> {
+        if !self.cfg.tap_layers.is_empty() && self.tap_fc.is_some() {
+            target.set_anchor_tap_layers(&self.cfg.tap_layers)?;
+        }
+        Ok(())
     }
 
     pub fn index_prompt(&mut self, prompt: &[i32], first_tok: i32) {
         self.suffix.reset();
+        self.copy_mode_active = false;
         self.suffix.index_prompt(prompt);
         self.suffix.push(first_tok);
     }
 
     pub fn observe_tokens(&mut self, toks: &[i32]) {
+        if toks.len() >= 8 {
+            self.copy_mode_active = true;
+        }
         self.suffix.extend(toks);
     }
 
@@ -875,10 +916,21 @@ impl DStreamerDrafter {
         if !self.use_suffix {
             return None;
         }
-        let cap = max_len.clamp(1, 63);
-        let (mlen, suf) = self.suffix.match_local(cap)?;
-        if mlen < 4 || suf.len() < min_suf.max(2) {
+        let cap = max_len.clamp(1, 159);
+        let (mlen, mut suf) = self.suffix.match_local(cap)?;
+        let min_m = if self.copy_mode_active { 2 } else { 4 };
+        if mlen < min_m || suf.len() < min_suf.max(2) {
             return None;
+        }
+        let lim = if mlen == 2 {
+            24
+        } else if mlen == 3 {
+            31
+        } else {
+            cap
+        };
+        if suf.len() > lim {
+            suf.truncate(lim);
         }
         let n = 1 + suf.len();
         let mut tokens = Vec::with_capacity(n);
@@ -888,6 +940,156 @@ impl DStreamerDrafter {
         let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
         let anc: Vec<u64> = (0..n).map(|i| if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 }).collect();
         Some(UBTreeProposal { tokens, parents, depths, anc })
+    }
+
+    pub fn propose_suffix_adaptive(
+        &mut self,
+        anchor_tok: i32,
+        corpus: Option<&SuffixCorpus>,
+        stats: &AdaptiveSuffixStats,
+        max_len: usize,
+    ) -> Option<UBTreeProposal> {
+        if !self.use_suffix {
+            return None;
+        }
+        let cap = max_len.clamp(1, 159);
+        let prompt_long = self.suffix.prompt_len() >= 64;
+        if prompt_long || self.copy_mode_active {
+            let allow_p2 = self.copy_mode_active || (prompt_long && self.suffix.prompt_len() <= 1024);
+            let max_hits = if self.copy_mode_active { 12 } else { 2 };
+            if let Some((mlen, is_fwd, mut suf)) = self.suffix.match_local_prompt(cap, allow_p2, max_hits) {
+                if suf.len() >= 2 && (mlen >= 3 || allow_p2) {
+                    let lim = if !is_fwd && mlen <= 3 {
+                        3.min(cap)
+                    } else if mlen == 2 {
+                        if self.copy_mode_active { 47.min(cap) } else { 7.min(cap) }
+                    } else if mlen == 3 {
+                        if self.copy_mode_active { cap } else { 47.min(cap) }
+                    } else {
+                        cap
+                    };
+                    if suf.len() > lim {
+                        suf.truncate(lim);
+                    }
+                    let n = 1 + suf.len();
+                    let mut tokens = Vec::with_capacity(n);
+                    tokens.push(anchor_tok);
+                    tokens.extend_from_slice(&suf);
+                    let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
+                    let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
+                    let anc: Vec<u64> = (0..n).map(|i| if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 }).collect();
+                    return Some(UBTreeProposal { tokens, parents, depths, anc });
+                }
+            }
+        }
+        if let Some((mlen, mut suf)) = self.suffix.match_local(cap) {
+            if mlen >= 4 && suf.len() >= 2 {
+                let lim = if mlen == 4 { 24.min(cap) } else { cap };
+                if suf.len() > lim {
+                    suf.truncate(lim);
+                }
+                let n = 1 + suf.len();
+                let mut tokens = Vec::with_capacity(n);
+                tokens.push(anchor_tok);
+                tokens.extend_from_slice(&suf);
+                let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
+                let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
+                let anc: Vec<u64> = (0..n).map(|i| if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 }).collect();
+                return Some(UBTreeProposal { tokens, parents, depths, anc });
+            }
+        }
+        let draft = self.suffix.propose_adaptive(corpus, stats, cap, 4, 0.20, 2.2)?;
+        let n = 1 + draft.tokens.len();
+        let mut tokens = Vec::with_capacity(n);
+        tokens.push(anchor_tok);
+        tokens.extend_from_slice(&draft.tokens);
+        let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
+        let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
+        let anc: Vec<u64> = (0..n).map(|i| if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 }).collect();
+        Some(UBTreeProposal { tokens, parents, depths, anc })
+    }
+
+    pub fn try_graft_suffix(
+        &self,
+        prop: &mut UBTreeProposal,
+        corpus: Option<&SuffixCorpus>,
+        stats: &AdaptiveSuffixStats,
+        avail_ctx: usize,
+        max_total: usize,
+    ) {
+        if !self.use_suffix {
+            return;
+        }
+        let cur_n = prop.tokens.len();
+        if cur_n < 2 || cur_n >= max_total || avail_ctx <= cur_n + 2 {
+            return;
+        }
+        let is_linear = prop.parents.iter().enumerate().all(|(i, &p)| p == i as i32 - 1);
+        if !is_linear {
+            return;
+        }
+        let max_add = max_total.saturating_sub(cur_n).min(avail_ctx.saturating_sub(cur_n + 1));
+        if max_add < 2 {
+            return;
+        }
+        let prompt_long = self.suffix.prompt_len() >= 64;
+        if prompt_long || self.copy_mode_active {
+            let mut best_graft: Option<(usize, usize, Vec<i32>)> = None;
+            let draft_n = cur_n - 1;
+            for j in 1..=draft_n {
+                let keep_n = 1 + j;
+                let max_add_j = max_total.saturating_sub(keep_n).min(avail_ctx.saturating_sub(keep_n + 1));
+                if max_add_j < 2 {
+                    continue;
+                }
+                if let Some((mlen, ext)) = self.suffix.match_after_tail_prompt(&prop.tokens[1..=j], max_add_j, false, 2) {
+                    if mlen >= 4 && ext.len() >= 2 {
+                        let better = match &best_graft {
+                            None => true,
+                            Some((_, prev_m, _)) => mlen > *prev_m,
+                        };
+                        if better {
+                            best_graft = Some((keep_n, mlen, ext));
+                        }
+                    }
+                }
+            }
+            if let Some((keep_n, _mlen, mut ext)) = best_graft {
+                let max_add_j = max_total.saturating_sub(keep_n).min(avail_ctx.saturating_sub(keep_n + 1));
+                if ext.len() > max_add_j {
+                    ext.truncate(max_add_j);
+                }
+                prop.tokens.truncate(keep_n);
+                prop.parents.truncate(keep_n);
+                prop.depths.truncate(keep_n);
+                prop.anc.truncate(keep_n);
+                for tok in ext {
+                    let idx = prop.tokens.len();
+                    prop.tokens.push(tok);
+                    prop.parents.push(idx as i32 - 1);
+                    prop.depths.push(idx as i32);
+                    prop.anc.push(if idx >= 63 { u64::MAX } else { (1u64 << (idx + 1)) - 1 });
+                }
+                return;
+            }
+        }
+        if let Some(ext) = self.suffix.propose_graft(&prop.tokens[1..], corpus, stats, max_add, 4, 0.25, 2.2) {
+            for tok in ext {
+                let idx = prop.tokens.len();
+                prop.tokens.push(tok);
+                prop.parents.push(idx as i32 - 1);
+                prop.depths.push(idx as i32);
+                prop.anc.push(if idx >= 63 { u64::MAX } else { (1u64 << (idx + 1)) - 1 });
+            }
+        }
+    }
+
+    pub fn observe_suffix_verdict(&mut self, stats: &mut AdaptiveSuffixStats, num_accepted: usize) {
+        if num_accepted >= 3 {
+            self.copy_mode_active = true;
+        }
+        self.suffix.observe_prompt_verdict(num_accepted);
+        self.suffix.observe_verdict(stats, num_accepted);
     }
 
     fn copy_small_h2d(buf: &mut DevBuf, bytes: &[u8], s: HipStream) -> Result<()> {
@@ -925,6 +1127,18 @@ impl DStreamerDrafter {
             }
             ap.matmul(s, self.x_norm.ptr as *const f32, self.xq.ptr, self.proj_out.ptr as *mut f32, 1)?;
             unsafe {
+                for m in 0..n_mask {
+                    let dst = (self.h_out.ptr as *mut f32).add(m * self.n_embd) as *mut core::ffi::c_void;
+                    rad_hip::hipMemcpyAsync(dst, self.proj_out.ptr, self.n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                }
+                ops_ext::rad_llm_res_add_batch(s, self.x.ptr as *mut f32, self.h_out.ptr as *const f32, h_i, nm_i);
+            }
+        }
+        if let (Some(ref tfc), Some(ref tn)) = (&self.tap_fc, &self.tap_norm) {
+            let h_taps = target.seq_anchor_taps_ptr(seq)?;
+            tfc.matmul(s, h_taps, self.xq.ptr, self.x_norm.ptr as *mut f32, 1)?;
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(s, self.x_norm.ptr as *const f32, tn.ptr as *const f32, self.proj_out.ptr as *mut f32, h_i, 1, self.rms_eps, 0.0);
                 for m in 0..n_mask {
                     let dst = (self.h_out.ptr as *mut f32).add(m * self.n_embd) as *mut core::ffi::c_void;
                     rad_hip::hipMemcpyAsync(dst, self.proj_out.ptr, self.n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
@@ -1573,16 +1787,19 @@ impl DStreamerDrafter {
         let avail = target.slot_max_ctx(seq).saturating_sub(target.seq_pos(seq) + 1).max(1);
         let max_nodes = tree_budget.min(avail).min(63);
         if seq == 0 {
-            let min_suf = (tree_budget / 2).max(4);
-            if let Some(sp) = self.propose_suffix(pending_tok, max_nodes.max(48).min(avail).saturating_sub(1), min_suf) {
-                return Ok(sp);
+            let max_lin = if target.has_gdn() && cfg!(target_os = "macos") { 64 } else { 160 };
+            let suf_cap = max_lin.min(avail).saturating_sub(1);
+            if suf_cap >= 2 {
+                if let Some(sp) = self.propose_suffix(pending_tok, suf_cap, 2) {
+                    return Ok(sp);
+                }
             }
         }
         let use_tree = std::env::var("RAD_DSTREAMER_TREE").map(|v| v != "0").unwrap_or(true);
         let use_par_tree = match std::env::var("RAD_DSTREAMER_PAR_TREE").ok().as_deref() {
             Some("1") => true,
             Some("0") => false,
-            _ => self.cfg.window_size <= 4,
+            _ => target.cfg.n_expert == 0 && self.cfg.window_size <= 4,
         };
         let has_gru = self.gru.is_some();
         let has_shortlist = target.shortlist_lm_head_params(self.q4_draft_head.as_ref()).is_some();
@@ -1673,7 +1890,7 @@ impl DStreamerDrafter {
             }
         }
 
-        if use_par_tree && !has_gru && self.cfg.n_mask >= 3 && max_nodes >= self.cfg.n_mask {
+        if use_par_tree && !has_gru && self.cfg.n_mask >= 3 && max_nodes >= 3 {
             let eff_k = self.cfg.window_size.min(self.cfg.n_mask).min(max_nodes);
             let n_spec = eff_k.saturating_sub(1);
             if n_spec >= 2 {
@@ -1762,7 +1979,8 @@ impl DStreamerDrafter {
         let q_dim = self.n_q_heads * self.head_dim;
         let kv_dim = self.n_kv_heads * self.head_dim;
         let gh_max = self.gru.as_ref().map(|g| g.gru_hidden).unwrap_or(0);
-        let max_k = self.n_embd.max(q_dim).max(self.mlp_rank).max(gh_max);
+        let tap_in = self.tap_fc.as_ref().map(|l| l.n_in).unwrap_or(0);
+        let max_k = self.n_embd.max(q_dim).max(self.mlp_rank).max(gh_max).max(tap_in);
         let xq_row = ((max_k + 31) / 32) * 40;
         self.m_mask_ids = Some(dev_alloc(tot * 4)?);
         self.m_pos_ids = Some(dev_alloc(tot * 4)?);
@@ -1887,6 +2105,23 @@ impl DStreamerDrafter {
             }
             ap.matmul(s, x_norm_p as *const f32, xq_p, proj_p, n_u)?;
             unsafe {
+                for u in 0..n_u {
+                    let src = proj_p.add(u * self.n_embd) as *const core::ffi::c_void;
+                    for m in 0..n_mask {
+                        let dst = hout_p.add((u * n_mask + m) * self.n_embd) as *mut core::ffi::c_void;
+                        rad_hip::hipMemcpyAsync(dst, src, self.n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
+                }
+                ops_ext::rad_llm_res_add_batch(s, x_p, hout_p as *const f32, h_i, tot_i);
+            }
+        }
+        if let (Some(ref tfc), Some(ref tn)) = (&self.tap_fc, &self.tap_norm) {
+            for (u, &sq) in seqs.iter().enumerate() {
+                let h_taps = target.seq_anchor_taps_ptr(sq)?;
+                tfc.matmul(s, h_taps, xq_p, unsafe { x_norm_p.add(u * self.n_embd) }, 1)?;
+            }
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(s, x_norm_p as *const f32, tn.ptr as *const f32, proj_p, h_i, n_u as i32, self.rms_eps, 0.0);
                 for u in 0..n_u {
                     let src = proj_p.add(u * self.n_embd) as *const core::ffi::c_void;
                     for m in 0..n_mask {
