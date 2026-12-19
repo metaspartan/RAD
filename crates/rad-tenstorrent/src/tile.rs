@@ -3,6 +3,9 @@ pub const FACE_DIM: usize = 16;
 pub const TILE_ELEMS: usize = TILE_DIM * TILE_DIM;
 pub const BFP8_TILE_BYTES: usize = 64 + TILE_ELEMS;
 pub const BFP4_TILE_BYTES: usize = 64 + TILE_ELEMS / 2;
+pub const Q4_0_BLOCK_ELEMS: usize = 32;
+pub const Q4_0_BLOCK_BYTES: usize = 18;
+pub const Q8_0_BLOCK_BYTES: usize = 34;
 
 #[inline]
 pub fn f32_to_bf16(v: f32) -> u16 {
@@ -18,8 +21,119 @@ pub fn bf16_to_f32(b: u16) -> f32 {
 }
 
 #[inline]
+pub fn f32_to_f16(v: f32) -> u16 {
+    let x = v.to_bits();
+    let sign = (x >> 16) & 0x8000u32;
+    let exp = ((x >> 23) & 0xFFu32) as i32 - 127 + 15;
+    let mant = x & 0x007F_FFFFu32;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign as u16;
+        }
+        let m = (mant | 0x0080_0000u32) >> (1 - exp);
+        return (sign | ((m + 0x0000_1000u32) >> 13)) as u16;
+    }
+    if exp >= 31 {
+        return (sign | 0x7C00u32) as u16;
+    }
+    (sign | ((exp as u32) << 10) | ((mant + 0x0000_1000u32) >> 13)) as u16
+}
+
+#[inline]
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000u16) as u32) << 16;
+    let mut exp = ((h >> 10) & 0x1Fu16) as u32;
+    let mut mant = (h & 0x03FFu16) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            exp = 1;
+            while (mant & 0x0400u32) == 0 {
+                mant <<= 1;
+                exp = exp.wrapping_sub(1);
+            }
+            mant &= 0x03FFu32;
+            sign | ((exp.wrapping_add(112)) << 23) | (mant << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000u32 | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+#[inline]
 pub fn div_ceil(a: usize, b: usize) -> usize {
     (a + b - 1) / b
+}
+
+pub fn fwht_pow2_inplace(v: &mut [f32]) {
+    let n = v.len();
+    debug_assert!(n.is_power_of_two());
+    let mut len = 1usize;
+    while len < n {
+        let mut i = 0usize;
+        while i < n {
+            for j in 0..len {
+                let a = v[i + j];
+                let b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+            i += len << 1;
+        }
+        len <<= 1;
+    }
+    let inv = 1.0 / (n as f32).sqrt();
+    for x in v.iter_mut() {
+        *x *= inv;
+    }
+}
+
+pub fn encode_q4_0_rows(src: &[f32], n_out: usize, n_in: usize) -> Vec<u8> {
+    assert!(n_in % Q4_0_BLOCK_ELEMS == 0);
+    let n_blk = n_in / Q4_0_BLOCK_ELEMS;
+    let mut out = vec![0u8; n_out * n_blk * Q4_0_BLOCK_BYTES];
+    for r in 0..n_out {
+        let row = &src[r * n_in..(r + 1) * n_in];
+        for b in 0..n_blk {
+            let blk = &row[b * 32..(b + 1) * 32];
+            let mut amax = 0.0f32;
+            for &v in blk {
+                let a = v.abs();
+                if a > amax {
+                    amax = a;
+                }
+            }
+            let d = amax / 7.0;
+            let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let dst = &mut out[(r * n_blk + b) * Q4_0_BLOCK_BYTES..(r * n_blk + b + 1) * Q4_0_BLOCK_BYTES];
+            let dh = f32_to_f16(d);
+            dst[0] = (dh & 0xFF) as u8;
+            dst[1] = (dh >> 8) as u8;
+            for j in 0..16 {
+                let lo = ((blk[j] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                let hi = ((blk[j + 16] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                dst[2 + j] = (lo & 0x0F) | ((hi & 0x0F) << 4);
+            }
+        }
+    }
+    out
+}
+
+pub fn encode_janght_rows(src: &[f32], n_out: usize, n_in: usize) -> Vec<u8> {
+    assert!(n_in % Q4_0_BLOCK_ELEMS == 0);
+    let mut rotated = src.to_vec();
+    let n_blk = n_in / Q4_0_BLOCK_ELEMS;
+    for r in 0..n_out {
+        for b in 0..n_blk {
+            let start = r * n_in + b * 32;
+            fwht_pow2_inplace(&mut rotated[start..start + 32]);
+        }
+    }
+    encode_q4_0_rows(&rotated, n_out, n_in)
 }
 
 pub fn tilize_f32(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {

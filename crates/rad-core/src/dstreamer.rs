@@ -1581,7 +1581,165 @@ impl DStreamerDrafter {
         if tap_ring_window > 0 {
             drafter.ensure_ring_slot(0)?;
         }
+        if ops_ext::tt_dispatch::tt_backend_active() {
+            let cluster = ops_ext::tt_dispatch::tt_cluster_summary();
+            let chips = cluster.card_count.max(1);
+            let wfmt = if prefer_q4 {
+                rad_tenstorrent::DStreamerWeightFormat::Q4_0
+            } else {
+                rad_tenstorrent::DStreamerWeightFormat::Bfp8
+            };
+            let sl_vocab = drafter
+                .gru
+                .as_ref()
+                .map(|g| g.shortlist_m)
+                .unwrap_or(8192);
+            let plan = drafter.tenstorrent_sram_plan(
+                rad_tenstorrent::BlackholeBoard::P150a,
+                chips,
+                wfmt,
+                wfmt,
+                sl_vocab,
+            );
+            eprintln!("[RAD][dStreamer][TT] {}", plan.summary_line());
+        }
         Ok(drafter)
+    }
+
+    pub fn to_tenstorrent_profile(&self, shortlist_vocab: usize) -> rad_tenstorrent::DStreamerModelProfile {
+        rad_tenstorrent::DStreamerModelProfile {
+            name: self.cfg.model.clone().unwrap_or_else(|| "dstreamer".to_string()),
+            n_adapter_layers: self.layers.len(),
+            hidden_dim: self.n_embd,
+            adapter_q_heads: self.n_q_heads,
+            adapter_kv_heads: self.n_kv_heads,
+            head_dim: self.head_dim,
+            mlp_rank: self.mlp_rank,
+            tap_layers: self.cfg.tap_layers.len(),
+            tap_ring_window: self.cfg.tap_ring_window.max(rad_tenstorrent::DSTREAMER_DEFAULT_TAP_RING_WINDOW),
+            gru_hidden: self.gru.as_ref().map(|g| g.gru_hidden).unwrap_or(0),
+            shortlist_vocab,
+            has_anchor_proj: self.anchor_proj.is_some(),
+            causal_block: self.cfg.causal_block,
+        }
+    }
+
+    pub fn tenstorrent_sram_plan(
+        &self,
+        board: rad_tenstorrent::BlackholeBoard,
+        chip_count: usize,
+        weight_fmt: rad_tenstorrent::DStreamerWeightFormat,
+        head_fmt: rad_tenstorrent::DStreamerWeightFormat,
+        shortlist_vocab: usize,
+    ) -> rad_tenstorrent::DStreamerSramPlan {
+        let prof = self.to_tenstorrent_profile(shortlist_vocab);
+        rad_tenstorrent::DStreamerSramPlanner::plan(&prof, board, chip_count, weight_fmt, head_fmt)
+    }
+
+    pub fn tt_backend_active() -> bool {
+        ops_ext::tt_dispatch::tt_backend_active()
+    }
+
+    pub fn tt_dispatch_attn_f16(
+        q: &[f32],
+        k_blk: &[f32],
+        v_blk: &[f32],
+        k_cache: Option<&[u16]>,
+        v_cache: Option<&[u16]>,
+        kv_len: usize,
+        blk_len: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        head_dim: usize,
+        max_ctx: usize,
+        attn_window: i32,
+        ring_head: usize,
+        ring_window: usize,
+    ) -> Option<Vec<f32>> {
+        ops_ext::tt_dispatch::dispatch_dstreamer_attn_f16(
+            q,
+            k_blk,
+            v_blk,
+            k_cache,
+            v_cache,
+            kv_len,
+            blk_len,
+            n_head,
+            n_head_kv,
+            head_dim,
+            max_ctx,
+            attn_window,
+            ring_head,
+            ring_window,
+        )
+    }
+
+    pub fn tt_dispatch_attn_tq(
+        q: &[f32],
+        k_blk: &[f32],
+        v_blk: &[f32],
+        k_tq: Option<&[u32]>,
+        v_tq: Option<&[u32]>,
+        kv_len: usize,
+        blk_len: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        head_dim: usize,
+        max_ctx: usize,
+        attn_window: i32,
+        tq_bits: usize,
+    ) -> Option<Vec<f32>> {
+        ops_ext::tt_dispatch::dispatch_dstreamer_attn_tq(
+            q,
+            k_blk,
+            v_blk,
+            k_tq,
+            v_tq,
+            kv_len,
+            blk_len,
+            n_head,
+            n_head_kv,
+            head_dim,
+            max_ctx,
+            attn_window,
+            tq_bits,
+        )
+    }
+
+    pub fn tt_dispatch_gru_step_split(
+        ih_slot: &[f32],
+        ih_emb: &[f32],
+        hh: Option<&[f32]>,
+        b_ih: Option<&[f32]>,
+        b_hh: Option<&[f32]>,
+        g_in: Option<&[f32]>,
+        batch: usize,
+        gru_hidden: usize,
+    ) -> Option<Vec<f32>> {
+        ops_ext::tt_dispatch::dispatch_dstreamer_gru_step_split(
+            ih_slot,
+            ih_emb,
+            hh,
+            b_ih,
+            b_hh,
+            g_in,
+            batch,
+            gru_hidden,
+        )
+    }
+
+    pub fn tt_dispatch_tp2_draft_sync(
+        logits_chip0: &mut [f32],
+        logits_chip1: &mut [f32],
+        n_spec: usize,
+        vocab_or_cand: usize,
+    ) -> Option<rad_tenstorrent::Tp2DraftSyncResult> {
+        ops_ext::tt_dispatch::dispatch_tp2_dstreamer_draft_sync(
+            logits_chip0,
+            logits_chip1,
+            n_spec,
+            vocab_or_cand,
+        )
     }
 
     pub fn has_gru_head(&self) -> bool {

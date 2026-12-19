@@ -14,6 +14,41 @@ if [[ -n "${TT_METAL_HOME:-}" && -d "${TT_METAL_HOME}/tt_metal/api" ]]; then
     fi
 fi
 
+KERNELS=(
+    reader_dram_interleaved_bh.cpp
+    writer_dram_interleaved_bh.cpp
+    reader_l1_sharded_bh.cpp
+    writer_l1_sharded_bh.cpp
+    reader_eth_ccl_bh.cpp
+    writer_eth_ccl_bh.cpp
+    compute_matmul_bfp8_bh.cpp
+    compute_rmsnorm_rope_bh.cpp
+    compute_sdpa_bh.cpp
+    compute_exl3_dequant_bh.cpp
+    compute_dstreamer_attn_bh.cpp
+    compute_dstreamer_gru_swiglu_bh.cpp
+    compute_gdn_recur_bh.cpp
+    compute_moe_route_q4_bh.cpp
+    compute_tq_kv_bh.cpp
+    compute_swa_softcap_bh.cpp
+    ccl_p150a_tp2_bh.cpp
+    compute_dit_adaln_bh.cpp
+    compute_mm_dit_attn_bh.cpp
+    compute_conv2d_vae_bh.cpp
+    compute_conv3d_vae_bh.cpp
+    compute_video_dit_3d_rope_bh.cpp
+    compute_audio_conv1d_snake_bh.cpp
+    compute_3d_sparse_dit_bh.cpp
+    compute_decision_pool_bh.cpp
+)
+
+for k in "${KERNELS[@]}"; do
+    if [[ ! -f "${SCRIPT_DIR}/${k}" ]]; then
+        echo "Missing Tenstorrent Blackhole kernel: ${k}" >&2
+        exit 1
+    fi
+done
+
 "${CXX}" "${FLAGS[@]}" "${SCRIPT_DIR}/rad_tt_host.cpp" "${LIBS[@]}" -o "${OUT}.tmp"
 mv -f "${OUT}.tmp" "${OUT}"
-echo "Built ${OUT}"
+echo "Built ${OUT} (${#KERNELS[@]} Blackhole kernels registered)"
