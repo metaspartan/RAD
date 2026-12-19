@@ -828,13 +828,101 @@ fn parse_qwen_xml_tool_call(body: &str, allowed_tools: &[String], cid: String) -
     parse_single_tool_call(trimmed, "", allowed_tools, cid)
 }
 
+fn parse_muse_atem_tool_call(
+    payload: &str,
+    hint: &str,
+    allowed_tools: &[String],
+    cid: String,
+) -> Option<ParsedToolCall> {
+    let trimmed = payload.trim();
+    if trimmed.contains("<atem:invoke") || trimmed.contains("<atem:parameter") {
+        let mut name = hint.trim().to_string();
+        let body = if let Some(inv_s) = trimmed.find("<atem:invoke") {
+            let rest = &trimmed[inv_s..];
+            let tag_end = rest.find('>')?;
+            let open_tag = &rest[..tag_end];
+            if let Some(np) = open_tag.find("name=\"") {
+                let nr = &open_tag[np + 6..];
+                if let Some(ne) = nr.find('"') {
+                    let parsed_name = nr[..ne].trim();
+                    if !parsed_name.is_empty() {
+                        name = parsed_name.to_string();
+                    }
+                }
+            }
+            let b = &rest[tag_end + 1..];
+            if let Some(ce) = b.find("</atem:invoke") {
+                &b[..ce]
+            } else {
+                b
+            }
+        } else {
+            trimmed
+        };
+        if (name.is_empty() || name == "tool") && allowed_tools.len() == 1 {
+            name = allowed_tools[0].clone();
+        }
+        if name.is_empty() {
+            return None;
+        }
+        if !allowed_tools.is_empty() && !allowed_tools.iter().any(|a| a == &name) {
+            return None;
+        }
+        let mut map = serde_json::Map::new();
+        let mut cursor = body;
+        while let Some(ps) = cursor.find("<atem:parameter") {
+            let p_rest = &cursor[ps..];
+            let Some(p_tag_end) = p_rest.find('>') else { break };
+            let p_tag = &p_rest[..p_tag_end];
+            let key = if let Some(kp) = p_tag.find("name=\"") {
+                let kr = &p_tag[kp + 6..];
+                kr.find('"').map(|ke| kr[..ke].to_string()).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let val_start = &p_rest[p_tag_end + 1..];
+            let (v_str, next_cursor) = if let Some(pe) = val_start.find("</atem:parameter>") {
+                (&val_start[..pe], &val_start[pe + "</atem:parameter>".len()..])
+            } else if let Some(pe) = val_start.find("</atem:parameter") {
+                (&val_start[..pe], &val_start[pe + "</atem:parameter".len()..])
+            } else {
+                (val_start, "")
+            };
+            let v_trim = v_str.trim();
+            let jval = if v_trim == "true"
+                || v_trim == "false"
+                || v_trim == "null"
+                || v_trim.starts_with('{')
+                || v_trim.starts_with('[')
+                || (v_trim.len() <= 24 && v_trim.parse::<f64>().is_ok() && v_trim == v_str)
+            {
+                serde_json::from_str::<Value>(v_trim).unwrap_or_else(|_| Value::String(v_str.to_string()))
+            } else {
+                Value::String(v_str.to_string())
+            };
+            if !key.is_empty() {
+                map.insert(key, jval);
+            }
+            cursor = next_cursor;
+        }
+        let args = serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".to_string());
+        return Some(ParsedToolCall { id: cid, name, arguments: args });
+    }
+    parse_single_tool_call(trimmed, hint, allowed_tools, cid)
+}
+
 pub struct InklingStreamParser {
     pub mode: StreamMode,
     xml_mode: bool,
+    muse_mode: bool,
     tok_think_open: Option<u32>,
     tok_think_close: Option<u32>,
     tok_tc_open: Option<u32>,
     tok_tc_close: Option<u32>,
+    tok_mg_start: Option<u32>,
+    tok_mg_message: Option<u32>,
+    tok_mg_eom: Option<u32>,
+    tok_mg_eot: Option<u32>,
     thinking_ids: Vec<u32>,
     thinking_win: usize,
     thinking_prefix_len: usize,
@@ -882,10 +970,15 @@ impl InklingStreamParser {
         Self {
             mode: if initial_thinking { StreamMode::Thinking } else { StreamMode::Text },
             xml_mode: false,
+            muse_mode: false,
             tok_think_open: None,
             tok_think_close: None,
             tok_tc_open: None,
             tok_tc_close: None,
+            tok_mg_start: None,
+            tok_mg_message: None,
+            tok_mg_eom: None,
+            tok_mg_eot: None,
             thinking_ids: Vec::new(),
             thinking_win: 0,
             thinking_prefix_len: 0,
@@ -911,7 +1004,18 @@ impl InklingStreamParser {
         allowed_tools: Vec<String>,
     ) -> Self {
         let mut s = Self::new(initial_thinking, call_prefix, allowed_tools);
-        if arch != rad_core::ArchKind::Inkling2 {
+        if arch == rad_core::ArchKind::MuseGlimmer {
+            s.muse_mode = true;
+            s.tok_mg_start = tok.token_to_id("<|start|>");
+            s.tok_mg_message = tok.token_to_id("<|message|>");
+            s.tok_mg_eom = tok.token_to_id("<|eom|>");
+            s.tok_mg_eot = tok.token_to_id("<|eot|>");
+            s.mode = if initial_thinking || !s.allowed_tools.is_empty() {
+                StreamMode::PendingHeader
+            } else {
+                StreamMode::Text
+            };
+        } else if arch != rad_core::ArchKind::Inkling2 {
             s.xml_mode = true;
             s.tok_think_open = tok.token_to_id("<think>");
             s.tok_think_close = tok.token_to_id("</think>");
@@ -925,7 +1029,7 @@ impl InklingStreamParser {
         if self.tool_ids.is_empty() {
             return None;
         }
-        let payload = tok.decode(&self.tool_ids, true).unwrap_or_default();
+        let payload = tok.decode(&self.tool_ids, !self.muse_mode).unwrap_or_default();
         self.tool_ids.clear();
         let idx = self.emitted_calls.len();
         let cid = format!("{}_{}", self.call_prefix, idx);
@@ -933,7 +1037,9 @@ impl InklingStreamParser {
         let inline_after_text = self.tool_inline_after_text;
         let raw_prefix_text = std::mem::take(&mut self.tool_inline_prefix);
         self.tool_inline_after_text = false;
-        let parsed = if self.xml_mode {
+        let parsed = if self.muse_mode {
+            parse_muse_atem_tool_call(&payload, &hint, &self.allowed_tools, cid)
+        } else if self.xml_mode {
             parse_qwen_xml_tool_call(&payload, &self.allowed_tools, cid)
         } else {
             parse_single_tool_call(&payload, &hint, &self.allowed_tools, cid)
@@ -955,6 +1061,62 @@ impl InklingStreamParser {
 
     pub fn push_token(&mut self, t: u32, tok: &Tokenizer) -> Vec<StreamDelta> {
         let mut out = Vec::new();
+        if self.muse_mode {
+            if self.tok_mg_start == Some(t) || self.tok_mg_eom == Some(t) || self.tok_mg_eot == Some(t) {
+                if matches!(self.mode, StreamMode::ToolText | StreamMode::ToolJson) {
+                    if let Some(tc) = self.flush_tool(tok) {
+                        out.push(StreamDelta::ToolCall(tc));
+                    }
+                }
+                self.header_ids.clear();
+                self.mode = StreamMode::PendingHeader;
+                return out;
+            }
+            if self.tok_mg_message == Some(t) {
+                let hdr = tok.decode(&self.header_ids, false).unwrap_or_default();
+                self.header_ids.clear();
+                let recip = hdr
+                    .split("to=")
+                    .nth(1)
+                    .map(|s| s.split_whitespace().next().unwrap_or("").trim())
+                    .unwrap_or("");
+                match recip {
+                    "self" => {
+                        self.mode = StreamMode::Thinking;
+                    }
+                    "user" | "commentary" | "" => {
+                        self.mode = StreamMode::Text;
+                    }
+                    tool_name => {
+                        self.tool_name_hint = tool_name.to_string();
+                        self.tool_ids.clear();
+                        self.mode = StreamMode::ToolText;
+                    }
+                }
+                return out;
+            }
+            match self.mode {
+                StreamMode::Thinking => {
+                    self.thinking_ids.push(t);
+                    if let Some(s) = decode_incremental_delta(&self.thinking_ids, &mut self.thinking_win, &mut self.thinking_prefix_len, tok) {
+                        out.push(StreamDelta::Reasoning(s));
+                    }
+                }
+                StreamMode::Text => {
+                    self.text_ids.push(t);
+                    if let Some(s) = decode_incremental_delta(&self.text_ids, &mut self.text_win, &mut self.text_prefix_len, tok) {
+                        out.push(StreamDelta::Text(s));
+                    }
+                }
+                StreamMode::PendingHeader => {
+                    self.header_ids.push(t);
+                }
+                StreamMode::ToolJson | StreamMode::ToolText => {
+                    self.tool_ids.push(t);
+                }
+            }
+            return out;
+        }
         if self.xml_mode {
             if self.tok_think_open == Some(t) {
                 self.mode = StreamMode::Thinking;
@@ -1351,5 +1513,31 @@ mod tests {
         };
         assert!(!p_pen.is_greedy());
         assert_eq!(sample_from_logits(&logits, &[42], &mut p_pen), 99);
+    }
+
+    #[test]
+    fn parse_muse_atem_tool_calls() {
+        let allowed = vec!["get_weather".to_string()];
+        let tc = parse_muse_atem_tool_call(
+            "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Tokyo</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            "get_weather",
+            &allowed,
+            "c0".into(),
+        )
+        .unwrap();
+        assert_eq!(tc.name, "get_weather");
+        let v: Value = serde_json::from_str(&tc.arguments).unwrap();
+        assert_eq!(v["city"], "Tokyo");
+        assert_eq!(v["days"], 3);
+
+        let tc2 = parse_muse_atem_tool_call(
+            "<atem:parameter name=\"city\">Paris</atem:parameter",
+            "get_weather",
+            &allowed,
+            "c1".into(),
+        )
+        .unwrap();
+        assert_eq!(tc2.name, "get_weather");
+        assert_eq!(tc2.arguments, r#"{"city":"Paris"}"#);
     }
 }

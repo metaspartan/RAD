@@ -257,75 +257,211 @@ pub struct UBTreeDrafter {
 
 unsafe impl Send for UBTreeDrafter {}
 
-impl UBTreeDrafter {
-    pub fn load(path: &Path, max_ctx: usize, prefer_q4: bool) -> Result<Self> {
-        let cfg_path = if path.is_dir() {
-            path.join("config.json")
-        } else {
-            path.parent().unwrap_or_else(|| Path::new(".")).join("config.json")
-        };
-        let cfg_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
-        let df = &cfg_val["dflash_config"];
-        let ubt = if cfg_val.get("ubtree_config").is_some() {
-            &cfg_val["ubtree_config"]
-        } else {
-            &df["bigram_selector"]
-        };
-
-        let n_layers = cfg_val["num_hidden_layers"].as_u64().unwrap_or(5) as usize;
-        let n_embd = cfg_val["hidden_size"].as_u64().unwrap_or(5120) as usize;
-        let n_head = cfg_val["num_attention_heads"].as_u64().unwrap_or(24) as usize;
-        let n_head_kv = cfg_val["num_key_value_heads"].as_u64().unwrap_or(4) as usize;
-        let dh = cfg_val["head_dim"].as_u64().unwrap_or((n_embd / n_head) as u64) as usize;
-        let n_ff = cfg_val["intermediate_size"].as_u64().unwrap_or(17408) as usize;
-        let vocab_size = cfg_val["vocab_size"].as_u64().unwrap_or(248320) as usize;
-        let block_size = df["block_size"]
-            .as_u64()
-            .or_else(|| cfg_val["block_size"].as_u64())
-            .unwrap_or(16) as usize;
-        let mask_token_id = df["mask_token_id"]
-            .as_i64()
-            .or_else(|| cfg_val["mask_token_id"].as_i64())
-            .unwrap_or(248319) as i32;
-        let target_layer_ids: Vec<usize> = df["target_layer_ids"]
-            .as_array()
-            .or_else(|| cfg_val["target_layer_ids"].as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect())
-            .unwrap_or_else(|| vec![5, 19, 33, 47, 61]);
-        let rank = df["selector_rank"]
-            .as_u64()
-            .or_else(|| ubt["rank"].as_u64())
-            .unwrap_or(256) as usize;
-        let candidate_k = (df["selector_top_k"]
-            .as_u64()
-            .or_else(|| ubt["candidate_k"].as_u64())
-            .unwrap_or(64) as usize)
-            .min(64);
-        let supertree_width = ubt["tree_supertree_width"].as_u64().unwrap_or(12) as usize;
-        let default_tree_nodes = (ubt["tree_budget"].as_u64().unwrap_or(31) as usize + 1).min(32);
-        let depth_bonus = ubt["tree_depth_bonus"].as_f64().unwrap_or(0.0) as f32;
-        let fac_hidden = ubt["factorizer_hidden_width"].as_u64().unwrap_or(512) as usize;
-        let is_causal = cfg_val["is_causal"].as_bool().unwrap_or(false);
-        let conv_group_size = df["conv_group_size"].as_u64().unwrap_or(16) as usize;
-        let final_softcap = df["final_logit_softcapping"].as_f64().unwrap_or(0.0) as f32;
-        let rope_theta = cfg_val["rope_theta"]
-            .as_f64()
-            .or_else(|| cfg_val["rope_parameters"]["rope_theta"].as_f64())
-            .unwrap_or(10_000_000.0) as f32;
-        let eps = cfg_val["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
-        let sw_val = cfg_val["sliding_window"].as_u64().unwrap_or(0) as i32;
-        let mut swa_windows = vec![0i32; n_layers];
-        if sw_val > 0 {
-            if let Some(lt) = cfg_val["layer_types"].as_array() {
-                for (i, entry) in lt.iter().enumerate().take(n_layers) {
-                    if entry.as_str().map(|s| s.contains("sliding")).unwrap_or(false) {
-                        swa_windows[i] = sw_val;
-                    }
+fn load_bf16_dev(src: &WeightSource, name: &str) -> Result<DevBuf> {
+    if let WeightSource::Gguf(g, _, _) = src {
+        if let Some(t) = g.tensors.get(name) {
+            if t.ggml_type == 30 {
+                if let Some(bytes) = g.tensor_bytes(name) {
+                    return crate::weights::upload_bytes(bytes);
                 }
             }
         }
+    }
+    let lin = src.load_linear_gpu(name, None, LinearFormat::Bf16)?;
+    if lin.fmt == LinearFormat::Bf16 {
+        return Ok(lin.w);
+    }
+    let vals = src.load_f32(name)?;
+    let bf: Vec<u16> = vals.iter().map(|&v| crate::weights::dequant::f32_to_bf16(v)).collect();
+    let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
+    crate::weights::upload_bytes(raw)
+}
 
+impl UBTreeDrafter {
+    pub fn load(path: &Path, max_ctx: usize, prefer_q4: bool) -> Result<Self> {
         let src = WeightSource::open(path)?;
+        let is_gguf = src.is_gguf();
+        let (
+            n_layers,
+            n_embd,
+            n_head,
+            n_head_kv,
+            dh,
+            n_ff,
+            vocab_size,
+            block_size,
+            mask_token_id,
+            target_layer_ids,
+            rank,
+            candidate_k,
+            supertree_width,
+            default_tree_nodes,
+            depth_bonus,
+            fac_hidden,
+            is_causal,
+            conv_group_size,
+            final_softcap,
+            rope_theta,
+            eps,
+            swa_windows,
+        ) = if let WeightSource::Gguf(ref g, _, _) = src {
+            let p = g.kv_str("general.architecture").unwrap_or("dflash");
+            let n_layers = g.kv_u64(&format!("{p}.block_count")).unwrap_or(5) as usize;
+            let n_embd = g.kv_u64(&format!("{p}.embedding_length")).unwrap_or(6656) as usize;
+            let n_head = g.kv_u64(&format!("{p}.attention.head_count")).unwrap_or(32) as usize;
+            let n_head_kv = g.kv_u64(&format!("{p}.attention.head_count_kv")).unwrap_or(8) as usize;
+            let dh = g.kv_u64(&format!("{p}.attention.key_length")).map(|v| v as usize).unwrap_or(n_embd / n_head.max(1));
+            let n_ff = g.kv_u64(&format!("{p}.feed_forward_length")).unwrap_or(n_embd as u64 * 3) as usize;
+            let vocab_size = g
+                .tensors
+                .get("selector_predecessor.weight")
+                .map(|t| t.dims[1] as usize)
+                .or_else(|| g.kv_u64(&format!("{p}.vocab_size")).map(|v| v as usize))
+                .unwrap_or(202048);
+            let block_size = g.kv_u64(&format!("{p}.block_size")).unwrap_or(16) as usize;
+            let mask_token_id = g
+                .kv_u64("tokenizer.ggml.mask_token_id")
+                .or_else(|| g.kv_u64(&format!("{p}.mask_token_id")))
+                .unwrap_or(201818) as i32;
+            let target_layer_ids: Vec<usize> = g
+                .kv_u32_arr(&format!("{p}.target_layers"))
+                .map(|a| a.into_iter().map(|v| (v as usize).saturating_sub(1)).collect())
+                .unwrap_or_else(|| vec![1, 13, 25, 37, 49]);
+            let rank = g.kv_u64(&format!("{p}.selector_rank")).unwrap_or(256) as usize;
+            let candidate_k = (g.kv_u64(&format!("{p}.selector_top_k")).unwrap_or(16) as usize).min(64);
+            let is_causal = g.kv_bool(&format!("{p}.attention.causal")).unwrap_or(false);
+            let conv_group_size = g.kv_u64(&format!("{p}.conv_group_size")).unwrap_or(16) as usize;
+            let final_softcap = g.kv_f32(&format!("{p}.final_logit_softcapping")).unwrap_or(0.0);
+            let rope_theta = g.kv_f32(&format!("{p}.rope.freq_base")).unwrap_or(500_000.0);
+            let eps = g.kv_f32(&format!("{p}.attention.layer_norm_rms_epsilon")).unwrap_or(1e-5);
+            let sw_val = g.kv_u64(&format!("{p}.attention.sliding_window")).unwrap_or(0) as i32;
+            let mut swa_windows = vec![0i32; n_layers];
+            if sw_val > 0 {
+                if let Some(pat) = g.kv_bool_arr(&format!("{p}.attention.sliding_window_pattern")) {
+                    for (i, &v) in pat.iter().enumerate().take(n_layers) {
+                        if v {
+                            swa_windows[i] = sw_val;
+                        }
+                    }
+                } else {
+                    swa_windows.fill(sw_val);
+                }
+            }
+            (
+                n_layers,
+                n_embd,
+                n_head,
+                n_head_kv,
+                dh,
+                n_ff,
+                vocab_size,
+                block_size,
+                mask_token_id,
+                target_layer_ids,
+                rank,
+                candidate_k,
+                12usize,
+                block_size,
+                0.0f32,
+                512usize,
+                is_causal,
+                conv_group_size,
+                final_softcap,
+                rope_theta,
+                eps,
+                swa_windows,
+            )
+        } else {
+            let cfg_path = if path.is_dir() {
+                path.join("config.json")
+            } else {
+                path.parent().unwrap_or_else(|| Path::new(".")).join("config.json")
+            };
+            let cfg_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
+            let df = &cfg_val["dflash_config"];
+            let ubt = if cfg_val.get("ubtree_config").is_some() {
+                &cfg_val["ubtree_config"]
+            } else {
+                &df["bigram_selector"]
+            };
+            let n_layers = cfg_val["num_hidden_layers"].as_u64().unwrap_or(5) as usize;
+            let n_embd = cfg_val["hidden_size"].as_u64().unwrap_or(5120) as usize;
+            let n_head = cfg_val["num_attention_heads"].as_u64().unwrap_or(24) as usize;
+            let n_head_kv = cfg_val["num_key_value_heads"].as_u64().unwrap_or(4) as usize;
+            let dh = cfg_val["head_dim"].as_u64().unwrap_or((n_embd / n_head) as u64) as usize;
+            let n_ff = cfg_val["intermediate_size"].as_u64().unwrap_or(17408) as usize;
+            let vocab_size = cfg_val["vocab_size"].as_u64().unwrap_or(248320) as usize;
+            let block_size = df["block_size"]
+                .as_u64()
+                .or_else(|| cfg_val["block_size"].as_u64())
+                .unwrap_or(16) as usize;
+            let mask_token_id = df["mask_token_id"]
+                .as_i64()
+                .or_else(|| cfg_val["mask_token_id"].as_i64())
+                .unwrap_or(248319) as i32;
+            let target_layer_ids: Vec<usize> = df["target_layer_ids"]
+                .as_array()
+                .or_else(|| cfg_val["target_layer_ids"].as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect())
+                .unwrap_or_else(|| vec![5, 19, 33, 47, 61]);
+            let rank = df["selector_rank"]
+                .as_u64()
+                .or_else(|| ubt["rank"].as_u64())
+                .unwrap_or(256) as usize;
+            let candidate_k = (df["selector_top_k"]
+                .as_u64()
+                .or_else(|| ubt["candidate_k"].as_u64())
+                .unwrap_or(64) as usize)
+                .min(64);
+            let supertree_width = ubt["tree_supertree_width"].as_u64().unwrap_or(12) as usize;
+            let default_tree_nodes = (ubt["tree_budget"].as_u64().unwrap_or(31) as usize + 1).min(32);
+            let depth_bonus = ubt["tree_depth_bonus"].as_f64().unwrap_or(0.0) as f32;
+            let fac_hidden = ubt["factorizer_hidden_width"].as_u64().unwrap_or(512) as usize;
+            let is_causal = cfg_val["is_causal"].as_bool().unwrap_or(false);
+            let conv_group_size = df["conv_group_size"].as_u64().unwrap_or(16) as usize;
+            let final_softcap = df["final_logit_softcapping"].as_f64().unwrap_or(0.0) as f32;
+            let rope_theta = cfg_val["rope_theta"]
+                .as_f64()
+                .or_else(|| cfg_val["rope_parameters"]["rope_theta"].as_f64())
+                .unwrap_or(10_000_000.0) as f32;
+            let eps = cfg_val["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
+            let sw_val = cfg_val["sliding_window"].as_u64().unwrap_or(0) as i32;
+            let mut swa_windows = vec![0i32; n_layers];
+            if sw_val > 0 {
+                if let Some(lt) = cfg_val["layer_types"].as_array() {
+                    for (i, entry) in lt.iter().enumerate().take(n_layers) {
+                        if entry.as_str().map(|s| s.contains("sliding")).unwrap_or(false) {
+                            swa_windows[i] = sw_val;
+                        }
+                    }
+                }
+            }
+            (
+                n_layers,
+                n_embd,
+                n_head,
+                n_head_kv,
+                dh,
+                n_ff,
+                vocab_size,
+                block_size,
+                mask_token_id,
+                target_layer_ids,
+                rank,
+                candidate_k,
+                supertree_width,
+                default_tree_nodes,
+                depth_bonus,
+                fac_hidden,
+                is_causal,
+                conv_group_size,
+                final_softcap,
+                rope_theta,
+                eps,
+                swa_windows,
+            )
+        };
+
         let lin_fmt = match std::env::var("RAD_UBTREE_FMT").ok().as_deref() {
             Some("bf16") => LinearFormat::Bf16,
             Some("f32") => LinearFormat::F32,
@@ -341,12 +477,14 @@ impl UBTreeDrafter {
             _ => LinearFormat::Q8_0,
         };
         let fc = src.load_linear_gpu("fc.weight", None, fc_fmt)?;
-        let hidden_norm = src.load_f32_dev("hidden_norm.weight")?;
-        let output_norm = src.load_f32_dev("norm.weight")?;
+        let hidden_norm = src.load_f32_dev_first(&["enc.output_norm.weight", "hidden_norm.weight"])?;
+        let output_norm = src.load_f32_dev_first(&["output_norm.weight", "norm.weight"])?;
 
         let has_selector = src.has_tensor("ubtree_selector.hidden_projection.weight")
             || src.has_tensor("bigram_selector.hidden_projection.weight");
-        let has_df2_selector = !has_selector && src.has_tensor("candidate_selector.hidden_projection.weight");
+        let has_df2_selector = !has_selector
+            && (src.has_tensor("candidate_selector.hidden_projection.weight")
+                || src.has_tensor("selector_hidden.weight"));
         let is_pure_dflash = !has_selector && !has_df2_selector;
         let df2_tree_b = std::env::var("RAD_TREE_B")
             .ok()
@@ -361,9 +499,18 @@ impl UBTreeDrafter {
         };
         let max_uniq = if has_selector { (block_size * candidate_k + 4).max(1024) } else { 0 };
         let df2_selector = if has_df2_selector {
-            let hidden_proj = src.load_linear_gpu("candidate_selector.hidden_projection.weight", None, LinearFormat::Q8_0)?;
-            let pred_cb = src.load_linear_gpu("candidate_selector.predecessor_codebook", None, LinearFormat::Bf16)?.w;
-            let succ_cb = src.load_linear_gpu("candidate_selector.successor_codebook", None, LinearFormat::Bf16)?.w;
+            let (sh_n, sp_n, ss_n) = if src.has_tensor("selector_hidden.weight") {
+                ("selector_hidden.weight", "selector_predecessor.weight", "selector_successor.weight")
+            } else {
+                (
+                    "candidate_selector.hidden_projection.weight",
+                    "candidate_selector.predecessor_codebook",
+                    "candidate_selector.successor_codebook",
+                )
+            };
+            let hidden_proj = src.load_linear_gpu(sh_n, None, LinearFormat::Q8_0)?;
+            let pred_cb = load_bf16_dev(&src, sp_n)?;
+            let succ_cb = load_bf16_dev(&src, ss_n)?;
             let evict_alpha = std::env::var("RAD_EVICT_ALPHA")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
@@ -444,44 +591,81 @@ impl UBTreeDrafter {
         let kv_bytes = kv_cap * n_head_kv * dh * 2;
         let mut layers = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
-            let p = format!("layers.{i}");
             let mut k_cache = dev_alloc(kv_bytes)?;
             let mut v_cache = dev_alloc(kv_bytes)?;
             let _ = k_cache.zero();
             let _ = v_cache.zero();
-            let q_norm = src.load_f32_dev(&format!("{p}.self_attn.q_norm.weight")).ok();
-            let k_norm = src.load_f32_dev(&format!("{p}.self_attn.k_norm.weight")).ok();
-            let attn_conv_base = src.load_f32_dev(&format!("{p}.attention_conv.base_kernel")).ok();
-            let attn_conv_proj = if src.has_tensor(&format!("{p}.attention_conv.kernel_projection.weight")) {
-                Some(src.load_linear_gpu(&format!("{p}.attention_conv.kernel_projection.weight"), None, LinearFormat::Q8_0)?)
+            if is_gguf {
+                let p = format!("blk.{i}");
+                let q_norm = src.load_f32_dev(&format!("{p}.attn_q_norm.weight")).ok();
+                let k_norm = src.load_f32_dev(&format!("{p}.attn_k_norm.weight")).ok();
+                let attn_conv_base = src.load_f32_dev(&format!("{p}.attn_conv_base")).ok();
+                let attn_conv_proj = if src.has_tensor(&format!("{p}.attn_conv_proj.weight")) {
+                    Some(src.load_linear_gpu(&format!("{p}.attn_conv_proj.weight"), None, LinearFormat::Q8_0)?)
+                } else {
+                    None
+                };
+                let mlp_conv_base = src.load_f32_dev(&format!("{p}.ffn_conv_base")).ok();
+                let mlp_conv_proj = if src.has_tensor(&format!("{p}.ffn_conv_proj.weight")) {
+                    Some(src.load_linear_gpu(&format!("{p}.ffn_conv_proj.weight"), None, LinearFormat::Q8_0)?)
+                } else {
+                    None
+                };
+                layers.push(UBTreeLayer {
+                    input_norm: src.load_f32_dev(&format!("{p}.attn_norm.weight"))?,
+                    post_attn_norm: src.load_f32_dev(&format!("{p}.ffn_norm.weight"))?,
+                    q_norm,
+                    k_norm,
+                    attn_conv_base,
+                    attn_conv_proj,
+                    mlp_conv_base,
+                    mlp_conv_proj,
+                    wq: src.load_linear_gpu(&format!("{p}.attn_q.weight"), None, lin_fmt)?,
+                    wk: src.load_linear_gpu(&format!("{p}.attn_k.weight"), None, lin_fmt)?,
+                    wv: src.load_linear_gpu(&format!("{p}.attn_v.weight"), None, lin_fmt)?,
+                    wo: src.load_linear_gpu(&format!("{p}.attn_output.weight"), None, lin_fmt)?,
+                    w_gate: src.load_linear_gpu(&format!("{p}.ffn_gate.weight"), None, lin_fmt)?,
+                    w_up: src.load_linear_gpu(&format!("{p}.ffn_up.weight"), None, lin_fmt)?,
+                    w_down: src.load_linear_gpu(&format!("{p}.ffn_down.weight"), None, lin_fmt)?,
+                    k_cache,
+                    v_cache,
+                });
             } else {
-                None
-            };
-            let mlp_conv_base = src.load_f32_dev(&format!("{p}.mlp_conv.base_kernel")).ok();
-            let mlp_conv_proj = if src.has_tensor(&format!("{p}.mlp_conv.kernel_projection.weight")) {
-                Some(src.load_linear_gpu(&format!("{p}.mlp_conv.kernel_projection.weight"), None, LinearFormat::Q8_0)?)
-            } else {
-                None
-            };
-            layers.push(UBTreeLayer {
-                input_norm: src.load_f32_dev(&format!("{p}.input_layernorm.weight"))?,
-                post_attn_norm: src.load_f32_dev(&format!("{p}.post_attention_layernorm.weight"))?,
-                q_norm,
-                k_norm,
-                attn_conv_base,
-                attn_conv_proj,
-                mlp_conv_base,
-                mlp_conv_proj,
-                wq: src.load_linear_gpu(&format!("{p}.self_attn.q_proj.weight"), None, lin_fmt)?,
-                wk: src.load_linear_gpu(&format!("{p}.self_attn.k_proj.weight"), None, lin_fmt)?,
-                wv: src.load_linear_gpu(&format!("{p}.self_attn.v_proj.weight"), None, lin_fmt)?,
-                wo: src.load_linear_gpu(&format!("{p}.self_attn.o_proj.weight"), None, lin_fmt)?,
-                w_gate: src.load_linear_gpu(&format!("{p}.mlp.gate_proj.weight"), None, lin_fmt)?,
-                w_up: src.load_linear_gpu(&format!("{p}.mlp.up_proj.weight"), None, lin_fmt)?,
-                w_down: src.load_linear_gpu(&format!("{p}.mlp.down_proj.weight"), None, lin_fmt)?,
-                k_cache,
-                v_cache,
-            });
+                let p = format!("layers.{i}");
+                let q_norm = src.load_f32_dev(&format!("{p}.self_attn.q_norm.weight")).ok();
+                let k_norm = src.load_f32_dev(&format!("{p}.self_attn.k_norm.weight")).ok();
+                let attn_conv_base = src.load_f32_dev(&format!("{p}.attention_conv.base_kernel")).ok();
+                let attn_conv_proj = if src.has_tensor(&format!("{p}.attention_conv.kernel_projection.weight")) {
+                    Some(src.load_linear_gpu(&format!("{p}.attention_conv.kernel_projection.weight"), None, LinearFormat::Q8_0)?)
+                } else {
+                    None
+                };
+                let mlp_conv_base = src.load_f32_dev(&format!("{p}.mlp_conv.base_kernel")).ok();
+                let mlp_conv_proj = if src.has_tensor(&format!("{p}.mlp_conv.kernel_projection.weight")) {
+                    Some(src.load_linear_gpu(&format!("{p}.mlp_conv.kernel_projection.weight"), None, LinearFormat::Q8_0)?)
+                } else {
+                    None
+                };
+                layers.push(UBTreeLayer {
+                    input_norm: src.load_f32_dev(&format!("{p}.input_layernorm.weight"))?,
+                    post_attn_norm: src.load_f32_dev(&format!("{p}.post_attention_layernorm.weight"))?,
+                    q_norm,
+                    k_norm,
+                    attn_conv_base,
+                    attn_conv_proj,
+                    mlp_conv_base,
+                    mlp_conv_proj,
+                    wq: src.load_linear_gpu(&format!("{p}.self_attn.q_proj.weight"), None, lin_fmt)?,
+                    wk: src.load_linear_gpu(&format!("{p}.self_attn.k_proj.weight"), None, lin_fmt)?,
+                    wv: src.load_linear_gpu(&format!("{p}.self_attn.v_proj.weight"), None, lin_fmt)?,
+                    wo: src.load_linear_gpu(&format!("{p}.self_attn.o_proj.weight"), None, lin_fmt)?,
+                    w_gate: src.load_linear_gpu(&format!("{p}.mlp.gate_proj.weight"), None, lin_fmt)?,
+                    w_up: src.load_linear_gpu(&format!("{p}.mlp.up_proj.weight"), None, lin_fmt)?,
+                    w_down: src.load_linear_gpu(&format!("{p}.mlp.down_proj.weight"), None, lin_fmt)?,
+                    k_cache,
+                    v_cache,
+                });
+            }
         }
 
         let inj_chunk = if total_b > (24usize << 30) { 1024usize } else { 256usize };
@@ -1335,7 +1519,7 @@ impl UBTreeDrafter {
         let b = self.block_size;
         let n_embd = self.n_embd;
         let n_embd_i = n_embd as i32;
-        target.embed_tokens_into_dev_on(s, self.d_toks.ptr as *const i32, self.x.ptr as *mut f32, b)?;
+        target.embed_tokens_raw_into_dev_on(s, self.d_toks.ptr as *const i32, self.x.ptr as *mut f32, b)?;
         let can_fuse_q8 = (!cfg!(target_os = "macos") || b == 1) && n_embd <= 8192 && (n_embd & 31) == 0;
         let can_act_q8 = !cfg!(target_os = "macos") && (self.n_ff & 31) == 0;
 
@@ -1643,14 +1827,15 @@ impl UBTreeDrafter {
                     if !target.try_lm_head_screen_topk16_sub_on(gs, hp, this.xq_buf.ptr, depth_count, df2_sub_mode, df2_sub_n, df2.d_cand_ids.ptr as *mut i32, df2.d_cand_vals.ptr as *mut f32) {
                         anyhow::bail!("screen failed");
                     }
+                    let eff_softcap = if df2.softcap > 0.0 { df2.softcap } else { target.cfg.final_logit_softcap };
                     if df2_graph_mode > 1 {
                         unsafe {
-                            ops::rad_dflash2_select_tree(gs, df2.d_cand_ids.ptr as *const i32, df2.d_cand_vals.ptr as *const f32, df2.h_proj.ptr as *const f32, df2.pred_cb.ptr as *const u16, df2.succ_cb.ptr as *const u16, df2.d_draft_toks.ptr as *mut i32, df2.d_tree_parent.ptr as *mut i32, df2.d_tree_depth.ptr as *mut i32, df2.d_tree_anc32.ptr as *mut u32, df2.d_best_b.ptr as *mut i32, b as i32, df2_graph_mode as i32, rank as i32, df2.softcap, df2.evict_alpha);
+                            ops::rad_dflash2_select_tree(gs, df2.d_cand_ids.ptr as *const i32, df2.d_cand_vals.ptr as *const f32, df2.h_proj.ptr as *const f32, df2.pred_cb.ptr as *const u16, df2.succ_cb.ptr as *const u16, df2.d_draft_toks.ptr as *mut i32, df2.d_tree_parent.ptr as *mut i32, df2.d_tree_depth.ptr as *mut i32, df2.d_tree_anc32.ptr as *mut u32, df2.d_best_b.ptr as *mut i32, b as i32, df2_graph_mode as i32, rank as i32, eff_softcap, df2.evict_alpha);
                         }
                     } else {
                         let eff_evict_alpha = if df2.evict_alpha > 0.0 && target.cfg.n_expert >= 128 { 1.0 + df2.evict_alpha } else { df2.evict_alpha };
                         unsafe {
-                            ops::rad_dflash2_select_path(gs, df2.d_cand_ids.ptr as *const i32, df2.d_cand_vals.ptr as *const f32, df2.h_proj.ptr as *const f32, df2.pred_cb.ptr as *const u16, df2.succ_cb.ptr as *const u16, df2.d_draft_toks.ptr as *mut i32, df2.d_best_b.ptr as *mut i32, 1, b as i32, rank as i32, df2.softcap, eff_evict_alpha);
+                            ops::rad_dflash2_select_path(gs, df2.d_cand_ids.ptr as *const i32, df2.d_cand_vals.ptr as *const f32, df2.h_proj.ptr as *const f32, df2.pred_cb.ptr as *const u16, df2.succ_cb.ptr as *const u16, df2.d_draft_toks.ptr as *mut i32, df2.d_best_b.ptr as *mut i32, 1, b as i32, rank as i32, eff_softcap, eff_evict_alpha);
                         }
                     }
                 }
@@ -1749,6 +1934,7 @@ impl UBTreeDrafter {
                 dev_copy_from(&mut df2.d_cand_ids, ib, Some(s))?;
                 dev_copy_from(&mut df2.d_cand_vals, vb, Some(s))?;
             }
+            let eff_softcap = if df2.softcap > 0.0 { df2.softcap } else { target.cfg.final_logit_softcap };
             if use_tree {
                 let tb_n = (if df2.tree_b > 0 { df2.tree_b } else { tree_nodes }).clamp(b, 32);
                 unsafe {
@@ -1767,7 +1953,7 @@ impl UBTreeDrafter {
                         b as i32,
                         tb_n as i32,
                         rank as i32,
-                        df2.softcap,
+                        eff_softcap,
                         df2.evict_alpha,
                     );
                     rad_hip::hipStreamSynchronize(s);
@@ -1805,7 +1991,7 @@ impl UBTreeDrafter {
                         1,
                         b as i32,
                         rank as i32,
-                        df2.softcap,
+                        eff_softcap,
                         eff_evict_alpha,
                     );
                     rad_hip::hipStreamSynchronize(s);

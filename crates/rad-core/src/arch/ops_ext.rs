@@ -173,6 +173,50 @@ extern "C" {
         n_kv: i32,
         k_dim: i32,
     ) -> i32;
+    #[cfg(target_os = "macos")]
+    pub fn rad_llm_qkvg_q4_b1(
+        s: HipStream,
+        wq: *const u8,
+        wk: *const u8,
+        wv: *const u8,
+        wg: *const u8,
+        xq: *const core::ffi::c_void,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        v_out: *mut f32,
+        g_out: *mut f32,
+        n_q: i32,
+        n_kv: i32,
+        n_g: i32,
+        k_dim: i32,
+    ) -> i32;
+    #[cfg(target_os = "macos")]
+    pub fn rad_llm_qkvg_q4_b4(
+        s: HipStream,
+        wq: *const u8,
+        wk: *const u8,
+        wv: *const u8,
+        wg: *const u8,
+        xq: *const core::ffi::c_void,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        v_out: *mut f32,
+        g_out: *mut f32,
+        n_q: i32,
+        n_kv: i32,
+        n_g: i32,
+        k_dim: i32,
+        b: i32,
+    ) -> i32;
+    #[cfg(target_os = "macos")]
+    pub fn rad_llm_elem_gate_mul_q8(
+        s: HipStream,
+        attn_in: *const f32,
+        gate: *const f32,
+        out_q8: *mut core::ffi::c_void,
+        n: i32,
+        b: i32,
+    ) -> i32;
     pub fn rad_llm_gu_act_q2_0_b1(
         s: HipStream,
         w_gate: *const u8,

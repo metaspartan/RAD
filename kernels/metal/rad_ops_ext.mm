@@ -879,19 +879,32 @@ int rad_llm_head_gate_mul(hipStream_t s, float* attn_out, const float* gate_logi
 
 extern "C" int rad_nax_rmsnorm_to_i8_try(hipStream_t s, const float* x, const float* w, void* q8_out, int n, int b, float eps, float offset);
 extern "C" int rad_quantize_q8_1(hipStream_t s, const float* x, void* y, int k, int b);
+extern "C" void* rad_mtl_alloc_xf16_for_f32(const void* xq, const float* x, int k, int b);
 
 int rad_llm_post_res_rmsnorm_q8(hipStream_t s, float* cur, const float* delta, const float* post_w, const float* norm_w, float* norm_out, void* q8_out, int n, int b, float eps, float weight_offset, int write_q8) {
-    if (write_q8 != 0 && delta == nullptr && q8_out != nullptr && rad_nax_rmsnorm_to_i8_try(s, cur, norm_w, q8_out, n, b, eps, weight_offset)) {
+    int want_q8 = (write_q8 & 1) != 0 ? 1 : 0;
+    int post_mode = (post_w != nullptr) ? (((write_q8 & 2) != 0) ? 2 : 1) : 0;
+    if (want_q8 != 0 && delta == nullptr && q8_out != nullptr && rad_nax_rmsnorm_to_i8_try(s, cur, norm_w, q8_out, n, b, eps, weight_offset)) {
         return 0;
     }
-    int do_q8 = (write_q8 != 0 && b == 1 && q8_out != nullptr && (n & 31) == 0) ? 1 : 0;
-    if (do_q8 != 0) {
-        rad_mtl_invalidate_xf16(q8_out);
+    int do_q8 = 0;
+    void* dst_q = q8_out ? q8_out : (void*)norm_out;
+    if (want_q8 != 0 && q8_out != nullptr && (n & 31) == 0 && n <= 8192) {
+        if (b == 1) {
+            do_q8 = 1;
+            rad_mtl_invalidate_xf16(q8_out);
+        } else if (b >= 2 && b < 512 && rad_mtl_has_nax() && rad_mtl_has_tp_q4()) {
+            void* xh = rad_mtl_alloc_xf16_for_f32(q8_out, norm_out, n, b);
+            if (xh != nullptr) {
+                dst_q = xh;
+                do_q8 = 2;
+            }
+        }
     }
-    const void* bufs[6] = {cur, delta ? delta : cur, post_w ? post_w : norm_w, norm_w, norm_out, q8_out ? q8_out : (void*)norm_out};
-    RadLlmPostResRmsParamsExt p{n, b, eps, weight_offset, delta != nullptr ? 1 : 0, post_w != nullptr ? 1 : 0, do_q8};
+    const void* bufs[6] = {cur, delta ? delta : cur, post_w ? post_w : norm_w, norm_w, norm_out, dst_q};
+    RadLlmPostResRmsParamsExt p{n, b, eps, weight_offset, delta != nullptr ? 1 : 0, post_mode, do_q8};
     rad_mtl_dispatch(s, "mtl_rad_llm_post_res_rmsnorm_q8", (uint32_t)b, 1, 1, 256, 1, 1, bufs, 6, &p, sizeof(p));
-    if (write_q8 != 0 && do_q8 == 0 && q8_out != nullptr && (n & 31) == 0) {
+    if (want_q8 != 0 && do_q8 == 0 && q8_out != nullptr && (n & 31) == 0) {
         rad_quantize_q8_1(s, norm_out, q8_out, n, b);
     }
     return 0;
@@ -907,6 +920,17 @@ int rad_llm_gu_act_q8_b1(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_
 }
 
 extern int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B);
+
+int rad_llm_qkvg_q4_b1(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const uint8_t* wg, const void* xq, float* q_out, float* k_out, float* v_out, float* g_out, int n_q, int n_kv, int n_g, int k_dim) {
+    if (!rad_mtl_has_nax() || !rad_mtl_is_tp_q4(wq) || !rad_mtl_is_tp_q4(wk) || !rad_mtl_is_tp_q4(wv) || !rad_mtl_is_tp_q4(wg) || (k_dim & 31) != 0) {
+        return 1;
+    }
+    struct { int n_q; int n_kv; int n_g; int k_dim; } p{n_q, n_kv, n_g, k_dim};
+    const void* bufs[9] = {wq, wk, wv, wg, xq, q_out, k_out, v_out, g_out};
+    uint32_t total_tiles = cdiv(n_q, 32) + 2u * cdiv(n_kv, 32) + cdiv(n_g, 32);
+    rad_mtl_dispatch(s, "mtl_nax_qkvg_q4_tp_b1", total_tiles, 1, 1, 128, 1, 1, bufs, 9, &p, sizeof(p));
+    return 0;
+}
 
 int rad_llm_qkv_b1(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q_out, float* k_out, float* v_out, int n_q, int n_kv, int k_dim) {
     bool tp_q = rad_mtl_has_nax() && rad_mtl_is_tp_q4(wq);
@@ -1051,23 +1075,29 @@ struct RadLlmActF16Params { int n; int B; int act_kind; };
 int rad_llm_act_mul_q8(hipStream_t s, const float* gate, const float* up, float* out_f32, void* out_q8, int n, int b, int act_kind, int write_q8) {
     int g_f16 = rad_mtl_consume_f16_out(gate);
     int u_f16 = rad_mtl_consume_f16_out(up);
-    if ((write_q8 == 1 || write_q8 == 2) && rad_mtl_has_nax() && b >= 512 && (n & 127) == 0 && n <= 4096 && rad_mtl_has_tp_q4()) {
+    if ((write_q8 == 1 || write_q8 == 2) && rad_mtl_has_nax() && b >= 512 && (n & 127) == 0 && n <= 32768 && rad_mtl_has_tp_q4()) {
         void* xi8 = nullptr;
         void* sx = nullptr;
         if (rad_mtl_alloc_xf16_i8_slot(out_q8, n, b, &xi8, &sx)) {
             RadLlmActF16Params fp{n, b, act_kind};
             const void* fbufs[4] = {gate, up, xi8, sx};
-            rad_mtl_dispatch(s, (g_f16 && u_f16) ? "mtl_rad_llm_act_mul_i8_f16" : "mtl_rad_llm_act_mul_i8", (uint32_t)b, 1, 1, 256, 1, 1, fbufs, 4, &fp, sizeof(fp));
+            const char* kname = (n <= 4096)
+                ? ((g_f16 && u_f16) ? "mtl_rad_llm_act_mul_i8_f16" : "mtl_rad_llm_act_mul_i8")
+                : ((g_f16 && u_f16) ? "mtl_rad_llm_act_mul_i8_f16_large" : "mtl_rad_llm_act_mul_i8_large");
+            rad_mtl_dispatch(s, kname, (uint32_t)b, 1, 1, 256, 1, 1, fbufs, 4, &fp, sizeof(fp));
             return 0;
         }
     }
-    if (write_q8 == 0 && rad_mtl_has_nax() && b >= 512 && (n & 127) == 0 && n <= 4096 && rad_mtl_has_tp_q4()) {
+    if (write_q8 == 0 && rad_mtl_has_nax() && b >= 512 && (n & 127) == 0 && n <= 32768 && rad_mtl_has_tp_q4()) {
         void* xi8 = nullptr;
         void* sx = nullptr;
         if (rad_mtl_alloc_pre_i8(out_f32, n, b, &xi8, &sx)) {
             RadLlmActF16Params fp{n, b, act_kind};
             const void* fbufs[4] = {gate, up, xi8, sx};
-            rad_mtl_dispatch(s, (g_f16 && u_f16) ? "mtl_rad_llm_act_mul_i8_f16" : "mtl_rad_llm_act_mul_i8", (uint32_t)b, 1, 1, 256, 1, 1, fbufs, 4, &fp, sizeof(fp));
+            const char* kname = (n <= 4096)
+                ? ((g_f16 && u_f16) ? "mtl_rad_llm_act_mul_i8_f16" : "mtl_rad_llm_act_mul_i8")
+                : ((g_f16 && u_f16) ? "mtl_rad_llm_act_mul_i8_f16_large" : "mtl_rad_llm_act_mul_i8_large");
+            rad_mtl_dispatch(s, kname, (uint32_t)b, 1, 1, 256, 1, 1, fbufs, 4, &fp, sizeof(fp));
             return 0;
         }
     }
@@ -1724,6 +1754,35 @@ int rad_llm_q_gate_split(hipStream_t s, const float* q_full, float* q_out, float
     RadLlmQGateParamsExt p{n_head, dh, b};
     rad_mtl_dispatch(s, is_f16 ? "mtl_rad_llm_q_gate_split_f16" : "mtl_rad_llm_q_gate_split", cdiv(n_head * dh, 256), (uint32_t)b, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
     return 0;
+}
+
+int rad_llm_elem_gate_mul_q8(hipStream_t s, const float* attn_in, const float* gate, void* out_q8, int n, int b) {
+    if (!out_q8 || (n & 31) != 0) return 1;
+    RadLlmElemGateParamsExt p{n, b};
+    if (b == 1) {
+        rad_mtl_invalidate_xf16(out_q8);
+        const void* bufs[3] = {attn_in, gate, out_q8};
+        rad_mtl_dispatch(s, "mtl_rad_llm_elem_gate_mul_q8_b1", cdiv(n >> 5, 4), 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
+        return 0;
+    }
+    if (rad_mtl_has_nax() && b >= 512 && (n & 127) == 0 && n <= 4096 && rad_mtl_has_tp_q4()) {
+        void* xi8 = nullptr;
+        void* sx = nullptr;
+        if (rad_mtl_alloc_xf16_i8_slot(out_q8, n, b, &xi8, &sx)) {
+            const void* ibufs[4] = {attn_in, gate, xi8, sx};
+            rad_mtl_dispatch(s, "mtl_rad_llm_elem_gate_mul_i8", (uint32_t)b, 1, 1, 256, 1, 1, ibufs, 4, &p, sizeof(p));
+            return 0;
+        }
+    }
+    if (rad_mtl_has_nax() && b >= 2 && b < 512 && rad_mtl_has_tp_q4()) {
+        void* xh = rad_mtl_alloc_xf16_for_f32(out_q8, attn_in, n, b);
+        if (xh != nullptr) {
+            const void* fbufs[3] = {attn_in, gate, xh};
+            rad_mtl_dispatch(s, "mtl_rad_llm_elem_gate_mul_f16", cdiv(n >> 2, 16), cdiv(b, 16), 1, 16, 16, 1, fbufs, 3, &p, sizeof(p));
+            return 0;
+        }
+    }
+    return 1;
 }
 
 int rad_llm_elem_gate_mul(hipStream_t s, float* attn_out, const float* gate, int n, int b) {

@@ -28,6 +28,7 @@ pub enum ArchKind {
     Lfm,
     Bonsai,
     NemoChonk,
+    MuseGlimmer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,8 +59,12 @@ pub struct LlmConfig {
     pub rope_neox: bool,
     pub conv_l_cache: usize,
     pub rms_eps: f32,
+    pub post_norm_eps: f32,
     pub norm_weight_offset: f32,
     pub embd_scale: f32,
+    pub embed_rms_norm: bool,
+    pub logit_scale: f32,
+    pub qk_scale_factor: f32,
     pub act_kind: ActKind,
     pub has_qk_norm: bool,
     pub has_post_attn_norm: bool,
@@ -170,6 +175,7 @@ impl LlmConfig {
             "llama4" | "llama4_text" => ArchKind::Llama4,
             "mixtral" => ArchKind::Mixtral,
             "nemochonk" | "nemochonk_nano" | "mistral_nemochonk" => ArchKind::NemoChonk,
+            "muse-glimmer" | "muse_glimmer" | "museglimmer" | "muse_glimmer_text" | "muse-glimmer-1.5" | "muse_glimmer_1_5" => ArchKind::MuseGlimmer,
             "mistral" | "mistral3" | "ministral" | "pixtral" => ArchKind::Mistral,
             "deepseek41" | "deepseek_v4_1" | "deepseek_v41" => ArchKind::DeepSeek41,
             "deepseek2" | "deepseek3" | "deepseek_v3" | "deepseek_v4" | "deepseek4" => ArchKind::DeepSeek,
@@ -239,6 +245,10 @@ impl LlmConfig {
             .or_else(|| g.kv_f32(&format!("{p}.rope.freq_base_swa")))
             .unwrap_or(if arch == ArchKind::Gemma || arch == ArchKind::Lfm { 10000.0 } else { rope_theta });
         let rms_eps = g.kv_f32(&format!("{p}.attention.layer_norm_rms_epsilon")).unwrap_or(1e-6);
+        let post_norm_eps = if arch == ArchKind::MuseGlimmer { 1e-8 } else { rms_eps };
+        let embed_rms_norm = arch == ArchKind::MuseGlimmer;
+        let logit_scale = g.kv_f32(&format!("{p}.logit_scale")).unwrap_or(1.0);
+        let qk_scale_factor = 1.0f32;
         let vocab_size = g
             .tensors
             .get("token_embd.weight")
@@ -248,7 +258,7 @@ impl LlmConfig {
         let has_post_attn_norm = g.has_tensor("blk.0.post_attention_norm.weight");
         let has_post_ffn_norm = g.has_tensor("blk.0.post_ffw_norm.weight");
         let tie_word_embeddings = !g.has_tensor("output.weight");
-        let rope_neox = !matches!(arch, ArchKind::Llama | ArchKind::Llama4 | ArchKind::Mistral | ArchKind::Mixtral);
+        let rope_neox = !matches!(arch, ArchKind::Llama | ArchKind::Llama4 | ArchKind::Mistral | ArchKind::Mixtral | ArchKind::MuseGlimmer);
         let norm_weight_offset = if arch == ArchKind::Gemma || g.kv_bool(&format!("{p}.use_gemma_norm")).unwrap_or(false) { 1.0 } else { 0.0 };
         let embd_scale = if arch == ArchKind::Gemma { (n_embd as f32).sqrt() } else { 1.0 };
         let act_kind = if arch == ArchKind::Gemma { ActKind::GeGlu } else { ActKind::SwiGlu };
@@ -280,6 +290,10 @@ impl LlmConfig {
         if arch == ArchKind::Llama4 {
             for li in 0..n_layer {
                 layer_no_rope[li] = ((li + 1) % 4) == 0;
+            }
+        } else if arch == ArchKind::MuseGlimmer {
+            for li in 0..n_layer {
+                layer_no_rope[li] = !layer_is_swa[li];
             }
         }
         let attn_logit_softcap = g.kv_f32(&format!("{p}.attn_logit_softcapping")).unwrap_or(0.0);
@@ -422,6 +436,8 @@ impl LlmConfig {
             eos.push(if matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe) { 248046 } else if matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2) { 151645 } else { 2 });
         } else if matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe) && !eos.contains(&248046) {
             eos.push(248046);
+        } else if arch == ArchKind::MuseGlimmer && !eos.contains(&200008) {
+            eos.push(200008);
         }
         let pad_token_id = g.kv_u64("tokenizer.ggml.padding_token_id").unwrap_or(151643) as i32;
         Ok(Self {
@@ -442,8 +458,12 @@ impl LlmConfig {
             rope_neox,
             conv_l_cache,
             rms_eps,
+            post_norm_eps,
             norm_weight_offset,
             embd_scale,
+            embed_rms_norm,
+            logit_scale,
+            qk_scale_factor,
             act_kind,
             has_qk_norm,
             has_post_attn_norm,
@@ -594,6 +614,22 @@ impl LlmConfig {
             .or_else(|| tc.get("norm_eps"))
             .and_then(|v| v.as_f64())
             .unwrap_or(1e-6) as f32;
+        let post_norm_eps = tc
+            .get("post_norm_eps")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(if arch == ArchKind::MuseGlimmer { 1e-8 } else { rms_eps });
+        let embed_rms_norm = arch == ArchKind::MuseGlimmer;
+        let logit_scale = tc
+            .get("output_multiplier")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(1.0);
+        let qk_scale_factor = tc
+            .get("qk_scale_factor")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(1.0);
         let conv_l_cache = tc
             .get("conv_L_cache")
             .and_then(|v| v.as_u64())
@@ -614,7 +650,8 @@ impl LlmConfig {
             String::new()
         };
         let layer_prefix = format!("{weight_prefix}layers.");
-        let has_qk_norm = (0..n_layer.min(8)).any(|i| st.has_tensor(&format!("{layer_prefix}{i}.self_attn.q_norm.weight")));
+        let has_qk_norm = arch == ArchKind::MuseGlimmer
+            || (0..n_layer.min(8)).any(|i| st.has_tensor(&format!("{layer_prefix}{i}.self_attn.q_norm.weight")));
         let has_post_attn_norm = st.has_tensor(&format!("{layer_prefix}0.pre_feedforward_layernorm.weight"));
         let has_post_ffn_norm = st.has_tensor(&format!("{layer_prefix}0.post_feedforward_layernorm.weight"));
         let tie_word_embeddings = tc
@@ -674,6 +711,12 @@ impl LlmConfig {
         }
         if tc.get("nope").and_then(|v| v.as_str()) == Some("nope") {
             layer_no_rope.fill(true);
+        } else if let Some(lrt) = tc.get("layer_rope_theta").and_then(|v| v.as_array()) {
+            for (li, entry) in lrt.iter().enumerate().take(n_layer) {
+                if let Some(v) = entry.as_f64() {
+                    layer_no_rope[li] = v == 0.0;
+                }
+            }
         } else if let Some(nrl) = tc.get("no_rope_layers").and_then(|v| v.as_array()) {
             for (li, entry) in nrl.iter().enumerate().take(n_layer) {
                 if let Some(v) = entry.as_i64() {
@@ -932,6 +975,8 @@ impl LlmConfig {
             eos.push(if matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe) { 248046 } else if matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2) { 151645 } else { 2 });
         } else if matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe) && !eos.contains(&248046) {
             eos.push(248046);
+        } else if arch == ArchKind::MuseGlimmer && !eos.contains(&200008) {
+            eos.push(200008);
         }
         let pad_token_id = tc
             .get("pad_token_id")
@@ -966,8 +1011,12 @@ impl LlmConfig {
             rope_neox: true,
             conv_l_cache,
             rms_eps,
+            post_norm_eps,
             norm_weight_offset,
             embd_scale,
+            embed_rms_norm,
+            logit_scale,
+            qk_scale_factor,
             act_kind,
             has_qk_norm,
             has_post_attn_norm,

@@ -1022,6 +1022,53 @@ kernel void mtl_rad_llm_elem_gate_mul_i8(
     }
 }
 
+kernel void mtl_rad_llm_elem_gate_mul_f16(
+    const device float* attn_in [[buffer(0)]],
+    const device float* gate [[buffer(1)]],
+    device half* dst_h [[buffer(2)]],
+    constant RadLlmElemGateParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int i4 = int(gid.x);
+    int t = int(gid.y);
+    int n4 = p.n >> 2;
+    if (i4 >= n4 || t >= p.B) return;
+    ulong base = ulong(t) * ulong(n4) + ulong(i4);
+    float4 xv = reinterpret_cast<const device float4*>(attn_in)[base];
+    float4 gv = reinterpret_cast<const device float4*>(gate)[base];
+    float4 ov = xv / (float4(1.0f) + exp(-gv));
+    reinterpret_cast<device half4*>(dst_h)[base] = half4(ov);
+}
+
+kernel void mtl_rad_llm_elem_gate_mul_q8_b1(
+    const device float* attn_in [[buffer(0)]],
+    const device float* gate [[buffer(1)]],
+    device q8_1_blk* dst_q8 [[buffer(2)]],
+    constant RadLlmElemGateParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    int blk = int(tgid) * 4 + int(tid >> 5);
+    int nblk = p.n >> 5;
+    if (blk >= nblk) return;
+    int idx = blk * 32 + int(lane);
+    float xv = attn_in[idx];
+    float gv = gate[idx];
+    float ov = xv / (1.0f + exp(-gv));
+    float amax = simd_max(fabs(ov));
+    float d = amax / 127.0f;
+    float id = d > 0.0f ? (1.0f / d) : 0.0f;
+    int qi = clamp(int(rint(ov * id)), -127, 127);
+    float s = simd_sum(float(qi) * d);
+    device q8_1_blk* out = dst_q8 + ulong(blk);
+    if (lane == 0u) {
+        out->d = d;
+        out->s = s;
+    }
+    reinterpret_cast<device int8_t*>(out->q)[lane] = int8_t(qi);
+}
+
 struct RadLlmActI8Params { int n; int B; int act_kind; };
 
 kernel void mtl_rad_llm_act_mul_i8(
@@ -1286,6 +1333,124 @@ kernel void mtl_rad_llm_act_mul_i8_f16(
     for (int i = int(tid); i < n4; i += 256) {
         float4 v = float4(*reinterpret_cast<threadgroup half4*>(&sm_v[i * 4]));
         d4[i] = char4(clamp(rint(v * inv_q), -127.0f, 127.0f));
+    }
+}
+
+kernel void mtl_rad_llm_act_mul_i8_f16_large(
+    const device half* gate [[buffer(0)]],
+    const device half* up [[buffer(1)]],
+    device int8_t* dst_i8 [[buffer(2)]],
+    device float* dst_sx [[buffer(3)]],
+    constant RadLlmActI8Params& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int t = int(tgid);
+    if (t >= p.B) return;
+    int n4 = p.n >> 2;
+    threadgroup float sm_m[8];
+    const device half4* g4 = reinterpret_cast<const device half4*>(gate + ulong(t) * ulong(p.n));
+    const device half4* u4 = reinterpret_cast<const device half4*>(up + ulong(t) * ulong(p.n));
+    float lmax = 0.0f;
+    for (int i = int(tid); i < n4; i += 256) {
+        float4 gv = float4(g4[i]);
+        float4 uv = float4(u4[i]);
+        float4 a;
+        if (p.act_kind == 1) {
+            float4 gc = clamp(gv, -10.0f, 10.0f);
+            float4 k = clamp(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -10.0f, 10.0f);
+            a = 0.5f * gv * (1.0f + tanh(k));
+        } else {
+            a = gv / (float4(1.0f) + exp(-gv));
+        }
+        float4 a4 = fabs(a * uv);
+        lmax = fmax(lmax, fmax(fmax(a4.x, a4.y), fmax(a4.z, a4.w)));
+    }
+    lmax = simd_max(lmax);
+    if (lane == 0u) sm_m[sg] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float rmx = fmax(fmax(fmax(sm_m[0], sm_m[1]), fmax(sm_m[2], sm_m[3])),
+                         fmax(fmax(sm_m[4], sm_m[5]), fmax(sm_m[6], sm_m[7])));
+        sm_m[0] = (rmx > 1e-12f) ? (127.0f / rmx) : 0.0f;
+        dst_sx[t] = (rmx > 1e-12f) ? (rmx * (1.0f / 127.0f)) : (1.0f / 127.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_q = sm_m[0];
+    device char4* d4 = reinterpret_cast<device char4*>(dst_i8 + ulong(t) * ulong(p.n));
+    for (int i = int(tid); i < n4; i += 256) {
+        float4 gv = float4(g4[i]);
+        float4 uv = float4(u4[i]);
+        float4 a;
+        if (p.act_kind == 1) {
+            float4 gc = clamp(gv, -10.0f, 10.0f);
+            float4 k = clamp(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -10.0f, 10.0f);
+            a = 0.5f * gv * (1.0f + tanh(k));
+        } else {
+            a = gv / (float4(1.0f) + exp(-gv));
+        }
+        d4[i] = char4(clamp(rint((a * uv) * inv_q), -127.0f, 127.0f));
+    }
+}
+
+kernel void mtl_rad_llm_act_mul_i8_large(
+    const device float* gate [[buffer(0)]],
+    const device float* up [[buffer(1)]],
+    device int8_t* dst_i8 [[buffer(2)]],
+    device float* dst_sx [[buffer(3)]],
+    constant RadLlmActI8Params& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int t = int(tgid);
+    if (t >= p.B) return;
+    int n4 = p.n >> 2;
+    threadgroup float sm_m[8];
+    const device float4* g4 = reinterpret_cast<const device float4*>(gate + ulong(t) * ulong(p.n));
+    const device float4* u4 = reinterpret_cast<const device float4*>(up + ulong(t) * ulong(p.n));
+    float lmax = 0.0f;
+    for (int i = int(tid); i < n4; i += 256) {
+        float4 gv = g4[i];
+        float4 uv = u4[i];
+        float4 a;
+        if (p.act_kind == 1) {
+            float4 gc = clamp(gv, -10.0f, 10.0f);
+            float4 k = clamp(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -10.0f, 10.0f);
+            a = 0.5f * gv * (1.0f + tanh(k));
+        } else {
+            a = gv / (float4(1.0f) + exp(-gv));
+        }
+        float4 a4 = fabs(a * uv);
+        lmax = fmax(lmax, fmax(fmax(a4.x, a4.y), fmax(a4.z, a4.w)));
+    }
+    lmax = simd_max(lmax);
+    if (lane == 0u) sm_m[sg] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float rmx = fmax(fmax(fmax(sm_m[0], sm_m[1]), fmax(sm_m[2], sm_m[3])),
+                         fmax(fmax(sm_m[4], sm_m[5]), fmax(sm_m[6], sm_m[7])));
+        sm_m[0] = (rmx > 1e-12f) ? (127.0f / rmx) : 0.0f;
+        dst_sx[t] = (rmx > 1e-12f) ? (rmx * (1.0f / 127.0f)) : (1.0f / 127.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_q = sm_m[0];
+    device char4* d4 = reinterpret_cast<device char4*>(dst_i8 + ulong(t) * ulong(p.n));
+    for (int i = int(tid); i < n4; i += 256) {
+        float4 gv = g4[i];
+        float4 uv = u4[i];
+        float4 a;
+        if (p.act_kind == 1) {
+            float4 gc = clamp(gv, -10.0f, 10.0f);
+            float4 k = clamp(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -10.0f, 10.0f);
+            a = 0.5f * gv * (1.0f + tanh(k));
+        } else {
+            a = gv / (float4(1.0f) + exp(-gv));
+        }
+        d4[i] = char4(clamp(rint((a * uv) * inv_q), -127.0f, 127.0f));
     }
 }
 

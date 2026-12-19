@@ -190,11 +190,59 @@ impl WeightSource {
         }
     }
 
+    fn gguf_nvfp4_scale(g: &GgufFile, weight_name: &str, ggml_type: u32) -> f32 {
+        if ggml_type != 40 {
+            return 1.0;
+        }
+        let prefix = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
+        let sk = format!("{prefix}.scale");
+        if let (Some(st), Some(sb)) = (g.tensors.get(&sk), g.tensor_bytes(&sk)) {
+            let v = dequant::dequant_gguf_to_f32(st.ggml_type, sb, 1);
+            if let Some(&s) = v.first() {
+                if s.is_finite() && s != 0.0 {
+                    return s;
+                }
+            }
+        }
+        1.0
+    }
+
+    fn has_packed_q4_st(st: &ShardedSafetensors, name: &str) -> bool {
+        let Some(prefix) = name.strip_suffix(".weight") else {
+            return false;
+        };
+        st.has_tensor(&format!("{prefix}.weight_packed"))
+            && st.has_tensor(&format!("{prefix}.weight_scale"))
+            && (st.has_tensor(&format!("{prefix}.weight_offset")) || st.has_tensor(&format!("{prefix}.weight_min")))
+    }
+
+    fn decode_packed_q4_st(st: &ShardedSafetensors, name: &str) -> Result<(Vec<f32>, usize, usize)> {
+        let prefix = name.strip_suffix(".weight").unwrap_or(name);
+        let (tp, pb) = st.tensor_bytes(&format!("{prefix}.weight_packed"))?;
+        let (ts, sb) = st.tensor_bytes(&format!("{prefix}.weight_scale"))?;
+        let (is_min, to, ob) = if st.has_tensor(&format!("{prefix}.weight_offset")) {
+            let (t, b) = st.tensor_bytes(&format!("{prefix}.weight_offset"))?;
+            (false, t, b)
+        } else {
+            let (t, b) = st.tensor_bytes(&format!("{prefix}.weight_min"))?;
+            (true, t, b)
+        };
+        let rows = tp.shape[0];
+        let cols = tp.shape[1] * 2;
+        let ng = ts.shape.last().copied().unwrap_or(1).max(1);
+        let gs = cols / ng;
+        let scales = dequant::decode_st_to_f32(&ts.dtype, sb);
+        let offsets = dequant::decode_st_to_f32(&to.dtype, ob);
+        let vals = dequant::dequant_fractional_q4_to_f32(pb, &scales, &offsets, rows, cols, gs, is_min);
+        Ok((vals, rows, cols))
+    }
+
     pub fn has_tensor(&self, name: &str) -> bool {
         match self {
             Self::Gguf(g, _, _) => g.has_tensor(name),
             Self::Safetensors { st, mirai, .. } => {
                 st.has_tensor(name)
+                    || Self::has_packed_q4_st(st, name)
                     || mirai.as_ref().map(|m| m.has_matrix(name)).unwrap_or(false)
                     || exl3::has_exl3(st, name)
                     || exl3::has_int8_w32(st, name)
@@ -245,14 +293,27 @@ impl WeightSource {
         match self {
             Self::Gguf(g, _, _) => {
                 let t = g.tensors.get(name).ok_or_else(|| anyhow!("missing gguf tensor {name}"))?;
-                let mut dims = Vec::with_capacity(t.n_dims as usize);
-                for d in (0..t.n_dims as usize).rev() {
+                let mut nd = (t.n_dims as usize).max(1).min(t.dims.len());
+                while nd > 1 && t.dims[nd - 1] == 1 {
+                    nd -= 1;
+                }
+                let mut dims = Vec::with_capacity(nd);
+                for d in (0..nd).rev() {
                     dims.push(t.dims[d] as usize);
                 }
                 Ok(dims)
             }
             Self::Safetensors { st, mirai, .. } => {
                 if !st.has_tensor(name) {
+                    if Self::has_packed_q4_st(st, name) {
+                        let prefix = name.strip_suffix(".weight").unwrap_or(name);
+                        let (tp, _) = st.tensor_bytes(&format!("{prefix}.weight_packed"))?;
+                        let mut sh = tp.shape.clone();
+                        if let Some(last) = sh.last_mut() {
+                            *last *= 2;
+                        }
+                        return Ok(sh);
+                    }
                     if let Some(m) = mirai {
                         if let Some(sh) = m.matrix_shape(name) {
                             return Ok(sh);
@@ -293,8 +354,18 @@ impl WeightSource {
                 let bytes = g.tensor_bytes(name).ok_or_else(|| anyhow!("missing gguf bytes {name}"))?;
                 let n_elems: usize = t.dims[..t.n_dims as usize].iter().map(|&x| x as usize).product();
                 let mut out = dequant::dequant_gguf_to_f32(t.ggml_type, bytes, n_elems);
+                let nv_sc = Self::gguf_nvfp4_scale(g, name, t.ggml_type);
+                if (nv_sc - 1.0).abs() > 1e-7 {
+                    for v in &mut out {
+                        *v *= nv_sc;
+                    }
+                }
                 if let Some(lr) = lora {
-                    if t.n_dims == 2 && lr.has_match(name) {
+                    let mut nd = (t.n_dims as usize).max(1).min(t.dims.len());
+                    while nd > 1 && t.dims[nd - 1] == 1 {
+                        nd -= 1;
+                    }
+                    if nd == 2 && lr.has_match(name) {
                         lr.apply_2d(name, &mut out, t.dims[1] as usize, t.dims[0] as usize)?;
                     } else {
                         lr.apply_1d(name, &mut out)?;
@@ -304,6 +375,10 @@ impl WeightSource {
             }
             Self::Safetensors { st, mirai, lora, .. } => {
                 if !st.has_tensor(name) {
+                    if Self::has_packed_q4_st(st, name) {
+                        let (vals, _, _) = Self::decode_packed_q4_st(st, name)?;
+                        return Ok(vals);
+                    }
                     if let Some(m) = mirai {
                         if m.has_matrix(name) {
                             return mirai::decode_mirai_matrix_f32(st, m, name);
@@ -553,7 +628,9 @@ impl WeightSource {
                     }
                     return Ok(GpuLinear { w: upload_bytes(&sliced)?, bias, fmt: LinearFormat::Q2_0, n_out, n_in, lora: Vec::new() });
                 }
-                let q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
+                let nv_sc = Self::gguf_nvfp4_scale(g, weight_name, t.ggml_type);
+                let mut q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
+                dequant::scale_q8_0_in_place(&mut q8, nv_sc);
                 let row_b = (full_in / 32) * 34;
                 let cb0 = (c_range.start / 32) * 34;
                 let cb1 = (c_range.end / 32) * 34;
@@ -611,7 +688,10 @@ impl WeightSource {
                 let bytes = g
                     .tensor_bytes(weight_name)
                     .ok_or_else(|| anyhow!("missing gguf bytes {weight_name}"))?;
-                let nd = (t.n_dims as usize).max(1).min(t.dims.len());
+                let mut nd = (t.n_dims as usize).max(1).min(t.dims.len());
+                while nd > 1 && t.dims[nd - 1] == 1 {
+                    nd -= 1;
+                }
                 let n_out = if nd >= 2 { t.dims[nd - 1] as usize } else { 1 };
                 let n_in: usize = if nd >= 2 {
                     t.dims[..nd - 1].iter().map(|&x| x as usize).product()
@@ -656,8 +736,14 @@ impl WeightSource {
                         }
                     }
                 }
+                let nv_sc = Self::gguf_nvfp4_scale(g, weight_name, t.ggml_type);
                 let (fmt, buf) = if !can_q || target_fmt == LinearFormat::F32 {
-                    let f = dequant::dequant_gguf_to_f32(t.ggml_type, bytes, n_in * n_out);
+                    let mut f = dequant::dequant_gguf_to_f32(t.ggml_type, bytes, n_in * n_out);
+                    if (nv_sc - 1.0).abs() > 1e-7 {
+                        for v in &mut f {
+                            *v *= nv_sc;
+                        }
+                    }
                     (LinearFormat::F32, upload_f32(&f)?)
                 } else if target_fmt == LinearFormat::Bf16 && t.ggml_type == 30 {
                     (LinearFormat::Bf16, upload_bytes(bytes)?)
@@ -670,10 +756,12 @@ impl WeightSource {
                     let q2 = dequant::convert_ternary_to_q2_0(t.ggml_type, bytes);
                     (LinearFormat::Q2_0, upload_bytes(&q2)?)
                 } else if target_fmt == LinearFormat::Q4_0 {
-                    let q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
+                    let mut q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
+                    dequant::scale_q8_0_in_place(&mut q8, nv_sc);
                     (LinearFormat::Q4_0, convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?)
                 } else {
-                    let q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
+                    let mut q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
+                    dequant::scale_q8_0_in_place(&mut q8, nv_sc);
                     (LinearFormat::Q8_0, upload_bytes(&q8)?)
                 };
                 Ok(GpuLinear { w: buf, bias, fmt, n_out, n_in, lora: runtime_lora })
@@ -700,6 +788,23 @@ impl WeightSource {
                 };
                 let merge_lora_f32 = has_lora && runtime_lora.is_empty();
                 if !st.has_tensor(weight_name) {
+                    if Self::has_packed_q4_st(st, weight_name) {
+                        let (vals, n_out, n_in) = Self::decode_packed_q4_st(st, weight_name)?;
+                        let can_q = (n_in % 32) == 0;
+                        if target_fmt == LinearFormat::F32 || !can_q {
+                            return Ok(GpuLinear { w: upload_f32(&vals)?, bias, fmt: LinearFormat::F32, n_out, n_in, lora: runtime_lora });
+                        }
+                        if target_fmt == LinearFormat::Bf16 {
+                            let bf: Vec<u16> = vals.iter().map(|&v| dequant::f32_to_bf16(v)).collect();
+                            let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
+                            return Ok(GpuLinear { w: upload_bytes(raw)?, bias, fmt: LinearFormat::Bf16, n_out, n_in, lora: runtime_lora });
+                        }
+                        let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
+                        if target_fmt == LinearFormat::Q4_0 {
+                            return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: runtime_lora });
+                        }
+                        return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: runtime_lora });
+                    }
                     if let Some(m) = mirai {
                         if m.has_matrix(weight_name) {
                             return Ok(mirai::load_mirai_linear_gpu(st, m, weight_name, bias, target_fmt)?.with_lora(runtime_lora));
@@ -895,6 +1000,63 @@ impl WeightSource {
         }
     }
 
+    pub fn load_linear_gpu_scaled(
+        &self,
+        weight_name: &str,
+        bias_name: Option<&str>,
+        target_fmt: LinearFormat,
+        scale: f32,
+    ) -> Result<GpuLinear> {
+        if (scale - 1.0).abs() <= 1e-7 {
+            return self.load_linear_gpu(weight_name, bias_name, target_fmt);
+        }
+        let bias = match bias_name {
+            Some(bn) if self.has_tensor(bn) => {
+                let mut b = self.load_f32(bn)?;
+                for v in &mut b {
+                    *v *= scale;
+                }
+                Some(upload_f32(&b)?)
+            }
+            _ => None,
+        };
+        let sh = self.tensor_shape(weight_name)?;
+        let n_out = sh.first().copied().unwrap_or(1);
+        let n_in: usize = if sh.len() >= 2 { sh[1..].iter().product() } else { 1 };
+        let can_q = (n_in % 32) == 0;
+        if let Self::Gguf(g, _, lora) = self {
+            let has_lora = lora.as_ref().map(|l| l.has_match(weight_name)).unwrap_or(false);
+            if !has_lora && can_q && matches!(target_fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                let t = g.tensors.get(weight_name).ok_or_else(|| anyhow!("missing gguf weight {weight_name}"))?;
+                let bytes = g.tensor_bytes(weight_name).ok_or_else(|| anyhow!("missing gguf bytes {weight_name}"))?;
+                let nv_sc = Self::gguf_nvfp4_scale(g, weight_name, t.ggml_type);
+                let mut q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
+                dequant::scale_q8_0_in_place(&mut q8, nv_sc * scale);
+                if target_fmt == LinearFormat::Q4_0 {
+                    return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() });
+                }
+                return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() });
+            }
+        }
+        let mut vals = self.load_f32(weight_name)?;
+        for v in &mut vals {
+            *v *= scale;
+        }
+        if target_fmt == LinearFormat::F32 || !can_q {
+            return Ok(GpuLinear { w: upload_f32(&vals)?, bias, fmt: LinearFormat::F32, n_out, n_in, lora: Vec::new() });
+        }
+        if target_fmt == LinearFormat::Bf16 {
+            let bf: Vec<u16> = vals.iter().map(|&v| dequant::f32_to_bf16(v)).collect();
+            let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
+            return Ok(GpuLinear { w: upload_bytes(raw)?, bias, fmt: LinearFormat::Bf16, n_out, n_in, lora: Vec::new() });
+        }
+        let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
+        if target_fmt == LinearFormat::Q4_0 {
+            return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() });
+        }
+        Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
+    }
+
     pub fn load_linear_first_of(
         &self,
         weight_candidates: &[&str],
@@ -963,7 +1125,9 @@ impl WeightSource {
                     }
                     q8 = dequant::quantize_f32_rows_to_q(&perm_f32, false);
                 } else {
-                    let full_q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
+                    let nv_sc = Self::gguf_nvfp4_scale(g, weight_name, t.ggml_type);
+                    let mut full_q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
+                    dequant::scale_q8_0_in_place(&mut full_q8, nv_sc);
                     for (di, &r) in rows.iter().enumerate() {
                         let src = &full_q8[r * row_q8_bytes..(r + 1) * row_q8_bytes];
                         q8[di * row_q8_bytes..(di + 1) * row_q8_bytes].copy_from_slice(src);
@@ -1035,7 +1199,10 @@ impl WeightSource {
                 for &wn in weight_names {
                     let t = g.tensors.get(wn).ok_or_else(|| anyhow!("missing gguf weight {wn}"))?;
                     let bytes = g.tensor_bytes(wn).ok_or_else(|| anyhow!("missing gguf bytes {wn}"))?;
-                    all_q8.extend_from_slice(&dequant::convert_gguf_to_q8_0(t.ggml_type, bytes));
+                    let nv_sc = Self::gguf_nvfp4_scale(g, wn, t.ggml_type);
+                    let mut part_q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
+                    dequant::scale_q8_0_in_place(&mut part_q8, nv_sc);
+                    all_q8.extend_from_slice(&part_q8);
                 }
                 all_q8.resize(n_pad * row_q8, 0u8);
                 if target_fmt == LinearFormat::Q4_0 {
@@ -1121,7 +1288,10 @@ impl WeightSource {
                 for &wn in weight_names {
                     let t = g.tensors.get(wn).ok_or_else(|| anyhow!("missing gguf weight {wn}"))?;
                     let bytes = g.tensor_bytes(wn).ok_or_else(|| anyhow!("missing gguf bytes {wn}"))?;
-                    all_q8.extend_from_slice(&dequant::convert_gguf_to_q8_0(t.ggml_type, bytes));
+                    let nv_sc = Self::gguf_nvfp4_scale(g, wn, t.ggml_type);
+                    let mut part_q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
+                    dequant::scale_q8_0_in_place(&mut part_q8, nv_sc);
+                    all_q8.extend_from_slice(&part_q8);
                 }
                 if target_fmt == LinearFormat::Q4_0 {
                     Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&all_q8, n_out, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() })

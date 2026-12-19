@@ -233,12 +233,20 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             let mut v_ms = 0.0f64;
             let mut c_ms = 0.0f64;
             let mut suf_stats = rad_core::AdaptiveSuffixStats::new();
-            let default_max_lin = if engine.has_gdn() && cfg!(target_os = "macos") { 48 } else { 160 };
+            let default_max_lin = if cfg!(target_os = "macos") {
+                if engine.cfg.n_expert == 0 && engine.cfg.n_embd >= 4096 {
+                    32
+                } else {
+                    48
+                }
+            } else {
+                160
+            };
             let max_lin = std::env::var("RAD_DSTREAMER_MAX_LIN")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(default_max_lin)
-                .clamp(8, if engine.has_gdn() && cfg!(target_os = "macos") { 64 } else { 160 });
+                .clamp(8, if cfg!(target_os = "macos") { 64 } else { 160 });
             let t1 = Instant::now();
             while gen < 160 {
                 if engine.is_eos(ct) { break; }
@@ -783,7 +791,11 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                 let win_k = if opts.dstreamer_window >= 2 { opts.dstreamer_window } else { ds.window_size() };
                 let env_mk = std::env::var("RAD_DSTREAMER_MULTI_K").ok().and_then(|s| s.parse::<usize>().ok());
                 let default_mk = if ds.has_tap_ring() {
-                    if b >= 8 { win_k.min(4) } else { win_k.min(6) }
+                    if engine.cfg.n_expert > 0 {
+                        if b >= 8 { win_k.min(4) } else { win_k.min(6) }
+                    } else {
+                        if b >= 8 { win_k.min(6) } else { win_k.min(8) }
+                    }
                 } else if engine.cfg.n_expert > 0 && b >= 4 {
                     win_k.min(2)
                 } else {

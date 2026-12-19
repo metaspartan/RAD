@@ -12,7 +12,7 @@ use crate::suffix_spec::{AdaptiveSuffixStats, SuffixCorpus, SuffixIndex};
 use crate::ubtree::UBTreeProposal;
 use crate::weights::{
     convert_bf16_host_to_gpu_q4, dev_alloc, dev_copy_from, dev_copy_to_host, upload_bytes,
-    upload_f32, GpuLinear, LinearFormat,
+    upload_f32, GpuLinear, LinearFormat, WeightSource,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +204,41 @@ impl WeightSourceKind {
     }
 }
 
+fn load_linear_q8_from_src(
+    src: &WeightSourceKind,
+    w_cands: &[&str],
+    b_cands: &[&str],
+) -> Result<GpuLinear> {
+    let (shape, vals) = src.load_f32(w_cands)?;
+    if shape.len() != 2 {
+        bail!("expected 2D weight for {:?}, got {:?}", w_cands, shape);
+    }
+    let n_out = shape[0];
+    let n_in = shape[1];
+    let (w, fmt) = if (n_in & 31) == 0 {
+        let q8 = crate::weights::dequant::quantize_f32_rows_to_q(&vals, false);
+        (upload_bytes(&q8)?, LinearFormat::Q8_0)
+    } else {
+        let bf: Vec<u16> = vals.iter().map(|&v| f32_to_bf16_scalar(v)).collect();
+        let bf16_bytes = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
+        (upload_bytes(bf16_bytes)?, LinearFormat::Bf16)
+    };
+    let bias = if !b_cands.is_empty() && src.find_key(b_cands).is_some() {
+        let (_, bv) = src.load_f32(b_cands)?;
+        Some(upload_f32(&bv)?)
+    } else {
+        None
+    };
+    Ok(GpuLinear {
+        w,
+        bias,
+        fmt,
+        n_out,
+        n_in,
+        lora: Vec::new(),
+    })
+}
+
 fn load_linear_from_src(
     src: &WeightSourceKind,
     w_cands: &[&str],
@@ -236,6 +271,41 @@ fn load_linear_from_src(
         n_in,
         lora: Vec::new(),
     })
+}
+
+fn load_linear_split_rows(
+    src: &WeightSourceKind,
+    w_cands: &[&str],
+    b_cands: &[&str],
+    use_q4: bool,
+    split_row: usize,
+) -> Result<(GpuLinear, GpuLinear)> {
+    let (shape, bf16) = src.load_bf16(w_cands)?;
+    if shape.len() != 2 || shape[0] != 2 * split_row {
+        bail!("expected ({}, K) weight for {:?}, got {:?}", 2 * split_row, w_cands, shape);
+    }
+    let n_in = shape[1];
+    let half_elems = split_row * n_in;
+    let mk = |slice: &[u16]| -> Result<GpuLinear> {
+        let bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 2) };
+        let (w, fmt) = if use_q4 && (n_in & 31) == 0 {
+            (convert_bf16_host_to_gpu_q4(bytes, split_row, n_in)?, LinearFormat::Q4_0)
+        } else {
+            (upload_bytes(bytes)?, LinearFormat::Bf16)
+        };
+        Ok(GpuLinear {
+            w,
+            bias: None,
+            fmt,
+            n_out: split_row,
+            n_in,
+            lora: Vec::new(),
+        })
+    };
+    if !b_cands.is_empty() && src.find_key(b_cands).is_some() {
+        bail!("split_rows does not support bias");
+    }
+    Ok((mk(&bf16[..half_elems])?, mk(&bf16[half_elems..])?))
 }
 
 fn load_linear_split_cols(
@@ -289,7 +359,9 @@ struct DStreamerAdapterLayer {
     k_proj: GpuLinear,
     v_proj: GpuLinear,
     o_proj: GpuLinear,
-    gate_up_proj: GpuLinear,
+    gate_up_proj: Option<GpuLinear>,
+    gate_proj: Option<GpuLinear>,
+    up_proj: Option<GpuLinear>,
     down_proj: GpuLinear,
     attn_conv_proj: Option<GpuLinear>,
     attn_conv_base: Option<DevBuf>,
@@ -491,7 +563,464 @@ fn infer_n_adapter_layers(names: &[String]) -> Option<usize> {
 }
 
 impl DStreamerDrafter {
+    fn is_dflash_gguf_or_hf(path: &Path) -> bool {
+        if path.is_file() {
+            return path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|e| e.eq_ignore_ascii_case("gguf"))
+                .unwrap_or(false);
+        }
+        if !path.is_dir() {
+            return false;
+        }
+        if path.join("adapter.pt").exists() || path.join("adapter.safetensors").exists() {
+            return false;
+        }
+        let cfg_p = path.join("config.json");
+        if !cfg_p.exists() {
+            return false;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&cfg_p) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if v.get("dflash_config").is_some()
+                    || v.get("target_layer_ids").is_some()
+                    || v.get("ubtree_config").is_some()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn load_from_dflash_weight_source(
+        path: &Path,
+        target: &StandardLlm,
+        prefer_q4: bool,
+    ) -> Result<Self> {
+        let src = WeightSource::open(path)?;
+        let is_gguf = src.is_gguf();
+        let (
+            model_name,
+            n_adapter_layers,
+            n_embd,
+            adapter_q_heads,
+            n_kv_heads,
+            head_dim,
+            adapter_mlp_rank,
+            cfg_window,
+            mask_id,
+            tap_layers,
+            causal_block,
+            conv_group_size,
+            rope_theta,
+            rms_eps,
+        ) = if let WeightSource::Gguf(ref g, _, _) = src {
+            let p = g.kv_str("general.architecture").unwrap_or("dflash");
+            let n_layers = g.kv_u64(&format!("{p}.block_count")).unwrap_or(5) as usize;
+            let n_embd = g
+                .kv_u64(&format!("{p}.embedding_length"))
+                .map(|v| v as usize)
+                .unwrap_or(target.cfg.n_embd);
+            let n_head = g.kv_u64(&format!("{p}.attention.head_count")).unwrap_or(32) as usize;
+            let n_head_kv = g.kv_u64(&format!("{p}.attention.head_count_kv")).unwrap_or(8) as usize;
+            let dh = g
+                .kv_u64(&format!("{p}.attention.key_length"))
+                .map(|v| v as usize)
+                .unwrap_or(n_embd / n_head.max(1));
+            let n_ff = g
+                .kv_u64(&format!("{p}.feed_forward_length"))
+                .unwrap_or(n_embd as u64 * 3) as usize;
+            let block_size = g.kv_u64(&format!("{p}.block_size")).unwrap_or(16) as usize;
+            let mask_id = g
+                .kv_u64("tokenizer.ggml.mask_token_id")
+                .or_else(|| g.kv_u64(&format!("{p}.mask_token_id")))
+                .map(|v| v as i32)
+                .unwrap_or_else(|| {
+                    if target.cfg.vocab_size == 202048 {
+                        201818
+                    } else {
+                        (target.cfg.vocab_size as i32) - 1
+                    }
+                });
+            let target_layer_ids: Vec<usize> = g
+                .kv_u32_arr(&format!("{p}.target_layers"))
+                .map(|a| a.into_iter().map(|v| (v as usize).saturating_sub(1)).collect())
+                .unwrap_or_else(|| vec![1, 13, 25, 37, 49]);
+            let is_causal = g.kv_bool(&format!("{p}.attention.causal")).unwrap_or(false);
+            let conv_gs = g.kv_u64(&format!("{p}.conv_group_size")).unwrap_or(16) as usize;
+            let rope_theta = g
+                .kv_f32(&format!("{p}.rope.freq_base"))
+                .filter(|&v| v > 0.0)
+                .unwrap_or(target.cfg.rope_theta);
+            let eps = g
+                .kv_f32(&format!("{p}.attention.layer_norm_rms_epsilon"))
+                .filter(|&v| v > 0.0)
+                .unwrap_or(target.cfg.rms_eps);
+            let name = g.kv_str("general.name").map(|s| s.to_string());
+            (
+                name,
+                n_layers,
+                n_embd,
+                n_head,
+                n_head_kv,
+                dh,
+                n_ff,
+                block_size,
+                mask_id,
+                target_layer_ids,
+                is_causal,
+                conv_gs,
+                rope_theta,
+                eps,
+            )
+        } else {
+            let cfg_path = if path.is_dir() {
+                path.join("config.json")
+            } else {
+                path.parent().unwrap_or(Path::new(".")).join("config.json")
+            };
+            let cfg_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
+            let df = &cfg_val["dflash_config"];
+            let ubt = &cfg_val["ubtree_config"];
+            let n_layers = cfg_val["num_hidden_layers"].as_u64().unwrap_or(5) as usize;
+            let n_embd = cfg_val["hidden_size"]
+                .as_u64()
+                .map(|v| v as usize)
+                .unwrap_or(target.cfg.n_embd);
+            let n_head = cfg_val["num_attention_heads"].as_u64().unwrap_or(16) as usize;
+            let n_head_kv = cfg_val["num_key_value_heads"].as_u64().unwrap_or(2) as usize;
+            let dh = cfg_val["head_dim"].as_u64().unwrap_or((n_embd / n_head.max(1)) as u64) as usize;
+            let n_ff = cfg_val["intermediate_size"].as_u64().unwrap_or(n_embd as u64 * 3) as usize;
+            let block_size = cfg_val["block_size"]
+                .as_u64()
+                .or_else(|| df["block_size"].as_u64())
+                .unwrap_or(8) as usize;
+            let mask_id = df["mask_token_id"]
+                .as_u64()
+                .or_else(|| cfg_val["mask_token_id"].as_u64())
+                .map(|v| v as i32)
+                .unwrap_or((target.cfg.vocab_size as i32) - 1);
+            let target_layer_ids: Vec<usize> = df["target_layer_ids"]
+                .as_array()
+                .or_else(|| cfg_val["target_layer_ids"].as_array())
+                .or_else(|| ubt["target_layer_ids"].as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect())
+                .unwrap_or_default();
+            let is_causal = cfg_val["is_causal"].as_bool().unwrap_or(false);
+            let conv_gs = df["conv_group_size"].as_u64().unwrap_or(16) as usize;
+            let rope_theta = cfg_val["rope_theta"]
+                .as_f64()
+                .or_else(|| cfg_val["rope_parameters"]["rope_theta"].as_f64())
+                .map(|v| v as f32)
+                .filter(|&v| v > 0.0)
+                .unwrap_or(target.cfg.rope_theta);
+            let eps = cfg_val["rms_norm_eps"]
+                .as_f64()
+                .map(|v| v as f32)
+                .filter(|&v| v > 0.0)
+                .unwrap_or(target.cfg.rms_eps);
+            let name = cfg_val["model_type"].as_str().map(|s| s.to_string());
+            (
+                name,
+                n_layers,
+                n_embd,
+                n_head,
+                n_head_kv,
+                dh,
+                n_ff,
+                block_size,
+                mask_id,
+                target_layer_ids,
+                is_causal,
+                conv_gs,
+                rope_theta,
+                eps,
+            )
+        };
+
+        if n_embd != target.cfg.n_embd {
+            bail!(
+                "dStreamer hidden_size ({n_embd}) does not match target model n_embd ({})",
+                target.cfg.n_embd
+            );
+        }
+        if adapter_q_heads == 0 || n_kv_heads == 0 || adapter_q_heads % n_kv_heads != 0 {
+            bail!(
+                "dStreamer q_heads ({adapter_q_heads}) must be a positive multiple of kv_heads ({n_kv_heads})"
+            );
+        }
+
+        let tap_ring_window = std::env::var("RAD_DSTREAMER_RING_W")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(256)
+            .clamp(32, 2048);
+        let env_k = std::env::var("RAD_DSTREAMER_K").ok().and_then(|s| s.parse::<usize>().ok());
+        let n_mask = cfg_window.max(2);
+        let window_size = env_k.unwrap_or(cfg_window).clamp(2, n_mask);
+        let use_q4 = match std::env::var("RAD_DSTREAMER_Q4").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => prefer_q4,
+        };
+        let lin_fmt = if use_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
+
+        let tap_fc = Some(src.load_linear_gpu("fc.weight", None, LinearFormat::Q8_0)?);
+        let tap_norm = Some(src.load_f32_dev_first(&["enc.output_norm.weight", "hidden_norm.weight"])?);
+        let adapter_norm = src.load_f32_dev_first(&["output_norm.weight", "norm.weight"])?;
+
+        let mut layers = Vec::with_capacity(n_adapter_layers);
+        for i in 0..n_adapter_layers {
+            let target_li = tap_layers.get(i).copied().unwrap_or(i);
+            if is_gguf {
+                let p = format!("blk.{i}");
+                let q_norm = src.load_f32_dev(&format!("{p}.attn_q_norm.weight")).ok();
+                let k_norm = src.load_f32_dev(&format!("{p}.attn_k_norm.weight")).ok();
+                let attn_conv_base = src.load_f32_dev(&format!("{p}.attn_conv_base")).ok();
+                let attn_conv_proj = if src.has_tensor(&format!("{p}.attn_conv_proj.weight")) {
+                    Some(src.load_linear_gpu(&format!("{p}.attn_conv_proj.weight"), None, LinearFormat::Q8_0)?)
+                } else {
+                    None
+                };
+                let mlp_conv_base = src.load_f32_dev(&format!("{p}.ffn_conv_base")).ok();
+                let mlp_conv_proj = if src.has_tensor(&format!("{p}.ffn_conv_proj.weight")) {
+                    Some(src.load_linear_gpu(&format!("{p}.ffn_conv_proj.weight"), None, LinearFormat::Q8_0)?)
+                } else {
+                    None
+                };
+                layers.push(DStreamerAdapterLayer {
+                    target_layer_idx: target_li,
+                    input_layernorm: src.load_f32_dev(&format!("{p}.attn_norm.weight"))?,
+                    post_attn_layernorm: src.load_f32_dev(&format!("{p}.ffn_norm.weight"))?,
+                    q_norm,
+                    k_norm,
+                    q_proj: src.load_linear_gpu(&format!("{p}.attn_q.weight"), None, lin_fmt)?,
+                    k_proj: src.load_linear_gpu(&format!("{p}.attn_k.weight"), None, lin_fmt)?,
+                    v_proj: src.load_linear_gpu(&format!("{p}.attn_v.weight"), None, lin_fmt)?,
+                    o_proj: src.load_linear_gpu(&format!("{p}.attn_output.weight"), None, lin_fmt)?,
+                    gate_up_proj: None,
+                    gate_proj: Some(src.load_linear_gpu(&format!("{p}.ffn_gate.weight"), None, lin_fmt)?),
+                    up_proj: Some(src.load_linear_gpu(&format!("{p}.ffn_up.weight"), None, lin_fmt)?),
+                    down_proj: src.load_linear_gpu(&format!("{p}.ffn_down.weight"), None, lin_fmt)?,
+                    attn_conv_proj,
+                    attn_conv_base,
+                    mlp_conv_proj,
+                    mlp_conv_base,
+                });
+            } else {
+                let p = format!("layers.{i}");
+                let q_norm = src.load_f32_dev(&format!("{p}.self_attn.q_norm.weight")).ok();
+                let k_norm = src.load_f32_dev(&format!("{p}.self_attn.k_norm.weight")).ok();
+                let attn_conv_base = src.load_f32_dev(&format!("{p}.attention_conv.base_kernel")).ok();
+                let attn_conv_proj = if src.has_tensor(&format!("{p}.attention_conv.kernel_projection.weight")) {
+                    Some(src.load_linear_gpu(&format!("{p}.attention_conv.kernel_projection.weight"), None, LinearFormat::Q8_0)?)
+                } else {
+                    None
+                };
+                let mlp_conv_base = src.load_f32_dev(&format!("{p}.mlp_conv.base_kernel")).ok();
+                let mlp_conv_proj = if src.has_tensor(&format!("{p}.mlp_conv.kernel_projection.weight")) {
+                    Some(src.load_linear_gpu(&format!("{p}.mlp_conv.kernel_projection.weight"), None, LinearFormat::Q8_0)?)
+                } else {
+                    None
+                };
+                layers.push(DStreamerAdapterLayer {
+                    target_layer_idx: target_li,
+                    input_layernorm: src.load_f32_dev(&format!("{p}.input_layernorm.weight"))?,
+                    post_attn_layernorm: src.load_f32_dev(&format!("{p}.post_attention_layernorm.weight"))?,
+                    q_norm,
+                    k_norm,
+                    q_proj: src.load_linear_gpu(&format!("{p}.self_attn.q_proj.weight"), None, lin_fmt)?,
+                    k_proj: src.load_linear_gpu(&format!("{p}.self_attn.k_proj.weight"), None, lin_fmt)?,
+                    v_proj: src.load_linear_gpu(&format!("{p}.self_attn.v_proj.weight"), None, lin_fmt)?,
+                    o_proj: src.load_linear_gpu(&format!("{p}.self_attn.o_proj.weight"), None, lin_fmt)?,
+                    gate_up_proj: None,
+                    gate_proj: Some(src.load_linear_gpu(&format!("{p}.mlp.gate_proj.weight"), None, lin_fmt)?),
+                    up_proj: Some(src.load_linear_gpu(&format!("{p}.mlp.up_proj.weight"), None, lin_fmt)?),
+                    down_proj: src.load_linear_gpu(&format!("{p}.mlp.down_proj.weight"), None, lin_fmt)?,
+                    attn_conv_proj,
+                    attn_conv_base,
+                    mlp_conv_proj,
+                    mlp_conv_base,
+                });
+            }
+        }
+
+        let want_q4_head = prefer_q4
+            && std::env::var("RAD_DSTREAMER_FP_HEAD").map(|v| v != "1").unwrap_or(true);
+        let q4_draft_head = if want_q4_head {
+            target.build_q4_draft_lm_head().ok().flatten()
+        } else {
+            None
+        };
+
+        let q_dim = adapter_q_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        let tap_in_dim = tap_fc.as_ref().map(|l| l.n_in).unwrap_or(0);
+        let max_k_dim = n_embd
+            .max(q_dim)
+            .max(adapter_mlp_rank)
+            .max(2 * n_embd)
+            .max(tap_in_dim);
+        let xq_row_bytes = ((max_k_dim + 31) / 32) * 40;
+
+        let adapter_depth_map = if tap_layers.len() == n_adapter_layers {
+            tap_layers.clone()
+        } else {
+            (0..n_adapter_layers).collect()
+        };
+
+        let cfg = DStreamerConfig {
+            model: model_name,
+            n_adapter_layers,
+            adapter_q_heads,
+            adapter_mlp_rank,
+            adapter_depth_map,
+            window_size,
+            n_mask,
+            attn_window: 0,
+            mask_id,
+            gru_hidden: None,
+            feedback: GruFeedbackMode::Token,
+            step: None,
+            tap_layers,
+            tap_ring_window,
+            head_dim,
+            kv_heads: n_kv_heads,
+            rope_theta,
+            conv_group_size,
+            causal_block,
+        };
+
+        let fixed_ring_bytes = n_adapter_layers * 2 * tap_ring_window * n_kv_heads * head_dim * 2;
+        eprintln!(
+            "rad dStreamer loaded (O(1) ring): layers={} q_heads={} kv_heads={} dh={} mlp_rank={} K={} n_mask={} causal={} tap_ring={} tap_layers={:?} q4_head={} draft_kv_bytes={}",
+            cfg.n_adapter_layers,
+            cfg.adapter_q_heads,
+            n_kv_heads,
+            head_dim,
+            cfg.adapter_mlp_rank,
+            cfg.window_size,
+            cfg.n_mask,
+            cfg.causal_block,
+            cfg.tap_ring_window,
+            cfg.tap_layers,
+            q4_draft_head.is_some(),
+            fixed_ring_bytes,
+        );
+
+        let has_any_conv = layers.iter().any(|l| l.attn_conv_proj.is_some() || l.mlp_conv_proj.is_some());
+        let dyn_dim = if has_any_conv && conv_group_size > 0 {
+            (n_embd / conv_group_size) * 4
+        } else {
+            0
+        };
+        let dyn_buf = if dyn_dim > 0 { Some(dev_alloc(n_mask * dyn_dim * 4)?) } else { None };
+        let x_conv = if dyn_dim > 0 { Some(dev_alloc(n_mask * n_embd * 4)?) } else { None };
+
+        let cap_toks = tap_ring_window.clamp(64, 256);
+        let n_taps = cfg.tap_layers.len().max(1);
+        let inj_xq_k = (n_taps * n_embd).max(n_embd);
+        let inj_xq_row = ((inj_xq_k + 31) / 32) * 40;
+        let ring_inj = Some(TapRingScratch {
+            cap_toks,
+            feats: dev_alloc(cap_toks * n_taps * n_embd * 4)?,
+            proj: dev_alloc(cap_toks * n_embd * 4)?,
+            norm: dev_alloc(cap_toks * n_embd * 4)?,
+            xq: dev_alloc(cap_toks * inj_xq_row.max(64))?,
+            k: dev_alloc(cap_toks * kv_dim * 4)?,
+            v: dev_alloc(cap_toks * kv_dim * 4)?,
+            q_dummy: dev_alloc(cap_toks * kv_dim * 4)?,
+            d_pos: dev_alloc(cap_toks * 4)?,
+            d_kv_pos: dev_alloc(cap_toks * 4)?,
+        });
+
+        let use_suffix = std::env::var("RAD_SUFFIX_SPEC").map(|v| v != "0").unwrap_or(true);
+
+        let mut drafter = Self {
+            cfg,
+            n_embd,
+            n_q_heads: adapter_q_heads,
+            n_kv_heads,
+            head_dim,
+            mlp_rank: adapter_mlp_rank,
+            rms_eps,
+            rope_theta,
+            layers,
+            adapter_norm,
+            anchor_norm: None,
+            anchor_proj: None,
+            tap_fc,
+            tap_norm,
+            slot_embed: None,
+            gru: None,
+            q4_draft_head,
+            ring_slots: Vec::new(),
+            ring_inj,
+            dyn_buf,
+            x_conv,
+            m_dyn_buf: None,
+            m_x_conv: None,
+            d_mask_ids: dev_alloc(n_mask * 4)?,
+            d_pos_ids: dev_alloc(n_mask * 4)?,
+            d_kv_len: dev_alloc(4)?,
+            x: dev_alloc(n_mask * n_embd * 4)?,
+            x_norm: dev_alloc(n_mask * n_embd * 4)?,
+            xq: dev_alloc(n_mask * xq_row_bytes.max(64))?,
+            q: dev_alloc(n_mask * q_dim * 4)?,
+            k: dev_alloc(n_mask * kv_dim * 4)?,
+            v: dev_alloc(n_mask * kv_dim * 4)?,
+            attn_out: dev_alloc(n_mask * q_dim * 4)?,
+            proj_out: dev_alloc(n_mask * n_embd * 4)?,
+            gate_up: dev_alloc(n_mask * 2 * adapter_mlp_rank * 4)?,
+            mlp_act: dev_alloc(n_mask * adapter_mlp_rank * 4)?,
+            h_out: dev_alloc(n_mask * n_embd * 4)?,
+            d_par_top2_ids: dev_alloc(n_mask * 2 * 4)?,
+            d_par_top2_vals: dev_alloc(n_mask * 2 * 4)?,
+            d_scr_ids: dev_alloc(n_mask * 16 * 4)?,
+            d_scr_vals: dev_alloc(n_mask * 16 * 4)?,
+            suffix: SuffixIndex::new(),
+            use_suffix,
+            copy_mode_active: false,
+            adapter_graphs: HashMap::new(),
+            adapter_graph_warmed: HashMap::new(),
+            adapter_graph_failed: HashMap::new(),
+            multi_cap: 0,
+            m_mask_ids: None,
+            m_pos_ids: None,
+            m_x: None,
+            m_x_norm: None,
+            m_xq: None,
+            m_q: None,
+            m_k: None,
+            m_v: None,
+            m_attn_out: None,
+            m_proj_out: None,
+            m_gate_up: None,
+            m_mlp_act: None,
+            m_h_out: None,
+            m_gru_slots: None,
+            m_gru_ih_slot: None,
+            m_gru_sl_ids: None,
+            m_gru_cur_tok: None,
+            m_gru_prev_emb: None,
+            m_gru_ih: None,
+            m_gru_hh: None,
+            m_gru_ga: None,
+            m_gru_gb: None,
+            m_gru_resid: None,
+            m_gru_top2_ids: None,
+            m_gru_top2_vals: None,
+        };
+        drafter.ensure_ring_slot(0)?;
+        Ok(drafter)
+    }
+
     pub fn load(path: &Path, target: &StandardLlm, prefer_q4: bool) -> Result<Self> {
+        if Self::is_dflash_gguf_or_hf(path) {
+            return Self::load_from_dflash_weight_source(path, target, prefer_q4);
+        }
         let (adapter_path, head_path, cfg_path) = resolve_dstreamer_files(path)?;
         let adapter_src = WeightSourceKind::open(&adapter_path)?;
 
@@ -677,7 +1206,7 @@ impl DStreamerDrafter {
                 let wc = cands(&format!("{name}.weight"));
                 let wr: Vec<&str> = wc.iter().map(|s| s.as_str()).collect();
                 if adapter_src.find_key(&wr).is_some() {
-                    Ok(Some(load_linear_from_src(&adapter_src, &wr, &[], use_q4)?))
+                    Ok(Some(load_linear_q8_from_src(&adapter_src, &wr, &[])?))
                 } else {
                     Ok(None)
                 }
@@ -692,6 +1221,20 @@ impl DStreamerDrafter {
                 }
             };
 
+            let gu_wc = cands("gate_up_proj.weight");
+            let gu_bc = cands("gate_up_proj.bias");
+            let gu_wr: Vec<&str> = gu_wc.iter().map(|s| s.as_str()).collect();
+            let gu_br: Vec<&str> = gu_bc.iter().map(|s| s.as_str()).collect();
+            let (gate_up_proj, gate_proj, up_proj) = if use_q4
+                && (n_embd & 31) == 0
+                && adapter_src.find_key(&gu_br).is_none()
+            {
+                let (wg, wu) = load_linear_split_rows(&adapter_src, &gu_wr, &gu_br, use_q4, adapter_mlp_rank)?;
+                (None, Some(wg), Some(wu))
+            } else {
+                (Some(load_l("gate_up_proj")?), None, None)
+            };
+
             layers.push(DStreamerAdapterLayer {
                 target_layer_idx: target_li,
                 input_layernorm: upload_f32(&in_v)?,
@@ -702,7 +1245,9 @@ impl DStreamerDrafter {
                 k_proj: load_l("k_proj")?,
                 v_proj: load_l("v_proj")?,
                 o_proj: load_l("o_proj")?,
-                gate_up_proj: load_l("gate_up_proj")?,
+                gate_up_proj,
+                gate_proj,
+                up_proj,
                 down_proj: load_l("down_proj")?,
                 attn_conv_proj: load_opt_l("attention_conv.kernel_projection")?,
                 attn_conv_base: load_opt_f32("attention_conv.base_kernel")?,
@@ -741,7 +1286,7 @@ impl DStreamerDrafter {
             && adapter_src.find_key(&tap_fc_keys).is_some()
             && adapter_src.find_key(&tap_n_keys).is_some()
         {
-            let lin = load_linear_from_src(&adapter_src, &tap_fc_keys, &[], use_q4)?;
+            let lin = load_linear_q8_from_src(&adapter_src, &tap_fc_keys, &[])?;
             let (_, v) = adapter_src.load_f32(&tap_n_keys)?;
             (Some(lin), Some(upload_f32(&v)?))
         } else {
@@ -1168,7 +1713,7 @@ impl DStreamerDrafter {
                         inj.d_pos.ptr as *const i32,
                         inj.d_kv_pos.ptr as *const i32,
                         chunk as i32,
-                        self.n_q_heads as i32,
+                        0,
                         self.n_kv_heads as i32,
                         self.head_dim as i32,
                         self.head_dim as i32,
@@ -1288,7 +1833,7 @@ impl DStreamerDrafter {
                     inj.d_pos.ptr as *const i32,
                     inj.d_kv_pos.ptr as *const i32,
                     n_tok as i32,
-                    self.n_q_heads as i32,
+                    0,
                     self.n_kv_heads as i32,
                     self.head_dim as i32,
                     self.head_dim as i32,
@@ -1408,7 +1953,7 @@ impl DStreamerDrafter {
                         (inj.d_pos.ptr as *const i32).add(start),
                         (inj.d_kv_pos.ptr as *const i32).add(start),
                         len as i32,
-                        self.n_q_heads as i32,
+                        0,
                         self.n_kv_heads as i32,
                         self.head_dim as i32,
                         self.head_dim as i32,
@@ -1634,8 +2179,13 @@ impl DStreamerDrafter {
         if prompt_long || self.copy_mode_active {
             let mut best_graft: Option<(usize, usize, Vec<i32>)> = None;
             let draft_n = cur_n - 1;
-            let min_graft_m = if self.copy_mode_active { 4 } else { 5 };
-            for j in 1..=draft_n {
+            let min_graft_m = if self.copy_mode_active { 4 } else { 6 };
+            let j_start = if self.copy_mode_active || self.cfg.tap_ring_window == 0 {
+                1
+            } else {
+                draft_n.saturating_sub(2).max(1)
+            };
+            for j in j_start..=draft_n {
                 let keep_n = 1 + j;
                 let max_add_j = max_total.saturating_sub(keep_n).min(avail_ctx.saturating_sub(keep_n + 1));
                 if max_add_j < 2 {
@@ -2011,7 +2561,13 @@ impl DStreamerDrafter {
                 self.proj_out.ptr as *const f32
             };
             let has_mconv = conv_gs > 0 && l.mlp_conv_proj.is_some() && l.mlp_conv_base.is_some() && self.dyn_buf.is_some() && self.x_conv.is_some();
-            let mlp_q8 = matches!(l.gate_up_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+            let mlp_fmt = l
+                .gate_up_proj
+                .as_ref()
+                .or(l.gate_proj.as_ref())
+                .map(|g| g.fmt)
+                .unwrap_or(LinearFormat::Bf16);
+            let mlp_q8 = matches!(mlp_fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
             let mconv_q8 = l.mlp_conv_proj.as_ref().map(|cp| matches!(cp.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)).unwrap_or(false);
             let mlp_fuse = if ((has_mconv && mconv_q8) || (!has_mconv && mlp_q8)) && can_fuse_q8 { 1 } else { 0 };
             unsafe {
@@ -2060,25 +2616,81 @@ impl DStreamerDrafter {
                 }
                 self.x_norm.ptr as *const f32
             };
-            l.gate_up_proj.matmul_prequant(s, self.xq.ptr, mlp_in_ptr, self.gate_up.ptr as *mut f32, n_mask)?;
-            let down_q8 = !cfg!(target_os = "macos") && matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
-            if down_q8 && (self.mlp_rank & 31) == 0 {
-                unsafe {
-                    ops_ext::rad_dstreamer_swiglu_q8(
-                        s,
-                        self.gate_up.ptr as *const f32,
-                        std::ptr::null_mut(),
-                        self.xq.ptr,
-                        nm_i,
-                        rank_i,
-                    );
+            if let Some(ref gu) = l.gate_up_proj {
+                gu.matmul_prequant(s, self.xq.ptr, mlp_in_ptr, self.gate_up.ptr as *mut f32, n_mask)?;
+                let down_q8 = !cfg!(target_os = "macos") && matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+                if down_q8 && (self.mlp_rank & 31) == 0 {
+                    unsafe {
+                        ops_ext::rad_dstreamer_swiglu_q8(
+                            s,
+                            self.gate_up.ptr as *const f32,
+                            std::ptr::null_mut(),
+                            self.xq.ptr,
+                            nm_i,
+                            rank_i,
+                        );
+                    }
+                    l.down_proj.matmul_prequant(s, self.xq.ptr, self.mlp_act.ptr as *const f32, self.proj_out.ptr as *mut f32, n_mask)?;
+                } else {
+                    unsafe {
+                        ops_ext::rad_dstreamer_swiglu_split(s, self.gate_up.ptr as *const f32, self.mlp_act.ptr as *mut f32, nm_i, rank_i);
+                    }
+                    l.down_proj.matmul(s, self.mlp_act.ptr as *const f32, self.xq.ptr, self.proj_out.ptr as *mut f32, n_mask)?;
                 }
-                l.down_proj.matmul_prequant(s, self.xq.ptr, self.mlp_act.ptr as *const f32, self.proj_out.ptr as *mut f32, n_mask)?;
-            } else {
-                unsafe {
-                    ops_ext::rad_dstreamer_swiglu_split(s, self.gate_up.ptr as *const f32, self.mlp_act.ptr as *mut f32, nm_i, rank_i);
+            } else if let (Some(ref wg), Some(ref wu)) = (&l.gate_proj, &l.up_proj) {
+                let max_gu_b = if cfg!(target_os = "macos") || wg.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+                let min_gu_b = if wg.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
+                let mut gu_fused = false;
+                if n_mask >= min_gu_b
+                    && n_mask <= max_gu_b
+                    && matches!(wg.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                    && wg.fmt == wu.fmt
+                    && matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                    && wg.bias.is_none()
+                    && wu.bias.is_none()
+                {
+                    let k_arg = if wg.fmt == LinearFormat::Q8_0 { -(wg.n_in as i32) } else { wg.n_in as i32 };
+                    gu_fused = unsafe {
+                        ops_ext::rad_llm_gu_act_q4_b4(
+                            s,
+                            wg.w.ptr as *const u8,
+                            wu.w.ptr as *const u8,
+                            self.xq.ptr,
+                            self.mlp_act.ptr,
+                            rank_i,
+                            k_arg,
+                            nm_i,
+                            0,
+                        ) == 0
+                    };
                 }
-                l.down_proj.matmul(s, self.mlp_act.ptr as *const f32, self.xq.ptr, self.proj_out.ptr as *mut f32, n_mask)?;
+                if gu_fused {
+                    l.down_proj.matmul_prequant(s, self.mlp_act.ptr, self.mlp_act.ptr as *const f32, self.proj_out.ptr as *mut f32, n_mask)?;
+                } else {
+                    let g_ptr = self.gate_up.ptr as *mut f32;
+                    let u_ptr = unsafe { (self.gate_up.ptr as *mut f32).add(n_mask * self.mlp_rank) };
+                    wg.matmul_prequant(s, self.xq.ptr, mlp_in_ptr, g_ptr, n_mask)?;
+                    wu.matmul_prequant(s, self.xq.ptr, mlp_in_ptr, u_ptr, n_mask)?;
+                    let wq_mode = if matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.mlp_rank & 31) == 0 { 1 } else { 0 };
+                    unsafe {
+                        ops_ext::rad_llm_act_mul_q8(
+                            s,
+                            g_ptr as *const f32,
+                            u_ptr as *const f32,
+                            self.mlp_act.ptr as *mut f32,
+                            self.xq.ptr,
+                            rank_i,
+                            nm_i,
+                            0,
+                            wq_mode,
+                        );
+                    }
+                    if wq_mode != 0 {
+                        l.down_proj.matmul_prequant(s, self.xq.ptr, self.mlp_act.ptr as *const f32, self.proj_out.ptr as *mut f32, n_mask)?;
+                    } else {
+                        l.down_proj.matmul(s, self.mlp_act.ptr as *const f32, self.xq.ptr, self.proj_out.ptr as *mut f32, n_mask)?;
+                    }
+                }
             }
             if has_mconv {
                 let cb = l.mlp_conv_base.as_ref().unwrap();
@@ -2409,7 +3021,7 @@ impl DStreamerDrafter {
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or_else(|| {
                     if self.cfg.tap_ring_window > 0 && eff_k >= 6 && target.cfg.n_expert >= 128 {
-                        1.30f32
+                        1.20f32
                     } else {
                         0.0f32
                     }
@@ -2450,6 +3062,7 @@ impl DStreamerDrafter {
                     .ok()
                     .and_then(|v| v.parse::<f32>().ok())
                     .unwrap_or(6.0f32);
+                let softcap = target.cfg.final_logit_softcap;
                 let mut chain = Vec::with_capacity(eff_k);
                 chain.push(pending_tok);
                 let mut p_cum = 1.0f32;
@@ -2460,16 +3073,18 @@ impl DStreamerDrafter {
                     let row_ids = &ids[i * 16..(i + 1) * 16];
                     let row_vals = &vals[i * 16..(i + 1) * 16];
                     let mut best_k = 0usize;
-                    let mut mx = row_vals[0];
+                    let mut mx = if softcap > 0.0 { softcap * (row_vals[0] / softcap).tanh() } else { row_vals[0] };
                     for k in 1..16 {
-                        if row_vals[k] > mx {
-                            mx = row_vals[k];
+                        let vk = if softcap > 0.0 { softcap * (row_vals[k] / softcap).tanh() } else { row_vals[k] };
+                        if vk > mx {
+                            mx = vk;
                             best_k = k;
                         }
                     }
                     let mut sum_e = 0.0f32;
-                    for &v in row_vals {
-                        sum_e += (v - mx).exp();
+                    for &raw_v in row_vals {
+                        let vk = if softcap > 0.0 { softcap * (raw_v / softcap).tanh() } else { raw_v };
+                        sum_e += (vk - mx).exp();
                     }
                     chain.push(row_ids[best_k]);
                     let p_slot = ((1.0f32 / sum_e.max(1.0)) * evict_alpha).min(1.0);
@@ -3169,7 +3784,13 @@ impl DStreamerDrafter {
                 proj_p as *const f32
             };
             let has_mconv = conv_gs > 0 && l.mlp_conv_proj.is_some() && l.mlp_conv_base.is_some() && self.m_dyn_buf.is_some() && self.m_x_conv.is_some();
-            let mlp_q8 = matches!(l.gate_up_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+            let mlp_fmt = l
+                .gate_up_proj
+                .as_ref()
+                .or(l.gate_proj.as_ref())
+                .map(|g| g.fmt)
+                .unwrap_or(LinearFormat::Bf16);
+            let mlp_q8 = matches!(mlp_fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
             let mconv_q8 = l.mlp_conv_proj.as_ref().map(|cp| matches!(cp.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)).unwrap_or(false);
             let mlp_fuse = if ((has_mconv && mconv_q8) || (!has_mconv && mlp_q8)) && can_fuse_q8 { 1 } else { 0 };
             unsafe {
@@ -3208,18 +3829,44 @@ impl DStreamerDrafter {
                 }
                 x_norm_p as *const f32
             };
-            l.gate_up_proj.matmul_prequant(s, xq_p, mlp_in_ptr, gu_p, tot)?;
-            let down_q8 = !cfg!(target_os = "macos") && matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
-            if down_q8 && (self.mlp_rank & 31) == 0 {
-                unsafe {
-                    ops_ext::rad_dstreamer_swiglu_q8(s, gu_p as *const f32, std::ptr::null_mut(), xq_p, tot_i, rank_i);
+            if let Some(ref gu) = l.gate_up_proj {
+                gu.matmul_prequant(s, xq_p, mlp_in_ptr, gu_p, tot)?;
+                let down_q8 = !cfg!(target_os = "macos") && matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+                if down_q8 && (self.mlp_rank & 31) == 0 {
+                    unsafe {
+                        ops_ext::rad_dstreamer_swiglu_q8(s, gu_p as *const f32, std::ptr::null_mut(), xq_p, tot_i, rank_i);
+                    }
+                    l.down_proj.matmul_prequant(s, xq_p, act_p as *const f32, proj_p, tot)?;
+                } else {
+                    unsafe {
+                        ops_ext::rad_dstreamer_swiglu_split(s, gu_p as *const f32, act_p, tot_i, rank_i);
+                    }
+                    l.down_proj.matmul(s, act_p as *const f32, xq_p, proj_p, tot)?;
                 }
-                l.down_proj.matmul_prequant(s, xq_p, act_p as *const f32, proj_p, tot)?;
-            } else {
+            } else if let (Some(ref wg), Some(ref wu)) = (&l.gate_proj, &l.up_proj) {
+                let g_ptr = gu_p;
+                let u_ptr = unsafe { gu_p.add(tot * self.mlp_rank) };
+                wg.matmul_prequant(s, xq_p, mlp_in_ptr, g_ptr, tot)?;
+                wu.matmul_prequant(s, xq_p, mlp_in_ptr, u_ptr, tot)?;
+                let wq_mode = if matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.mlp_rank & 31) == 0 { 1 } else { 0 };
                 unsafe {
-                    ops_ext::rad_dstreamer_swiglu_split(s, gu_p as *const f32, act_p, tot_i, rank_i);
+                    ops_ext::rad_llm_act_mul_q8(
+                        s,
+                        g_ptr as *const f32,
+                        u_ptr as *const f32,
+                        act_p,
+                        xq_p,
+                        rank_i,
+                        tot_i,
+                        0,
+                        wq_mode,
+                    );
                 }
-                l.down_proj.matmul(s, act_p as *const f32, xq_p, proj_p, tot)?;
+                if wq_mode != 0 {
+                    l.down_proj.matmul_prequant(s, xq_p, act_p as *const f32, proj_p, tot)?;
+                } else {
+                    l.down_proj.matmul(s, act_p as *const f32, xq_p, proj_p, tot)?;
+                }
             }
             if has_mconv {
                 let cb = l.mlp_conv_base.as_ref().unwrap();
