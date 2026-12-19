@@ -371,13 +371,20 @@ impl StandardLlm {
             };
             let mut tail_feats = vec![0.0f32; tail_n * n_cap * n_embd];
             let mut off = 0usize;
+            let taps_need_last = self.anchor_tap_layers.iter().any(|&lid| lid + 1 >= self.layers.len());
             while off < total {
                 let chunk = (total - off).min(self.max_batch);
                 let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
                 let is_last = off + chunk == total;
-                self.skip_last_layer_tail = if !is_last { 2 } else { 1 };
                 let need_sink = keep_sinks > 0 && off < keep_sinks;
                 let need_tail = off + chunk > tail_start;
+                self.skip_last_layer_tail = if (need_sink || need_tail) && taps_need_last {
+                    0
+                } else if !is_last {
+                    2
+                } else {
+                    1
+                };
                 if need_sink || need_tail {
                     let mut cap: Vec<(usize, Vec<f32>)> = self
                         .anchor_tap_layers
@@ -428,6 +435,185 @@ impl StandardLlm {
             let last_chunk_len = ((total - 1) % self.max_batch) + 1;
             let tok = self.compute_last_logits_and_argmax(last_chunk_len - 1)?;
             Ok((tok, sink_feats, tail_feats, tail_start))
+        })();
+        if seq != 0 {
+            self.swap_slot_with_zero(seq);
+        }
+        res
+    }
+
+    pub fn prefill_dstreamer_ring_seq<F>(
+        &mut self,
+        seq: usize,
+        ds: &mut crate::DStreamerDrafter,
+        tokens: &[i32],
+        mut on_first: F,
+    ) -> Result<i32>
+    where
+        F: FnMut(&mut Self, i32) -> i32,
+    {
+        let tail_window = ds.tap_ring_window();
+        if tail_window == 0 || self.anchor_tap_layers.is_empty() {
+            let tok = self.prefill_seq(seq, tokens)?;
+            return Ok(on_first(self, tok));
+        }
+        if tokens.is_empty() {
+            anyhow::bail!("empty prompt");
+        }
+        if seq != 0 {
+            self.swap_slot_with_zero(seq);
+        }
+        let res = (|| -> Result<i32> {
+            self.reset();
+            ds.reset_ring_seq(seq);
+            let total = tokens.len();
+            let sink_n = crate::DStreamerDrafter::RING_SINK_N;
+            let keep_sinks = if total > tail_window && sink_n > 0 && tail_window > sink_n {
+                sink_n
+            } else {
+                0
+            };
+            let tail_cap = tail_window.saturating_sub(keep_sinks);
+            let tail_start = total.saturating_sub(tail_cap);
+            let cap_layer_ids: Vec<usize> = self.anchor_tap_layers.iter().map(|&lid| lid + 1).collect();
+            let taps_need_last = cap_layer_ids.iter().any(|&c| c >= self.layers.len());
+            let n_cap = cap_layer_ids.len();
+            let n_embd = self.cfg.n_embd;
+            let mut early_first: Option<i32> = None;
+            let mut off = 0usize;
+            while off < total {
+                let chunk = (total - off).min(self.max_batch);
+                let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
+                let is_last = off + chunk == total;
+                let need_sink = keep_sinks > 0 && off < keep_sinks;
+                let need_tail = off + chunk > tail_start;
+                self.skip_last_layer_tail = if (need_sink || need_tail) && taps_need_last {
+                    0
+                } else if !is_last {
+                    2
+                } else {
+                    1
+                };
+                if need_sink && !need_tail {
+                    let s_keep = (keep_sinks - off).min(chunk);
+                    if self.begin_prefill_dev_cap(&cap_layer_ids, 0, s_keep)? {
+                        let run_res = self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None);
+                        let cap_ptr = self.end_prefill_dev_cap();
+                        run_res?;
+                        ds.inject_ring_taps_dev_seq(seq, self.stream, cap_ptr, off, s_keep)?;
+                    } else {
+                        let mut cap: Vec<(usize, Vec<f32>)> = cap_layer_ids.iter().map(|&lid| (lid, Vec::new())).collect();
+                        self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+                        let mut feats = vec![0.0f32; s_keep * n_cap * n_embd];
+                        for r in 0..s_keep {
+                            let base = r * n_cap * n_embd;
+                            for (ci, (_, buf)) in cap.iter().enumerate() {
+                                if buf.len() >= (r + 1) * n_embd {
+                                    feats[base + ci * n_embd..base + (ci + 1) * n_embd]
+                                        .copy_from_slice(&buf[r * n_embd..(r + 1) * n_embd]);
+                                }
+                            }
+                        }
+                        ds.inject_ring_taps_seq(seq, self, &feats, off, s_keep)?;
+                    }
+                } else if need_tail && !need_sink {
+                    let skip = tail_start.saturating_sub(off);
+                    let keep = chunk - skip;
+                    if self.begin_prefill_dev_cap(&cap_layer_ids, skip, keep)? {
+                        let run_res = self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None);
+                        let cap_ptr = self.end_prefill_dev_cap();
+                        run_res?;
+                        if is_last {
+                            self.pos = off + chunk;
+                            let t_arg = self.compute_last_logits_and_argmax(chunk - 1)?;
+                            early_first = Some(on_first(self, t_arg));
+                        }
+                        ds.inject_ring_taps_dev_seq(seq, self.stream, cap_ptr, off + skip, keep)?;
+                    } else {
+                        let mut cap: Vec<(usize, Vec<f32>)> = cap_layer_ids.iter().map(|&lid| (lid, Vec::new())).collect();
+                        self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+                        if is_last {
+                            self.pos = off + chunk;
+                            let t_arg = self.compute_last_logits_and_argmax(chunk - 1)?;
+                            early_first = Some(on_first(self, t_arg));
+                        }
+                        let mut feats = vec![0.0f32; keep * n_cap * n_embd];
+                        for t in 0..keep {
+                            let r = skip + t;
+                            let base = t * n_cap * n_embd;
+                            for (ci, (_, buf)) in cap.iter().enumerate() {
+                                if buf.len() >= (r + 1) * n_embd {
+                                    feats[base + ci * n_embd..base + (ci + 1) * n_embd]
+                                        .copy_from_slice(&buf[r * n_embd..(r + 1) * n_embd]);
+                                }
+                            }
+                        }
+                        ds.inject_ring_taps_seq(seq, self, &feats, off + skip, keep)?;
+                    }
+                } else if need_sink && need_tail {
+                    if self.begin_prefill_dev_cap(&cap_layer_ids, 0, chunk)? {
+                        let run_res = self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None);
+                        let cap_ptr = self.end_prefill_dev_cap();
+                        run_res?;
+                        if is_last {
+                            self.pos = off + chunk;
+                            let t_arg = self.compute_last_logits_and_argmax(chunk - 1)?;
+                            early_first = Some(on_first(self, t_arg));
+                        }
+                        let s_keep = (keep_sinks - off).min(chunk);
+                        ds.inject_ring_taps_dev_seq(seq, self.stream, cap_ptr, off, s_keep)?;
+                        let skip = tail_start.saturating_sub(off);
+                        let keep = chunk - skip;
+                        let tail_ptr = unsafe { cap_ptr.add(skip * n_cap * n_embd) };
+                        ds.inject_ring_taps_dev_seq(seq, self.stream, tail_ptr, off + skip, keep)?;
+                    } else {
+                        let mut cap: Vec<(usize, Vec<f32>)> = cap_layer_ids.iter().map(|&lid| (lid, Vec::new())).collect();
+                        self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+                        if is_last {
+                            self.pos = off + chunk;
+                            let t_arg = self.compute_last_logits_and_argmax(chunk - 1)?;
+                            early_first = Some(on_first(self, t_arg));
+                        }
+                        let s_keep = (keep_sinks - off).min(chunk);
+                        let mut s_feats = vec![0.0f32; s_keep * n_cap * n_embd];
+                        for r in 0..s_keep {
+                            let base = r * n_cap * n_embd;
+                            for (ci, (_, buf)) in cap.iter().enumerate() {
+                                if buf.len() >= (r + 1) * n_embd {
+                                    s_feats[base + ci * n_embd..base + (ci + 1) * n_embd]
+                                        .copy_from_slice(&buf[r * n_embd..(r + 1) * n_embd]);
+                                }
+                            }
+                        }
+                        ds.inject_ring_taps_seq(seq, self, &s_feats, off, s_keep)?;
+                        let skip = tail_start.saturating_sub(off);
+                        let keep = chunk - skip;
+                        let mut t_feats = vec![0.0f32; keep * n_cap * n_embd];
+                        for t in 0..keep {
+                            let r = skip + t;
+                            let base = t * n_cap * n_embd;
+                            for (ci, (_, buf)) in cap.iter().enumerate() {
+                                if buf.len() >= (r + 1) * n_embd {
+                                    t_feats[base + ci * n_embd..base + (ci + 1) * n_embd]
+                                        .copy_from_slice(&buf[r * n_embd..(r + 1) * n_embd]);
+                                }
+                            }
+                        }
+                        ds.inject_ring_taps_seq(seq, self, &t_feats, off + skip, keep)?;
+                    }
+                } else {
+                    self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
+                }
+                off += chunk;
+                self.pos = off;
+            }
+            if let Some(first) = early_first {
+                Ok(first)
+            } else {
+                let last_chunk_len = ((total - 1) % self.max_batch) + 1;
+                let tok = self.compute_last_logits_and_argmax(last_chunk_len - 1)?;
+                Ok(on_first(self, tok))
+            }
         })();
         if seq != 0 {
             self.swap_slot_with_zero(seq);

@@ -1969,45 +1969,71 @@ pub(crate) fn run_standard_worker(
                         engine.clear_gpu_in_place_snap();
                         last_ds_ring_snap = None;
                     }
-                    ds.reset_ring_seq(seq);
-                    match engine.prefill_sink_tail_capture_seq(
-                        seq,
-                        &job.prompt_ids,
-                        rad_core::DStreamerDrafter::RING_SINK_N,
-                        ds.tap_ring_window(),
-                    ) {
-                        Ok((t, sink_feats, t_feats, t_start)) => {
-                            let sink_res = if !sink_feats.is_empty() {
-                                ds.inject_ring_taps_seq(
-                                    seq,
-                                    engine,
-                                    &sink_feats,
-                                    0,
-                                    rad_core::DStreamerDrafter::RING_SINK_N,
-                                )
+                    let mut ds_early_t_arg = 0i32;
+                    let mut ds_early_pp_s = 0.0f64;
+                    let mut ds_early_started = Instant::now();
+                    let mut ds_early_emitted = false;
+                    let mut ds_early_cancelled = false;
+                    let pf_res = engine.prefill_dstreamer_ring_seq(seq, ds, &job.prompt_ids, |eng, t_arg| {
+                        ds_early_t_arg = t_arg;
+                        let first = if greedy {
+                            t_arg
+                        } else if grammar.is_none() && (job.sampling.repetition_penalty - 1.0).abs() < 1e-4 && seq == 0 {
+                            let sd = job.sampling.seed;
+                            job.sampling.seed = sd.wrapping_add(1);
+                            eng.sample_last_logits_gpu(
+                                job.sampling.temperature,
+                                job.sampling.top_k as i32,
+                                job.sampling.top_p,
+                                job.sampling.min_p,
+                                sd,
+                            )
+                            .unwrap_or(t_arg)
+                        } else if let Ok(logits) = eng.copy_logits() {
+                            if let Some(ref mut g) = grammar {
+                                vocab_grammar.select_best_token(&logits, g)
                             } else {
-                                Ok(())
-                            };
-                            let tail_res = sink_res.and_then(|_| {
-                                ds.inject_ring_taps_seq(seq, engine, &t_feats, t_start, prompt_n - t_start)
-                            });
-                            if let Err(e) = tail_res {
-                                let msg = format!("dstreamer ring prefill error: {e}");
+                                sample_from_logits(&logits, &[], &mut job.sampling)
+                            }
+                        } else {
+                            t_arg
+                        };
+                        let pp_s_now = tp.elapsed().as_secs_f64();
+                        ds_early_pp_s = pp_s_now;
+                        let _ = job.tx.send(GenEvent::Prefill { prompt_n, cached_n, pp_ms: pp_s_now * 1000.0 });
+                        if job.ignore_eos || !eng.is_eos(first) {
+                            if job.tx.send(GenEvent::Token(first as u32)).is_err() {
+                                ds_early_cancelled = true;
+                            }
+                            ds_early_started = Instant::now();
+                            ds_early_emitted = true;
+                        }
+                        first
+                    });
+                    match pf_res {
+                        Ok(first) => {
+                            if ds_early_cancelled {
+                                let pp_ms = ds_early_pp_s * 1000.0;
                                 metrics.requests_prefilling.store(0, Ordering::Relaxed);
-                                ui.on_slot_error(seq, &msg);
-                                let _ = job.tx.send(GenEvent::Error(msg));
+                                ui.on_slot_finish(seq, job.req_uid, job.endpoint, &model_name, prompt_n, cached_n, 0, pp_ms, 0.0, "cancelled");
+                                let _ = job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: 0, dec_ms: 0.0 });
                                 engine.reset_seq(seq);
                                 free_seqs.push(seq);
                                 continue;
                             }
+                            if ds_early_emitted {
+                                first_already_emitted = true;
+                                early_prefill_s = Some(ds_early_pp_s);
+                                early_decode_start = Some(ds_early_started);
+                            }
                             if seq == 0 && active.is_empty() && prefix_cache_enabled && engine.gpu_in_place_supported() && prompt_n >= 16 && prompt_n <= 262144 {
-                                if engine.save_gpu_in_place_snap(job.cache_salt, &job.prompt_ids, t, false).is_ok() {
+                                if engine.save_gpu_in_place_snap(job.cache_salt, &job.prompt_ids, ds_early_t_arg, false).is_ok() {
                                     if let Some(rsnap) = ds.save_ring_snapshot(0) {
                                         last_ds_ring_snap = Some((job.cache_salt, job.prompt_ids.clone(), rsnap));
                                     }
                                 }
                             }
-                            t
+                            first
                         }
                         Err(e) => {
                             let msg = format!("prefill error: {e}");
@@ -2318,7 +2344,7 @@ pub(crate) fn run_standard_worker(
                     }
                 }
             };
-            if !greedy && !mtp_synced && !ubtree_synced {
+            if !greedy && !mtp_synced && !ubtree_synced && !first_already_emitted {
                 if grammar.is_none() && (job.sampling.repetition_penalty - 1.0).abs() < 1e-4 && seq == 0 {
                     let sd = job.sampling.seed;
                     job.sampling.seed = sd.wrapping_add(1);
@@ -2948,7 +2974,7 @@ pub(crate) fn run_standard_worker(
                         .min(avail_ctx)
                         .min(rem_tok.max(2))
                         .saturating_sub(1);
-                    let prop = if let Some(sp) = ds.propose_suffix_adaptive(
+                    let mut prop = if let Some(sp) = ds.propose_suffix_adaptive(
                         slot.cur_tok,
                         suffix_corpus.as_ref(),
                         &suffix_stats,
@@ -2963,6 +2989,22 @@ pub(crate) fn run_standard_worker(
                         ds.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
                         dp
                     };
+                    let real_len = prop.tokens.len();
+                    if used_suffix && real_len > 16 && real_len <= 64 {
+                        let blen = if real_len > 32 { 64 } else { 32 };
+                        if blen > real_len {
+                            let mut cur_d = prop.depths[real_len - 1];
+                            let mut cur_a = prop.anc[real_len - 1];
+                            for idx in real_len..blen {
+                                cur_d += 1;
+                                cur_a |= 1u64 << (idx as u32);
+                                prop.tokens.push(0);
+                                prop.parents.push((idx - 1) as i32);
+                                prop.depths.push(cur_d);
+                                prop.anc.push(cur_a);
+                            }
+                        }
+                    }
                     let pos0 = engine.pos;
                     let preds = tp_exec(
                         tp_ref,
@@ -2991,7 +3033,7 @@ pub(crate) fn run_standard_worker(
                             last_pred = pred;
                             break;
                         }
-                        if let Some(ch) = (1..prop.tokens.len()).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
+                        if let Some(ch) = (1..real_len).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
                             cur = ch;
                             path.push(cur as i32);
                             extra.push(pred);
