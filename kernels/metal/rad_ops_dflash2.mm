@@ -274,6 +274,54 @@ int rad_dflash2_conv_q8(hipStream_t s, const float* hidden, const float* dynamic
     return 0;
 }
 
+struct Df2ConvPackedParamsHost {
+    int n_embd;
+    int group_size;
+    int side;
+    int b_cnt;
+    int add_mode;
+};
+
+int rad_dflash2_conv_packed(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, const int* d_is_anchor, float* out, int n_embd, int group_size, int side, int b) {
+    const void* bufs[5] = {hidden, dynamic, base_kernel, d_is_anchor, out};
+    Df2ConvPackedParamsHost p{n_embd, group_size, side, b, 0};
+    rad_mtl_dispatch(s, "mtl_dflash2_conv_packed", cdiv(n_embd, 256), (uint32_t)b, 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+int rad_dflash2_conv_packed_q8(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, const int* d_is_anchor, void* out_q8, int n_embd, int group_size, int side, int b) {
+    if ((n_embd & 31) != 0 || b <= 0) return 1;
+    rad_mtl_invalidate_xf16(out_q8);
+    const void* bufs[5] = {hidden, dynamic, base_kernel, d_is_anchor, out_q8};
+    Df2ConvPackedParamsHost p{n_embd, group_size, side, b, 0};
+    rad_mtl_dispatch(s, "mtl_dflash2_conv_packed_q8", cdiv(n_embd >> 5, 4), (uint32_t)b, 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+int rad_dflash2_conv_add_packed(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, const int* d_is_anchor, float* x_inout, int n_embd, int group_size, int side, int b) {
+    const void* bufs[5] = {hidden, dynamic, base_kernel, d_is_anchor, x_inout};
+    Df2ConvPackedParamsHost p{n_embd, group_size, side, b, 1};
+    rad_mtl_dispatch(s, "mtl_dflash2_conv_packed", cdiv(n_embd, 256), (uint32_t)b, 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
+    return 0;
+}
+
+int rad_dflash2_gather_pred_f32(hipStream_t s, const float* src, float* dst, const int* d_idx, int n_embd, int n_pred) {
+    if ((n_embd & 3) != 0 || n_pred <= 0) return 1;
+    struct Df2GatherPredParamsHost { int n_embd; int n_pred; };
+    Df2GatherPredParamsHost p{n_embd, n_pred};
+    const void* bufs[3] = {src, dst, d_idx};
+    rad_mtl_dispatch(s, "mtl_dflash2_gather_pred_f32", cdiv(n_embd >> 2, 256), (uint32_t)n_pred, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    return 0;
+}
+
+int rad_dflash2_select_path_packed(hipStream_t s, const int* cand_ids, const float* cand_vals, const float* h_proj, const uint16_t* pred_cb, const uint16_t* succ_cb, const int* d_u_off, const int* d_u_len, const int* d_p_off, int* d_draft_toks, int n_users, int rank, float softcap) {
+    struct Df2SelectPackedParamsHost { int n_users; int rank; float softcap; };
+    Df2SelectPackedParamsHost p{n_users, rank, softcap};
+    const void* bufs[9] = {cand_ids, cand_vals, h_proj, pred_cb, succ_cb, d_u_off, d_u_len, d_p_off, d_draft_toks};
+    rad_mtl_dispatch(s, "mtl_dflash2_select_path_packed", (uint32_t)n_users, 1, 1, 256, 1, 1, bufs, 9, &p, sizeof(p));
+    return 0;
+}
+
 int rad_dflash2_rmsnorm_q8(hipStream_t s, const float* x, const float* w, float* y_f32, void* y_q8, int n_embd, int n_tokens, float eps) {
     const void* bufs[4] = {x, w, y_f32, y_q8};
     RmsNormParams p{n_embd, n_tokens, y_f32 != nullptr ? 1 : 0, eps};

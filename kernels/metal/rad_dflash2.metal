@@ -1748,3 +1748,167 @@ kernel void mtl_dspark_attn_multi_gqa(
         }
     }
 }
+
+struct Df2ConvPackedParams {
+    int n_embd;
+    int group_size;
+    int side;
+    int b_cnt;
+    int add_mode;
+};
+
+kernel void mtl_dflash2_conv_packed(
+    const device float* hidden [[buffer(0)]],
+    const device float* dynamic [[buffer(1)]],
+    const device float* base_kernel [[buffer(2)]],
+    const device int* d_is_anchor [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant Df2ConvPackedParams& p [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int c = int(gid.x);
+    int bt = int(gid.y);
+    if (c >= p.n_embd || bt >= p.b_cnt) return;
+    int not_anchor = (d_is_anchor[bt] == 0);
+    int n_groups = p.n_embd / p.group_size;
+    int g = c / p.group_size;
+    const device float* dyn_t = dynamic + ulong(bt) * ulong(4 * n_groups) + ulong(p.side * 2 * n_groups);
+    const device float* base_s = base_kernel + ulong(p.side * 2 * p.n_embd);
+    float w0 = base_s[c] + dyn_t[g];
+    float w1 = base_s[p.n_embd + c] + dyn_t[n_groups + g];
+    float v0 = hidden[ulong(bt) * ulong(p.n_embd) + ulong(c)];
+    float v1 = not_anchor ? hidden[ulong(bt - 1) * ulong(p.n_embd) + ulong(c)] : 0.0f;
+    float res = w0 * v0 + w1 * v1;
+    if (p.add_mode != 0) out[ulong(bt) * ulong(p.n_embd) + ulong(c)] += res;
+    else out[ulong(bt) * ulong(p.n_embd) + ulong(c)] = res;
+}
+
+kernel void mtl_dflash2_conv_packed_q8(
+    const device float* hidden [[buffer(0)]],
+    const device float* dynamic [[buffer(1)]],
+    const device float* base_kernel [[buffer(2)]],
+    const device int* d_is_anchor [[buffer(3)]],
+    device q8_1_blk* out_q8 [[buffer(4)]],
+    constant Df2ConvPackedParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int nblk = p.n_embd >> 5;
+    int wid = int(tid >> 5);
+    uint lane = tid & 31u;
+    int b = int(tgid.x) * 4 + wid;
+    int bt = int(tgid.y);
+    if (b >= nblk || bt >= p.b_cnt) return;
+    int c = (b << 5) + int(lane);
+    int not_anchor = (d_is_anchor[bt] == 0);
+    int n_groups = p.n_embd / p.group_size;
+    int g = c / p.group_size;
+    const device float* dyn_t = dynamic + ulong(bt) * ulong(4 * n_groups) + ulong(p.side * 2 * n_groups);
+    const device float* base_s = base_kernel + ulong(p.side * 2 * p.n_embd);
+    float w0 = base_s[c] + dyn_t[g];
+    float w1 = base_s[p.n_embd + c] + dyn_t[n_groups + g];
+    float v0 = hidden[ulong(bt) * ulong(p.n_embd) + ulong(c)];
+    float v1 = not_anchor ? hidden[ulong(bt - 1) * ulong(p.n_embd) + ulong(c)] : 0.0f;
+    float v = w0 * v0 + w1 * v1;
+    store_q8_1_from_simd(v, lane, out_q8 + ulong(bt) * ulong(nblk) + ulong(b));
+}
+
+struct Df2GatherPredParams {
+    int n_embd;
+    int n_pred;
+};
+
+kernel void mtl_dflash2_gather_pred_f32(
+    const device float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    const device int* d_idx [[buffer(2)]],
+    constant Df2GatherPredParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int j4 = int(gid.x);
+    int row = int(gid.y);
+    int n4 = p.n_embd >> 2;
+    if (j4 >= n4 || row >= p.n_pred) return;
+    int srow = d_idx[row];
+    reinterpret_cast<device float4*>(dst + ulong(row) * ulong(p.n_embd))[j4] =
+        reinterpret_cast<const device float4*>(src + ulong(srow) * ulong(p.n_embd))[j4];
+}
+
+struct Df2SelectPackedParams {
+    int n_users;
+    int rank;
+    float softcap;
+};
+
+kernel void mtl_dflash2_select_path_packed(
+    const device int* cand_ids [[buffer(0)]],
+    const device float* cand_vals [[buffer(1)]],
+    const device float* h_proj [[buffer(2)]],
+    const device ushort* pred_cb [[buffer(3)]],
+    const device ushort* succ_cb [[buffer(4)]],
+    const device int* d_u_off [[buffer(5)]],
+    const device int* d_u_len [[buffer(6)]],
+    const device int* d_p_off [[buffer(7)]],
+    device int* d_draft_toks [[buffer(8)]],
+    constant Df2SelectPackedParams& p [[buffer(9)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int u = int(tgid);
+    if (u >= p.n_users) return;
+    int uoff = d_u_off[u];
+    int K_len = d_u_len[u];
+    int poff = d_p_off[u];
+    if (K_len <= 1) return;
+    device int* out_toks = d_draft_toks + uoff;
+    const device int* cids = cand_ids + poff * 16;
+    const device float* cvals = cand_vals + poff * 16;
+    const device float* hp_base = h_proj + ulong(poff) * ulong(p.rank);
+
+    threadgroup float cond_s[256];
+    threadgroup float scores_s[16];
+    threadgroup int prev_tok;
+
+    if (tid == 0) prev_tok = out_toks[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int slot = 1; slot < K_len; ++slot) {
+        int pt = prev_tok;
+        const device float* hp = hp_base + ulong(slot - 1) * ulong(p.rank);
+        const device ushort* pb = pred_cb + ulong(pt) * ulong(p.rank);
+        if (int(tid) < p.rank) cond_s[tid] = bf16_to_f32(pb[tid]) * hp[tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int cand_idx = int(tid >> 4);
+        int lane16 = int(tid & 15u);
+        int cid = cids[(slot - 1) * 16 + cand_idx];
+        const device ushort* sb = succ_cb + ulong(cid) * ulong(p.rank);
+        float dot = 0.0f;
+        for (int r = lane16; r < p.rank; r += 16) dot = fma(bf16_to_f32(sb[r]), cond_s[r], dot);
+        dot += simd_shuffle_down(dot, 8);
+        dot += simd_shuffle_down(dot, 4);
+        dot += simd_shuffle_down(dot, 2);
+        dot += simd_shuffle_down(dot, 1);
+        if (lane16 == 0) {
+            float sc = cvals[(slot - 1) * 16 + cand_idx] + dot;
+            if (p.softcap > 0.0f) sc = p.softcap * tanh(sc / p.softcap);
+            scores_s[cand_idx] = sc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0) {
+            float bv = scores_s[0];
+            int bi = 0;
+            for (int k = 1; k < 16; ++k) {
+                if (scores_s[k] > bv) {
+                    bv = scores_s[k];
+                    bi = k;
+                }
+            }
+            int chosen = cids[(slot - 1) * 16 + bi];
+            out_toks[slot] = chosen;
+            prev_tok = chosen;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

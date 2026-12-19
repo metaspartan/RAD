@@ -1039,6 +1039,136 @@ RAD_API int rad_llm_moe_dn_grouped_q4_0(void*, const uint8_t* w_down_exps, const
     return 0;
 }
 
+RAD_API int rad_llm_ple_dequant_iq4nl_q8(void*, const uint8_t* raw, void* q8_out, int dim, int b) {
+    if (!raw || !q8_out || dim <= 0 || (dim & 31) != 0 || b <= 0) return 1;
+    static const int8_t iq4nl_lut[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    int nblk = dim >> 5;
+    rad_cpu::Q8_1Blk* out = reinterpret_cast<rad_cpu::Q8_1Blk*>(q8_out);
+    std::vector<float> row(dim);
+    for (int t = 0; t < b; ++t) {
+        for (int bi = 0; bi < nblk; ++bi) {
+            const uint8_t* bp = raw + ((size_t)t * (size_t)nblk + (size_t)bi) * 18u;
+            uint16_t dh = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+            float d = rad_cpu::f16_to_f32(dh);
+            for (int j = 0; j < 16; ++j) {
+                uint8_t byte = bp[2 + j];
+                row[(bi << 5) + j] = d * (float)iq4nl_lut[byte & 0x0fu];
+                row[(bi << 5) + j + 16] = d * (float)iq4nl_lut[byte >> 4];
+            }
+        }
+        rad_cpu::quantize_row_q8_1(row.data(), out + (size_t)t * (size_t)nblk, dim);
+    }
+    return 0;
+}
+
+RAD_API int rad_dflash2_conv_packed(void*, const float* hidden, const float* dynamic, const float* base_kernel, const int* d_is_anchor, float* out, int n_embd, int group_size, int side, int b) {
+    int n_groups = n_embd / group_size;
+    const float* base_s = base_kernel + (size_t)(side * 2 * n_embd);
+    for (int bt = 0; bt < b; ++bt) {
+        int not_anchor = (d_is_anchor[bt] == 0);
+        const float* dyn_t = dynamic + (size_t)bt * (size_t)(4 * n_groups) + (size_t)(side * 2 * n_groups);
+        const float* h0 = hidden + (size_t)bt * n_embd;
+        const float* h1 = not_anchor ? (hidden + (size_t)(bt - 1) * n_embd) : nullptr;
+        float* dst = out + (size_t)bt * n_embd;
+        for (int c = 0; c < n_embd; ++c) {
+            int g = c / group_size;
+            float w0 = base_s[c] + dyn_t[g];
+            float w1 = base_s[n_embd + c] + dyn_t[n_groups + g];
+            dst[c] = w0 * h0[c] + (h1 ? w1 * h1[c] : 0.0f);
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_dflash2_conv_packed_q8(void*, const float* hidden, const float* dynamic, const float* base_kernel, const int* d_is_anchor, void* out_q8, int n_embd, int group_size, int side, int b) {
+    if ((n_embd & 31) != 0 || b <= 0) return 1;
+    int nblk = n_embd >> 5;
+    int n_groups = n_embd / group_size;
+    const float* base_s = base_kernel + (size_t)(side * 2 * n_embd);
+    rad_cpu::Q8_1Blk* out = reinterpret_cast<rad_cpu::Q8_1Blk*>(out_q8);
+    std::vector<float> tmp(n_embd);
+    for (int bt = 0; bt < b; ++bt) {
+        int not_anchor = (d_is_anchor[bt] == 0);
+        const float* dyn_t = dynamic + (size_t)bt * (size_t)(4 * n_groups) + (size_t)(side * 2 * n_groups);
+        const float* h0 = hidden + (size_t)bt * n_embd;
+        const float* h1 = not_anchor ? (hidden + (size_t)(bt - 1) * n_embd) : nullptr;
+        for (int c = 0; c < n_embd; ++c) {
+            int g = c / group_size;
+            float w0 = base_s[c] + dyn_t[g];
+            float w1 = base_s[n_embd + c] + dyn_t[n_groups + g];
+            tmp[c] = w0 * h0[c] + (h1 ? w1 * h1[c] : 0.0f);
+        }
+        rad_cpu::quantize_row_q8_1(tmp.data(), out + (size_t)bt * nblk, n_embd);
+    }
+    return 0;
+}
+
+RAD_API int rad_dflash2_conv_add_packed(void*, const float* hidden, const float* dynamic, const float* base_kernel, const int* d_is_anchor, float* x_inout, int n_embd, int group_size, int side, int b) {
+    int n_groups = n_embd / group_size;
+    const float* base_s = base_kernel + (size_t)(side * 2 * n_embd);
+    for (int bt = 0; bt < b; ++bt) {
+        int not_anchor = (d_is_anchor[bt] == 0);
+        const float* dyn_t = dynamic + (size_t)bt * (size_t)(4 * n_groups) + (size_t)(side * 2 * n_groups);
+        const float* h0 = hidden + (size_t)bt * n_embd;
+        const float* h1 = not_anchor ? (hidden + (size_t)(bt - 1) * n_embd) : nullptr;
+        float* dst = x_inout + (size_t)bt * n_embd;
+        for (int c = 0; c < n_embd; ++c) {
+            int g = c / group_size;
+            float w0 = base_s[c] + dyn_t[g];
+            float w1 = base_s[n_embd + c] + dyn_t[n_groups + g];
+            dst[c] += w0 * h0[c] + (h1 ? w1 * h1[c] : 0.0f);
+        }
+    }
+    return 0;
+}
+
+RAD_API int rad_dflash2_gather_pred_f32(void*, const float* src, float* dst, const int* d_idx, int n_embd, int n_pred) {
+    for (int row = 0; row < n_pred; ++row) {
+        std::memcpy(dst + (size_t)row * n_embd, src + (size_t)d_idx[row] * n_embd, (size_t)n_embd * sizeof(float));
+    }
+    return 0;
+}
+
+RAD_API int rad_dflash2_select_path_packed(void*, const int* cand_ids, const float* cand_vals, const float* h_proj, const uint16_t* pred_cb, const uint16_t* succ_cb, const int* d_u_off, const int* d_u_len, const int* d_p_off, int* d_draft_toks, int n_users, int rank, float softcap) {
+    std::vector<float> cond(rank);
+    for (int u = 0; u < n_users; ++u) {
+        int uoff = d_u_off[u];
+        int k_len = d_u_len[u];
+        int poff = d_p_off[u];
+        if (k_len <= 1) continue;
+        int* out_toks = d_draft_toks + uoff;
+        const int* cids = cand_ids + poff * 16;
+        const float* cvals = cand_vals + poff * 16;
+        const float* hp_base = h_proj + (size_t)poff * rank;
+        int prev_tok = out_toks[0];
+        for (int slot = 1; slot < k_len; ++slot) {
+            const float* hp = hp_base + (size_t)(slot - 1) * rank;
+            const uint16_t* pb = pred_cb + (size_t)prev_tok * rank;
+            for (int r = 0; r < rank; ++r) cond[r] = rad_cpu::bf16_to_f32(pb[r]) * hp[r];
+            float bv = -1e30f;
+            int bi = 0;
+            for (int k = 0; k < 16; ++k) {
+                int cid = cids[(slot - 1) * 16 + k];
+                const uint16_t* sb = succ_cb + (size_t)cid * rank;
+                float dot = 0.0f;
+                for (int r = 0; r < rank; ++r) dot += rad_cpu::bf16_to_f32(sb[r]) * cond[r];
+                float sc = cvals[(slot - 1) * 16 + k] + dot;
+                if (softcap > 0.0f) sc = softcap * std::tanh(sc / softcap);
+                if (sc > bv) {
+                    bv = sc;
+                    bi = k;
+                }
+            }
+            int chosen = cids[(slot - 1) * 16 + bi];
+            out_toks[slot] = chosen;
+            prev_tok = chosen;
+        }
+    }
+    return 0;
+}
+
 RAD_API int rad_llm_ple_gate_val(void*, const float* key_normed, const float* q_normed, const float* val, float* gv_out, int n_embd, int hc_mult, int b) {
     int hc_dim = n_embd * hc_mult;
     for (int t = 0; t < b; ++t) {
@@ -2857,7 +2987,7 @@ RAD_API int rad_dstreamer_shortlist_lm_head(
                         si += (int32_t)(byte & 0x0F) * (int32_t)xb.q[j];
                         si += (int32_t)(byte >> 4) * (int32_t)xb.q[j + 16];
                     }
-                    acc += f16_to_f32_cpu(wd[bi]) * xb.d * (float)(si - 8 * xb.s);
+                    acc += rad_cpu::f16_to_f32(wd[bi]) * xb.d * (float)(si - 8 * xb.s);
                 }
             } else {
                 const uint16_t* wrow = w_bf16 + (size_t)vid * (size_t)k_dim;

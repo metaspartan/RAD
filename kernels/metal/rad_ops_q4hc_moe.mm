@@ -896,6 +896,21 @@ int rad_llm_moe_dn_grouped_q4_0(hipStream_t s, const uint8_t* w_down_exps, const
     return 0;
 }
 
+struct PleIq4ParamsHost {
+    int nblk;
+    int b_cnt;
+};
+
+int rad_llm_ple_dequant_iq4nl_q8(hipStream_t s, const uint8_t* raw, void* q8_out, int dim, int b) {
+    if (!raw || !q8_out || dim <= 0 || (dim & 31) != 0 || b <= 0) return 1;
+    rad_mtl_invalidate_xf16(q8_out);
+    int nblk = dim >> 5;
+    const void* bufs[2] = {raw, q8_out};
+    PleIq4ParamsHost p{nblk, b};
+    rad_mtl_dispatch(s, "mtl_llm_ple_dequant_iq4nl_q8", (uint32_t)nblk, (uint32_t)b, 1, 32, 1, 1, bufs, 2, &p, sizeof(p));
+    return 0;
+}
+
 struct PleConvParamsHost {
     int hc_dim;
     int kern;

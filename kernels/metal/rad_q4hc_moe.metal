@@ -2009,6 +2009,34 @@ kernel void mtl_gemm_q8_soa_b8_fast(
     }
 }
 
+struct PleIq4Params {
+    int nblk;
+    int b_cnt;
+};
+
+constant char MTL_IQ4NL_LUT[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+kernel void mtl_llm_ple_dequant_iq4nl_q8(
+    const device uchar* raw [[buffer(0)]],
+    device q8_1_blk* q8_out [[buffer(1)]],
+    constant PleIq4Params& p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    int bi = int(tgid.x);
+    int t = int(tgid.y);
+    if (bi >= p.nblk || t >= p.b_cnt) return;
+    const device uchar* bp = raw + (ulong(t) * ulong(p.nblk) + ulong(bi)) * 18ul;
+    ushort dh = ushort(bp[0]) | (ushort(bp[1]) << 8);
+    float d = float(as_type<half>(dh));
+    uchar byte = bp[2 + (lane & 15u)];
+    uint nib = (lane < 16u) ? (byte & 0x0fu) : (byte >> 4);
+    float v = d * float(MTL_IQ4NL_LUT[nib]);
+    store_q8_1_from_simd(v, lane, q8_out + ulong(t) * ulong(p.nblk) + ulong(bi));
+}
+
 struct PleConvParams {
     int hc_dim;
     int kern;

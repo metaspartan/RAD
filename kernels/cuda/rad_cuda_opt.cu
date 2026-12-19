@@ -3015,3 +3015,209 @@ extern "C" int rad_llm_gdn_commit_path_multi(
     }
     return 0;
 }
+
+struct cu_df2_q8_1_blk {
+    float d;
+    int32_t s;
+    uint32_t q[8];
+};
+
+static __device__ __forceinline__ uint32_t cu_df2_pack4_i8(int8_t a, int8_t b, int8_t c, int8_t d) {
+    return ((uint32_t)(uint8_t)a) | (((uint32_t)(uint8_t)b) << 8) | (((uint32_t)(uint8_t)c) << 16) | (((uint32_t)(uint8_t)d) << 24);
+}
+
+__global__ void cu_dflash2_conv_packed_k(
+    const float* __restrict__ hidden,
+    const float* __restrict__ dynamic,
+    const float* __restrict__ base_kernel,
+    const int* __restrict__ d_is_anchor,
+    float* __restrict__ out,
+    int n_embd, int group_size, int side, int add_mode)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int bt = blockIdx.y;
+    if (c >= n_embd) return;
+    int not_anchor = (d_is_anchor[bt] == 0);
+    int n_groups = n_embd / group_size;
+    int g = c / group_size;
+    const float* dyn_t = dynamic + (size_t)bt * (size_t)(4 * n_groups) + (size_t)(side * 2 * n_groups);
+    const float* base_s = base_kernel + (size_t)(side * 2 * n_embd);
+    float w0 = base_s[c] + dyn_t[g];
+    float w1 = base_s[n_embd + c] + dyn_t[n_groups + g];
+    float v0 = hidden[(size_t)bt * n_embd + c];
+    float v1 = not_anchor ? hidden[(size_t)(bt - 1) * n_embd + c] : 0.0f;
+    float res = w0 * v0 + w1 * v1;
+    if (add_mode) out[(size_t)bt * n_embd + c] += res;
+    else out[(size_t)bt * n_embd + c] = res;
+}
+
+__global__ void cu_dflash2_conv_packed_q8_k(
+    const float* __restrict__ hidden,
+    const float* __restrict__ dynamic,
+    const float* __restrict__ base_kernel,
+    const int* __restrict__ d_is_anchor,
+    cu_df2_q8_1_blk* __restrict__ out_q8,
+    int n_embd, int group_size, int side)
+{
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int nblk = n_embd >> 5;
+    int b = blockIdx.x * 4 + wid;
+    if (b >= nblk) return;
+    int bt = blockIdx.y;
+    int c = (b << 5) + lane;
+    int not_anchor = (d_is_anchor[bt] == 0);
+    int n_groups = n_embd / group_size;
+    int g = c / group_size;
+    const float* dyn_t = dynamic + (size_t)bt * (size_t)(4 * n_groups) + (size_t)(side * 2 * n_groups);
+    const float* base_s = base_kernel + (size_t)(side * 2 * n_embd);
+    float w0 = base_s[c] + dyn_t[g];
+    float w1 = base_s[n_embd + c] + dyn_t[n_groups + g];
+    float v0 = hidden[(size_t)bt * n_embd + c];
+    float v1 = not_anchor ? hidden[(size_t)(bt - 1) * n_embd + c] : 0.0f;
+    float v = w0 * v0 + w1 * v1;
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    float d = amax / 127.0f;
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int qi = __float2int_rn(v * inv);
+    if (qi > 127) qi = 127;
+    if (qi < -127) qi = -127;
+    int32_t qsum = qi;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
+    int q1 = __shfl_down_sync(0xffffffffu, qi, 1);
+    int q2 = __shfl_down_sync(0xffffffffu, qi, 2);
+    int q3 = __shfl_down_sync(0xffffffffu, qi, 3);
+    cu_df2_q8_1_blk* dst = out_q8 + (size_t)bt * nblk + b;
+    if (lane == 0) {
+        dst->d = d;
+        dst->s = qsum;
+    }
+    if ((lane & 3) == 0) {
+        dst->q[lane >> 2] = cu_df2_pack4_i8((int8_t)qi, (int8_t)q1, (int8_t)q2, (int8_t)q3);
+    }
+}
+
+__global__ void cu_dflash2_gather_pred_f32_k(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    const int* __restrict__ d_idx,
+    int n_embd)
+{
+    int j4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = blockIdx.y;
+    int n4 = n_embd >> 2;
+    if (j4 >= n4) return;
+    int srow = d_idx[row];
+    reinterpret_cast<float4*>(dst + (size_t)row * n_embd)[j4] =
+        reinterpret_cast<const float4*>(src + (size_t)srow * n_embd)[j4];
+}
+
+__global__ void cu_dflash2_select_path_packed_k(
+    const int* __restrict__ cand_ids,
+    const float* __restrict__ cand_vals,
+    const float* __restrict__ h_proj,
+    const uint16_t* __restrict__ pred_cb,
+    const uint16_t* __restrict__ succ_cb,
+    const int* __restrict__ d_u_off,
+    const int* __restrict__ d_u_len,
+    const int* __restrict__ d_p_off,
+    int* __restrict__ d_draft_toks,
+    int rank, float softcap)
+{
+    int tid = threadIdx.x;
+    int u = blockIdx.x;
+    int uoff = d_u_off[u];
+    int K_len = d_u_len[u];
+    int poff = d_p_off[u];
+    if (K_len <= 1) return;
+    int* out_toks = d_draft_toks + uoff;
+    const int* cids = cand_ids + poff * 16;
+    const float* cvals = cand_vals + poff * 16;
+    const float* hp_base = h_proj + (size_t)poff * rank;
+
+    __shared__ float cond_s[256];
+    __shared__ float scores_s[16];
+    __shared__ int prev_tok;
+
+    if (tid == 0) prev_tok = out_toks[0];
+    __syncthreads();
+
+    for (int slot = 1; slot < K_len; ++slot) {
+        int pt = prev_tok;
+        const float* hp = hp_base + (size_t)(slot - 1) * rank;
+        const uint16_t* pb = pred_cb + (size_t)pt * rank;
+        if (tid < rank) cond_s[tid] = opt_bf16_f32(pb[tid]) * hp[tid];
+        __syncthreads();
+
+        int cand_idx = tid >> 4;
+        int lane16 = tid & 15;
+        int cid = cids[(slot - 1) * 16 + cand_idx];
+        const uint16_t* sb = succ_cb + (size_t)cid * rank;
+        float dot = 0.0f;
+        for (int r = lane16; r < rank; r += 16) {
+            dot = fmaf(opt_bf16_f32(sb[r]), cond_s[r], dot);
+        }
+        uint32_t m16 = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
+        dot += __shfl_down_sync(m16, dot, 8, 16);
+        dot += __shfl_down_sync(m16, dot, 4, 16);
+        dot += __shfl_down_sync(m16, dot, 2, 16);
+        dot += __shfl_down_sync(m16, dot, 1, 16);
+        if (lane16 == 0) {
+            float sc = cvals[(slot - 1) * 16 + cand_idx] + dot;
+            if (softcap > 0.0f) sc = softcap * tanhf(sc / softcap);
+            scores_s[cand_idx] = sc;
+        }
+        __syncthreads();
+
+        if (tid < 16) {
+            float bv = scores_s[tid];
+            int bi = tid;
+            for (int off = 8; off > 0; off >>= 1) {
+                float ov = __shfl_down_sync(0x0000ffffu, bv, off, 16);
+                int oi = __shfl_down_sync(0x0000ffffu, bi, off, 16);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (tid == 0) {
+                int chosen = cids[(slot - 1) * 16 + bi];
+                out_toks[slot] = chosen;
+                prev_tok = chosen;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" int rad_dflash2_conv_packed(void* s_v, const float* hidden, const float* dynamic, const float* base_kernel, const int* d_is_anchor, float* out, int n_embd, int group_size, int side, int b) {
+    cu_dflash2_conv_packed_k<<<dim3((n_embd + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(hidden, dynamic, base_kernel, d_is_anchor, out, n_embd, group_size, side, 0);
+    return 0;
+}
+
+extern "C" int rad_dflash2_conv_packed_q8(void* s_v, const float* hidden, const float* dynamic, const float* base_kernel, const int* d_is_anchor, void* out_q8, int n_embd, int group_size, int side, int b) {
+    if ((n_embd & 31) != 0 || b <= 0) return 1;
+    int nblk = n_embd >> 5;
+    cu_dflash2_conv_packed_q8_k<<<dim3((nblk + 3) / 4, b), dim3(128), 0, (cudaStream_t)s_v>>>(hidden, dynamic, base_kernel, d_is_anchor, reinterpret_cast<cu_df2_q8_1_blk*>(out_q8), n_embd, group_size, side);
+    return 0;
+}
+
+extern "C" int rad_dflash2_conv_add_packed(void* s_v, const float* hidden, const float* dynamic, const float* base_kernel, const int* d_is_anchor, float* x_inout, int n_embd, int group_size, int side, int b) {
+    cu_dflash2_conv_packed_k<<<dim3((n_embd + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(hidden, dynamic, base_kernel, d_is_anchor, x_inout, n_embd, group_size, side, 1);
+    return 0;
+}
+
+extern "C" int rad_dflash2_gather_pred_f32(void* s_v, const float* src, float* dst, const int* d_idx, int n_embd, int n_pred) {
+    if ((n_embd & 3) != 0 || n_pred <= 0) return 1;
+    int n4 = n_embd >> 2;
+    cu_dflash2_gather_pred_f32_k<<<dim3((n4 + 255) / 256, n_pred), dim3(256), 0, (cudaStream_t)s_v>>>(src, dst, d_idx, n_embd);
+    return 0;
+}
+
+extern "C" int rad_dflash2_select_path_packed(void* s_v, const int* cand_ids, const float* cand_vals, const float* h_proj, const uint16_t* pred_cb, const uint16_t* succ_cb, const int* d_u_off, const int* d_u_len, const int* d_p_off, int* d_draft_toks, int n_users, int rank, float softcap) {
+    cu_dflash2_select_path_packed_k<<<dim3(n_users), dim3(256), 0, (cudaStream_t)s_v>>>(cand_ids, cand_vals, h_proj, pred_cb, succ_cb, d_u_off, d_u_len, d_p_off, d_draft_toks, rank, softcap);
+    return 0;
+}

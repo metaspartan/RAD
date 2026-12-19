@@ -1390,6 +1390,28 @@ __global__ void rad_llm_sample_topk_topp_k(
     }
 }
 
+__device__ __constant__ int8_t QM_IQ4NL_LUT[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+extern "C" __global__ void rad_llm_ple_dequant_iq4nl_q8_k(
+    const uint8_t* __restrict__ raw,
+    q8_1_blk_qm* __restrict__ q8_out,
+    int nblk, int b_cnt)
+{
+    int bi = blockIdx.x;
+    int t = blockIdx.y;
+    if (bi >= nblk || t >= b_cnt) return;
+    int lane = threadIdx.x;
+    const uint8_t* bp = raw + ((size_t)t * (size_t)nblk + (size_t)bi) * 18u;
+    uint16_t dh = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+    float d = __half2float(*reinterpret_cast<const __half*>(&dh));
+    uint8_t byte = bp[2 + (lane & 15)];
+    int nib = (lane < 16) ? (byte & 0x0f) : (byte >> 4);
+    float v = d * (float)QM_IQ4NL_LUT[nib];
+    qm_store_q8_1_warp(q8_out + (size_t)t * (size_t)nblk + (size_t)bi, v, lane);
+}
+
 extern "C" __global__ void rad_llm_ple_gate_val_k(
     const float* __restrict__ key_normed,
     const float* __restrict__ q_normed,
@@ -1633,6 +1655,14 @@ int rad_llm_moe_dn_grouped_q4_0(void* s_v, const uint8_t* w_down_exps, const voi
     if (slots_ptr != nullptr) {
         rad_cuda_moe_slot_reduce_f16(s_v, slots_ptr, out_f32, n_embd, topk, total_pairs / topk);
     }
+    return 0;
+}
+
+int rad_llm_ple_dequant_iq4nl_q8(void* s_v, const uint8_t* raw, void* q8_out, int dim, int b) {
+    if (!raw || !q8_out || dim <= 0 || (dim & 31) != 0 || b <= 0) return 1;
+    int nblk = dim >> 5;
+    rad_llm_ple_dequant_iq4nl_q8_k<<<dim3(nblk, b), dim3(32), 0, (cudaStream_t)s_v>>>(
+        raw, reinterpret_cast<q8_1_blk_qm*>(q8_out), nblk, b);
     return 0;
 }
 
