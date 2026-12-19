@@ -469,6 +469,7 @@ pub(crate) struct UiTelemetry {
     pub(crate) started_at: Instant,
     pub(crate) started_unix: u64,
     active_llm_path: RwLock<String>,
+    active_drafter_path: RwLock<Option<String>>,
     active_image_path: RwLock<Option<String>>,
     active_audio_path: RwLock<Option<String>>,
     active_video_path: RwLock<Option<String>>,
@@ -557,6 +558,7 @@ impl UiTelemetry {
             started_at: Instant::now(),
             started_unix: now_secs(),
             active_llm_path: RwLock::new(model_path),
+            active_drafter_path: RwLock::new(None),
             active_image_path: RwLock::new(image_model_path),
             active_audio_path: RwLock::new(audio_model_path),
             active_video_path: RwLock::new(video_model_path),
@@ -2218,6 +2220,19 @@ impl UiTelemetry {
         self.active_llm_path.read().map(|g| g.clone()).unwrap_or_default()
     }
 
+    pub(crate) fn active_drafter_path(&self) -> Option<String> {
+        self.active_drafter_path.read().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) fn set_active_drafter_path(&self, path: Option<String>) {
+        let cleaned = path
+            .map(|s| s.trim().trim_start_matches("dstreamer:").to_string())
+            .filter(|s| !s.is_empty());
+        if let Ok(mut g) = self.active_drafter_path.write() {
+            *g = cleaned;
+        }
+    }
+
     pub(crate) fn get_arch_meta(&self) -> ModelArchMeta {
         self.arch_meta.read().map(|g| g.clone()).unwrap_or_default()
     }
@@ -2335,204 +2350,24 @@ impl UiTelemetry {
     }
 
     pub(crate) fn scan_local_models(&self) -> Vec<LocalModelEntry> {
-        let mut out = Vec::new();
         let Some(dir) = self.get_models_dir() else {
-            return out;
-        };
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            return out;
+            return Vec::new();
         };
         let active_llm_s = self.active_llm_path();
-        let active_llm = Path::new(&active_llm_s);
+        let active_drafter_s = self.active_drafter_path().unwrap_or_default();
         let active_img_s = self.active_model_path("image");
         let active_aud_s = self.active_model_path("audio");
         let active_vid_s = self.active_model_path("video");
         let active_3d_s = self.active_model_path("mesh3d");
-        let active_img = active_img_s.as_deref().map(Path::new);
-        let active_aud = active_aud_s.as_deref().map(Path::new);
-        let active_vid = active_vid_s.as_deref().map(Path::new);
-        let active_3d = active_3d_s.as_deref().map(Path::new);
-        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        let mut expanded: Vec<(String, PathBuf, Option<&'static str>)> = Vec::new();
-        for p in entries {
-            let name = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            if name.is_empty() || name.starts_with('.') || name.starts_with('_') {
-                continue;
-            }
-            if p.is_dir() && name.starts_with("models--") {
-                if let Some(snap_dir) = resolve_hf_cache_snapshot(&p) {
-                    let friendly = name
-                        .trim_start_matches("models--")
-                        .replace("--", "/");
-                    expanded.push((friendly, snap_dir, None));
-                    continue;
-                }
-            }
-            let low = name.to_ascii_lowercase();
-            if p.is_dir() && (low == "3d" || low == "audio" || low == "video" || low == "image" || low == "tts" || low == "voice" || low == "speech") {
-                if let Ok(sub_rd) = std::fs::read_dir(&p) {
-                    let mut subs: Vec<PathBuf> = sub_rd.flatten().map(|e| e.path()).collect();
-                    subs.sort();
-                    let forced = match low.as_str() {
-                        "3d" => Some("3d"),
-                        "audio" | "tts" | "voice" | "speech" => Some("audio"),
-                        "video" => Some("video"),
-                        "image" => Some("image"),
-                        _ => None,
-                    };
-                    let mut added_sub = false;
-                    for sp in subs {
-                        let sname = sp.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-                        if sname.is_empty() || sname.starts_with('.') {
-                            continue;
-                        }
-                        if sp.is_dir() && dir_weight_size(&sp) > 0 {
-                            let slow = sname.to_ascii_lowercase();
-                            let sub_mod = if slow.contains("dinov") || slow.contains("upscaler") {
-                                Some("drafter")
-                            } else {
-                                forced
-                            };
-                            expanded.push((format!("{name}/{sname}"), sp, sub_mod));
-                            added_sub = true;
-                        }
-                    }
-                    if added_sub {
-                        continue;
-                    }
-                }
-            }
-            expanded.push((name, p, None));
-        }
-        for (name, p, forced_mod) in expanded {
-            let lower = name.to_ascii_lowercase();
-            let (kind, modality, size_bytes) = if p.is_dir() {
-                let sz = dir_weight_size(&p);
-                if sz == 0 {
-                    continue;
-                }
-                let mod_str = if let Some(fm) = forced_mod {
-                    fm
-                } else if lower.contains("dflash")
-                    || lower.contains("dstreamer")
-                    || lower.contains("ubtree")
-                    || lower.contains("draft")
-                    || lower.contains("lora")
-                    || lower.contains("dinov")
-                    || lower.contains("upscaler")
-                {
-                    "drafter"
-                } else if lower.contains("trellis")
-                    || lower.contains("direct3d")
-                    || lower.contains("mesh3d")
-                    || lower == "3d"
-                {
-                    "3d"
-                } else if lower.contains("video")
-                    || lower.contains("minimax-h3")
-                    || lower.contains("wan2")
-                    || lower.contains("ltx")
-                    || lower.contains("musetalk")
-                {
-                    "video"
-                } else if lower.contains("audio")
-                    || lower.contains("voxcpm")
-                    || lower.contains("tts")
-                    || lower.contains("ace-music")
-                    || lower.contains("music")
-                    || lower.contains("yue")
-                    || lower.contains("kokoro")
-                    || lower.contains("chatterbox")
-                    || lower.contains("omnivoice")
-                    || lower.contains("heartmula")
-                    || lower.contains("diffrhythm")
-                    || lower.contains("magenta")
-                    || lower.contains("mrt3")
-                    || lower.contains("haru")
-                    || lower.contains("sophon")
-                    || lower.contains("realtime1")
-                    || lower.contains("drama")
-                    || lower.contains("vibevoice")
-                    || lower.contains("libra")
-                    || p.join("audiovae.pth").is_file()
-                    || p.join("audiovae.safetensors").is_file()
-                    || (p.join("thinker").is_dir() && p.join("talker").is_dir())
-                {
-                    "audio"
-                } else if lower.contains("flux")
-                    || lower.contains("z-image")
-                    || lower.contains("qwen-image")
-                    || lower.contains("ideogram")
-                    || lower.contains("krea")
-                    || lower.contains("moss-image")
-                    || lower.contains("sensenova")
-                    || p.join("transformer").is_dir()
-                {
-                    "image"
-                } else {
-                    "llm"
-                };
-                let kind_str = if p.join("transformer").is_dir() || p.join("vae").is_dir() {
-                    "diffusers"
-                } else if has_ext_in_dir(&p, "gguf") {
-                    "gguf"
-                } else if has_ext_in_dir(&p, "safetensors") {
-                    "safetensors"
-                } else {
-                    "dir"
-                };
-                (kind_str.to_string(), mod_str.to_string(), sz)
-            } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
-                let ext_l = ext.to_ascii_lowercase();
-                if ext_l != "gguf" && ext_l != "safetensors" {
-                    continue;
-                }
-                let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                let mod_str = if let Some(fm) = forced_mod {
-                    fm
-                } else if lower.contains("trellis") || lower.contains("direct3d") {
-                    "3d"
-                } else if lower.contains("minimax-h3") || lower.contains("wan2") || lower.contains("ltx") {
-                    "video"
-                } else if lower.contains("audio") || lower.contains("music") || lower.contains("tts") || lower.contains("haru") || lower.contains("sophon") || lower.contains("realtime1") || lower.contains("magenta") {
-                    "audio"
-                } else if lower.contains("flux") || lower.contains("z-image") || lower.contains("qwen-image") || lower.contains("ideogram") {
-                    "image"
-                } else if lower.contains("dflash") || lower.contains("dspark") {
-                    "drafter"
-                } else {
-                    "llm"
-                };
-                (ext_l, mod_str.to_string(), sz)
-            } else {
-                continue;
-            };
-            let is_active = (!active_llm_s.is_empty() && (active_llm.starts_with(&p) || p.starts_with(active_llm)))
-                || active_img.map(|ip| ip.starts_with(&p) || p.starts_with(ip)).unwrap_or(false)
-                || active_aud.map(|ap| ap.starts_with(&p) || p.starts_with(ap)).unwrap_or(false)
-                || active_vid.map(|vp| vp.starts_with(&p) || p.starts_with(vp)).unwrap_or(false)
-                || active_3d.map(|mp| mp.starts_with(&p) || p.starts_with(mp)).unwrap_or(false);
-            let audio_role = if modality == "audio" {
-                Some(classify_audio_role(&p, &lower).to_string())
-            } else {
-                None
-            };
-            out.push(LocalModelEntry {
-                name,
-                path: p.to_string_lossy().into_owned(),
-                kind,
-                modality,
-                audio_role,
-                size_bytes,
-                active: is_active,
-            });
-        }
-        out
+        scan_local_models_in_dir(
+            &dir,
+            &active_llm_s,
+            &active_drafter_s,
+            active_img_s.as_deref().map(Path::new),
+            active_aud_s.as_deref().map(Path::new),
+            active_vid_s.as_deref().map(Path::new),
+            active_3d_s.as_deref().map(Path::new),
+        )
     }
 
     pub(crate) fn collect_hardware(&self) -> HardwareSnapshot {
@@ -3088,4 +2923,408 @@ fn read_gpus() -> Vec<GpuHwInfo> {
         }
     }
     gpus
+}
+
+fn is_drafter_checkpoint_dir(dir: &Path) -> bool {
+    dir.join("dstreamer_config.json").is_file()
+        || dir.join("adapter.pt").is_file()
+        || dir.join("adapter.safetensors").is_file()
+        || dir.join("head.pt").is_file()
+        || dir.join("draft_config.json").is_file()
+}
+
+fn is_drafter_filename(lower: &str) -> bool {
+    lower.contains("dflash")
+        || lower.contains("dstreamer")
+        || lower.contains("ubtree")
+        || lower.contains("draft")
+        || lower.contains("dspark")
+        || lower.contains("adapter")
+}
+
+pub(crate) fn scan_local_models_in_dir(
+    dir: &Path,
+    active_llm_s: &str,
+    active_drafter_s: &str,
+    active_img: Option<&Path>,
+    active_aud: Option<&Path>,
+    active_vid: Option<&Path>,
+    active_3d: Option<&Path>,
+) -> Vec<LocalModelEntry> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    let active_llm = Path::new(active_llm_s);
+    let active_drafter_clean = active_drafter_s.trim().trim_start_matches("dstreamer:");
+    let active_drafter = Path::new(active_drafter_clean);
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    let mut expanded: Vec<(String, PathBuf, Option<&'static str>, u64)> = Vec::new();
+    for p in entries {
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() || name.starts_with('.') || name.starts_with('_') {
+            continue;
+        }
+        if p.is_dir() && name.starts_with("models--") {
+            if let Some(snap_dir) = resolve_hf_cache_snapshot(&p) {
+                let friendly = name
+                    .trim_start_matches("models--")
+                    .replace("--", "/");
+                expanded.push((friendly, snap_dir, None, 0));
+                continue;
+            }
+        }
+        let low = name.to_ascii_lowercase();
+        let is_drafter_container = matches!(
+            low.as_str(),
+            "dstreamer" | "drafter" | "drafters" | "dflash" | "dflash2" | "ubtree"
+        ) && !is_drafter_checkpoint_dir(&p)
+            && !p.join("model.safetensors").is_file();
+        if p.is_dir()
+            && (is_drafter_container
+                || low == "3d"
+                || low == "audio"
+                || low == "video"
+                || low == "image"
+                || low == "tts"
+                || low == "voice"
+                || low == "speech")
+        {
+            if let Ok(sub_rd) = std::fs::read_dir(&p) {
+                let mut subs: Vec<PathBuf> = sub_rd.flatten().map(|e| e.path()).collect();
+                subs.sort();
+                let forced = match low.as_str() {
+                    "3d" => Some("3d"),
+                    "audio" | "tts" | "voice" | "speech" => Some("audio"),
+                    "video" => Some("video"),
+                    "image" => Some("image"),
+                    "dstreamer" | "drafter" | "drafters" | "dflash" | "dflash2" | "ubtree" => {
+                        Some("drafter")
+                    }
+                    _ => None,
+                };
+                let mut added_sub = false;
+                for sp in subs {
+                    let sname = sp.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                    if sname.is_empty() || sname.starts_with('.') {
+                        continue;
+                    }
+                    if sp.is_dir() && dir_weight_size(&sp) > 0 {
+                        let slow = sname.to_ascii_lowercase();
+                        let sub_mod = if slow.contains("dinov") || slow.contains("upscaler") {
+                            Some("drafter")
+                        } else {
+                            forced
+                        };
+                        expanded.push((format!("{name}/{sname}"), sp, sub_mod, 0));
+                        added_sub = true;
+                    } else if is_drafter_container && sp.is_file() {
+                        let ext_l = sp
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if matches!(ext_l.as_str(), "gguf" | "safetensors" | "pt") {
+                            expanded.push((format!("{name}/{sname}"), sp, Some("drafter"), 0));
+                            added_sub = true;
+                        }
+                    }
+                }
+                if added_sub {
+                    continue;
+                }
+            }
+        }
+        let mut colocated_drafter_bytes = 0u64;
+        let mut colocated: Vec<(String, PathBuf)> = Vec::new();
+        if p.is_dir() && !is_drafter_checkpoint_dir(&p) && !is_drafter_filename(&low) {
+            if let Ok(sub_rd) = std::fs::read_dir(&p) {
+                let mut subs: Vec<PathBuf> = sub_rd.flatten().map(|e| e.path()).collect();
+                subs.sort();
+                for sp in subs {
+                    let sname = sp.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                    if sname.is_empty() || sname.starts_with('.') {
+                        continue;
+                    }
+                    let slow = sname.to_ascii_lowercase();
+                    if sp.is_dir()
+                        && (matches!(slow.as_str(), "dstreamer" | "dflash" | "dflash2" | "ubtree")
+                            || is_drafter_checkpoint_dir(&sp))
+                    {
+                        let dsz = dir_weight_size(&sp);
+                        if dsz > 0 {
+                            colocated_drafter_bytes = colocated_drafter_bytes.saturating_add(dsz);
+                            colocated.push((format!("{name}/{sname}"), sp));
+                        }
+                    } else if sp.is_file() {
+                        let ext_l = sp
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if matches!(ext_l.as_str(), "gguf" | "safetensors" | "pt")
+                            && (slow.contains("dflash")
+                                || slow.contains("dstreamer")
+                                || slow.contains("ubtree")
+                                || slow.contains("dspark"))
+                        {
+                            let fsz = std::fs::metadata(&sp).map(|m| m.len()).unwrap_or(0);
+                            if fsz > 0 {
+                                colocated_drafter_bytes = colocated_drafter_bytes.saturating_add(fsz);
+                                colocated.push((format!("{name}/{sname}"), sp));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        expanded.push((name, p, None, colocated_drafter_bytes));
+        for (cname, cp) in colocated {
+            expanded.push((cname, cp, Some("drafter"), 0));
+        }
+    }
+    for (name, p, forced_mod, subtract_bytes) in expanded {
+        let lower = name.to_ascii_lowercase();
+        let (kind, modality, size_bytes) = if p.is_dir() {
+            let sz = dir_weight_size(&p).saturating_sub(subtract_bytes);
+            if sz == 0 {
+                continue;
+            }
+            let mod_str = if let Some(fm) = forced_mod {
+                fm
+            } else if is_drafter_checkpoint_dir(&p)
+                || lower.contains("dflash")
+                || lower.contains("dstreamer")
+                || lower.contains("ubtree")
+                || lower.contains("draft")
+                || lower.contains("dspark")
+                || lower.contains("lora")
+                || lower.contains("dinov")
+                || lower.contains("upscaler")
+            {
+                "drafter"
+            } else if lower.contains("trellis")
+                || lower.contains("direct3d")
+                || lower.contains("mesh3d")
+                || lower == "3d"
+            {
+                "3d"
+            } else if lower.contains("video")
+                || lower.contains("minimax-h3")
+                || lower.contains("wan2")
+                || lower.contains("ltx")
+                || lower.contains("musetalk")
+            {
+                "video"
+            } else if lower.contains("audio")
+                || lower.contains("voxcpm")
+                || lower.contains("tts")
+                || lower.contains("ace-music")
+                || lower.contains("music")
+                || lower.contains("yue")
+                || lower.contains("kokoro")
+                || lower.contains("chatterbox")
+                || lower.contains("omnivoice")
+                || lower.contains("heartmula")
+                || lower.contains("diffrhythm")
+                || lower.contains("magenta")
+                || lower.contains("mrt3")
+                || lower.contains("haru")
+                || lower.contains("sophon")
+                || lower.contains("realtime1")
+                || lower.contains("drama")
+                || lower.contains("vibevoice")
+                || lower.contains("libra")
+                || p.join("audiovae.pth").is_file()
+                || p.join("audiovae.safetensors").is_file()
+                || (p.join("thinker").is_dir() && p.join("talker").is_dir())
+            {
+                "audio"
+            } else if lower.contains("flux")
+                || lower.contains("z-image")
+                || lower.contains("qwen-image")
+                || lower.contains("ideogram")
+                || lower.contains("krea")
+                || lower.contains("moss-image")
+                || lower.contains("sensenova")
+                || p.join("transformer").is_dir()
+            {
+                "image"
+            } else {
+                "llm"
+            };
+            let kind_str = if p.join("transformer").is_dir() || p.join("vae").is_dir() {
+                "diffusers"
+            } else if has_ext_in_dir(&p, "gguf") {
+                "gguf"
+            } else if has_ext_in_dir(&p, "safetensors") {
+                "safetensors"
+            } else if has_ext_in_dir(&p, "pt") {
+                "pt"
+            } else {
+                "dir"
+            };
+            (kind_str.to_string(), mod_str.to_string(), sz)
+        } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+            let ext_l = ext.to_ascii_lowercase();
+            let allow_pt = ext_l == "pt" && (forced_mod == Some("drafter") || is_drafter_filename(&lower));
+            if ext_l != "gguf" && ext_l != "safetensors" && !allow_pt {
+                continue;
+            }
+            let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let mod_str = if let Some(fm) = forced_mod {
+                fm
+            } else if lower.contains("dflash")
+                || lower.contains("dstreamer")
+                || lower.contains("ubtree")
+                || lower.contains("draft")
+                || lower.contains("dspark")
+                || allow_pt
+            {
+                "drafter"
+            } else if lower.contains("trellis") || lower.contains("direct3d") {
+                "3d"
+            } else if lower.contains("minimax-h3") || lower.contains("wan2") || lower.contains("ltx") {
+                "video"
+            } else if lower.contains("audio")
+                || lower.contains("music")
+                || lower.contains("tts")
+                || lower.contains("haru")
+                || lower.contains("sophon")
+                || lower.contains("realtime1")
+                || lower.contains("magenta")
+            {
+                "audio"
+            } else if lower.contains("flux")
+                || lower.contains("z-image")
+                || lower.contains("qwen-image")
+                || lower.contains("ideogram")
+            {
+                "image"
+            } else {
+                "llm"
+            };
+            (ext_l, mod_str.to_string(), sz)
+        } else {
+            continue;
+        };
+        let is_active = if modality == "drafter" {
+            !active_drafter_clean.is_empty()
+                && (active_drafter.starts_with(&p) || p.starts_with(active_drafter))
+        } else {
+            (!active_llm_s.is_empty() && (active_llm.starts_with(&p) || p.starts_with(active_llm)))
+                || active_img.map(|ip| ip.starts_with(&p) || p.starts_with(ip)).unwrap_or(false)
+                || active_aud.map(|ap| ap.starts_with(&p) || p.starts_with(ap)).unwrap_or(false)
+                || active_vid.map(|vp| vp.starts_with(&p) || p.starts_with(vp)).unwrap_or(false)
+                || active_3d.map(|mp| mp.starts_with(&p) || p.starts_with(mp)).unwrap_or(false)
+        };
+        let audio_role = if modality == "audio" {
+            Some(classify_audio_role(&p, &lower).to_string())
+        } else {
+            None
+        };
+        out.push(LocalModelEntry {
+            name,
+            path: p.to_string_lossy().into_owned(),
+            kind,
+            modality,
+            audio_role,
+            size_bytes,
+            active: is_active,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scan_local_models_classifies_dstreamer_and_drafters() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rad_ui_scan_test_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("dstreamer").join("qwen3-4b-k4")).unwrap();
+        std::fs::write(tmp.join("dstreamer").join("qwen3-4b-k4").join("adapter.pt"), vec![1u8; 64]).unwrap();
+        std::fs::create_dir_all(tmp.join("dstreamer").join("qwen4-35b-a3b-ring5-k8")).unwrap();
+        std::fs::write(
+            tmp.join("dstreamer").join("qwen4-35b-a3b-ring5-k8").join("adapter.safetensors"),
+            vec![2u8; 128],
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.join("custom-unnamed-adapter")).unwrap();
+        std::fs::write(tmp.join("custom-unnamed-adapter").join("dstreamer_config.json"), b"{}").unwrap();
+        std::fs::write(tmp.join("custom-unnamed-adapter").join("adapter.pt"), vec![3u8; 32]).unwrap();
+        std::fs::create_dir_all(tmp.join("muse-glimmer-1.5-30b")).unwrap();
+        std::fs::write(
+            tmp.join("muse-glimmer-1.5-30b").join("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"),
+            vec![4u8; 256],
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("muse-glimmer-1.5-30b").join("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"),
+            vec![5u8; 96],
+        )
+        .unwrap();
+        std::fs::write(tmp.join("standalone-dstreamer-adapter.pt"), vec![6u8; 48]).unwrap();
+
+        let active_llm = tmp
+            .join("muse-glimmer-1.5-30b")
+            .join("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf");
+        let active_dr = format!(
+            "dstreamer:{}",
+            tmp.join("dstreamer").join("qwen4-35b-a3b-ring5-k8").display()
+        );
+        let items = scan_local_models_in_dir(
+            &tmp,
+            &active_llm.to_string_lossy(),
+            &active_dr,
+            None,
+            None,
+            None,
+            None,
+        );
+        let find = |n: &str| items.iter().find(|e| e.name == n).cloned();
+
+        let k4 = find("dstreamer/qwen3-4b-k4").expect("dstreamer/qwen3-4b-k4 missing");
+        assert_eq!(k4.modality, "drafter");
+        assert_eq!(k4.kind, "pt");
+        assert!(!k4.active);
+
+        let r5 = find("dstreamer/qwen4-35b-a3b-ring5-k8").expect("ring5-k8 missing");
+        assert_eq!(r5.modality, "drafter");
+        assert_eq!(r5.kind, "safetensors");
+        assert!(r5.active);
+
+        let custom = find("custom-unnamed-adapter").expect("custom adapter missing");
+        assert_eq!(custom.modality, "drafter");
+
+        let muse_llm = find("muse-glimmer-1.5-30b").expect("muse llm missing");
+        assert_eq!(muse_llm.modality, "llm");
+        assert_eq!(muse_llm.size_bytes, 256);
+        assert!(muse_llm.active);
+
+        let muse_dr = find("muse-glimmer-1.5-30b/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")
+            .expect("colocated muse drafter missing");
+        assert_eq!(muse_dr.modality, "drafter");
+        assert_eq!(muse_dr.size_bytes, 96);
+        assert!(!muse_dr.active);
+
+        let pt_file = find("standalone-dstreamer-adapter.pt").expect("standalone pt missing");
+        assert_eq!(pt_file.modality, "drafter");
+        assert_eq!(pt_file.kind, "pt");
+
+        assert!(items.iter().all(|e| e.name != "dstreamer"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

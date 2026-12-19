@@ -5,6 +5,7 @@ use std::process::Command;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ModelModality {
     Llm,
+    Drafter,
     Image,
     Video,
     Audio,
@@ -16,6 +17,7 @@ impl ModelModality {
     pub(crate) fn as_str(&self) -> &'static str {
         match self {
             ModelModality::Llm => "llm",
+            ModelModality::Drafter => "drafter",
             ModelModality::Image => "image",
             ModelModality::Video => "video",
             ModelModality::Audio => "audio",
@@ -588,9 +590,93 @@ pub(crate) const MODEL_REGISTRY: &[ModelAliasEntry] = &[
         description: "GLM-5.3-Flash 320B-A18B EXL3-4bpw (45L KDA + DSA MLA-NoPE + 288x8 MoE, 2x Spark)",
     },
     ModelAliasEntry {
+        name: "dstreamer-qwen3-4b-k4",
+        aliases: &["dstreamer-k4", "apple-dstreamer-k4"],
+        modality: ModelModality::Drafter,
+        repo: "apple/dStreamer",
+        files: &["qwen3-4b-k4/adapter.pt", "qwen3-4b-k4/config.json"],
+        primary_file: Some("qwen3-4b-k4"),
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Apple dStreamer parallel K=4 adapter for Qwen3-4B (0 B draft KV, shared target KV)",
+    },
+    ModelAliasEntry {
+        name: "dstreamer-qwen3-4b-gru-k16",
+        aliases: &["dstreamer-gru-k16", "apple-dstreamer-gru-k16"],
+        modality: ModelModality::Drafter,
+        repo: "apple/dStreamer",
+        files: &["qwen3-4b-gru-k16/adapter.pt", "qwen3-4b-gru-k16/head.pt", "qwen3-4b-gru-k16/config.json"],
+        primary_file: Some("qwen3-4b-gru-k16"),
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Apple dStreamer GRU K=16 adapter for Qwen3-4B (0 B draft KV, shared target KV)",
+    },
+    ModelAliasEntry {
+        name: "dflash2-qwen4-35b-a3b",
+        aliases: &["qwen4-35b-a3b-dflash2", "qwen4-35b-dstreamer"],
+        modality: ModelModality::Drafter,
+        repo: "RadixArk/Qwen4-35B-A3B-Dflash2",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Qwen4-35B-A3B speculative drafter (runs natively as dStreamer O(1) ring or DFlash-2)",
+    },
+    ModelAliasEntry {
+        name: "dflash2-muse-glimmer-1.5-30b",
+        aliases: &["muse-glimmer-dflash2", "muse-glimmer-dstreamer"],
+        modality: ModelModality::Drafter,
+        repo: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+        files: &["dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"],
+        primary_file: Some("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"),
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Muse-Glimmer-1.5-30B Q4_K_M speculative drafter (runs natively as dStreamer O(1) ring or DFlash-2)",
+    },
+    ModelAliasEntry {
+        name: "dflash-qwen3-4b-b16",
+        aliases: &["qwen3-4b-dflash"],
+        modality: ModelModality::Drafter,
+        repo: "z-lab/Qwen3-4B-DFlash-b16",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Qwen3-4B DFlash b16 speculative drafter (runs natively as dStreamer O(1) ring or DFlash-2)",
+    },
+    ModelAliasEntry {
+        name: "dflash2-inkling-2-mini",
+        aliases: &["inkling2-dflash2"],
+        modality: ModelModality::Drafter,
+        repo: "incoai/Inkling-2-Mini-DFlash2",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "Inkling-2-Mini DFlash-2 speculative drafter checkpoint",
+    },
+    ModelAliasEntry {
+        name: "dflash2-glm-5.3-flash",
+        aliases: &["glm5.3-flash-dflash2"],
+        modality: ModelModality::Drafter,
+        repo: "incoai/GLM-5.3-Flash-DFlash2",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "GLM-5.3-Flash DFlash-2 speculative drafter checkpoint",
+    },
+    ModelAliasEntry {
         name: "ling-3.0-tiny-ubtree",
         aliases: &["ling3-tiny-ubtree"],
-        modality: ModelModality::Llm,
+        modality: ModelModality::Drafter,
         repo: "inclusionAI/Ling-3.0-tiny-UBTree",
         files: &[],
         primary_file: None,
@@ -602,7 +688,7 @@ pub(crate) const MODEL_REGISTRY: &[ModelAliasEntry] = &[
     ModelAliasEntry {
         name: "ling-3.0-flash-ubtree",
         aliases: &["ling3-flash-ubtree"],
-        modality: ModelModality::Llm,
+        modality: ModelModality::Drafter,
         repo: "inclusionAI/Ling-3.0-flash-UBTree",
         files: &[],
         primary_file: None,
@@ -1232,6 +1318,14 @@ fn download_hf_repo(repo: &str, files: &[&str], dst_dir: &Path) -> Result<()> {
 }
 
 fn detect_dir_modality(dir: &Path, fallback: ModelModality) -> ModelModality {
+    if dir.join("dstreamer_config.json").is_file()
+        || dir.join("adapter.pt").is_file()
+        || dir.join("adapter.safetensors").is_file()
+        || dir.join("head.pt").is_file()
+        || dir.join("draft_config.json").is_file()
+    {
+        return ModelModality::Drafter;
+    }
     if let Ok(txt) = std::fs::read_to_string(dir.join("model_index.json")) {
         let low = txt.to_ascii_lowercase();
         if low.contains("video") || low.contains("minimaxh3") || low.contains("wan") {
@@ -1312,7 +1406,13 @@ pub(crate) fn resolve_or_download(spec: &str, expected: Option<ModelModality>) -
                 prefer_q8: entry.prefer_q8,
             });
         }
-        let dst_dir = models_cache_root().join(entry.name);
+        let dst_dir = if entry.repo.eq_ignore_ascii_case("apple/dStreamer") {
+            models_cache_root().join("dstreamer")
+        } else if entry.modality == ModelModality::Drafter {
+            models_cache_root().join("drafters").join(entry.name)
+        } else {
+            models_cache_root().join(entry.name)
+        };
         download_hf_repo(entry.repo, entry.files, &dst_dir)?;
         let mut dflash2 = None;
         if let (Some(crepo), Some(cdir)) = (entry.companion_repo, entry.companion_dir) {

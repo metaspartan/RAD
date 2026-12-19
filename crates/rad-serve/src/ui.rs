@@ -337,11 +337,19 @@ async fn ui_models(
             } else {
                 None
             };
+            let dest_subdir = if e.repo.eq_ignore_ascii_case("apple/dStreamer") {
+                "dstreamer"
+            } else {
+                e.name
+            };
             json!({
                 "name": e.name,
                 "modality": e.modality.as_str(),
                 "audio_role": role,
                 "repo": e.repo,
+                "files": e.files,
+                "primary_file": e.primary_file,
+                "dest_subdir": dest_subdir,
                 "description": e.description,
                 "companion_repo": e.companion_repo,
             })
@@ -710,10 +718,17 @@ async fn ui_model_switch(
         None | Some("") => None,
         Some("auto") => Some("auto".to_string()),
         Some("none") | Some("off") => Some("none".to_string()),
-        Some(raw_d) => match validate_local_model_path(&st, raw_d) {
-            Ok(dp) => Some(dp.to_string_lossy().into_owned()),
-            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": format!("drafter: {e}")}))).into_response(),
-        },
+        Some(raw_d) => {
+            let (prefix, inner) = if let Some(rest) = raw_d.strip_prefix("dstreamer:") {
+                ("dstreamer:", rest.trim())
+            } else {
+                ("", raw_d)
+            };
+            match validate_local_model_path(&st, inner) {
+                Ok(dp) => Some(format!("{prefix}{}", dp.to_string_lossy())),
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": format!("drafter: {e}")}))).into_response(),
+            }
+        }
     };
     let alias_override = req.model_name.clone();
     let ctx_override = req.max_ctx;
@@ -756,8 +771,10 @@ async fn ui_model_switch(
                 )?;
                 let id = next_llm.model_name.clone();
                 let final_path = next_llm.model_path.clone();
+                let next_drafter = next_llm.drafter_path.clone();
                 let spec_m = next_llm.spec_mode;
                 st_bg.set_llm(next_llm);
+                st_bg.ui.set_active_drafter_path(next_drafter);
                 st_bg.ui.set_llm_meta(final_path.clone(), arch_meta, eff_ctx, spec_m);
                 st_bg.ui.push_log("info", "memory", format!("Switched active LLM to {id} (ctx={eff_ctx}, spec={spec_m})"));
                 Ok((id, final_path))

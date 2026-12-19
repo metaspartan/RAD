@@ -903,6 +903,11 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
                     model_explicit = true;
                 }
             }
+            models_hub::ModelModality::Drafter => {
+                if dstreamer.is_none() {
+                    dstreamer = Some(resolved.path);
+                }
+            }
             models_hub::ModelModality::Decision => {}
         }
     }
@@ -1351,31 +1356,91 @@ fn is_dstreamer_checkpoint(path: &Path) -> bool {
         return n.ends_with(".pt") || n.contains("adapter.safetensors");
     }
     if path.is_dir() {
-        return path.join("adapter.pt").exists() || path.join("adapter.safetensors").exists();
+        return path.join("dstreamer_config.json").is_file()
+            || path.join("adapter.pt").exists()
+            || path.join("adapter.safetensors").exists();
     }
     false
+}
+
+fn find_colocated_dflash_gguf(base: &Path) -> Option<std::path::PathBuf> {
+    let rd = std::fs::read_dir(base).ok()?;
+    let mut hits: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file() && {
+                let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                n.contains("dflash") && n.ends_with(".gguf")
+            }
+        })
+        .collect();
+    hits.sort();
+    hits.into_iter().next()
 }
 
 fn auto_detect_llm_drafter(model_path: &Path, models_dir: Option<&Path>) -> Option<String> {
     let base = if model_path.is_dir() { model_path } else { model_path.parent()? };
     if base.join("dstreamer").is_dir() {
-        return Some(base.join("dstreamer").to_string_lossy().into_owned());
+        return Some(format!("dstreamer:{}", base.join("dstreamer").to_string_lossy()));
+    }
+    let root = models_dir.or_else(|| base.parent());
+    let dir_name = base.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let file_name = model_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let low = format!("{} {}", dir_name.to_ascii_lowercase(), file_name.to_ascii_lowercase());
+    if let Some(root) = root {
+        let ds_root = root.join("dstreamer");
+        let dr_root = root.join("drafters");
+        let mut pref_ds: Vec<std::path::PathBuf> = vec![
+            root.join(format!("{dir_name}-dstreamer")),
+            ds_root.join(dir_name),
+        ];
+        if low.contains("qwen4") && low.contains("35b") {
+            pref_ds.push(ds_root.join("qwen4-35b-a3b-ring5-k8"));
+            pref_ds.push(ds_root.join("qwen4-35b-a3b-ring-k12"));
+            pref_ds.push(ds_root.join("qwen4-35b-a3b-hybrid-gru-k8"));
+            pref_ds.push(ds_root.join("qwen4-35b-a3b-taps-k4"));
+            pref_ds.push(ds_root.join("qwen4-35b-a3b-hybrid-k4"));
+            pref_ds.push(dr_root.join("dflash2-qwen4-35b-a3b"));
+            pref_ds.push(root.join("dflash2-qwen4-35b-a3b"));
+            pref_ds.push(root.join("qwen4-35b-a3b-dflash2"));
+        }
+        if low.contains("qwen3") && low.contains("4b") {
+            pref_ds.push(ds_root.join("qwen3-4b-gru-k16"));
+            pref_ds.push(ds_root.join("qwen3-4b-k4"));
+            pref_ds.push(root.join("dstreamer-qwen3-4b-gru-k16"));
+            pref_ds.push(root.join("dstreamer-qwen3-4b-k4"));
+            pref_ds.push(dr_root.join("dflash-qwen3-4b-b16"));
+            pref_ds.push(root.join("dflash-qwen3-4b-b16"));
+            pref_ds.push(root.join("qwen3-4b-dflash"));
+        }
+        if low.contains("muse") && low.contains("glimmer") {
+            if let Some(gg) = find_colocated_dflash_gguf(base) {
+                pref_ds.push(gg);
+            }
+            pref_ds.push(dr_root.join("dflash2-muse-glimmer-1.5-30b").join("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"));
+            pref_ds.push(root.join("dflash2-muse-glimmer-1.5-30b").join("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"));
+        }
+        for c in pref_ds {
+            if c.exists() {
+                return Some(format!("dstreamer:{}", c.to_string_lossy()));
+            }
+        }
+    }
+    if let Some(gg) = find_colocated_dflash_gguf(base) {
+        return Some(format!("dstreamer:{}", gg.to_string_lossy()));
     }
     if base.join("dflash2").is_dir() {
         return Some(base.join("dflash2").to_string_lossy().into_owned());
     }
-    let root = models_dir.or_else(|| base.parent())?;
-    let dir_name = base.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let low = dir_name.to_ascii_lowercase();
+    let root = root?;
     let mut cands: Vec<std::path::PathBuf> = vec![
-        root.join(format!("{dir_name}-dstreamer")),
         root.join(format!("{dir_name}-dflash2")),
         root.join(format!("{dir_name}-ubtree")),
     ];
-    if low.contains("qwen4") && low.contains("35b") {
-        cands.push(root.join("qwen4-35b-a3b-dflash2"));
-    }
-    if low.contains("inkling2") {
+    if low.contains("inkling2") || low.contains("inkling-2") {
+        cands.push(root.join("dflash2-inkling-2-mini"));
+        cands.push(root.join("drafters").join("dflash2-inkling-2-mini"));
         cands.push(root.join("inkling2-dflash2"));
     }
     for c in cands {
@@ -1467,10 +1532,15 @@ pub(crate) fn spawn_llm_runtime_from_path(
         .map(|s| s.to_string())
         .unwrap_or(clean_stem);
     let models_dir_cur = ui.get_models_dir();
-    let drafter_path = match drafter_override.as_deref().map(|s| s.trim()) {
+    let raw_drafter_spec = match drafter_override.as_deref().map(|s| s.trim()) {
         Some("none") | Some("off") => None,
         Some("auto") | None | Some("") => auto_detect_llm_drafter(&resolved, models_dir_cur.as_deref()),
         Some(custom) => Some(custom.to_string()),
+    };
+    let (force_dstreamer, drafter_path) = match raw_drafter_spec.as_deref() {
+        Some(s) if s.starts_with("dstreamer:") => (true, Some(s.trim_start_matches("dstreamer:").to_string())),
+        Some(s) => (false, Some(s.to_string())),
+        None => (false, None),
     };
     let mmproj_path = auto_detect_llm_mmproj(&resolved);
     let image_tok_id = tokenizer.token_to_id("<|content_image|>").map(|id| id as i32);
@@ -1546,7 +1616,7 @@ pub(crate) fn spawn_llm_runtime_from_path(
             let ds_drafter = if use_spec {
                 if let Some(ref dp) = drafter_path {
                     let p = Path::new(dp);
-                    if p.exists() && is_dstreamer_checkpoint(p) {
+                    if p.exists() && (force_dstreamer || is_dstreamer_checkpoint(p)) {
                         if let Ok(ds) = DStreamerDrafter::load(p, &engine, prefer_q4) {
                             let _ = ds.configure_target(&mut engine);
                             Some(ds)
@@ -2669,6 +2739,7 @@ async fn async_main() -> anyhow::Result<()> {
     );
     let hf = rad_http::HfManager::new(ui.get_models_dir());
     let init_drafter = opts.dstreamer.clone().or_else(|| opts.ubtree.clone()).or_else(|| opts.dflash2.clone()).or_else(|| opts.dspark.clone());
+    ui.set_active_drafter_path(init_drafter.clone());
     let init_llm = Arc::new(types::LlmRuntime {
         workers,
         arch_kind,
