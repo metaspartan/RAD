@@ -963,6 +963,7 @@ pub(crate) fn run_standard_worker(
     let mut pending: Vec<GenJob> = Vec::new();
     let mut sys_snaps: Vec<PrefixEntry> = Vec::new();
     let mut last_snap: Option<PrefixEntry> = None;
+    let mut last_ds_ring_snap: Option<(u64, Vec<i32>, rad_core::dstreamer::DStreamerRingSnap)> = None;
     let mflash = if tp_ref.is_some() {
         None
     } else {
@@ -989,6 +990,7 @@ pub(crate) fn run_standard_worker(
         if ui.take_clear_cache() {
             sys_snaps.clear();
             last_snap = None;
+            last_ds_ring_snap = None;
             if let Some(ref mf) = mflash {
                 mf.clear();
                 crate::mflash_hook::mflash_sync_telemetry(Some(mf), &metrics, &ui);
@@ -1059,6 +1061,7 @@ pub(crate) fn run_standard_worker(
                     if ui.take_clear_cache() {
                         sys_snaps.clear();
                         last_snap = None;
+            last_ds_ring_snap = None;
                         if let Some(ref mut b) = loaded {
                             b.engine.clear_gpu_in_place_snap();
                         }
@@ -1940,11 +1943,55 @@ pub(crate) fn run_standard_worker(
                 }
             } else if dstreamer.as_ref().map(|d| d.has_tap_ring()).unwrap_or(false) && tp_ref.is_none() {
                 let ds = dstreamer.as_mut().unwrap();
-                ds.reset_ring_seq(seq);
-                match engine.prefill_tail_capture_seq(seq, &job.prompt_ids, ds.tap_ring_window()) {
-                    Ok((t, t_feats, t_start)) => {
-                        if let Err(e) = ds.inject_ring_taps_seq(seq, engine, &t_feats, t_start, prompt_n - t_start) {
-                            let msg = format!("dstreamer ring prefill error: {e}");
+                let mut ds_cached_tok: Option<i32> = None;
+                if seq == 0 && active.is_empty() && prefix_cache_enabled && engine.gpu_in_place_supported() {
+                    if let Some((rsalt, ref rtoks, ref rsnap)) = last_ds_ring_snap {
+                        if rsalt == job.cache_salt
+                            && rtoks.len() == prompt_n
+                            && rtoks.as_slice() == job.prompt_ids.as_slice()
+                            && engine.gpu_in_place_match_len(job.cache_salt, &job.prompt_ids, false) == Some(prompt_n)
+                        {
+                            if let Ok((n, t_arg)) = engine.restore_gpu_in_place_snap(true) {
+                                if ds.restore_ring_snapshot(0, rsnap, engine).is_ok() {
+                                    cached_n = n;
+                                    metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                                    metrics.prefix_cache_tokens_saved_total.fetch_add(n as u64, Ordering::Relaxed);
+                                    ds_cached_tok = Some(t_arg);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(t_hit) = ds_cached_tok {
+                    t_hit
+                } else {
+                    if seq == 0 {
+                        engine.clear_gpu_in_place_snap();
+                        last_ds_ring_snap = None;
+                    }
+                    ds.reset_ring_seq(seq);
+                    match engine.prefill_tail_capture_seq(seq, &job.prompt_ids, ds.tap_ring_window()) {
+                        Ok((t, t_feats, t_start)) => {
+                            if let Err(e) = ds.inject_ring_taps_seq(seq, engine, &t_feats, t_start, prompt_n - t_start) {
+                                let msg = format!("dstreamer ring prefill error: {e}");
+                                metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                                ui.on_slot_error(seq, &msg);
+                                let _ = job.tx.send(GenEvent::Error(msg));
+                                engine.reset_seq(seq);
+                                free_seqs.push(seq);
+                                continue;
+                            }
+                            if seq == 0 && active.is_empty() && prefix_cache_enabled && engine.gpu_in_place_supported() && prompt_n >= 16 && prompt_n <= 262144 {
+                                if engine.save_gpu_in_place_snap(job.cache_salt, &job.prompt_ids, t, false).is_ok() {
+                                    if let Some(rsnap) = ds.save_ring_snapshot(0) {
+                                        last_ds_ring_snap = Some((job.cache_salt, job.prompt_ids.clone(), rsnap));
+                                    }
+                                }
+                            }
+                            t
+                        }
+                        Err(e) => {
+                            let msg = format!("prefill error: {e}");
                             metrics.requests_prefilling.store(0, Ordering::Relaxed);
                             ui.on_slot_error(seq, &msg);
                             let _ = job.tx.send(GenEvent::Error(msg));
@@ -1952,16 +1999,6 @@ pub(crate) fn run_standard_worker(
                             free_seqs.push(seq);
                             continue;
                         }
-                        t
-                    }
-                    Err(e) => {
-                        let msg = format!("prefill error: {e}");
-                        metrics.requests_prefilling.store(0, Ordering::Relaxed);
-                        ui.on_slot_error(seq, &msg);
-                        let _ = job.tx.send(GenEvent::Error(msg));
-                        engine.reset_seq(seq);
-                        free_seqs.push(seq);
-                        continue;
                     }
                 }
             } else if seq == 0 && active.is_empty() && prefix_cache_enabled {
@@ -2843,13 +2880,32 @@ pub(crate) fn run_standard_worker(
             let slot = &mut active[0];
             let base_k = if reload_spec.dstreamer_window >= 2 {
                 reload_spec.dstreamer_window
+            } else if engine.has_gdn() && !cfg!(target_os = "macos") && ds.has_tap_ring() {
+                ds.window_size().min(6)
             } else {
                 ds.window_size()
+            };
+            let allow_wide = !engine.has_gdn();
+            let wide_n = std::env::var("RAD_WIDE_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if ds.cfg.n_mask >= 16 { 12 } else { 8 });
+            let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
+            let very_narrow_n = std::env::var("RAD_VERY_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3);
+            let adapt_k = if reload_spec.dstreamer_window < 2 && ds.has_tap_ring() {
+                if allow_wide && !cfg!(target_os = "macos") && wide_n > base_k && slot.spec_wide {
+                    wide_n
+                } else if very_narrow_n < narrow_n && slot.spec_rounds >= 8 && slot.spec_acc_ema < 1.85f32 {
+                    very_narrow_n
+                } else if narrow_n < base_k && slot.spec_narrow {
+                    narrow_n
+                } else {
+                    base_k
+                }
+            } else {
+                base_k
             };
             let avail_ctx = engine.max_ctx.saturating_sub(engine.pos + 2);
             let rem_tok = slot.job.max_tokens.saturating_sub(slot.emitted);
             if avail_ctx >= 2 && rem_tok >= 2 {
-                let eff_k = base_k.min(ds.cfg.n_mask).min(avail_ctx).min(rem_tok).max(2);
+                let eff_k = adapt_k.min(ds.cfg.n_mask).min(avail_ctx).min(rem_tok).max(2);
                 let sample_cfg = if slot.greedy {
                     None
                 } else {
@@ -2866,8 +2922,10 @@ pub(crate) fn run_standard_worker(
                 let step_res = (|| -> anyhow::Result<(Vec<i32>, i32, bool)> {
                     let mut used_suffix = false;
                     let is_gdn = engine.has_gdn();
-                    let max_lin = if is_gdn && cfg!(target_os = "macos") { 48 } else { 160 };
-                    let suf_cap = max_lin
+                    let suf_default = if is_gdn { 6 } else { 12 };
+                    let suf_max = std::env::var("RAD_SUFFIX_CAP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(suf_default);
+                    let suf_cap = eff_k
+                        .max(suf_max)
                         .min(avail_ctx)
                         .min(rem_tok.max(2))
                         .saturating_sub(1);
@@ -2881,7 +2939,8 @@ pub(crate) fn run_standard_worker(
                         sp
                     } else {
                         let mut dp = ds.draft_tree_seq(0, slot.cur_tok, &mut engine, Some(eff_k))?;
-                        let graft_max = max_lin.min(avail_ctx).min(rem_tok.max(2));
+                        let g_def = if is_gdn { 6 } else { 16 };
+                        let graft_max = std::env::var("RAD_SINGLE_GRAFT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(g_def);
                         ds.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
                         dp
                     };
@@ -2949,6 +3008,24 @@ pub(crate) fn run_standard_worker(
                 match step_res {
                     Ok((extra, last_pred, cancelled)) => {
                         let round_acc = (extra.len() + 1) as u64;
+                        let r_f = round_acc as f32;
+                        slot.spec_rounds = slot.spec_rounds.saturating_add(1);
+                        slot.spec_acc_ema = if slot.spec_rounds == 1 { r_f } else { slot.spec_acc_ema * 0.65 + r_f * 0.35 };
+                        if slot.spec_rounds >= 2 {
+                            let ema_hi = if ds.cfg.n_mask >= 16 { 4.4f32 } else { 3.8f32 };
+                            let ema_lo = if ds.cfg.n_mask >= 16 { 3.6f32 } else { 3.1f32 };
+                            if !slot.spec_wide && slot.spec_acc_ema >= ema_hi {
+                                slot.spec_wide = true;
+                                slot.spec_narrow = false;
+                            } else if slot.spec_wide && slot.spec_acc_ema < ema_lo {
+                                slot.spec_wide = false;
+                            }
+                            if !slot.spec_wide && slot.spec_acc_ema < 2.5f32 {
+                                slot.spec_narrow = true;
+                            } else if slot.spec_narrow && slot.spec_acc_ema >= 3.0f32 {
+                                slot.spec_narrow = false;
+                            }
+                        }
                         metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
                         metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
                         for tok in extra {

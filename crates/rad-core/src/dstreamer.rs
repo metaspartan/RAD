@@ -417,6 +417,132 @@ struct DStreamerGruHead {
     d_branch_top2_vals: DevBuf,
 }
 
+pub struct DStreamerRingSnap {
+    pub ring_len: usize,
+    pub k_layers: Vec<Vec<u8>>,
+    pub v_layers: Vec<Vec<u8>>,
+}
+
+struct DsGammaDownshift {
+    tier: u8,
+    frames: u32,
+    low_streak: u32,
+    ema: f32,
+    has_ema: bool,
+    last_drafted: usize,
+    enabled: bool,
+}
+
+impl DsGammaDownshift {
+    fn new() -> Self {
+        let enabled = std::env::var("RAD_GAMMA_DS").map(|v| v != "0").unwrap_or(true);
+        Self {
+            tier: 0,
+            frames: 0,
+            low_streak: 0,
+            ema: 0.0,
+            has_ema: false,
+            last_drafted: 0,
+            enabled,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.tier = 0;
+        self.frames = 0;
+        self.low_streak = 0;
+        self.ema = 0.0;
+        self.has_ema = false;
+        self.last_drafted = 0;
+    }
+
+    fn apply_flat(&mut self, proposed: usize, block_size: usize) -> usize {
+        if !self.enabled {
+            self.last_drafted = 0;
+            return proposed;
+        }
+        let mid = if block_size <= 8 { 4 } else { 7 };
+        let deep = if block_size <= 8 { 4 } else { 5 };
+        let w = if proposed <= mid {
+            proposed
+        } else {
+            match self.tier {
+                1 => mid,
+                2 => deep.min(mid),
+                _ => proposed,
+            }
+        };
+        self.last_drafted = w;
+        w
+    }
+
+    fn observe(&mut self, accepted: usize, block_size: usize) {
+        let drafted = self.last_drafted;
+        self.last_drafted = 0;
+        if !self.enabled || drafted == 0 {
+            return;
+        }
+        let acc = accepted.min(drafted) as f32;
+        self.frames = self.frames.saturating_add(1);
+        let ema = if self.has_ema {
+            self.ema + 0.3 * (acc - self.ema)
+        } else {
+            self.has_ema = true;
+            acc
+        };
+        self.ema = ema;
+        let snap_back = if block_size <= 8 { 2.45 } else { 2.60 };
+        if accepted >= drafted || ema >= snap_back {
+            self.tier = 0;
+            self.low_streak = 0;
+            return;
+        }
+        self.low_streak = if ema < 2.15 {
+            self.low_streak.saturating_add(1)
+        } else {
+            0
+        };
+        self.tier = match self.tier {
+            0 if self.frames >= 4 && self.low_streak >= 4 => if ema < 1.75 { 2 } else { 1 },
+            1 if ema < 1.75 => 2,
+            2 if ema >= 2.15 => 1,
+            t => t,
+        };
+    }
+}
+
+struct DStreamerDf2Selector {
+    hidden_proj: GpuLinear,
+    pred_cb: DevBuf,
+    succ_cb: DevBuf,
+    h_proj: DevBuf,
+    d_cand_ids: DevBuf,
+    d_cand_vals: DevBuf,
+    d_draft_toks: DevBuf,
+    d_tree_parent: DevBuf,
+    d_tree_depth: DevBuf,
+    d_tree_anc32: DevBuf,
+    d_best_b: DevBuf,
+    rank: usize,
+    softcap: f32,
+    evict_alpha: f32,
+    tree_b: usize,
+}
+
+fn load_bf16_dev_ds(src: &WeightSource, name: &str) -> Result<DevBuf> {
+    if let WeightSource::Gguf(g, _, _) = src {
+        if let Some(t) = g.tensors.get(name) {
+            if t.ggml_type == 30 {
+                if let Some(bytes) = g.tensor_bytes(name) {
+                    return upload_bytes(bytes);
+                }
+            }
+        }
+    }
+    let lin = src.load_linear_gpu(name, None, LinearFormat::Bf16)?;
+    Ok(lin.w)
+}
+
 pub struct DStreamerDrafter {
     pub cfg: DStreamerConfig,
     pub n_embd: usize,
@@ -434,6 +560,14 @@ pub struct DStreamerDrafter {
     tap_norm: Option<DevBuf>,
     slot_embed: Option<DevBuf>,
     gru: Option<DStreamerGruHead>,
+    df2_selector: Option<DStreamerDf2Selector>,
+    draft_vocab: Option<crate::mtp_policy::MtpDraftVocab>,
+    draft_vocab_init: bool,
+    ds_gamma: DsGammaDownshift,
+    h_pin: Option<rad_hip::PinnedBuf>,
+    df2_graphs: HashMap<(usize, usize, usize), (usize, CapturedGraph)>,
+    df2_graph_warmed: HashMap<(usize, usize, usize), bool>,
+    df2_graph_failed: HashMap<(usize, usize, usize), bool>,
     q4_draft_head: Option<GpuLinear>,
     ring_slots: Vec<TapRingSlot>,
     ring_inj: Option<TapRingScratch>,
@@ -758,7 +892,7 @@ impl DStreamerDrafter {
         let tap_ring_window = std::env::var("RAD_DSTREAMER_RING_W")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(256)
+            .unwrap_or(128)
             .clamp(32, 2048);
         let env_k = std::env::var("RAD_DSTREAMER_K").ok().and_then(|s| s.parse::<usize>().ok());
         let n_mask = cfg_window.max(2);
@@ -770,10 +904,66 @@ impl DStreamerDrafter {
         };
         let lin_fmt = if use_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
         let aux_fmt = LinearFormat::Q8_0;
+        let fc_fmt = match std::env::var("RAD_DSTREAMER_FC_FMT").ok().as_deref() {
+            Some("q4") => LinearFormat::Q4_0,
+            Some("q8") => LinearFormat::Q8_0,
+            Some("bf16") => LinearFormat::Bf16,
+            _ => if use_q4 && n_embd >= 4096 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 },
+        };
 
-        let tap_fc = Some(src.load_linear_gpu("fc.weight", None, aux_fmt)?);
+        let tap_fc = Some(src.load_linear_gpu("fc.weight", None, fc_fmt)?);
         let tap_norm = Some(src.load_f32_dev_first(&["enc.output_norm.weight", "hidden_norm.weight"])?);
         let adapter_norm = src.load_f32_dev_first(&["output_norm.weight", "norm.weight"])?;
+        let has_df2_sel = src.has_tensor("selector_hidden.weight")
+            || src.has_tensor("candidate_selector.hidden_projection.weight");
+        let df2_selector = if has_df2_sel {
+            let (sh_n, sp_n, ss_n) = if src.has_tensor("selector_hidden.weight") {
+                ("selector_hidden.weight", "selector_predecessor.weight", "selector_successor.weight")
+            } else {
+                (
+                    "candidate_selector.hidden_projection.weight",
+                    "candidate_selector.predecessor_codebook",
+                    "candidate_selector.successor_codebook",
+                )
+            };
+            let hidden_proj = src.load_linear_gpu(sh_n, None, LinearFormat::Q8_0)?;
+            let rank = hidden_proj.n_out;
+            let pred_cb = load_bf16_dev_ds(&src, sp_n)?;
+            let succ_cb = load_bf16_dev_ds(&src, ss_n)?;
+            let softcap = if let WeightSource::Gguf(ref g, _, _) = src {
+                let p = g.kv_str("general.architecture").unwrap_or("dflash");
+                g.kv_f32(&format!("{p}.final_logit_softcapping")).unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let evict_alpha = std::env::var("RAD_DSTREAMER_EVICT_ALPHA")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or_else(|| if n_mask == 8 { 1.20f32 } else { 0.0f32 });
+            let tree_b = std::env::var("RAD_DSTREAMER_TREE_B")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            Some(DStreamerDf2Selector {
+                hidden_proj,
+                pred_cb,
+                succ_cb,
+                h_proj: dev_alloc(n_mask * rank * 4)?,
+                d_cand_ids: dev_alloc(n_mask * 16 * 4)?,
+                d_cand_vals: dev_alloc(n_mask * 16 * 4)?,
+                d_draft_toks: dev_alloc(64 * 4)?,
+                d_tree_parent: dev_alloc(64 * 4)?,
+                d_tree_depth: dev_alloc(64 * 4)?,
+                d_tree_anc32: dev_alloc(64 * 4)?,
+                d_best_b: dev_alloc(16)?,
+                rank,
+                softcap,
+                evict_alpha,
+                tree_b,
+            })
+        } else {
+            None
+        };
 
         let mut layers = Vec::with_capacity(n_adapter_layers);
         for i in 0..n_adapter_layers {
@@ -964,6 +1154,14 @@ impl DStreamerDrafter {
             tap_norm,
             slot_embed: None,
             gru: None,
+            df2_selector,
+            draft_vocab: None,
+            draft_vocab_init: false,
+            ds_gamma: DsGammaDownshift::new(),
+            h_pin: rad_hip::PinnedBuf::new(4096).ok(),
+            df2_graphs: HashMap::new(),
+            df2_graph_warmed: HashMap::new(),
+            df2_graph_failed: HashMap::new(),
             q4_draft_head,
             ring_slots: Vec::new(),
             ring_inj,
@@ -1517,6 +1715,14 @@ impl DStreamerDrafter {
             tap_norm,
             slot_embed,
             gru,
+            df2_selector: None,
+            draft_vocab: None,
+            draft_vocab_init: false,
+            ds_gamma: DsGammaDownshift::new(),
+            h_pin: rad_hip::PinnedBuf::new(4096).ok(),
+            df2_graphs: HashMap::new(),
+            df2_graph_warmed: HashMap::new(),
+            df2_graph_failed: HashMap::new(),
             q4_draft_head,
             ring_slots: Vec::new(),
             ring_inj,
@@ -1801,6 +2007,59 @@ impl DStreamerDrafter {
         if let Some(slot) = self.ring_slots.get_mut(seq) {
             slot.ring_len = 0;
         }
+        if seq == 0 {
+            self.ds_gamma.reset();
+        }
+    }
+
+    pub fn save_ring_snapshot(&self, seq: usize) -> Option<DStreamerRingSnap> {
+        let w = self.cfg.tap_ring_window;
+        if w == 0 {
+            return None;
+        }
+        let slot = self.ring_slots.get(seq)?;
+        let n_rows = slot.ring_len.min(w);
+        if n_rows == 0 {
+            return None;
+        }
+        let row_bytes = self.n_kv_heads * self.head_dim * 2;
+        let copy_bytes = n_rows * row_bytes;
+        let mut k_layers = Vec::with_capacity(slot.k_ring.len());
+        let mut v_layers = Vec::with_capacity(slot.v_ring.len());
+        for li in 0..slot.k_ring.len() {
+            let mut kb = vec![0u8; copy_bytes];
+            let mut vb = vec![0u8; copy_bytes];
+            dev_copy_to_host(&slot.k_ring[li], &mut kb).ok()?;
+            dev_copy_to_host(&slot.v_ring[li], &mut vb).ok()?;
+            k_layers.push(kb);
+            v_layers.push(vb);
+        }
+        Some(DStreamerRingSnap {
+            ring_len: slot.ring_len,
+            k_layers,
+            v_layers,
+        })
+    }
+
+    pub fn restore_ring_snapshot(&mut self, seq: usize, snap: &DStreamerRingSnap, target: &StandardLlm) -> Result<()> {
+        let w = self.cfg.tap_ring_window;
+        if w == 0 {
+            return Ok(());
+        }
+        self.ensure_ring_slot(seq)?;
+        let s = target.stream_handle();
+        let slot = &mut self.ring_slots[seq];
+        for li in 0..slot.k_ring.len().min(snap.k_layers.len()) {
+            if !snap.k_layers[li].is_empty() {
+                dev_copy_from(&mut slot.k_ring[li], &snap.k_layers[li], Some(s))?;
+                dev_copy_from(&mut slot.v_ring[li], &snap.v_layers[li], Some(s))?;
+            }
+        }
+        slot.ring_len = snap.ring_len;
+        if seq == 0 {
+            self.ds_gamma.reset();
+        }
+        Ok(())
     }
 
     pub fn reset_suffix(&mut self) {
@@ -1908,6 +2167,9 @@ impl DStreamerDrafter {
             off += chunk;
         }
         self.ring_slots[seq].ring_len = pos0 + n_tok;
+        if seq == 0 {
+            self.ds_gamma.observe(n_tok.saturating_sub(1), self.cfg.n_mask);
+        }
         Ok(())
     }
 
@@ -2026,6 +2288,9 @@ impl DStreamerDrafter {
             }
         }
         self.ring_slots[seq].ring_len = pos0 + n_tok;
+        if seq == 0 {
+            self.ds_gamma.observe(n_tok.saturating_sub(1), self.cfg.n_mask);
+        }
         Ok(())
     }
 
@@ -2456,7 +2721,11 @@ impl DStreamerDrafter {
         let ring_w = self.cfg.tap_ring_window;
         let conv_gs = self.cfg.conv_group_size as i32;
 
-        target.embed_tokens_into_dev_on(s, self.d_mask_ids.ptr as *const i32, self.x.ptr as *mut f32, n_mask)?;
+        if ring_w > 0 {
+            target.embed_tokens_raw_into_dev_on(s, self.d_mask_ids.ptr as *const i32, self.x.ptr as *mut f32, n_mask)?;
+        } else {
+            target.embed_tokens_into_dev_on(s, self.d_mask_ids.ptr as *const i32, self.x.ptr as *mut f32, n_mask)?;
+        }
         if let Some(ref se) = self.slot_embed {
             unsafe {
                 ops_ext::rad_llm_res_add_batch(s, self.x.ptr as *mut f32, se.ptr as *const f32, h_i, nm_i);
@@ -2898,6 +3167,15 @@ impl DStreamerDrafter {
         }
 
         let final_delta = if pending_delta { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
+        let fuse_out_q8 = if !cfg!(target_os = "macos")
+            && self.n_embd <= 8192
+            && (self.n_embd & 31) == 0
+            && self.df2_selector.is_some()
+        {
+            1
+        } else {
+            0
+        };
         unsafe {
             ops_ext::rad_llm_post_res_rmsnorm_q8(
                 s,
@@ -2906,15 +3184,369 @@ impl DStreamerDrafter {
                 std::ptr::null(),
                 self.adapter_norm.ptr as *const f32,
                 self.h_out.ptr as *mut f32,
-                std::ptr::null_mut(),
+                if fuse_out_q8 != 0 { self.xq.ptr } else { std::ptr::null_mut() },
                 h_i,
                 nm_i,
                 self.rms_eps,
                 0.0,
-                0,
+                fuse_out_q8,
             );
         }
         Ok(())
+    }
+
+    fn ensure_draft_vocab(&mut self, target: &StandardLlm) -> (i32, usize) {
+        if !self.draft_vocab_init {
+            self.draft_vocab_init = true;
+            let def_pref = if target.cfg.vocab_size == 248_320 { 49152 } else { 0 };
+            let pref = std::env::var("RAD_DFLASH_HOT_VOCAB")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(def_pref);
+            if pref > 0 {
+                self.draft_vocab = crate::mtp_policy::MtpDraftVocab::try_new_with_prefix(target, pref).ok().flatten();
+                if self.draft_vocab.is_some() {
+                    unsafe { rad_hip::hipStreamSynchronize(target.stream_handle()); }
+                }
+            }
+        }
+        match self.draft_vocab.as_ref() {
+            Some(dv) => (2, dv.packed_len()),
+            None => (0, 0),
+        }
+    }
+
+    fn draft_df2_selector_seq(
+        &mut self,
+        seq: usize,
+        pending_tok: i32,
+        target: &mut StandardLlm,
+        tree_nodes: usize,
+    ) -> Result<UBTreeProposal> {
+        let b = self.cfg.n_mask;
+        let depth_count = b - 1;
+        let n_embd = self.n_embd;
+        let s = target.stream_handle();
+        let ring_w = self.cfg.tap_ring_window;
+        if ring_w > 0 {
+            self.ensure_ring_slot(seq)?;
+        }
+        let kv_len = if ring_w > 0 {
+            self.ring_slots[seq].ring_len.min(ring_w)
+        } else {
+            target.seq_pos(seq)
+        };
+        let abs_pos = target.seq_pos(seq);
+
+        let mut mask_ids = vec![self.cfg.mask_id; b];
+        mask_ids[0] = pending_tok;
+        let pos_ids: Vec<i32> = (0..b).map(|i| (abs_pos + i) as i32).collect();
+        let ring_kv_pos: Vec<i32> = (0..b).map(|i| (kv_len + i) as i32).collect();
+        let kv_len_i32 = kv_len as i32;
+
+        let mb = unsafe { std::slice::from_raw_parts(mask_ids.as_ptr() as *const u8, b * 4) };
+        let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
+        let rb = unsafe { std::slice::from_raw_parts(ring_kv_pos.as_ptr() as *const u8, b * 4) };
+        let ab = unsafe { std::slice::from_raw_parts(&pending_tok as *const i32 as *const u8, 4) };
+        let (df2_sub_mode, df2_sub_n) = self.ensure_draft_vocab(target);
+        let pin_ptr = self.h_pin.as_ref().map(|p| (p.ptr, p.len));
+        let copy_pin = |dst: &mut DevBuf, bytes: &[u8], off: usize| -> Result<()> {
+            if !cfg!(target_os = "macos") {
+                if let Some((hp, hlen)) = pin_ptr {
+                    if off + bytes.len() <= hlen {
+                        unsafe {
+                            let hdst = (hp as *mut u8).add(off);
+                            std::ptr::copy_nonoverlapping(bytes.as_ptr(), hdst, bytes.len());
+                            if rad_hip::hipMemcpyAsync(
+                                dst.ptr,
+                                hdst as *const core::ffi::c_void,
+                                bytes.len(),
+                                rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                                s,
+                            ) == rad_hip::HIP_SUCCESS
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            Self::copy_small_h2d(dst, bytes, s)
+        };
+        copy_pin(&mut self.d_mask_ids, mb, 0)?;
+        copy_pin(&mut self.d_pos_ids, pb, 256)?;
+        copy_pin(&mut self.d_kv_len, &kv_len_i32.to_le_bytes(), 512)?;
+        if ring_w > 0 {
+            copy_pin(&mut self.d_ring_kv_pos, rb, 768)?;
+        }
+        let df2_graph_mode: usize = {
+            let df2 = self.df2_selector.as_mut().unwrap();
+            copy_pin(&mut df2.d_draft_toks, ab, 1024)?;
+            if target.can_screen_lm_head(depth_count) {
+                let use_tree = df2.tree_b > 0 || tree_nodes > b;
+                if use_tree { (if df2.tree_b > 0 { df2.tree_b } else { tree_nodes }).clamp(b, 32) } else { 1 }
+            } else {
+                0
+            }
+        };
+
+        let mut ran_full_df2_graph = false;
+        let mut ran_graph = false;
+        let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        let gkey = (seq, b, df2_graph_mode);
+        let tkey = target.tok_embd_ptr() ^ (df2_graph_mode << 48);
+        if !cfg!(target_os = "macos") && !no_graph && !self.df2_graph_failed.get(&gkey).copied().unwrap_or(false) {
+            if self.df2_graphs.get(&gkey).map(|(tk, _)| *tk != tkey).unwrap_or(false) {
+                self.df2_graphs.remove(&gkey);
+                self.df2_graph_warmed.remove(&gkey);
+            }
+            let run_body_and_df2 = |this: &Self, gs: HipStream| -> Result<()> {
+                this.enqueue_adapter_body(gs, seq, target, true, b)?;
+                if df2_graph_mode > 0 {
+                    let df2 = this.df2_selector.as_ref().unwrap();
+                    let hp = unsafe { (this.h_out.ptr as *const f32).add(n_embd) };
+                    if !cfg!(target_os = "macos")
+                        && n_embd <= 8192
+                        && (n_embd & 31) == 0
+                        && matches!(df2.hidden_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                    {
+                        let xq_hp = unsafe { (this.xq.ptr as *mut u8).add((n_embd / 32) * 40) as *mut core::ffi::c_void };
+                        df2.hidden_proj.matmul_prequant(gs, xq_hp, hp, df2.h_proj.ptr as *mut f32, depth_count)?;
+                        if !target.try_lm_head_screen_topk16_sub_prequant_on(
+                            gs,
+                            hp,
+                            xq_hp as *const core::ffi::c_void,
+                            depth_count,
+                            df2_sub_mode,
+                            df2_sub_n,
+                            df2.d_cand_ids.ptr as *mut i32,
+                            df2.d_cand_vals.ptr as *mut f32,
+                        ) {
+                            bail!("dstreamer df2 screen failed");
+                        }
+                    } else {
+                        df2.hidden_proj.matmul(gs, hp, this.xq.ptr, df2.h_proj.ptr as *mut f32, depth_count)?;
+                        if !target.try_lm_head_screen_topk16_sub_on(
+                            gs,
+                            hp,
+                            this.xq.ptr,
+                            depth_count,
+                            df2_sub_mode,
+                            df2_sub_n,
+                            df2.d_cand_ids.ptr as *mut i32,
+                            df2.d_cand_vals.ptr as *mut f32,
+                        ) {
+                            bail!("dstreamer df2 screen failed");
+                        }
+                    }
+                    let eff_softcap = if df2.softcap > 0.0 { df2.softcap } else { target.cfg.final_logit_softcap };
+                    if df2_graph_mode > 1 {
+                        unsafe {
+                            ops::rad_dflash2_select_tree(
+                                gs,
+                                df2.d_cand_ids.ptr as *const i32,
+                                df2.d_cand_vals.ptr as *const f32,
+                                df2.h_proj.ptr as *const f32,
+                                df2.pred_cb.ptr as *const u16,
+                                df2.succ_cb.ptr as *const u16,
+                                df2.d_draft_toks.ptr as *mut i32,
+                                df2.d_tree_parent.ptr as *mut i32,
+                                df2.d_tree_depth.ptr as *mut i32,
+                                df2.d_tree_anc32.ptr as *mut u32,
+                                df2.d_best_b.ptr as *mut i32,
+                                b as i32,
+                                df2_graph_mode as i32,
+                                df2.rank as i32,
+                                eff_softcap,
+                                df2.evict_alpha,
+                            );
+                        }
+                    } else {
+                        let eff_evict_alpha = if df2.evict_alpha > 0.0 && target.cfg.n_expert >= 128 {
+                            1.0 + df2.evict_alpha
+                        } else {
+                            df2.evict_alpha
+                        };
+                        unsafe {
+                            ops::rad_dflash2_select_path(
+                                gs,
+                                df2.d_cand_ids.ptr as *const i32,
+                                df2.d_cand_vals.ptr as *const f32,
+                                df2.h_proj.ptr as *const f32,
+                                df2.pred_cb.ptr as *const u16,
+                                df2.succ_cb.ptr as *const u16,
+                                df2.d_draft_toks.ptr as *mut i32,
+                                df2.d_best_b.ptr as *mut i32,
+                                1,
+                                b as i32,
+                                df2.rank as i32,
+                                eff_softcap,
+                                eff_evict_alpha,
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            };
+            if !self.df2_graphs.contains_key(&gkey) {
+                if !self.df2_graph_warmed.get(&gkey).copied().unwrap_or(false) {
+                    self.df2_graph_warmed.insert(gkey, true);
+                    if run_body_and_df2(self, s).is_ok() {
+                        ran_graph = true;
+                        ran_full_df2_graph = df2_graph_mode > 0;
+                    }
+                } else {
+                    unsafe { rad_hip::hipStreamSynchronize(s); }
+                    let mut cap_ok = false;
+                    let cap = unsafe {
+                        CapturedGraph::capture(|gs| {
+                            if run_body_and_df2(self, gs).is_ok() {
+                                cap_ok = true;
+                            }
+                        })
+                    };
+                    if let (true, Ok(g)) = (cap_ok, cap) {
+                        self.df2_graphs.insert(gkey, (tkey, g));
+                    } else {
+                        self.df2_graph_failed.insert(gkey, true);
+                    }
+                }
+            }
+            if !ran_graph {
+                if let Some((_, ref g)) = self.df2_graphs.get(&gkey) {
+                    g.launch_on(s).map_err(rad_hip::HipFail)?;
+                    ran_graph = true;
+                    ran_full_df2_graph = df2_graph_mode > 0;
+                }
+            }
+        }
+        if !ran_graph {
+            self.enqueue_adapter_body(s, seq, target, !cfg!(target_os = "macos"), b)?;
+        }
+        let h_pred_ptr = unsafe { (self.h_out.ptr as *const f32).add(n_embd) };
+        let df2 = self.df2_selector.as_mut().unwrap();
+        let use_tree = df2.tree_b > 0 || tree_nodes > b;
+        if ran_full_df2_graph {
+            if !use_tree {
+                if let Some(ref pin) = self.h_pin {
+                    if pin.len >= 2048 + 4 + b * 4 {
+                        unsafe {
+                            let h_bb = (pin.ptr as *mut u8).add(2048);
+                            let h_tk = (pin.ptr as *mut u8).add(2064);
+                            let rc1 = rad_hip::hipMemcpyAsync(
+                                h_bb as *mut core::ffi::c_void,
+                                df2.d_best_b.ptr as *const core::ffi::c_void,
+                                4,
+                                rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                                s,
+                            );
+                            let rc2 = rad_hip::hipMemcpyAsync(
+                                h_tk as *mut core::ffi::c_void,
+                                df2.d_draft_toks.ptr as *const core::ffi::c_void,
+                                b * 4,
+                                rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                                s,
+                            );
+                            rad_hip::hipStreamSynchronize(s);
+                            if rc1 == rad_hip::HIP_SUCCESS && rc2 == rad_hip::HIP_SUCCESS {
+                                let best_b_i = *(h_bb as *const i32);
+                                let n_prop = (best_b_i as usize).clamp(2, b);
+                                let n = (1 + self.ds_gamma.apply_flat(n_prop - 1, b)).min(tree_nodes.max(2));
+                                let tk_slice = std::slice::from_raw_parts(h_tk as *const i32, n);
+                                let tokens = tk_slice.to_vec();
+                                let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
+                                let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
+                                let anc: Vec<u64> = (0..n).map(|i| (1u64 << (i + 1)) - 1).collect();
+                                return Ok(UBTreeProposal { tokens, parents, depths, anc });
+                            }
+                        }
+                    }
+                }
+            }
+            unsafe { rad_hip::hipStreamSynchronize(s); }
+            if use_tree {
+                let tb_n = (if df2.tree_b > 0 { df2.tree_b } else { tree_nodes }).clamp(b, 32);
+                let mut best_b_i = tb_n as i32;
+                dev_copy_to_host(&df2.d_best_b, unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) })?;
+                let n = (best_b_i as usize).clamp(2, tb_n);
+                let mut tokens = vec![0i32; n];
+                let mut parents = vec![0i32; n];
+                let mut depths = vec![0i32; n];
+                let mut anc32 = vec![0u32; n];
+                dev_copy_to_host(&df2.d_draft_toks, unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n * 4) })?;
+                dev_copy_to_host(&df2.d_tree_parent, unsafe { std::slice::from_raw_parts_mut(parents.as_mut_ptr() as *mut u8, n * 4) })?;
+                dev_copy_to_host(&df2.d_tree_depth, unsafe { std::slice::from_raw_parts_mut(depths.as_mut_ptr() as *mut u8, n * 4) })?;
+                dev_copy_to_host(&df2.d_tree_anc32, unsafe { std::slice::from_raw_parts_mut(anc32.as_mut_ptr() as *mut u8, n * 4) })?;
+                let anc: Vec<u64> = anc32.into_iter().map(|m| m as u64).collect();
+                return Ok(UBTreeProposal { tokens, parents, depths, anc });
+            } else {
+                let mut best_b_i = b as i32;
+                dev_copy_to_host(&df2.d_best_b, unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) })?;
+                let n_prop = (best_b_i as usize).clamp(2, b);
+                let n = (1 + self.ds_gamma.apply_flat(n_prop - 1, b)).min(tree_nodes.max(2));
+                let mut tokens = vec![0i32; n];
+                dev_copy_to_host(&df2.d_draft_toks, unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n * 4) })?;
+                let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
+                let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
+                let anc: Vec<u64> = (0..n).map(|i| (1u64 << (i + 1)) - 1).collect();
+                return Ok(UBTreeProposal { tokens, parents, depths, anc });
+            }
+        }
+        df2.hidden_proj.matmul(s, h_pred_ptr, self.xq.ptr, df2.h_proj.ptr as *mut f32, depth_count)?;
+        let screened = target.try_lm_head_screen_topk16_on(
+            s,
+            h_pred_ptr,
+            self.xq.ptr,
+            depth_count,
+            df2.d_cand_ids.ptr as *mut i32,
+            df2.d_cand_vals.ptr as *mut f32,
+        );
+        if !screened {
+            unsafe { rad_hip::hipStreamSynchronize(s); }
+            let (unary_vals_64, cand_ids_64) = target.lm_head_topk64_dev(h_pred_ptr, depth_count)?;
+            let mut cids16 = vec![0i32; depth_count * 16];
+            let mut cvals16 = vec![0.0f32; depth_count * 16];
+            for d in 0..depth_count {
+                cids16[d * 16..(d + 1) * 16].copy_from_slice(&cand_ids_64[d * 64..d * 64 + 16]);
+                cvals16[d * 16..(d + 1) * 16].copy_from_slice(&unary_vals_64[d * 64..d * 64 + 16]);
+            }
+            dev_copy_from(&mut df2.d_cand_ids, unsafe { std::slice::from_raw_parts(cids16.as_ptr() as *const u8, cids16.len() * 4) }, Some(s))?;
+            dev_copy_from(&mut df2.d_cand_vals, unsafe { std::slice::from_raw_parts(cvals16.as_ptr() as *const u8, cvals16.len() * 4) }, Some(s))?;
+        }
+        let eff_softcap = if df2.softcap > 0.0 { df2.softcap } else { target.cfg.final_logit_softcap };
+        let eff_evict_alpha = if df2.evict_alpha > 0.0 && target.cfg.n_expert >= 128 {
+            1.0 + df2.evict_alpha
+        } else {
+            df2.evict_alpha
+        };
+        unsafe {
+            ops::rad_dflash2_select_path(
+                s,
+                df2.d_cand_ids.ptr as *const i32,
+                df2.d_cand_vals.ptr as *const f32,
+                df2.h_proj.ptr as *const f32,
+                df2.pred_cb.ptr as *const u16,
+                df2.succ_cb.ptr as *const u16,
+                df2.d_draft_toks.ptr as *mut i32,
+                df2.d_best_b.ptr as *mut i32,
+                1,
+                b as i32,
+                df2.rank as i32,
+                eff_softcap,
+                eff_evict_alpha,
+            );
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut best_b_i = b as i32;
+        dev_copy_to_host(&df2.d_best_b, unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) })?;
+        let n_prop = (best_b_i as usize).clamp(2, b);
+        let n = (1 + self.ds_gamma.apply_flat(n_prop - 1, b)).min(tree_nodes.max(2));
+        let mut tokens = vec![0i32; n];
+        dev_copy_to_host(&df2.d_draft_toks, unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n * 4) })?;
+        let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
+        let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
+        let anc: Vec<u64> = (0..n).map(|i| (1u64 << (i + 1)) - 1).collect();
+        Ok(UBTreeProposal { tokens, parents, depths, anc })
     }
 
     fn run_adapter_on_seq(&mut self, seq: usize, pending_tok: i32, target: &StandardLlm, run_k: usize) -> Result<()> {
@@ -3469,6 +4101,10 @@ impl DStreamerDrafter {
         let has_gru = self.gru.is_some();
         let has_shortlist = target.shortlist_lm_head_params(self.q4_draft_head.as_ref()).is_some();
 
+        if self.df2_selector.is_some() && !has_gru {
+            return self.draft_df2_selector_seq(seq, pending_tok, target, max_nodes);
+        }
+
         if use_tree && has_gru && has_shortlist && max_nodes >= 6 && self.gru.as_ref().map(|g| g.feedback == GruFeedbackMode::Token && g.shortlist_m > 0).unwrap_or(false) {
             let primary_k = if max_nodes >= 12 {
                 (max_nodes - 5).min(self.cfg.n_mask)
@@ -3766,7 +4402,11 @@ impl DStreamerDrafter {
         let act_p = self.m_mlp_act.as_ref().unwrap().ptr as *mut f32;
         let hout_p = self.m_h_out.as_ref().unwrap().ptr as *mut f32;
 
-        target.embed_tokens_into_dev_on(s, d_mask_p, x_p, tot)?;
+        if ring_w > 0 {
+            target.embed_tokens_raw_into_dev_on(s, d_mask_p, x_p, tot)?;
+        } else {
+            target.embed_tokens_into_dev_on(s, d_mask_p, x_p, tot)?;
+        }
 
         let h_i = self.n_embd as i32;
         let tot_i = tot as i32;
