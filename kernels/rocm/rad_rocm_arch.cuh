@@ -221,11 +221,18 @@ __device__ __forceinline__ wmma_h16_v rad_gfx11_load_h16(const _Float16* p) {
 #endif
 
 #if RAD_ROCM_IS_GFX12
+typedef float rad_f2_v __attribute__((ext_vector_type(2)));
 __device__ __forceinline__ int32_t rad_pack4_fp8(float a, float b, float c, float d) {
     uint32_t p = 0u;
     p = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, p, false);
     p = __builtin_amdgcn_cvt_pk_fp8_f32(c, d, p, true);
     return (int32_t)p;
+}
+
+__device__ __forceinline__ float4 rad_unpack4_fp8(uint32_t p) {
+    rad_f2_v lo = __builtin_amdgcn_cvt_pk_f32_fp8(p, false);
+    rad_f2_v hi = __builtin_amdgcn_cvt_pk_f32_fp8(p, true);
+    return make_float4(lo[0], lo[1], hi[0], hi[1]);
 }
 
 __device__ __forceinline__ wmma_f8_v rad_wmma_f32_16x16x16_fp8(wmma_i2_v a, wmma_i2_v b, wmma_f8_v c) {
@@ -234,6 +241,10 @@ __device__ __forceinline__ wmma_f8_v rad_wmma_f32_16x16x16_fp8(wmma_i2_v a, wmma
 #else
 __device__ __forceinline__ int32_t rad_pack4_fp8(float, float, float, float) {
     return 0;
+}
+
+__device__ __forceinline__ float4 rad_unpack4_fp8(uint32_t) {
+    return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 __device__ __forceinline__ wmma_f8_v rad_wmma_f32_16x16x16_fp8(wmma_i2_v, wmma_i2_v, wmma_f8_v c) {

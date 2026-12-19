@@ -714,6 +714,7 @@ impl StandardLlm {
             tp_ar: std::sync::Mutex::new(None),
             pending_embed_patches: Vec::new(),
             skip_last_layer_tail: 0,
+            seq0_clean: true,
         };
         if spec.is_tp {
             unsafe { ops_ext::rad_llm_bf16_suppress(2); }

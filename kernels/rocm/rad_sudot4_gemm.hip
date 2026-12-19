@@ -1252,12 +1252,21 @@ extern "C" int rad_gemm_q8_soa_sudot4(hipStream_t s, const uint8_t* W, const voi
 
 extern "C" int rad_rocm_gemm_q8_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B);
 extern "C" int rad_rocm_try_gemm_q6_lm_head(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B);
+extern "C" int rad_rocm_gemm_q8_wmma_b16_32(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B);
 
 extern "C" int rad_gemm_q8_0_sudot4(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
-    if (B >= 24 && (k & 31) == 0 && (n & 31) == 0 && rad_rocm_gemm_q8_w8a8(s, W, Xq, Y, n, k, B)) {
+    static int q8_wmma_min_b = -1;
+    if (q8_wmma_min_b < 0) {
+        const char* ev = getenv("RAD_Q8_WMMA_MIN_B");
+        q8_wmma_min_b = (ev && ev[0]) ? atoi(ev) : 9;
+    }
+    if ((B >= 65 || (B >= 24 && n >= 65536)) && (k & 31) == 0 && (n & 31) == 0 && rad_rocm_gemm_q8_w8a8(s, W, Xq, Y, n, k, B)) {
         return 0;
     }
     if (rad_rocm_try_gemm_q6_lm_head(s, W, Xq, Y, n, k, B)) {
+        return 0;
+    }
+    if (B >= q8_wmma_min_b && B <= 128 && (k & 31) == 0 && rad_rocm_gemm_q8_wmma_b16_32(s, W, Xq, Y, n, k, B) == 0) {
         return 0;
     }
     if (B == 1 && (k & 31) == 0) {

@@ -133,6 +133,11 @@ extern "C" {
     pub fn rad_dflash2_proj_conv_add_q4(s: HipStream, w: *const u8, xq: *const core::ffi::c_void, dynamic: *const f32, base_kernel: *const f32, x_inout: *mut f32, n_embd: i32, k_dim: i32, group_size: i32, side: i32, b: i32) -> i32;
     pub fn rad_dflash2_topk16(s: HipStream, logits: *const f32, cand_ids: *mut i32, cand_vals: *mut f32, vocab_padded: i32, vocab_unpadded: i32, n_rows: i32) -> i32;
     pub fn rad_dflash2_select_path(s: HipStream, cand_ids: *const i32, cand_vals: *const f32, h_proj: *const f32, pred_cb: *const u16, succ_cb: *const u16, d_draft_toks: *mut i32, d_best_b: *mut i32, n_users: i32, k_len: i32, rank: i32, softcap: f32, evict_alpha: f32) -> i32;
+    pub fn rad_dflash2_conv_packed(s: HipStream, hidden: *const f32, dynamic: *const f32, base_kernel: *const f32, d_is_anchor: *const i32, out: *mut f32, n_embd: i32, group_size: i32, side: i32, b: i32) -> i32;
+    pub fn rad_dflash2_conv_packed_q8(s: HipStream, hidden: *const f32, dynamic: *const f32, base_kernel: *const f32, d_is_anchor: *const i32, out_q8: *mut std::ffi::c_void, n_embd: i32, group_size: i32, side: i32, b: i32) -> i32;
+    pub fn rad_dflash2_conv_add_packed(s: HipStream, hidden: *const f32, dynamic: *const f32, base_kernel: *const f32, d_is_anchor: *const i32, x_inout: *mut f32, n_embd: i32, group_size: i32, side: i32, b: i32) -> i32;
+    pub fn rad_dflash2_gather_pred_f32(s: HipStream, src: *const f32, dst: *mut f32, d_idx: *const i32, n_embd: i32, n_pred: i32) -> i32;
+    pub fn rad_dflash2_select_path_packed(s: HipStream, cand_ids: *const i32, cand_vals: *const f32, h_proj: *const f32, pred_cb: *const u16, succ_cb: *const u16, d_u_off: *const i32, d_u_len: *const i32, d_p_off: *const i32, d_draft_toks: *mut i32, n_users: i32, rank: i32, softcap: f32) -> i32;
     pub fn rad_gather_dspark_feats_batch(s: HipStream, bsc_feats: *const f32, dst: *mut f32, start_tok: i32, max_batch: i32, n_embd: i32, n_tok: i32) -> i32;
     pub fn rad_gather_dspark_feats_tree(s: HipStream, bsc_feats: *const f32, dst: *mut f32, d_path: *const i32, max_batch: i32, n_embd: i32, n_tok: i32) -> i32;
     pub fn rad_dflash2_rope_norm_ctx_batch(s: HipStream, k_in: *const f32, v_in: *const f32, k_norm_w: *const f32, kc: *mut u16, vc: *mut u16, pos0: i32, max_ctx: i32, n_head_kv: i32, dh: i32, freq_base: f32, is_swa: i32, n_tok: i32) -> i32;

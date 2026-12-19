@@ -250,6 +250,15 @@ pub struct UBTreeDrafter {
     multi_draft_graphs: Vec<(Vec<usize>, usize, usize, rad_hip::CapturedGraph)>,
     multi_draft_warmed: Vec<(Vec<usize>, usize, usize)>,
     multi_draft_failed: Vec<(Vec<usize>, usize, usize)>,
+    d_pk_meta: DevBuf,
+    multi_packed_graphs: Vec<(usize, usize, usize, rad_hip::CapturedGraph)>,
+    multi_packed_warmed: Vec<(usize, usize, usize)>,
+    multi_packed_failed: Vec<(usize, usize, usize)>,
+    d_inj_meta: DevBuf,
+    h_pin_meta: Option<rad_hip::PinnedBuf>,
+    multi_inj_graphs: Vec<(usize, usize, rad_hip::CapturedGraph)>,
+    multi_inj_warmed: Vec<(usize, usize)>,
+    multi_inj_failed: Vec<(usize, usize)>,
     draft_vocab: Option<crate::mtp_policy::MtpDraftVocab>,
     draft_vocab_init: bool,
     gamma_ds: GammaDownshift,
@@ -575,10 +584,34 @@ impl UBTreeDrafter {
             multi_draft_graphs: Vec::new(),
             multi_draft_warmed: Vec::new(),
             multi_draft_failed: Vec::new(),
+            d_pk_meta: dev_alloc(1024 * 4)?,
+            multi_packed_graphs: Vec::new(),
+            multi_packed_warmed: Vec::new(),
+            multi_packed_failed: Vec::new(),
+            d_inj_meta: dev_alloc(160 * 4)?,
+            h_pin_meta: rad_hip::PinnedBuf::new(1024 * 4).ok(),
+            multi_inj_graphs: Vec::new(),
+            multi_inj_warmed: Vec::new(),
+            multi_inj_failed: Vec::new(),
             draft_vocab: None,
             draft_vocab_init: false,
             gamma_ds: GammaDownshift::new(),
         })
+    }
+
+    pub fn share_stream(&mut self, s: HipStream) {
+        if !s.is_null() && self.stream != s {
+            self.draft_graph = None;
+            self.draft_graph_warmed = false;
+            self.draft_graph_failed = false;
+            for g in self.inj_graphs.iter_mut() { *g = None; }
+            self.inj_graph_warmed = [false; 8];
+            self.inj_graph_failed = [false; 8];
+            self.multi_draft_graphs.clear();
+            self.multi_draft_warmed.clear();
+            self.multi_draft_failed.clear();
+            self.stream = s;
+        }
     }
 
     pub fn enable_multi(&mut self, want_seqs: usize) -> Result<usize> {
@@ -1561,8 +1594,9 @@ impl UBTreeDrafter {
         }
 
         let final_delta = if pending_delta { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
+        let fuse_out_q8 = if !cfg!(target_os = "macos") && self.n_embd <= 8192 && (self.n_embd & 31) == 0 && self.df2_selector.is_some() { 1 } else { 0 };
         unsafe {
-            ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.x.ptr as *mut f32, final_delta, std::ptr::null(), self.output_norm.ptr as *const f32, self.h_out.ptr as *mut f32, std::ptr::null_mut(), n_embd_i, b as i32, self.eps, 0.0, 0);
+            ops_ext::rad_llm_post_res_rmsnorm_q8(s, self.x.ptr as *mut f32, final_delta, std::ptr::null(), self.output_norm.ptr as *const f32, self.h_out.ptr as *mut f32, if fuse_out_q8 != 0 { self.xq_buf.ptr } else { std::ptr::null_mut() }, n_embd_i, b as i32, self.eps, 0.0, fuse_out_q8);
         }
         Ok(())
     }
@@ -1639,9 +1673,17 @@ impl UBTreeDrafter {
                 if df2_graph_mode > 0 {
                     let df2 = this.df2_selector.as_ref().unwrap();
                     let hp = unsafe { (this.h_out.ptr as *const f32).add(n_embd) };
-                    df2.hidden_proj.matmul(gs, hp, this.xq_buf.ptr, df2.h_proj.ptr as *mut f32, depth_count)?;
-                    if !target.try_lm_head_screen_topk16_sub_on(gs, hp, this.xq_buf.ptr, depth_count, df2_sub_mode, df2_sub_n, df2.d_cand_ids.ptr as *mut i32, df2.d_cand_vals.ptr as *mut f32) {
-                        anyhow::bail!("screen failed");
+                    if !cfg!(target_os = "macos") && n_embd <= 8192 && (n_embd & 31) == 0 && matches!(df2.hidden_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                        let xq_hp = unsafe { (this.xq_buf.ptr as *mut u8).add((n_embd / 32) * 40) as *mut core::ffi::c_void };
+                        df2.hidden_proj.matmul_prequant(gs, xq_hp, hp, df2.h_proj.ptr as *mut f32, depth_count)?;
+                        if !target.try_lm_head_screen_topk16_sub_prequant_on(gs, hp, xq_hp as *const core::ffi::c_void, depth_count, df2_sub_mode, df2_sub_n, df2.d_cand_ids.ptr as *mut i32, df2.d_cand_vals.ptr as *mut f32) {
+                            anyhow::bail!("screen failed");
+                        }
+                    } else {
+                        df2.hidden_proj.matmul(gs, hp, this.xq_buf.ptr, df2.h_proj.ptr as *mut f32, depth_count)?;
+                        if !target.try_lm_head_screen_topk16_sub_on(gs, hp, this.xq_buf.ptr, depth_count, df2_sub_mode, df2_sub_n, df2.d_cand_ids.ptr as *mut i32, df2.d_cand_vals.ptr as *mut f32) {
+                            anyhow::bail!("screen failed");
+                        }
                     }
                     if df2_graph_mode > 1 {
                         unsafe {

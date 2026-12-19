@@ -1809,7 +1809,12 @@ extern "C" int rad_llm_gemv_f16_pair_b1(hipStream_t s, const float* wa, const fl
     return 0;
 }
 
+extern "C" int rad_rocm_try_gemm_f32_w16_pair(hipStream_t s, const float* wa, const float* wb, const float* X, float* ya, float* yb, int n_a, int n_b, int k, int B);
+extern "C" int rad_rocm_try_gemm_f32_w16_pair_wmma(hipStream_t s, const float* wa, const float* wb, const float* X, float* ya, float* yb, int n_a, int n_b, int k, int B);
+
 extern "C" int rad_llm_gemv_f16_pair_b4(hipStream_t s, const float* wa, const float* wb, const float* x, float* ya, float* yb, int n_a, int n_b, int k, int b) {
+    if (b >= 128 && rad_rocm_try_gemm_f32_w16_pair_wmma(s, wa, wb, x, ya, yb, n_a, n_b, k, b)) return 0;
+    if (rad_rocm_try_gemm_f32_w16_pair(s, wa, wb, x, ya, yb, n_a, n_b, k, b)) return 0;
     if ((k & 3) != 0 || b < 1 || b > 16) return 1;
     dim3 g((n_a + n_b + 3) / 4, 1), bk(128);
     switch (b) {
@@ -1830,10 +1835,25 @@ extern "C" int rad_llm_gemv_f16_pair_b4(hipStream_t s, const float* wa, const fl
 extern "C" int rad_dflash2_qkv_q8_rocm(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k, float* v, int n_q, int n_kv, int k_dim, int b);
 extern "C" int rad_dflash2_pair_q8_rocm(hipStream_t s, const uint8_t* wa, const uint8_t* wb, const void* xq, float* ya, float* yb, int n_a, int n_b, int k_dim, int b);
 extern "C" int rad_dflash2_gu_act_q8_rocm(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind);
+extern "C" int rad_rocm_pair_q4_wmma_b16_32(hipStream_t s, const uint8_t* wa, const uint8_t* wb, const void* Xq, float* ya, float* yb, int n_a, int n_b, int k, int B);
+extern "C" int rad_rocm_qkv_q4_wmma_b16_32(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* Xq, float* yq, float* yk, float* yv, int n_q, int n_kv, int k, int B);
+extern "C" int rad_rocm_gu_act_q4_wmma_b16_32(hipStream_t s, const uint8_t* wg, const uint8_t* wu, const void* Xq, void* act_q8, int n_ff, int k, int B, int act_kind);
+
+static inline int fsd_wmma_min_b() {
+    static int v = -1;
+    if (v < 0) {
+        const char* ev = getenv("RAD_WMMA_MIN_B");
+        v = (ev && ev[0]) ? atoi(ev) : 9;
+    }
+    return v;
+}
 
 extern "C" int rad_llm_gu_act_q4_b4(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind) {
     if (k_dim < 0) return rad_dflash2_gu_act_q8_rocm(s, w_gate, w_up, xq, act_q8, n_ff, -k_dim, b, act_kind);
     if (k_dim <= 0 || (n_ff & 31) != 0 || (k_dim & 31) != 0) return 1;
+    if (b >= fsd_wmma_min_b() && b <= 128) {
+        return rad_rocm_gu_act_q4_wmma_b16_32(s, w_gate, w_up, xq, act_q8, n_ff, k_dim, b, act_kind);
+    }
     dim3 g((n_ff + 31) / 32, 1), th(512);
     const q8_1_blk* xqb = reinterpret_cast<const q8_1_blk*>(xq);
     q8_1_blk* oqb = reinterpret_cast<q8_1_blk*>(act_q8);
@@ -1845,14 +1865,6 @@ extern "C" int rad_llm_gu_act_q4_b4(hipStream_t s, const uint8_t* w_gate, const 
         case 6: rad_llm_gu_act_q4_nt_k<6><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
         case 7: rad_llm_gu_act_q4_nt_k<7><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
         case 8: rad_llm_gu_act_q4_nt_k<8><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
-        case 9: rad_llm_gu_act_q4_nt_k<9><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
-        case 10: rad_llm_gu_act_q4_nt_k<10><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
-        case 11: rad_llm_gu_act_q4_nt_k<11><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
-        case 12: rad_llm_gu_act_q4_nt_k<12><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
-        case 13: rad_llm_gu_act_q4_nt_k<13><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
-        case 14: rad_llm_gu_act_q4_nt_k<14><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
-        case 15: rad_llm_gu_act_q4_nt_k<15><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
-        case 16: rad_llm_gu_act_q4_nt_k<16><<<g, th, 0, s>>>(w_gate, w_up, xqb, oqb, n_ff, k_dim, act_kind); return 0;
         default: return 1;
     }
 }
@@ -1944,6 +1956,9 @@ __global__ void rad_llm_pair_q4_lv_nt_k(
 extern "C" int rad_llm_pair_q4_b14(hipStream_t s, const uint8_t* wa, const uint8_t* wb, const void* xq, float* ya, float* yb, int n_a, int n_b, int k, int b) {
     if (k < 0) return rad_dflash2_pair_q8_rocm(s, wa, wb, xq, ya, yb, n_a, n_b, -k, b);
     if (k <= 0 || (k & 31) != 0) return 1;
+    if (b >= fsd_wmma_min_b() && b <= 128) {
+        return rad_rocm_pair_q4_wmma_b16_32(s, wa, wb, xq, ya, yb, n_a, n_b, k, b);
+    }
     dim3 g((n_a + 31) / 32 + (n_b + 31) / 32, 1), th(256);
     dim3 glv((n_a + 15) / 16 + (n_b + 15) / 16, 1);
     const q8_1_blk* xqb = reinterpret_cast<const q8_1_blk*>(xq);
@@ -1963,6 +1978,9 @@ extern "C" int rad_llm_pair_q4_b14(hipStream_t s, const uint8_t* wa, const uint8
 extern "C" int rad_llm_qkv_q4_b4(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k, float* v, int n_q, int n_kv, int k_dim, int b) {
     if (k_dim < 0) return rad_dflash2_qkv_q8_rocm(s, wq, wk, wv, xq, q, k, v, n_q, n_kv, -k_dim, b);
     if (k_dim <= 0 || (k_dim & 31) != 0) return 1;
+    if (b >= fsd_wmma_min_b() && b <= 128) {
+        return rad_rocm_qkv_q4_wmma_b16_32(s, wq, wk, wv, xq, q, k, v, n_q, n_kv, k_dim, b);
+    }
     dim3 g((n_q + 31) / 32 + 2 * ((n_kv + 31) / 32), 1), th(256);
     const q8_1_blk* xqb = reinterpret_cast<const q8_1_blk*>(xq);
     switch (b) {

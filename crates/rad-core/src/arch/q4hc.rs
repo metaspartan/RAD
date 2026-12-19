@@ -367,7 +367,7 @@ impl HcState {
         skip_f32_dst: bool,
     ) -> Result<bool> {
         let low_q_ptr = self.mix_buf.ptr;
-        let hc_b_ok = if cfg!(target_os = "macos") { b >= 1 && b <= 16384 } else { (b >= 1 && b <= 32) || b == 48 || b == 64 };
+        let hc_b_ok = if cfg!(target_os = "macos") { b >= 1 && b <= 16384 } else { b >= 1 && b <= 128 };
         let mut dn_fused_done = false;
         if dn_q && up_q && hc_b_ok && self.hc_mult <= 4 && matches!(sub.down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && sub.down.bias.is_none() && sub.up.bias.is_none() {
             let inj_g_ptr = if sub.fused_inject { self.inject_g_buf.ptr as *mut f32 } else { std::ptr::null_mut() };
@@ -549,7 +549,7 @@ impl HcState {
             let dn_q = matches!(sub.down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 31) == 0;
             let up_q = matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (sub.low_rank & 31) == 0;
             let out_q = write_q8_out && (self.n_embd & 31) == 0;
-            if b >= 1024
+            if b >= 32
                 && sub.fused_inject
                 && dn_q
                 && up_q
@@ -641,7 +641,7 @@ impl HcState {
         write_q8_out: bool,
         skip_f32_dst: bool,
     ) -> bool {
-        if li + 1 >= self.layers.len() || b < 1024 || !self.layers[li].ffn.fused_inject || self.hc_mult != 4 || self.n_embd != 2048 || !write_q8_out {
+        if li + 1 >= self.layers.len() || b < 32 || !self.layers[li].ffn.fused_inject || self.hc_mult != 4 || self.n_embd != 2048 || !write_q8_out {
             return false;
         }
         let next_sub = &self.layers[li + 1].attn;
@@ -813,7 +813,7 @@ impl HcState {
                 );
             }
             let low_q_ptr = self.mix_buf.ptr;
-            let max_hc_b = if cfg!(target_os = "macos") { 16384 } else { 32 };
+            let max_hc_b = if cfg!(target_os = "macos") { 16384 } else { 128 };
             let mut dn_fused = false;
             if dn_q && up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && od.fmt == LinearFormat::Q4_0 && ou.fmt == LinearFormat::Q4_0 && od.bias.is_none() && ou.bias.is_none() {
                 dn_fused = unsafe {
@@ -1369,7 +1369,27 @@ pub fn run_stacked_moe_routed(
     act_i: i32,
     xq_ready: bool,
 ) -> Result<()> {
-    run_stacked_moe_routed_topk(s, moe, sc, cfg, norm_buf, xq_buf, router_logits, out_buf, b, act_i, xq_ready, None)
+    let _ = run_stacked_moe_routed_ex(s, moe, sc, cfg, norm_buf, xq_buf, router_logits, out_buf, b, act_i, xq_ready, None, None)?;
+    Ok(())
+}
+
+pub fn run_stacked_moe_routed_with_shared(
+    s: HipStream,
+    moe: &StackedMoeFfn,
+    sc: &StackedMoeScratch,
+    cfg: &LlmConfig,
+    norm_buf: &DevBuf,
+    xq_buf: &DevBuf,
+    router_logits: &DevBuf,
+    out_buf: &DevBuf,
+    sh_act_buf: &DevBuf,
+    sh_out_buf: &DevBuf,
+    b: usize,
+    act_i: i32,
+    xq_ready: bool,
+    topk_override: Option<usize>,
+) -> Result<bool> {
+    run_stacked_moe_routed_ex(s, moe, sc, cfg, norm_buf, xq_buf, router_logits, out_buf, b, act_i, xq_ready, topk_override, Some((sh_act_buf, sh_out_buf)))
 }
 
 pub fn run_stacked_moe_routed_topk(
@@ -1386,6 +1406,25 @@ pub fn run_stacked_moe_routed_topk(
     xq_ready: bool,
     topk_override: Option<usize>,
 ) -> Result<()> {
+    let _ = run_stacked_moe_routed_ex(s, moe, sc, cfg, norm_buf, xq_buf, router_logits, out_buf, b, act_i, xq_ready, topk_override, None)?;
+    Ok(())
+}
+
+fn run_stacked_moe_routed_ex(
+    s: HipStream,
+    moe: &StackedMoeFfn,
+    sc: &StackedMoeScratch,
+    cfg: &LlmConfig,
+    norm_buf: &DevBuf,
+    xq_buf: &DevBuf,
+    router_logits: &DevBuf,
+    out_buf: &DevBuf,
+    b: usize,
+    act_i: i32,
+    xq_ready: bool,
+    topk_override: Option<usize>,
+    fused_sh_bufs: Option<(&DevBuf, &DevBuf)>,
+) -> Result<bool> {
     let n_embd = cfg.n_embd as i32;
     let topk = topk_override.unwrap_or(cfg.n_expert_used).min(moe.n_expert).max(1) as i32;
     let router_clobbers_xq = matches!(moe.router.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
@@ -1547,7 +1586,7 @@ pub fn run_stacked_moe_routed_topk(
                     b as i32,
                 );
             }
-            return Ok(());
+            return Ok(false);
         }
         if let Some((bg, bu, bd)) = moe.exl3_i8_bits {
             let total_pairs = (b as i32) * topk;
@@ -1585,7 +1624,7 @@ pub fn run_stacked_moe_routed_topk(
                 bd,
                 act_i,
             ) == 0 {
-                return Ok(());
+                return Ok(false);
             }
             ops_ext::rad_llm_moe_exl3_i8_gu_act_grouped(
                 s,
@@ -1623,7 +1662,7 @@ pub fn run_stacked_moe_routed_topk(
                 total_pairs,
                 bd,
             );
-            return Ok(());
+            return Ok(false);
         }
         if let Some((gt, ut, dt)) = moe.gguf_iq_types {
             if b >= group_min_b && moe.n_expert <= 1024 && n_embd <= 3072 {
@@ -1704,7 +1743,7 @@ pub fn run_stacked_moe_routed_topk(
                     dt as i32,
                 );
             }
-            return Ok(());
+            return Ok(false);
         }
         if !xq_ready || router_clobbers_xq {
             ops::rad_quantize_q8_1(s, norm_buf.ptr as *const f32, xq_buf.ptr, n_embd, b as i32);
@@ -1818,8 +1857,9 @@ pub fn run_stacked_moe_routed_topk(
                 }
                 t0 += tb;
             }
-            return Ok(());
+            return Ok(false);
         }
+        let mut sh_fused_done = false;
         if b >= group_min_b && moe.n_expert <= 1024 {
             let total_pairs = (b as i32) * topk;
             if !fused_rg {
@@ -1834,39 +1874,121 @@ pub fn run_stacked_moe_routed_topk(
                     total_pairs,
                 );
             }
-            ops_ext::rad_llm_moe_gu_act_grouped_q4_0(
-                s,
-                moe.w_gate_exps.ptr as *const u8,
-                moe.w_up_exps.ptr as *const u8,
-                xq_buf.ptr,
-                sc.d_act_exps.ptr as *const i32,
-                sc.d_exp_offsets.ptr as *const i32,
-                sc.d_exp_pairs.ptr as *const i32,
-                sc.d_n_act.ptr as *const i32,
-                sc.d_act_q8.ptr,
-                moe.n_ff_exp as i32,
-                n_embd,
-                topk,
-                moe.n_expert as i32,
-                total_pairs,
-                act_i,
-            );
-            ops_ext::rad_llm_moe_dn_grouped_q4_0(
-                s,
-                moe.w_down_exps.ptr as *const u8,
-                sc.d_act_q8.ptr,
-                sc.d_wtop.ptr as *const f32,
-                sc.d_act_exps.ptr as *const i32,
-                sc.d_exp_offsets.ptr as *const i32,
-                sc.d_exp_pairs.ptr as *const i32,
-                sc.d_n_act.ptr as *const i32,
-                out_buf.ptr as *mut f32,
-                n_embd,
-                moe.n_ff_exp as i32,
-                topk,
-                moe.n_expert as i32,
-                total_pairs,
-            );
+            let try_sh = fused_sh_bufs.and_then(|(sh_act, sh_out)| {
+                let sh = moe.shared.as_ref()?;
+                if !cfg!(target_os = "macos")
+                    && b >= 2
+                    && b <= 191
+                    && act_i != 4
+                    && !sh.rot_down
+                    && sh.w_gate.fmt == LinearFormat::Q4_0
+                    && sh.w_up.fmt == LinearFormat::Q4_0
+                    && sh.w_down.fmt == LinearFormat::Q4_0
+                    && sh.w_gate.bias.is_none()
+                    && sh.w_up.bias.is_none()
+                    && sh.w_down.bias.is_none()
+                    && sh.w_gate.n_out == moe.n_ff_exp
+                    && sh.w_up.n_out == moe.n_ff_exp
+                    && sh.w_down.n_out == cfg.n_embd
+                    && sh.w_down.n_in == moe.n_ff_exp
+                    && (moe.n_ff_exp >> 5) <= 16
+                    && sh_act.len >= b * (moe.n_ff_exp / 32) * 40
+                    && sh_out.len >= b * cfg.n_embd * 4
+                {
+                    Some((sh, sh_act, sh_out))
+                } else {
+                    None
+                }
+            });
+            let mut gu_done = false;
+            let mut dn_done = false;
+            if let Some((sh, sh_act, sh_out)) = try_sh {
+                if ops_ext::rad_llm_moe_gu_act_grouped_sh_q4_0(
+                    s,
+                    moe.w_gate_exps.ptr as *const u8,
+                    moe.w_up_exps.ptr as *const u8,
+                    xq_buf.ptr,
+                    sc.d_act_exps.ptr as *const i32,
+                    sc.d_exp_offsets.ptr as *const i32,
+                    sc.d_exp_pairs.ptr as *const i32,
+                    sc.d_n_act.ptr as *const i32,
+                    sc.d_act_q8.ptr,
+                    moe.n_ff_exp as i32,
+                    n_embd,
+                    topk,
+                    moe.n_expert as i32,
+                    total_pairs,
+                    act_i,
+                    sh.w_gate.w.ptr as *const u8,
+                    sh.w_up.w.ptr as *const u8,
+                    sh_act.ptr,
+                    b as i32,
+                ) == 0
+                {
+                    gu_done = true;
+                    if ops_ext::rad_llm_moe_dn_grouped_sh_q4_0(
+                        s,
+                        moe.w_down_exps.ptr as *const u8,
+                        sc.d_act_q8.ptr,
+                        sc.d_wtop.ptr as *const f32,
+                        sc.d_act_exps.ptr as *const i32,
+                        sc.d_exp_offsets.ptr as *const i32,
+                        sc.d_exp_pairs.ptr as *const i32,
+                        sc.d_n_act.ptr as *const i32,
+                        out_buf.ptr as *mut f32,
+                        n_embd,
+                        moe.n_ff_exp as i32,
+                        topk,
+                        moe.n_expert as i32,
+                        total_pairs,
+                        sh.w_down.w.ptr as *const u8,
+                        sh_act.ptr,
+                        sh_out.ptr as *mut f32,
+                        b as i32,
+                    ) == 0
+                    {
+                        dn_done = true;
+                        sh_fused_done = true;
+                    }
+                }
+            }
+            if !gu_done {
+                ops_ext::rad_llm_moe_gu_act_grouped_q4_0(
+                    s,
+                    moe.w_gate_exps.ptr as *const u8,
+                    moe.w_up_exps.ptr as *const u8,
+                    xq_buf.ptr,
+                    sc.d_act_exps.ptr as *const i32,
+                    sc.d_exp_offsets.ptr as *const i32,
+                    sc.d_exp_pairs.ptr as *const i32,
+                    sc.d_n_act.ptr as *const i32,
+                    sc.d_act_q8.ptr,
+                    moe.n_ff_exp as i32,
+                    n_embd,
+                    topk,
+                    moe.n_expert as i32,
+                    total_pairs,
+                    act_i,
+                );
+            }
+            if !dn_done {
+                ops_ext::rad_llm_moe_dn_grouped_q4_0(
+                    s,
+                    moe.w_down_exps.ptr as *const u8,
+                    sc.d_act_q8.ptr,
+                    sc.d_wtop.ptr as *const f32,
+                    sc.d_act_exps.ptr as *const i32,
+                    sc.d_exp_offsets.ptr as *const i32,
+                    sc.d_exp_pairs.ptr as *const i32,
+                    sc.d_n_act.ptr as *const i32,
+                    out_buf.ptr as *mut f32,
+                    n_embd,
+                    moe.n_ff_exp as i32,
+                    topk,
+                    moe.n_expert as i32,
+                    total_pairs,
+                );
+            }
         } else {
             ops_ext::rad_llm_moe_gu_act_q4_0(
                 s,
@@ -1894,8 +2016,8 @@ pub fn run_stacked_moe_routed_topk(
                 b as i32,
             );
         }
+        return Ok(sh_fused_done);
     }
-    Ok(())
 }
 
 pub fn apply_shared_expert_gate_dev(
@@ -2034,7 +2156,7 @@ pub(crate) fn can_fuse_moe_route_and_group(
         && no_iq
         && no_ssd
         && b >= group_min_b
-        && b <= 8
+        && b <= 128
         && n_expert > 0
         && n_expert <= 256
         && topk > 0
@@ -2085,7 +2207,7 @@ mod tests {
         assert!(can_fuse_moe_route_and_group(true, true, true, 8, 2, 256, 8, false, true, true));
         assert!(can_fuse_moe_route_and_group(true, true, true, 2, 2, 128, 4, false, true, true));
         assert!(!can_fuse_moe_route_and_group(true, true, true, 1, 2, 256, 8, false, true, true));
-        assert!(!can_fuse_moe_route_and_group(true, true, true, 9, 2, 256, 8, false, true, true));
+        assert!(!can_fuse_moe_route_and_group(true, true, true, 129, 2, 256, 8, false, true, true));
         assert!(!can_fuse_moe_route_and_group(true, true, true, 8, 2, 512, 8, false, true, true));
         assert!(!can_fuse_moe_route_and_group(true, true, true, 8, 2, 256, 8, true, true, true));
         assert!(!can_fuse_moe_route_and_group(true, true, true, 8, 2, 256, 8, false, true, false));

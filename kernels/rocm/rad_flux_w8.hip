@@ -36,6 +36,15 @@ static const void* g_rocm_xi8_tag = nullptr;
 static int g_rocm_xi8_k = 0;
 static int g_rocm_xi8_b = 0;
 static int g_rocm_xi8_g = 0;
+static const void* g_rocm_hc_f32_tag = nullptr;
+static const float* g_rocm_hc_f32_ptr = nullptr;
+static int g_rocm_hc_f32_k = 0;
+static int g_rocm_hc_f32_b = 0;
+static float* g_rocm_precomp_sh_g = nullptr;
+static int g_rocm_precomp_sh_g_cap = 0;
+static const float* g_rocm_sh_g_norm = nullptr;
+static const float* g_rocm_sh_g_w = nullptr;
+static int g_rocm_sh_g_b = 0;
 static int g_rocm_flux_mode = 0;
 static const void* g_rocm_f16_tag = nullptr;
 
@@ -1562,6 +1571,95 @@ __global__ void rocm_gemm_fp8_wmma64x128_k(
     }
 }
 
+__launch_bounds__(256, 2)
+__global__ void rocm_gemm_fp8_wmma32x128_k(
+    const uint8_t* __restrict__ W_fp8,
+    const uint8_t* __restrict__ X_fp8,
+    const float* __restrict__ sw,
+    const float* __restrict__ sx,
+    float* __restrict__ Y,
+    int n, int k, int B)
+{
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, col = lane & 15, half = lane >> 4;
+    int wm = warp >> 2, wn = warp & 3;
+    int blk_n0 = blockIdx.x * 128;
+    int blk_b0 = blockIdx.y * 32;
+    if (blk_n0 >= n || blk_b0 >= B) return;
+
+    __shared__ uint2 sm_x[2][32][9];
+    __shared__ uint2 sm_w[2][128][9];
+
+    int xr = tid >> 3, xc = tid & 7;
+    int wr = tid >> 1, wc = (tid & 1) << 2;
+    int bg = blk_b0 + xr, ng = blk_n0 + wr;
+    bool bg_ok = (bg < B), ng_ok = (ng < n);
+    const uint8_t* xp_base = bg_ok ? (X_fp8 + (size_t)bg * k + xc * 8) : X_fp8;
+    const uint8_t* wp_base = ng_ok ? (W_fp8 + (size_t)ng * k + wc * 8) : W_fp8;
+    uint2 xv = make_uint2(0u, 0u);
+    uint4 wv0 = make_uint4(0u, 0u, 0u, 0u), wv1 = make_uint4(0u, 0u, 0u, 0u);
+
+    auto prefetch_g = [&](int k0) {
+        if (bg_ok) xv = *reinterpret_cast<const uint2*>(xp_base + k0);
+        if (ng_ok) {
+            const uint4* wp = reinterpret_cast<const uint4*>(wp_base + k0);
+            wv0 = wp[0];
+            wv1 = wp[1];
+        }
+    };
+    auto commit_lds = [&](int buf) {
+        sm_x[buf][xr][xc] = xv;
+        sm_w[buf][wr][wc + 0] = make_uint2(wv0.x, wv0.y);
+        sm_w[buf][wr][wc + 1] = make_uint2(wv0.z, wv0.w);
+        sm_w[buf][wr][wc + 2] = make_uint2(wv1.x, wv1.y);
+        sm_w[buf][wr][wc + 3] = make_uint2(wv1.z, wv1.w);
+    };
+
+    wmma_f8_v acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    wmma_f8_v acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    int xm = wm * 16 + col;
+    int wn0 = wn * 32 + col, wn1 = wn0 + 16;
+    int lm = wm * 16 + half * 8;
+
+    prefetch_g(0);
+    commit_lds(0);
+    __syncthreads();
+    for (int k0 = 0, step = 0; k0 < k; k0 += 64, ++step) {
+        int cur = step & 1, nxt = cur ^ 1;
+        if (k0 + 64 < k) prefetch_g(k0 + 64);
+        uint2 xu = sm_x[cur][xm][half];
+        uint2 w0u = sm_w[cur][wn0][half];
+        uint2 w1u = sm_w[cur][wn1][half];
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            wmma_i2_v ax = {(int32_t)xu.x, (int32_t)xu.y};
+            wmma_i2_v bw0 = {(int32_t)w0u.x, (int32_t)w0u.y};
+            wmma_i2_v bw1 = {(int32_t)w1u.x, (int32_t)w1u.y};
+            if (ks < 3) {
+                int ko = (ks + 1) * 2 + half;
+                xu = sm_x[cur][xm][ko];
+                w0u = sm_w[cur][wn0][ko];
+                w1u = sm_w[cur][wn1][ko];
+            }
+            acc0 = rad_wmma_f32_16x16x16_fp8(ax, bw0, acc0);
+            acc1 = rad_wmma_f32_16x16x16_fp8(ax, bw1, acc1);
+        }
+        if (k0 + 64 < k) { commit_lds(nxt); __syncthreads(); }
+    }
+    int rn0 = blk_n0 + wn0, rn1 = blk_n0 + wn1;
+    float sw0 = (rn0 < n) ? sw[rn0] : 0.0f;
+    float sw1 = (rn1 < n) ? sw[rn1] : 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int bt = blk_b0 + lm + i;
+        if (bt < B) {
+            float sxv = sx[bt];
+            float* yr = Y + (size_t)bt * n;
+            if (rn0 < n) yr[rn0] = acc0[i] * (sw0 * sxv);
+            if (rn1 < n) yr[rn1] = acc1[i] * (sw1 * sxv);
+        }
+    }
+}
+
 __launch_bounds__(256, 3)
 __global__ void rocm_gemm_fp8_wmma64x64_k(
     const uint8_t* __restrict__ W_fp8,
@@ -1709,6 +1807,97 @@ __global__ void rocm_gemm_fp8_wmma32x64_k(
         }
     }
 }
+
+__launch_bounds__(256, 4)
+__global__ void rocm_gemm_fp8_wmma32x64_splitk_k(
+    const uint8_t* __restrict__ W_fp8,
+    const uint8_t* __restrict__ X_fp8,
+    float* __restrict__ part,
+    int n, int k, int B, int n_splits)
+{
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, col = lane & 15, half = lane >> 4;
+    int wm = warp >> 2, wn = warp & 3;
+    int blk_n0 = blockIdx.x * 64;
+    int blk_b0 = blockIdx.y * 32;
+    int sp = blockIdx.z;
+    if (blk_n0 >= n || blk_b0 >= B || sp >= n_splits) return;
+
+    int k_chunks = k >> 6;
+    int chunk = (k_chunks + n_splits - 1) / n_splits;
+    int c0 = sp * chunk;
+    int c1 = min(k_chunks, c0 + chunk);
+    if (c0 >= c1) return;
+
+    __shared__ uint2 sm_x[2][32][9];
+    __shared__ uint2 sm_w[2][64][9];
+
+    int xr = tid >> 3, xc = tid & 7;
+    int wr = tid >> 2, wc = (tid & 3) << 1;
+    int bg = blk_b0 + xr, ng = blk_n0 + wr;
+    bool bg_ok = (bg < B), ng_ok = (ng < n);
+    const uint8_t* xp_base = bg_ok ? (X_fp8 + (size_t)bg * k + xc * 8) : X_fp8;
+    const uint8_t* wp_base = ng_ok ? (W_fp8 + (size_t)ng * k + wc * 8) : W_fp8;
+    uint2 xv = make_uint2(0u, 0u);
+    uint4 wv = make_uint4(0u, 0u, 0u, 0u);
+
+    auto prefetch_g = [&](int k0) {
+        if (bg_ok) xv = *reinterpret_cast<const uint2*>(xp_base + k0);
+        if (ng_ok) wv = *reinterpret_cast<const uint4*>(wp_base + k0);
+    };
+    auto commit_lds = [&](int buf) {
+        sm_x[buf][xr][xc] = xv;
+        sm_w[buf][wr][wc + 0] = make_uint2(wv.x, wv.y);
+        sm_w[buf][wr][wc + 1] = make_uint2(wv.z, wv.w);
+    };
+
+    wmma_f8_v acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    int xm = wm * 16 + col, wn0 = wn * 16 + col, lm = wm * 16 + half * 8;
+
+    prefetch_g(c0 << 6);
+    commit_lds(0);
+    __syncthreads();
+    for (int ci = c0, step = 0; ci < c1; ++ci, ++step) {
+        int cur = step & 1, nxt = cur ^ 1;
+        if (ci + 1 < c1) prefetch_g((ci + 1) << 6);
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            int ko = ks * 2 + half;
+            uint2 xu = sm_x[cur][xm][ko];
+            uint2 wu = sm_w[cur][wn0][ko];
+            acc = rad_wmma_f32_16x16x16_fp8(wmma_i2_v{(int32_t)xu.x, (int32_t)xu.y}, wmma_i2_v{(int32_t)wu.x, (int32_t)wu.y}, acc);
+        }
+        if (ci + 1 < c1) { commit_lds(nxt); __syncthreads(); }
+    }
+    int rn = blk_n0 + wn0;
+    if (rn < n) {
+        size_t sp_base = (size_t)sp * (size_t)B * (size_t)n;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int bt = blk_b0 + lm + i;
+            if (bt < B) part[sp_base + (size_t)bt * n + rn] = acc[i];
+        }
+    }
+}
+
+__global__ void rocm_fp8_splitk_reduce_k(
+    const float* __restrict__ part,
+    const float* __restrict__ sw,
+    const float* __restrict__ sx,
+    float* __restrict__ Y,
+    int n, int B, int n_splits)
+{
+    int rn = blockIdx.x * blockDim.x + threadIdx.x;
+    int bt = blockIdx.y;
+    if (rn >= n || bt >= B) return;
+    float sum = 0.0f;
+    size_t stride = (size_t)B * (size_t)n;
+    size_t off = (size_t)bt * (size_t)n + (size_t)rn;
+    for (int sp = 0; sp < n_splits; ++sp) sum += part[(size_t)sp * stride + off];
+    Y[off] = sum * (sw[rn] * sx[bt]);
+}
+
+static float* g_rocm_fp8_sk_part = nullptr;
+static size_t g_rocm_fp8_sk_cap = 0;
 #endif
 
 #if !RAD_ROCM_IS_GFX11
@@ -2086,7 +2275,7 @@ static int rad_rocm_gemm_w8a8_exec(hipStream_t s, const RocmW8Entry& we, const v
         if (hipMalloc(&g_rocm_tmp_sx, need_sx * sizeof(float)) != hipSuccess) { g_rocm_tmp_sx = nullptr; g_rocm_tmp_sx_cap = 0; return 0; }
         g_rocm_tmp_sx_cap = need_sx;
     }
-    if (g_rocm_xi8_tag != Xq || g_rocm_xi8_k != k || g_rocm_xi8_b != B || g_rocm_xi8_g != g_tag) {
+    if (g_rocm_xi8_tag != Xq || g_rocm_xi8_k != k || g_rocm_xi8_b != B || (g_rocm_xi8_g != g_tag && !(we.is_fp8 && g_rocm_xi8_g == -2))) {
         if (we.is_fp8) {
             rocm_q8_1_to_fp8_row_k<<<B, 128, 0, s>>>(reinterpret_cast<const q8_1_blk_w8*>(Xq), reinterpret_cast<uint8_t*>(g_rocm_tmp_xi8), g_rocm_tmp_sx, k, B);
         } else if (n_grp > 1) {
@@ -2100,11 +2289,30 @@ static int rad_rocm_gemm_w8a8_exec(hipStream_t s, const RocmW8Entry& we, const v
     if (we.is_fp8 && (k & 63) == 0) {
         const uint8_t* wf = reinterpret_cast<const uint8_t*>(we.w);
         const uint8_t* xf = reinterpret_cast<const uint8_t*>(g_rocm_tmp_xi8);
+        int tn32 = (n + 63) / 64;
+        int tb32 = (B + 31) / 32;
+        if (B <= 128 && tn32 * tb32 <= 16 && k >= 1024 && (k & 255) == 0) {
+            int n_splits = (tn32 * tb32 <= 8) ? 8 : 4;
+            size_t need = (size_t)n_splits * (size_t)B * (size_t)n * sizeof(float);
+            hipStreamCaptureStatus sk_cst = hipStreamCaptureStatusNone;
+            bool sk_cap = (hipStreamIsCapturing(s, &sk_cst) == hipSuccess && sk_cst != hipStreamCaptureStatusNone);
+            if (need > g_rocm_fp8_sk_cap && !sk_cap) {
+                size_t alloc = need > (4ULL << 20) ? need : (4ULL << 20);
+                if (g_rocm_fp8_sk_part) (void)hipFree(g_rocm_fp8_sk_part);
+                if (hipMalloc(&g_rocm_fp8_sk_part, alloc) == hipSuccess) g_rocm_fp8_sk_cap = alloc;
+                else { g_rocm_fp8_sk_part = nullptr; g_rocm_fp8_sk_cap = 0; }
+            }
+            if (g_rocm_fp8_sk_part && need <= g_rocm_fp8_sk_cap) {
+                rocm_gemm_fp8_wmma32x64_splitk_k<<<dim3(tn32, tb32, n_splits), dim3(256), 0, s>>>(wf, xf, g_rocm_fp8_sk_part, n, k, B, n_splits);
+                rocm_fp8_splitk_reduce_k<<<dim3((n + 255) / 256, B), dim3(256), 0, s>>>(g_rocm_fp8_sk_part, we.sw, g_rocm_tmp_sx, Y, n, B, n_splits);
+                return 1;
+            }
+        }
         if (B <= 32 || (n <= 512 && B < 64)) {
-            rocm_gemm_fp8_wmma32x64_k<<<dim3((n + 63) / 64, (B + 31) / 32), dim3(256), 0, s>>>(wf, xf, we.sw, g_rocm_tmp_sx, Y, n, k, B);
+            rocm_gemm_fp8_wmma32x64_k<<<dim3(tn32, tb32), dim3(256), 0, s>>>(wf, xf, we.sw, g_rocm_tmp_sx, Y, n, k, B);
             return 1;
         }
-        if (n < 512 || (n == 512 && B < 1024)) {
+        if (n < 512 || (n == 512 && B < 1024) || (B <= 128 && ((n + 127) / 128) * ((B + 127) / 128) < 48)) {
             rocm_gemm_fp8_wmma64x64_k<<<dim3((n + 63) / 64, (B + 63) / 64), dim3(256), 0, s>>>(wf, xf, we.sw, g_rocm_tmp_sx, Y, n, k, B);
             return 1;
         }
@@ -2254,6 +2462,42 @@ int rad_rocm_flux_adaln_m2_try(hipStream_t s, const float* x, const float* mod_v
     return 1;
 }
 
+__launch_bounds__(256, 4)
+__global__ void rocm_f32_to_fp8_row_k(
+    const float* __restrict__ X,
+    uint8_t* __restrict__ xfp8,
+    float* __restrict__ sx,
+    int k, int B)
+{
+    int r = blockIdx.x;
+    if (r >= B) return;
+    int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    int k4 = k >> 2;
+    const float4* xr = reinterpret_cast<const float4*>(X + (size_t)r * k);
+    float am = 0.0f;
+    for (int j = tid; j < k4; j += 256) {
+        float4 v = xr[j];
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor(am, off, 32));
+    __shared__ float sm[8];
+    if (lane == 0) sm[wid] = am;
+    __syncthreads();
+    am = (lane < 8) ? sm[lane] : 0.0f;
+    am = fmaxf(am, __shfl_xor(am, 4, 32));
+    am = fmaxf(am, __shfl_xor(am, 2, 32));
+    am = fmaxf(am, __shfl_xor(am, 1, 32));
+    am = __shfl(am, 0, 32);
+    float inv = (am > 1e-12f) ? (240.0f / am) : 0.0f;
+    if (tid == 0) sx[r] = (am > 1e-12f) ? (am * (1.0f / 240.0f)) : 0.0f;
+    int32_t* dst4 = reinterpret_cast<int32_t*>(xfp8 + (size_t)r * k);
+    for (int j = tid; j < k4; j += 256) {
+        float4 v = xr[j];
+        dst4[j] = rad_pack4_fp8(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+    }
+}
+
 __global__ void rocm_f32_to_i8_g256_k(
     const float* __restrict__ X,
     int8_t* __restrict__ xi8,
@@ -2312,6 +2556,17 @@ int rad_rocm_quantize_i8_g256_try(hipStream_t s, const float* X, void* Y, int k,
 
 void rad_rocm_invalidate_xi8(const void* xq) {
     if (xq == nullptr || xq == g_rocm_xi8_tag) g_rocm_xi8_tag = nullptr;
+    if (xq == nullptr || xq == g_rocm_hc_f32_tag) {
+        g_rocm_hc_f32_tag = nullptr;
+        g_rocm_hc_f32_ptr = nullptr;
+    }
+}
+
+const float* rad_rocm_get_hc_f32_alias(const void* q8_tag, int k, int b) {
+    if (q8_tag != nullptr && q8_tag == g_rocm_hc_f32_tag && g_rocm_hc_f32_ptr != nullptr && g_rocm_hc_f32_k == k && g_rocm_hc_f32_b == b) {
+        return g_rocm_hc_f32_ptr;
+    }
+    return nullptr;
 }
 
 extern "C" int rad_rocm_vae_gn_apply_amax_try(
@@ -2492,6 +2747,10 @@ __global__ void rocm_hc_up_collapse_w8a8_wmma_k(
             uint16_t nb16[64][4][32];
             float out[64][33];
         } ep;
+        struct {
+            uint8_t nb8[64][4][32];
+            float out[64][33];
+        } ep8;
     } sm;
 
     int xr = tid >> 2;
@@ -2638,11 +2897,17 @@ __global__ void rocm_hc_up_collapse_w8a8_wmma_k(
     for (int lt = wid; lt < cnt; lt += 8) {
         int c_g = col0 + lane;
         float v = (c_g < n_embd) ? sm.ep.out[lt][lane] : 0.0f;
-        if (write_q8 != 2 && dst != nullptr && c_g < n_embd) {
-            dst[(size_t)(b0 + lt) * n_embd + c_g] = v;
-        }
-        if (write_q8 != 0 && q8_out != nullptr) {
-            w8_store_q8_1_warp(q8_out + (size_t)(b0 + lt) * nblk_out + col_tile, v, lane);
+        if (write_q8 == 3 && dst != nullptr && c_g < n_embd) {
+            uint16_t* bd = reinterpret_cast<uint16_t*>(dst);
+            uint32_t u = __float_as_uint(v);
+            bd[(size_t)(b0 + lt) * n_embd + c_g] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        } else {
+            if (write_q8 != 2 && dst != nullptr && c_g < n_embd) {
+                dst[(size_t)(b0 + lt) * n_embd + c_g] = v;
+            }
+            if (write_q8 != 0 && q8_out != nullptr) {
+                w8_store_q8_1_warp(q8_out + (size_t)(b0 + lt) * nblk_out + col_tile, v, lane);
+            }
         }
     }
 }
@@ -2679,7 +2944,7 @@ static __device__ __forceinline__ void ring_store4_bf16(uint2* p, int i, float4 
     p[i] = make_uint2((a & 0xFFFFu) | (b << 16), (c & 0xFFFFu) | (d << 16));
 }
 
-template<bool NormBf16>
+template<int NormMode>
 __launch_bounds__(256, 2)
 __global__ void rocm_hc_up_collapse_fp8_wmma_k(
     const uint8_t* __restrict__ W,
@@ -2687,6 +2952,7 @@ __global__ void rocm_hc_up_collapse_fp8_wmma_k(
     const float* __restrict__ sw,
     const float* __restrict__ sx,
     const float* __restrict__ norm_buf,
+    const float* __restrict__ norm_sx,
     float* __restrict__ dst,
     q8_1_blk_w8* __restrict__ q8_out,
     int n_embd, int low_rank, int B, int write_q8)
@@ -2714,6 +2980,10 @@ __global__ void rocm_hc_up_collapse_fp8_wmma_k(
             uint16_t nb16[64][4][32];
             float out[64][33];
         } ep;
+        struct {
+            uint8_t nb8[64][4][32];
+            float out[64][33];
+        } ep8;
     } sm;
 
     int xr = tid >> 2, xc = (tid & 3) * 2;
@@ -2767,13 +3037,22 @@ __global__ void rocm_hc_up_collapse_fp8_wmma_k(
         __syncthreads();
     }
 
-    if constexpr (NormBf16) {
+    if constexpr (NormMode == 1) {
         const uint16_t* nb16 = reinterpret_cast<const uint16_t*>(norm_buf);
         int m_ld = lane >> 3;
         int c4_ld = (lane & 7) << 2;
         for (int lt = wid; lt < cnt; lt += 8) {
             const uint16_t* src = nb16 + ((size_t)(b0 + lt) * 4u + (size_t)m_ld) * (size_t)n_embd + (size_t)(col0 + c4_ld);
             *reinterpret_cast<uint2*>(&sm.ep.nb16[lt][m_ld][c4_ld]) = *reinterpret_cast<const uint2*>(src);
+        }
+        __syncthreads();
+    } else if constexpr (NormMode == 2) {
+        const uint8_t* nb8 = reinterpret_cast<const uint8_t*>(norm_buf);
+        int m_ld = lane >> 3;
+        int c4_ld = (lane & 7) << 2;
+        for (int lt = wid; lt < cnt; lt += 8) {
+            const uint8_t* src = nb8 + ((size_t)(b0 + lt) * 4u + (size_t)m_ld) * (size_t)n_embd + (size_t)(col0 + c4_ld);
+            *reinterpret_cast<uint32_t*>(&sm.ep8.nb8[lt][m_ld][c4_ld]) = *reinterpret_cast<const uint32_t*>(src);
         }
         __syncthreads();
     }
@@ -2788,11 +3067,20 @@ __global__ void rocm_hc_up_collapse_fp8_wmma_k(
             if (lt < cnt) {
                 float sxv = sx[b0 + lt];
                 float n0, n1, n2, n3;
-                if constexpr (NormBf16) {
+                float out_scale = 0.25f;
+                if constexpr (NormMode == 1) {
                     n0 = __uint_as_float((uint32_t)sm.ep.nb16[lt][0][c_loc] << 16);
                     n1 = __uint_as_float((uint32_t)sm.ep.nb16[lt][1][c_loc] << 16);
                     n2 = __uint_as_float((uint32_t)sm.ep.nb16[lt][2][c_loc] << 16);
                     n3 = __uint_as_float((uint32_t)sm.ep.nb16[lt][3][c_loc] << 16);
+                } else if constexpr (NormMode == 2) {
+                    uint32_t pk = ((uint32_t)sm.ep8.nb8[lt][0][c_loc])
+                        | ((uint32_t)sm.ep8.nb8[lt][1][c_loc] << 8)
+                        | ((uint32_t)sm.ep8.nb8[lt][2][c_loc] << 16)
+                        | ((uint32_t)sm.ep8.nb8[lt][3][c_loc] << 24);
+                    float4 nv = rad_unpack4_fp8(pk);
+                    n0 = nv.x; n1 = nv.y; n2 = nv.z; n3 = nv.w;
+                    out_scale = 0.25f * norm_sx[b0 + lt];
                 } else {
                     size_t nb_base = (size_t)(b0 + lt) * 4u * (size_t)n_embd + (size_t)c_glob;
                     n0 = norm_buf[nb_base + 0u * (size_t)n_embd];
@@ -2804,7 +3092,11 @@ __global__ void rocm_hc_up_collapse_fp8_wmma_k(
                 float s1 = n1 / (1.0f + __expf(-(g1[i] * (sw1 * sxv))));
                 float s2 = n2 / (1.0f + __expf(-(g2[i] * (sw2 * sxv))));
                 float s3 = n3 / (1.0f + __expf(-(g3[i] * (sw3 * sxv))));
-                sm.ep.out[lt][c_loc] = 0.25f * ((s0 + s1) + (s2 + s3));
+                if constexpr (NormMode == 2) {
+                    sm.ep8.out[lt][c_loc] = out_scale * ((s0 + s1) + (s2 + s3));
+                } else {
+                    sm.ep.out[lt][c_loc] = out_scale * ((s0 + s1) + (s2 + s3));
+                }
             }
         }
     }
@@ -2813,13 +3105,74 @@ __global__ void rocm_hc_up_collapse_fp8_wmma_k(
     int nblk_out = n_embd >> 5;
     for (int lt = wid; lt < cnt; lt += 8) {
         int c_g = col0 + lane;
-        float v = (c_g < n_embd) ? sm.ep.out[lt][lane] : 0.0f;
-        if (write_q8 != 2 && dst != nullptr && c_g < n_embd) {
-            dst[(size_t)(b0 + lt) * n_embd + c_g] = v;
+        float v = (c_g < n_embd) ? ((NormMode == 2) ? sm.ep8.out[lt][lane] : sm.ep.out[lt][lane]) : 0.0f;
+        if (write_q8 == 3 && dst != nullptr && c_g < n_embd) {
+            uint16_t* bd = reinterpret_cast<uint16_t*>(dst);
+            uint32_t u = __float_as_uint(v);
+            bd[(size_t)(b0 + lt) * n_embd + c_g] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        } else {
+            if (write_q8 != 2 && dst != nullptr && c_g < n_embd) {
+                dst[(size_t)(b0 + lt) * n_embd + c_g] = v;
+            }
+            if (write_q8 != 0 && q8_out != nullptr) {
+                w8_store_q8_1_warp(q8_out + (size_t)(b0 + lt) * nblk_out + col_tile, v, lane);
+            }
         }
-        if (write_q8 != 0 && q8_out != nullptr) {
-            w8_store_q8_1_warp(q8_out + (size_t)(b0 + lt) * nblk_out + col_tile, v, lane);
-        }
+    }
+}
+
+__global__ void rocm_bf16_to_fp8_row_k(
+    const uint16_t* __restrict__ X,
+    uint8_t* __restrict__ xfp8,
+    float* __restrict__ sx,
+    int k, int B)
+{
+    int r = blockIdx.x;
+    if (r >= B) return;
+    int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const uint4* xr = reinterpret_cast<const uint4*>(X + (size_t)r * k);
+    int n8 = k >> 3;
+    float amax = 0.0f;
+    for (int i = tid; i < n8; i += 256) {
+        uint4 v = xr[i];
+        float f0 = __uint_as_float((v.x & 0xFFFFu) << 16);
+        float f1 = __uint_as_float(v.x & 0xFFFF0000u);
+        float f2 = __uint_as_float((v.y & 0xFFFFu) << 16);
+        float f3 = __uint_as_float(v.y & 0xFFFF0000u);
+        float f4 = __uint_as_float((v.z & 0xFFFFu) << 16);
+        float f5 = __uint_as_float(v.z & 0xFFFF0000u);
+        float f6 = __uint_as_float((v.w & 0xFFFFu) << 16);
+        float f7 = __uint_as_float(v.w & 0xFFFF0000u);
+        float m0 = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+        float m1 = fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7)));
+        amax = fmaxf(amax, fmaxf(m0, m1));
+    }
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+    __shared__ float sm[8];
+    if (lane == 0) sm[wid] = amax;
+    __syncthreads();
+    if (tid == 0) {
+        float m = sm[0];
+        for (int w = 1; w < 8; ++w) m = fmaxf(m, sm[w]);
+        sm[0] = m;
+    }
+    __syncthreads();
+    float m = sm[0];
+    float sc = (m > 0.0f) ? (m * (1.0f / 448.0f)) : 1.0f;
+    float inv = (m > 0.0f) ? (448.0f / m) : 0.0f;
+    if (tid == 0) sx[r] = sc;
+    uint2* dst = reinterpret_cast<uint2*>(xfp8 + (size_t)r * k);
+    for (int i = tid; i < n8; i += 256) {
+        uint4 v = xr[i];
+        float f0 = __uint_as_float((v.x & 0xFFFFu) << 16) * inv;
+        float f1 = __uint_as_float(v.x & 0xFFFF0000u) * inv;
+        float f2 = __uint_as_float((v.y & 0xFFFFu) << 16) * inv;
+        float f3 = __uint_as_float(v.y & 0xFFFF0000u) * inv;
+        float f4 = __uint_as_float((v.z & 0xFFFFu) << 16) * inv;
+        float f5 = __uint_as_float(v.z & 0xFFFF0000u) * inv;
+        float f6 = __uint_as_float((v.w & 0xFFFFu) << 16) * inv;
+        float f7 = __uint_as_float(v.w & 0xFFFF0000u) * inv;
+        dst[i] = make_uint2((uint32_t)rad_pack4_fp8(f0, f1, f2, f3), (uint32_t)rad_pack4_fp8(f4, f5, f6, f7));
     }
 }
 
@@ -2875,13 +3228,47 @@ __global__ void rocm_hc_ring_inject_g4_fp8_k(
     }
 }
 
+extern "C" int rad_rocm_moe_take_pending_slots(const float* out_f32, const __half** slots_out, int* topk_out);
+extern "C" void rad_rocm_moe_flush_pending_slots(hipStream_t s, const float* out_f32, int n_embd, int b_tok);
+
+__launch_bounds__(256, 4)
+__global__ void rocm_precomp_shared_gate_k(
+    const float* __restrict__ norm_in,
+    const float* __restrict__ gate_w,
+    float* __restrict__ out_g,
+    int n_embd, int b)
+{
+    int t = blockIdx.x;
+    if (t >= b) return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const float4* nr4 = reinterpret_cast<const float4*>(norm_in + (size_t)t * (size_t)n_embd);
+    const float4* gw4 = reinterpret_cast<const float4*>(gate_w);
+    int n4 = n_embd >> 2;
+    float acc = 0.0f;
+    for (int i = tid; i < n4; i += 256) {
+        float4 a = nr4[i], w = gw4[i];
+        acc = fmaf(a.x, w.x, fmaf(a.y, w.y, fmaf(a.z, w.z, fmaf(a.w, w.w, acc))));
+    }
+    acc = ring_warp_sum32(acc);
+    __shared__ float sm[8];
+    if (lane == 0) sm[wid] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float s = sm[0] + sm[1] + sm[2] + sm[3] + sm[4] + sm[5] + sm[6] + sm[7];
+        out_g[t] = 1.0f / (1.0f + __expf(-s));
+    }
+}
+
 __launch_bounds__(256, 4)
 __global__ void rocm_hc_ring_inject_norm_fp8_k(
     const float* __restrict__ norm_in, const float* __restrict__ gate_w,
+    const float* __restrict__ precomp_g,
     const float* __restrict__ sh_or_delta, const float* __restrict__ moe_accum,
-    uint2* __restrict__ streams_bf16, const float* __restrict__ inject_g,
+    const __half* __restrict__ moe_slots_f16, int moe_topk,
+    uint2* __restrict__ streams_bf16, float* __restrict__ inject_g,
     const float* __restrict__ w_norm, uint2* __restrict__ ring_norm_bf16,
     uint8_t* __restrict__ ring_xfp8, float* __restrict__ ring_sx,
+    const uint8_t* __restrict__ wd_g4_fp8, const float* __restrict__ wd_g4_sw,
     int off, int cur, float eps, int with_sh)
 {
     int lt = blockIdx.x;
@@ -2893,27 +3280,49 @@ __global__ void rocm_hc_ring_inject_norm_fp8_k(
     __shared__ float sm[4][8];
     float g = 1.0f;
     if (with_sh) {
-        const float4* nr4 = reinterpret_cast<const float4*>(norm_in + (size_t)t * 2048u);
-        const float4* gw4 = reinterpret_cast<const float4*>(gate_w);
-        float4 a0 = nr4[i0], b0 = gw4[i0];
-        float4 a1 = nr4[i1], b1 = gw4[i1];
-        float ga = fmaf(a0.x, b0.x, fmaf(a0.y, b0.y, fmaf(a0.z, b0.z, fmaf(a0.w, b0.w,
-                   fmaf(a1.x, b1.x, fmaf(a1.y, b1.y, fmaf(a1.z, b1.z, a1.w * b1.w)))))));
-        float ws = ring_warp_sum32(ga);
-        if (lane == 0) sm[0][wid] = ws;
-        __syncthreads();
-        float wv = (lane < 8) ? sm[0][lane] : 0.0f;
-        wv += __shfl_xor(wv, 4, 32); wv += __shfl_xor(wv, 2, 32); wv += __shfl_xor(wv, 1, 32);
-        g = 1.0f / (1.0f + __expf(-__shfl(wv, 0, 32)));
-        __syncthreads();
+        if (precomp_g != nullptr) {
+            g = precomp_g[t];
+        } else {
+            const float4* nr4 = reinterpret_cast<const float4*>(norm_in + (size_t)t * 2048u);
+            const float4* gw4 = reinterpret_cast<const float4*>(gate_w);
+            float4 a0 = nr4[i0], b0 = gw4[i0];
+            float4 a1 = nr4[i1], b1 = gw4[i1];
+            float ga = fmaf(a0.x, b0.x, fmaf(a0.y, b0.y, fmaf(a0.z, b0.z, fmaf(a0.w, b0.w,
+                       fmaf(a1.x, b1.x, fmaf(a1.y, b1.y, fmaf(a1.z, b1.z, a1.w * b1.w)))))));
+            float ws = ring_warp_sum32(ga);
+            if (lane == 0) sm[0][wid] = ws;
+            __syncthreads();
+            float wv = (lane < 8) ? sm[0][lane] : 0.0f;
+            wv += __shfl_xor(wv, 4, 32); wv += __shfl_xor(wv, 2, 32); wv += __shfl_xor(wv, 1, 32);
+            g = 1.0f / (1.0f + __expf(-__shfl(wv, 0, 32)));
+            __syncthreads();
+        }
     }
     const float4* s04 = reinterpret_cast<const float4*>(sh_or_delta + (size_t)t * 2048u);
     float4 d0 = s04[i0], d1 = s04[i1];
     if (with_sh) {
-        const float4* ma4 = reinterpret_cast<const float4*>(moe_accum + (size_t)t * 2048u);
-        float4 m0 = ma4[i0], m1 = ma4[i1];
-        d0 = make_float4(fmaf(g, d0.x, m0.x), fmaf(g, d0.y, m0.y), fmaf(g, d0.z, m0.z), fmaf(g, d0.w, m0.w));
-        d1 = make_float4(fmaf(g, d1.x, m1.x), fmaf(g, d1.y, m1.y), fmaf(g, d1.z, m1.z), fmaf(g, d1.w, m1.w));
+        if (moe_slots_f16 != nullptr) {
+            size_t p_base = (size_t)t * (size_t)moe_topk;
+            float4 m0 = make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 m1 = make_float4(0.f, 0.f, 0.f, 0.f);
+            for (int k = 0; k < moe_topk; ++k) {
+                const uint2* sp = reinterpret_cast<const uint2*>(moe_slots_f16 + (p_base + (size_t)k) * 2048u);
+                uint2 v0 = sp[i0], v1 = sp[i1];
+                const __half2* h0 = reinterpret_cast<const __half2*>(&v0);
+                const __half2* h1 = reinterpret_cast<const __half2*>(&v1);
+                float2 a0 = __half22float2(h0[0]), a1 = __half22float2(h0[1]);
+                float2 b0 = __half22float2(h1[0]), b1 = __half22float2(h1[1]);
+                m0.x += a0.x; m0.y += a0.y; m0.z += a1.x; m0.w += a1.y;
+                m1.x += b0.x; m1.y += b0.y; m1.z += b1.x; m1.w += b1.y;
+            }
+            d0 = make_float4(fmaf(g, d0.x, m0.x), fmaf(g, d0.y, m0.y), fmaf(g, d0.z, m0.z), fmaf(g, d0.w, m0.w));
+            d1 = make_float4(fmaf(g, d1.x, m1.x), fmaf(g, d1.y, m1.y), fmaf(g, d1.z, m1.z), fmaf(g, d1.w, m1.w));
+        } else {
+            const float4* ma4 = reinterpret_cast<const float4*>(moe_accum + (size_t)t * 2048u);
+            float4 m0 = ma4[i0], m1 = ma4[i1];
+            d0 = make_float4(fmaf(g, d0.x, m0.x), fmaf(g, d0.y, m0.y), fmaf(g, d0.z, m0.z), fmaf(g, d0.w, m0.w));
+            d1 = make_float4(fmaf(g, d1.x, m1.x), fmaf(g, d1.y, m1.y), fmaf(g, d1.z, m1.z), fmaf(g, d1.w, m1.w));
+        }
     }
     const float* igp = inject_g + (size_t)t * 4u;
     size_t st_base4 = (size_t)t * 2048u;
@@ -2947,9 +3356,11 @@ __global__ void rocm_hc_ring_inject_norm_fp8_k(
         float4 w0 = w4[i0], w1 = w4[i1];
         float4 o0 = make_float4(vr0[m].x * iv * w0.x, vr0[m].y * iv * w0.y, vr0[m].z * iv * w0.z, vr0[m].w * iv * w0.w);
         float4 o1 = make_float4(vr1[m].x * iv * w1.x, vr1[m].y * iv * w1.y, vr1[m].z * iv * w1.z, vr1[m].w * iv * w1.w);
-        uint2* yb = ring_norm_bf16 + lbase4 + (size_t)m * 512u;
-        ring_store4_bf16(yb, i0, o0);
-        ring_store4_bf16(yb, i1, o1);
+        if (ring_norm_bf16 != nullptr) {
+            uint2* yb = ring_norm_bf16 + lbase4 + (size_t)m * 512u;
+            ring_store4_bf16(yb, i0, o0);
+            ring_store4_bf16(yb, i1, o1);
+        }
         vr0[m] = o0;
         vr1[m] = o1;
         float am = fmaxf(fmaxf(fabsf(o0.x), fabsf(o0.y)), fmaxf(fabsf(o0.z), fabsf(o0.w)));
@@ -2973,6 +3384,40 @@ __global__ void rocm_hc_ring_inject_norm_fp8_k(
         int32_t* xdst4 = reinterpret_cast<int32_t*>(ring_xfp8 + xbase + (size_t)m * 2048u);
         xdst4[i0] = rad_pack4_fp8(vr0[m].x * inv_sc, vr0[m].y * inv_sc, vr0[m].z * inv_sc, vr0[m].w * inv_sc);
         xdst4[i1] = rad_pack4_fp8(vr1[m].x * inv_sc, vr1[m].y * inv_sc, vr1[m].z * inv_sc, vr1[m].w * inv_sc);
+    }
+    if (wd_g4_fp8 != nullptr) {
+        float gacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const uint32_t* wr = reinterpret_cast<const uint32_t*>(wd_g4_fp8 + (size_t)r * 8192u);
+            float s = 0.0f;
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                float4 wf0 = rad_unpack4_fp8(wr[(size_t)m * 512u + i0]);
+                float4 wf1 = rad_unpack4_fp8(wr[(size_t)m * 512u + i1]);
+                s = fmaf(vr0[m].x, wf0.x, fmaf(vr0[m].y, wf0.y, fmaf(vr0[m].z, wf0.z, fmaf(vr0[m].w, wf0.w, s))));
+                s = fmaf(vr1[m].x, wf1.x, fmaf(vr1[m].y, wf1.y, fmaf(vr1[m].z, wf1.z, fmaf(vr1[m].w, wf1.w, s))));
+            }
+            gacc[r] = ring_warp_sum32(s);
+        }
+        __syncthreads();
+        if (lane == 0) {
+            sm[0][wid] = gacc[0];
+            sm[1][wid] = gacc[1];
+            sm[2][wid] = gacc[2];
+            sm[3][wid] = gacc[3];
+        }
+        __syncthreads();
+        if (wid < 4) {
+            float wv = (lane < 8) ? sm[wid][lane] : 0.0f;
+            wv += __shfl_xor(wv, 4, 32);
+            wv += __shfl_xor(wv, 2, 32);
+            wv += __shfl_xor(wv, 1, 32);
+            if (lane == 0) {
+                float igv = wv * wd_g4_sw[wid] * 0.25f;
+                inject_g[(size_t)t * 4u + wid] = 2.0f / (1.0f + __expf(-igv));
+            }
+        }
     }
 }
 
@@ -3085,9 +3530,11 @@ __global__ void rocm_hc_ring_inject_norm_i8_k(
         float4 w0 = w4[i0], w1 = w4[i1];
         float4 o0 = make_float4(vr0[m].x * iv * w0.x, vr0[m].y * iv * w0.y, vr0[m].z * iv * w0.z, vr0[m].w * iv * w0.w);
         float4 o1 = make_float4(vr1[m].x * iv * w1.x, vr1[m].y * iv * w1.y, vr1[m].z * iv * w1.z, vr1[m].w * iv * w1.w);
-        uint2* yb = ring_norm_bf16 + lbase4 + (size_t)m * 512u;
-        ring_store4_bf16(yb, i0, o0);
-        ring_store4_bf16(yb, i1, o1);
+        if (ring_norm_bf16 != nullptr) {
+            uint2* yb = ring_norm_bf16 + lbase4 + (size_t)m * 512u;
+            ring_store4_bf16(yb, i0, o0);
+            ring_store4_bf16(yb, i1, o1);
+        }
         float am = fmaxf(fmaxf(fabsf(o0.x), fabsf(o0.y)), fmaxf(fabsf(o0.z), fabsf(o0.w)));
         am = fmaxf(am, fmaxf(fmaxf(fabsf(o1.x), fabsf(o1.y)), fmaxf(fabsf(o1.z), fabsf(o1.w))));
         am = ring_warp_max32(am);
@@ -3213,11 +3660,11 @@ int rad_rocm_hc_up_collapse_w8a8(
     rad_rocm_set_hc_norm_bf16(nullptr);
     if (we.is_fp8) {
         if (nbf16) {
-            rocm_hc_up_collapse_fp8_wmma_k<true><<<dim3((n_embd + 31) / 32, (b + 63) / 64), dim3(256), 0, s>>>(
-                reinterpret_cast<const uint8_t*>(we.w), reinterpret_cast<const uint8_t*>(g_rocm_hc_lr_xi8), we.sw, g_rocm_hc_lr_sx, norm_buf, dst, reinterpret_cast<q8_1_blk_w8*>(q8_out), n_embd, low_rank, b, write_q8);
+            rocm_hc_up_collapse_fp8_wmma_k<1><<<dim3((n_embd + 31) / 32, (b + 63) / 64), dim3(256), 0, s>>>(
+                reinterpret_cast<const uint8_t*>(we.w), reinterpret_cast<const uint8_t*>(g_rocm_hc_lr_xi8), we.sw, g_rocm_hc_lr_sx, norm_buf, nullptr, dst, reinterpret_cast<q8_1_blk_w8*>(q8_out), n_embd, low_rank, b, write_q8);
         } else {
-            rocm_hc_up_collapse_fp8_wmma_k<false><<<dim3((n_embd + 31) / 32, (b + 63) / 64), dim3(256), 0, s>>>(
-                reinterpret_cast<const uint8_t*>(we.w), reinterpret_cast<const uint8_t*>(g_rocm_hc_lr_xi8), we.sw, g_rocm_hc_lr_sx, norm_buf, dst, reinterpret_cast<q8_1_blk_w8*>(q8_out), n_embd, low_rank, b, write_q8);
+            rocm_hc_up_collapse_fp8_wmma_k<0><<<dim3((n_embd + 31) / 32, (b + 63) / 64), dim3(256), 0, s>>>(
+                reinterpret_cast<const uint8_t*>(we.w), reinterpret_cast<const uint8_t*>(g_rocm_hc_lr_xi8), we.sw, g_rocm_hc_lr_sx, norm_buf, nullptr, dst, reinterpret_cast<q8_1_blk_w8*>(q8_out), n_embd, low_rank, b, write_q8);
         }
         return 0;
     }
@@ -3231,6 +3678,26 @@ int rad_rocm_hc_up_collapse_w8a8(
     return 0;
 #endif
 }
+
+void rad_llm_precompute_shared_gate(hipStream_t s, const float* norm_in, const float* gate_w, int n_embd, int b) {
+#if RAD_ROCM_IS_GFX11
+    (void)s; (void)norm_in; (void)gate_w; (void)n_embd; (void)b;
+#else
+    if (!norm_in || !gate_w || b < 256 || (n_embd & 3) != 0 || rocm_is_capturing(s)) return;
+    if (b > g_rocm_precomp_sh_g_cap) {
+        int alloc = b > 8192 ? b : 8192;
+        if (g_rocm_precomp_sh_g) { (void)hipFree(g_rocm_precomp_sh_g); g_rocm_precomp_sh_g = nullptr; g_rocm_precomp_sh_g_cap = 0; }
+        if (hipMalloc(&g_rocm_precomp_sh_g, (size_t)alloc * sizeof(float)) != hipSuccess) return;
+        g_rocm_precomp_sh_g_cap = alloc;
+    }
+    rocm_precomp_shared_gate_k<<<dim3(b), dim3(256), 0, s>>>(norm_in, gate_w, g_rocm_precomp_sh_g, n_embd, b);
+    g_rocm_sh_g_norm = norm_in;
+    g_rocm_sh_g_w = gate_w;
+    g_rocm_sh_g_b = b;
+#endif
+}
+
+int rad_rocm_try_prep_fp8_buf(hipStream_t s, const void* tag, int k, int B, uint8_t** out_fp8, float** out_sx);
 
 int rad_llm_hc_ring_prefill(
     hipStream_t s, int is_shared_moe,
@@ -3247,15 +3714,43 @@ int rad_llm_hc_ring_prefill(
     (void)hc_mult; (void)b; (void)eps; (void)skip_f32_dst;
     return 1;
 #else
-    if (rocm_w8_disabled() || rocm_is_capturing(s)) return 1;
-    if (b < 1024 || n_embd != 2048 || hc_mult != 4 || low_rank != 256 || down_n_out < 260 || down_n_out > 384 || q8_out == nullptr) return 1;
+    if (rocm_w8_disabled() || rocm_is_capturing(s)) {
+        if (is_shared_moe) rad_rocm_moe_flush_pending_slots(s, moe_accum, n_embd, b);
+        return 1;
+    }
+    static int hc_ring_min_b = -1;
+    if (hc_ring_min_b < 0) {
+        const char* ev = getenv("RAD_HC_RING_MIN_B");
+        hc_ring_min_b = (ev && ev[0]) ? atoi(ev) : 32;
+    }
+    if (b < hc_ring_min_b || n_embd != 2048 || hc_mult != 4 || low_rank != 256 || down_n_out < 260 || down_n_out > 384 || q8_out == nullptr) {
+        if (is_shared_moe) rad_rocm_moe_flush_pending_slots(s, moe_accum, n_embd, b);
+        return 1;
+    }
     uint2* sb16 = reinterpret_cast<uint2*>(rad_rocm_get_hc_streams_bf16(streams));
-    if (sb16 == nullptr) return 1;
+    if (sb16 == nullptr) {
+        if (is_shared_moe) rad_rocm_moe_flush_pending_slots(s, moe_accum, n_embd, b);
+        return 1;
+    }
     bool want_fp8 = rocm_fp8_gemm_enabled() != 0;
     RocmW8Entry wd, wu;
-    if (!rocm_get_w_as_i8(s, w_down, down_n_out, 8192, down_is_q8 != 0, wd, want_fp8)) return 1;
-    if (wd.w == g_rocm_tmp_wi8) return 1;
-    if (!rocm_get_w_as_i8(s, w_up, 8192, 256, up_is_q8 != 0, wu, want_fp8)) return 1;
+    if (!rocm_get_w_as_i8(s, w_down, down_n_out, 8192, down_is_q8 != 0, wd, want_fp8) || wd.w == g_rocm_tmp_wi8) {
+        if (is_shared_moe) rad_rocm_moe_flush_pending_slots(s, moe_accum, n_embd, b);
+        return 1;
+    }
+    if (!rocm_get_w_as_i8(s, w_up, 8192, 256, up_is_q8 != 0, wu, want_fp8)) {
+        if (is_shared_moe) rad_rocm_moe_flush_pending_slots(s, moe_accum, n_embd, b);
+        return 1;
+    }
+    const __half* pending_moe_slots = nullptr;
+    int pending_moe_topk = 0;
+    if (is_shared_moe) {
+        if (wd.is_fp8 && wu.is_fp8) {
+            rad_rocm_moe_take_pending_slots(moe_accum, &pending_moe_slots, &pending_moe_topk);
+        } else {
+            rad_rocm_moe_flush_pending_slots(s, moe_accum, n_embd, b);
+        }
+    }
     int ring_tile = rocm_ring_tile_cfg();
     if (ring_tile > b) ring_tile = (b + 63) & ~63;
     if (ring_tile > g_rocm_ring_cap) {
@@ -3285,32 +3780,110 @@ int rad_llm_hc_ring_prefill(
     }
     rad_rocm_set_hc_norm_bf16(nullptr);
     rad_rocm_invalidate_xi8(q8_out);
-    int wq8 = (skip_f32_dst != 0) ? 2 : 1;
+    uint8_t* direct_fp8 = nullptr;
+    float* direct_sx = nullptr;
+    bool use_direct_fp8 = false;
+    if (wd.is_fp8 && wu.is_fp8 && b >= 256 && !g_rocm_q4_i8_full) {
+        static int hc_direct_fp8 = -1;
+        if (hc_direct_fp8 < 0) {
+            const char* ev = getenv("RAD_HC_DIRECT_FP8");
+            hc_direct_fp8 = (ev && ev[0] == '0') ? 0 : 1;
+        }
+        if (hc_direct_fp8 && rad_rocm_try_prep_fp8_buf(s, q8_out, 2048, b, &direct_fp8, &direct_sx)) {
+            use_direct_fp8 = true;
+        }
+    }
+    int wq8 = use_direct_fp8 ? ((skip_f32_dst != 0) ? 3 : 0) : ((skip_f32_dst != 0) ? 2 : 1);
+    static int ring_norm_fp8_cfg = -1;
+    if (ring_norm_fp8_cfg < 0) {
+        const char* ev = getenv("RAD_RING_NORM_FP8");
+        ring_norm_fp8_cfg = (ev && ev[0] == '0') ? 0 : 1;
+    }
+    bool use_ring_norm_fp8 = wd.is_fp8 && wu.is_fp8 && ring_norm_fp8_cfg != 0;
     for (int off = 0; off < b; off += ring_tile) {
         int cur = (b - off < ring_tile) ? (b - off) : ring_tile;
-        float* dst_sl = (skip_f32_dst != 0) ? nullptr : (dst + (size_t)off * 2048u);
+        float* dst_sl = (use_direct_fp8 && skip_f32_dst != 0)
+            ? reinterpret_cast<float*>(use_ring_norm_fp8 ? reinterpret_cast<void*>(g_rocm_ring_norm_bf16) : reinterpret_cast<void*>(g_rocm_ring_xi8))
+            : ((skip_f32_dst != 0) ? nullptr : (dst + (size_t)off * 2048u));
         q8_1_blk_w8* q8_sl = reinterpret_cast<q8_1_blk_w8*>(q8_out) + (size_t)off * 64u;
         if (wd.is_fp8 && wu.is_fp8) {
+            static int use_down_64x128 = -1;
+            if (use_down_64x128 < 0) {
+                const char* ev = getenv("RAD_RING_DOWN_64X128");
+                use_down_64x128 = (ev && ev[0]) ? atoi(ev) : 2;
+            }
+            static int use_g4_wmma = -1;
+            if (use_g4_wmma < 0) {
+                const char* ev = getenv("RAD_RING_G4_WMMA");
+                use_g4_wmma = (ev && ev[0] == '1') ? 1 : 0;
+            }
+            const uint8_t* wd_fp8 = reinterpret_cast<const uint8_t*>(wd.w);
+            const uint8_t* g4_w = (down_n_out >= 260 && !use_g4_wmma) ? (wd_fp8 + 256u * 8192u) : nullptr;
+            const float* g4_s = (down_n_out >= 260 && !use_g4_wmma) ? (wd.sw + 256u) : nullptr;
+            const float* precomp_g = (is_shared_moe && g_rocm_precomp_sh_g != nullptr && g_rocm_sh_g_norm == norm_in && g_rocm_sh_g_w == gate_w && g_rocm_sh_g_b == b) ? g_rocm_precomp_sh_g : nullptr;
             rocm_hc_ring_inject_norm_fp8_k<<<dim3(cur), dim3(256), 0, s>>>(
-                norm_in, gate_w, delta_or_sh, moe_accum, sb16, inject_g, w_norm,
-                g_rocm_ring_norm_bf16, reinterpret_cast<uint8_t*>(g_rocm_ring_xi8), g_rocm_ring_sx,
-                off, cur, eps, is_shared_moe);
-            if (down_n_out >= 260) {
-                rocm_gemm_fp8_wmma64x64_k<<<dim3(4, (cur + 63) / 64), dim3(256), 0, s>>>(
-                    reinterpret_cast<const uint8_t*>(wd.w), reinterpret_cast<const uint8_t*>(g_rocm_ring_xi8), wd.sw, g_rocm_ring_sx, g_rocm_ring_down, 256, 8192, cur);
+                norm_in, gate_w, precomp_g, delta_or_sh, moe_accum, pending_moe_slots, pending_moe_topk, sb16, inject_g, w_norm,
+                use_ring_norm_fp8 ? nullptr : g_rocm_ring_norm_bf16, reinterpret_cast<uint8_t*>(g_rocm_ring_xi8), g_rocm_ring_sx,
+                g4_w, g4_s, off, cur, eps, is_shared_moe);
+            if (down_n_out >= 260 && use_g4_wmma) {
                 rocm_hc_ring_inject_g4_fp8_k<<<dim3((cur + 15) / 16), dim3(128), 0, s>>>(
-                    reinterpret_cast<const uint8_t*>(wd.w), wd.sw, reinterpret_cast<const uint8_t*>(g_rocm_ring_xi8), g_rocm_ring_sx, inject_g, off, cur);
+                    wd_fp8, wd.sw, reinterpret_cast<const uint8_t*>(g_rocm_ring_xi8), g_rocm_ring_sx, inject_g, off, cur);
+            }
+            if (down_n_out >= 260) {
+                if (cur <= 128) {
+                    int n_splits = (cur <= 64) ? 8 : 4;
+                    size_t need = (size_t)n_splits * (size_t)cur * 256u * sizeof(float);
+                    if (need > g_rocm_fp8_sk_cap) {
+                        size_t alloc = need > (4ULL << 20) ? need : (4ULL << 20);
+                        if (g_rocm_fp8_sk_part) (void)hipFree(g_rocm_fp8_sk_part);
+                        if (hipMalloc(&g_rocm_fp8_sk_part, alloc) == hipSuccess) g_rocm_fp8_sk_cap = alloc;
+                        else { g_rocm_fp8_sk_part = nullptr; g_rocm_fp8_sk_cap = 0; }
+                    }
+                    if (g_rocm_fp8_sk_part && need <= g_rocm_fp8_sk_cap) {
+                        rocm_gemm_fp8_wmma32x64_splitk_k<<<dim3(4, (cur + 31) / 32, n_splits), dim3(256), 0, s>>>(
+                            wd_fp8, reinterpret_cast<const uint8_t*>(g_rocm_ring_xi8), g_rocm_fp8_sk_part, 256, 8192, cur, n_splits);
+                        rocm_fp8_splitk_reduce_k<<<dim3(1, cur), dim3(256), 0, s>>>(
+                            g_rocm_fp8_sk_part, wd.sw, g_rocm_ring_sx, g_rocm_ring_down, 256, cur, n_splits);
+                    } else {
+                        rocm_gemm_fp8_wmma64x64_k<<<dim3(4, (cur + 63) / 64), dim3(256), 0, s>>>(
+                            wd_fp8, reinterpret_cast<const uint8_t*>(g_rocm_ring_xi8), wd.sw, g_rocm_ring_sx, g_rocm_ring_down, 256, 8192, cur);
+                    }
+                } else if (use_down_64x128 == 2 && cur >= 1024) {
+                    rocm_gemm_fp8_wmma64x128_k<<<dim3(2, (cur + 63) / 64), dim3(256), 0, s>>>(
+                        wd_fp8, reinterpret_cast<const uint8_t*>(g_rocm_ring_xi8), wd.sw, g_rocm_ring_sx, g_rocm_ring_down, 256, 8192, cur);
+                } else if (use_down_64x128 == 1 && cur >= 512) {
+                    rocm_gemm_fp8_wmma32x128_k<<<dim3(2, (cur + 31) / 32), dim3(256), 0, s>>>(
+                        wd_fp8, reinterpret_cast<const uint8_t*>(g_rocm_ring_xi8), wd.sw, g_rocm_ring_sx, g_rocm_ring_down, 256, 8192, cur);
+                } else {
+                    rocm_gemm_fp8_wmma64x64_k<<<dim3(4, (cur + 63) / 64), dim3(256), 0, s>>>(
+                        wd_fp8, reinterpret_cast<const uint8_t*>(g_rocm_ring_xi8), wd.sw, g_rocm_ring_sx, g_rocm_ring_down, 256, 8192, cur);
+                }
                 rocm_hc_ring_silu_inject_fp8_k<<<dim3(cur), dim3(256), 0, s>>>(
                     g_rocm_ring_down, inject_g, reinterpret_cast<uint8_t*>(g_rocm_hc_lr_xi8), g_rocm_hc_lr_sx, 256, off, cur);
             } else {
                 rocm_gemm_fp8_wmma64x64_k<<<dim3((down_n_out + 63) / 64, (cur + 63) / 64), dim3(256), 0, s>>>(
-                    reinterpret_cast<const uint8_t*>(wd.w), reinterpret_cast<const uint8_t*>(g_rocm_ring_xi8), wd.sw, g_rocm_ring_sx, g_rocm_ring_down, down_n_out, 8192, cur);
+                    wd_fp8, reinterpret_cast<const uint8_t*>(g_rocm_ring_xi8), wd.sw, g_rocm_ring_sx, g_rocm_ring_down, down_n_out, 8192, cur);
                 rocm_hc_ring_silu_inject_fp8_k<<<dim3(cur), dim3(256), 0, s>>>(
                     g_rocm_ring_down, inject_g, reinterpret_cast<uint8_t*>(g_rocm_hc_lr_xi8), g_rocm_hc_lr_sx, down_n_out, off, cur);
             }
-            rocm_hc_up_collapse_fp8_wmma_k<true><<<dim3(64, (cur + 63) / 64), dim3(256), 0, s>>>(
-                reinterpret_cast<const uint8_t*>(wu.w), reinterpret_cast<const uint8_t*>(g_rocm_hc_lr_xi8), wu.sw, g_rocm_hc_lr_sx,
-                reinterpret_cast<const float*>(g_rocm_ring_norm_bf16), dst_sl, q8_sl, 2048, 256, cur, wq8);
+            if (use_ring_norm_fp8) {
+                rocm_hc_up_collapse_fp8_wmma_k<2><<<dim3(64, (cur + 63) / 64), dim3(256), 0, s>>>(
+                    reinterpret_cast<const uint8_t*>(wu.w), reinterpret_cast<const uint8_t*>(g_rocm_hc_lr_xi8), wu.sw, g_rocm_hc_lr_sx,
+                    reinterpret_cast<const float*>(g_rocm_ring_xi8), g_rocm_ring_sx, dst_sl, q8_sl, 2048, 256, cur, wq8);
+            } else {
+                rocm_hc_up_collapse_fp8_wmma_k<1><<<dim3(64, (cur + 63) / 64), dim3(256), 0, s>>>(
+                    reinterpret_cast<const uint8_t*>(wu.w), reinterpret_cast<const uint8_t*>(g_rocm_hc_lr_xi8), wu.sw, g_rocm_hc_lr_sx,
+                    reinterpret_cast<const float*>(g_rocm_ring_norm_bf16), nullptr, dst_sl, q8_sl, 2048, 256, cur, wq8);
+            }
+            if (use_direct_fp8) {
+                if (skip_f32_dst != 0) {
+                    rocm_bf16_to_fp8_row_k<<<cur, 256, 0, s>>>(
+                        reinterpret_cast<const uint16_t*>(dst_sl), direct_fp8 + (size_t)off * 2048u, direct_sx + off, 2048, cur);
+                } else {
+                    rocm_f32_to_fp8_row_k<<<cur, 256, 0, s>>>(
+                        dst_sl, direct_fp8 + (size_t)off * 2048u, direct_sx + off, 2048, cur);
+                }
+            }
         } else {
             rocm_hc_ring_inject_norm_i8_k<<<dim3(cur), dim3(256), 0, s>>>(
                 norm_in, gate_w, delta_or_sh, moe_accum, sb16, inject_g, w_norm,
@@ -3325,15 +3898,110 @@ int rad_llm_hc_ring_prefill(
                 reinterpret_cast<const float*>(g_rocm_ring_norm_bf16), dst_sl, q8_sl, 2048, 256, cur, wq8);
         }
     }
+    if (is_shared_moe) {
+        g_rocm_sh_g_norm = nullptr;
+        g_rocm_sh_g_w = nullptr;
+        g_rocm_sh_g_b = 0;
+    }
+    if (use_direct_fp8 && skip_f32_dst == 0 && dst != nullptr) {
+        g_rocm_hc_f32_tag = q8_out;
+        g_rocm_hc_f32_ptr = dst;
+        g_rocm_hc_f32_k = 2048;
+        g_rocm_hc_f32_b = b;
+    }
     return 0;
 #endif
+}
+
+int rad_rocm_try_prep_fp8_buf(hipStream_t s, const void* tag, int k, int B, uint8_t** out_fp8, float** out_sx) {
+#if RAD_ROCM_IS_GFX11
+    (void)s; (void)tag; (void)k; (void)B; (void)out_fp8; (void)out_sx;
+    return 0;
+#else
+    if (rocm_w8_disabled() || !rocm_fp8_gemm_enabled() || B < 64 || (k & 63) != 0 || rocm_is_capturing(s)) return 0;
+    size_t need_x = (size_t)B * (size_t)k;
+    size_t need_sx = (size_t)B;
+    if (need_x > g_rocm_tmp_xi8_cap) {
+        if (g_rocm_tmp_xi8) { (void)hipFree(g_rocm_tmp_xi8); g_rocm_tmp_xi8 = nullptr; g_rocm_tmp_xi8_cap = 0; }
+        if (hipMalloc(&g_rocm_tmp_xi8, need_x) != hipSuccess) return 0;
+        g_rocm_tmp_xi8_cap = need_x;
+    }
+    if (need_sx > g_rocm_tmp_sx_cap) {
+        if (g_rocm_tmp_sx) { (void)hipFree(g_rocm_tmp_sx); g_rocm_tmp_sx = nullptr; g_rocm_tmp_sx_cap = 0; }
+        if (hipMalloc(&g_rocm_tmp_sx, need_sx * sizeof(float)) != hipSuccess) return 0;
+        g_rocm_tmp_sx_cap = need_sx;
+    }
+    g_rocm_xi8_tag = tag;
+    g_rocm_xi8_k = k;
+    g_rocm_xi8_b = B;
+    g_rocm_xi8_g = -2;
+    *out_fp8 = reinterpret_cast<uint8_t*>(g_rocm_tmp_xi8);
+    *out_sx = g_rocm_tmp_sx;
+    return 1;
+#endif
+}
+
+static int rocm_cap_w8_min_b() {
+    static int mb = -1;
+    if (mb < 0) {
+        const char* ev = getenv("RAD_CAP_W8_MIN_B");
+        mb = (ev && ev[0]) ? atoi(ev) : 65;
+    }
+    return mb;
+}
+
+static int rad_rocm_gemm_f32_fp8_exec(hipStream_t s, const uint8_t* W, const float* X, float* Y, int n, int k, int B, bool is_q8) {
+#if RAD_ROCM_IS_GFX11
+    (void)s; (void)W; (void)X; (void)Y; (void)n; (void)k; (void)B; (void)is_q8;
+    return 0;
+#else
+    if (rocm_w8_disabled() || !rocm_fp8_gemm_enabled() || B < rocm_cap_w8_min_b() || (k & 63) != 0 || (n & 31) != 0 || rocm_is_capturing(s)) return 0;
+    RocmW8Entry we;
+    if (!rocm_get_w_as_i8(s, W, n, k, is_q8, we, true) || !we.is_fp8) return 0;
+    bool hit = (g_rocm_xi8_tag == (const void*)X && g_rocm_xi8_k == k && g_rocm_xi8_b == B && g_rocm_xi8_g == -2 && g_rocm_tmp_xi8 != nullptr && g_rocm_tmp_sx != nullptr);
+    if (!hit) {
+        size_t need_x = (size_t)B * (size_t)k;
+        size_t need_sx = (size_t)B;
+        if (need_x > g_rocm_tmp_xi8_cap) {
+            if (g_rocm_tmp_xi8) { (void)hipFree(g_rocm_tmp_xi8); g_rocm_tmp_xi8 = nullptr; g_rocm_tmp_xi8_cap = 0; }
+            if (hipMalloc(&g_rocm_tmp_xi8, need_x) != hipSuccess) return 0;
+            g_rocm_tmp_xi8_cap = need_x;
+        }
+        if (need_sx > g_rocm_tmp_sx_cap) {
+            if (g_rocm_tmp_sx) { (void)hipFree(g_rocm_tmp_sx); g_rocm_tmp_sx = nullptr; g_rocm_tmp_sx_cap = 0; }
+            if (hipMalloc(&g_rocm_tmp_sx, need_sx * sizeof(float)) != hipSuccess) return 0;
+            g_rocm_tmp_sx_cap = need_sx;
+        }
+        rocm_f32_to_fp8_row_k<<<B, 256, 0, s>>>(X, reinterpret_cast<uint8_t*>(g_rocm_tmp_xi8), g_rocm_tmp_sx, k, B);
+        g_rocm_xi8_tag = (const void*)X;
+        g_rocm_xi8_k = k;
+        g_rocm_xi8_b = B;
+        g_rocm_xi8_g = -2;
+    }
+    const uint8_t* wf = reinterpret_cast<const uint8_t*>(we.w);
+    const uint8_t* xf = reinterpret_cast<const uint8_t*>(g_rocm_tmp_xi8);
+    if (n < 512 || (n == 512 && B < 1024) || (B <= 128 && ((n + 127) / 128) * ((B + 127) / 128) < 48)) {
+        rocm_gemm_fp8_wmma64x64_k<<<dim3((n + 63) / 64, (B + 63) / 64), dim3(256), 0, s>>>(wf, xf, we.sw, g_rocm_tmp_sx, Y, n, k, B);
+        return 1;
+    }
+    rocm_gemm_fp8_wmma128_k<<<dim3((n + 127) / 128, (B + 127) / 128), dim3(256), 0, s>>>(wf, xf, we.sw, g_rocm_tmp_sx, Y, n, k, B);
+    return 1;
+#endif
+}
+
+int rad_llm_gemm_q4_f32_try(hipStream_t s, const uint8_t* W, const float* X, float* Y, int n, int k, int B) {
+    return rad_rocm_gemm_f32_fp8_exec(s, W, X, Y, n, k, B, false) ? 0 : 1;
+}
+
+int rad_llm_gemm_q8_f32_try(hipStream_t s, const uint8_t* W, const float* X, float* Y, int n, int k, int B) {
+    return rad_rocm_gemm_f32_fp8_exec(s, W, X, Y, n, k, B, true) ? 0 : 1;
 }
 
 int rad_rocm_gemm_q4_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float* Y, int n, int k, int B) {
     int no_w8 = rocm_w8_disabled();
     if (no_w8 || B < 24 || (k & 31) != 0 || (n & 31) != 0) return 0;
     if (rocm_is_capturing(s)) {
-        if (!g_rocm_cap_xi8 || !g_rocm_cap_sx || B > 64 || k > 8192) return 0;
+        if (!g_rocm_cap_xi8 || !g_rocm_cap_sx || B < rocm_cap_w8_min_b() || B > 64 || k > 8192) return 0;
         auto it = g_rocm_q4_i8_cache.find(W);
         if (it == g_rocm_q4_i8_cache.end() || it->second.n != n || it->second.k != k || it->second.is_q8 != 0) return 0;
         const RocmW8Entry& we = it->second;
@@ -3382,7 +4050,7 @@ int rad_rocm_gemm_q8_w8a8(hipStream_t s, const uint8_t* W, const void* Xq, float
     }
     if (no_q8_w8 || B < 24 || (k & 31) != 0 || (n & 31) != 0) return 0;
     if (rocm_is_capturing(s)) {
-        if (!g_rocm_cap_xi8 || !g_rocm_cap_sx || B > 64 || k > 8192) return 0;
+        if (!g_rocm_cap_xi8 || !g_rocm_cap_sx || B < rocm_cap_w8_min_b() || B > 64 || k > 8192) return 0;
         auto it = g_rocm_q4_i8_cache.find(W);
         if (it == g_rocm_q4_i8_cache.end() || it->second.n != n || it->second.k != k || it->second.is_q8 != 1) return 0;
         const RocmW8Entry& we = it->second;
@@ -3439,6 +4107,10 @@ int rad_cache_clear() {
     g_rocm_q4_i8_bytes = 0;
     g_rocm_q4_i8_full = false;
     g_rocm_xi8_tag = nullptr;
+    g_rocm_hc_f32_tag = nullptr;
+    g_rocm_hc_f32_ptr = nullptr;
+    if (g_rocm_precomp_sh_g) { (void)hipFree(g_rocm_precomp_sh_g); g_rocm_precomp_sh_g = nullptr; g_rocm_precomp_sh_g_cap = 0; }
+    g_rocm_sh_g_norm = nullptr; g_rocm_sh_g_w = nullptr; g_rocm_sh_g_b = 0;
     g_rocm_flux_mode = 0;
     g_rocm_f16_tag = nullptr;
     for (auto& kv : g_rocm_vae_wi8_cache) {

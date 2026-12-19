@@ -1002,6 +1002,260 @@ extern "C" int rad_dflash2_conv_add(hipStream_t s, const float* hidden, const fl
     return 0;
 }
 
+extern "C" __global__ void dflash2_conv_packed_k(const float* __restrict__ hidden,
+                                                 const float* __restrict__ dynamic,
+                                                 const float* __restrict__ base_kernel,
+                                                 const int* __restrict__ d_is_anchor,
+                                                 float* __restrict__ out,
+                                                 int n_embd, int group_size, int side) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int bt = blockIdx.y;
+    if (c >= n_embd) return;
+    int not_anchor = (d_is_anchor[bt] == 0);
+    int n_groups = n_embd / group_size;
+    int g = c / group_size;
+    const float* dyn_t = dynamic + (size_t)bt * (size_t)(4 * n_groups) + (size_t)(side * 2 * n_groups);
+    const float* base_s = base_kernel + (size_t)(side * 2 * n_embd);
+    float w0 = base_s[c] + dyn_t[g];
+    float w1 = base_s[n_embd + c] + dyn_t[n_groups + g];
+    float v0 = hidden[(size_t)bt * n_embd + c];
+    float v1 = not_anchor ? hidden[(size_t)(bt - 1) * n_embd + c] : 0.0f;
+    out[(size_t)bt * n_embd + c] = w0 * v0 + w1 * v1;
+}
+
+extern "C" __global__ void dflash2_conv_packed_q8_k(const float* __restrict__ hidden,
+                                                    const float* __restrict__ dynamic,
+                                                    const float* __restrict__ base_kernel,
+                                                    const int* __restrict__ d_is_anchor,
+                                                    df2_q8_1_blk* __restrict__ out_q8,
+                                                    int n_embd, int group_size, int side) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int nblk = n_embd >> 5;
+    int b = blockIdx.x * 4 + wid;
+    if (b >= nblk) return;
+    int bt = blockIdx.y;
+    int c = (b << 5) + lane;
+    int not_anchor = (d_is_anchor[bt] == 0);
+    int n_groups = n_embd / group_size;
+    int g = c / group_size;
+    const float* dyn_t = dynamic + (size_t)bt * (size_t)(4 * n_groups) + (size_t)(side * 2 * n_groups);
+    const float* base_s = base_kernel + (size_t)(side * 2 * n_embd);
+    float w0 = base_s[c] + dyn_t[g];
+    float w1 = base_s[n_embd + c] + dyn_t[n_groups + g];
+    float v0 = hidden[(size_t)bt * n_embd + c];
+    float v1 = not_anchor ? hidden[(size_t)(bt - 1) * n_embd + c] : 0.0f;
+    float v = w0 * v0 + w1 * v1;
+    float amax = __shfl(df2_warp_max32(fabsf(v)), 0, 32);
+    float d = amax / 127.0f;
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int qi = __float2int_rn(v * inv);
+    if (qi > 127) qi = 127;
+    if (qi < -127) qi = -127;
+    int32_t qsum = df2_warp_sum32_i(qi);
+    int q1 = __shfl_down(qi, 1, 32);
+    int q2 = __shfl_down(qi, 2, 32);
+    int q3 = __shfl_down(qi, 3, 32);
+    df2_q8_1_blk* dst = out_q8 + (size_t)bt * nblk + b;
+    if (lane == 0) {
+        dst->d = d;
+        dst->s = qsum;
+    }
+    if ((lane & 3) == 0) {
+        dst->q[lane >> 2] = df2_pack4_i8((int8_t)qi, (int8_t)q1, (int8_t)q2, (int8_t)q3);
+    }
+}
+
+extern "C" __global__ void dflash2_conv_add_packed_v4_k(const float* __restrict__ hidden,
+                                                        const float* __restrict__ dynamic,
+                                                        const float* __restrict__ base_kernel,
+                                                        const int* __restrict__ d_is_anchor,
+                                                        float* __restrict__ x_inout,
+                                                        int n_embd, int group_size, int side) {
+    int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int bt = blockIdx.y;
+    int n4 = n_embd >> 2;
+    if (c4 >= n4) return;
+    int c = c4 << 2;
+    int not_anchor = (d_is_anchor[bt] == 0);
+    int n_groups = n_embd / group_size;
+    int g = c / group_size;
+    const float* dyn_t = dynamic + (size_t)bt * (size_t)(4 * n_groups) + (size_t)(side * 2 * n_groups);
+    const float* base_s = base_kernel + (size_t)(side * 2 * n_embd);
+    float dg0 = dyn_t[g], dg1 = dyn_t[n_groups + g];
+    float4 b0 = reinterpret_cast<const float4*>(base_s)[c4];
+    float4 b1 = reinterpret_cast<const float4*>(base_s + n_embd)[c4];
+    float4 v0 = reinterpret_cast<const float4*>(hidden + (size_t)bt * n_embd)[c4];
+    float4 v1 = not_anchor ? reinterpret_cast<const float4*>(hidden + (size_t)(bt - 1) * n_embd)[c4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 cur = reinterpret_cast<const float4*>(x_inout + (size_t)bt * n_embd)[c4];
+    cur.x += (b0.x + dg0) * v0.x + (b1.x + dg1) * v1.x;
+    cur.y += (b0.y + dg0) * v0.y + (b1.y + dg1) * v1.y;
+    cur.z += (b0.z + dg0) * v0.z + (b1.z + dg1) * v1.z;
+    cur.w += (b0.w + dg0) * v0.w + (b1.w + dg1) * v1.w;
+    reinterpret_cast<float4*>(x_inout + (size_t)bt * n_embd)[c4] = cur;
+}
+
+extern "C" __global__ void dflash2_conv_add_packed_k(const float* __restrict__ hidden,
+                                                     const float* __restrict__ dynamic,
+                                                     const float* __restrict__ base_kernel,
+                                                     const int* __restrict__ d_is_anchor,
+                                                     float* __restrict__ x_inout,
+                                                     int n_embd, int group_size, int side) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int bt = blockIdx.y;
+    if (c >= n_embd) return;
+    int not_anchor = (d_is_anchor[bt] == 0);
+    int n_groups = n_embd / group_size;
+    int g = c / group_size;
+    const float* dyn_t = dynamic + (size_t)bt * (size_t)(4 * n_groups) + (size_t)(side * 2 * n_groups);
+    const float* base_s = base_kernel + (size_t)(side * 2 * n_embd);
+    float w0 = base_s[c] + dyn_t[g];
+    float w1 = base_s[n_embd + c] + dyn_t[n_groups + g];
+    float v0 = hidden[(size_t)bt * n_embd + c];
+    float v1 = not_anchor ? hidden[(size_t)(bt - 1) * n_embd + c] : 0.0f;
+    x_inout[(size_t)bt * n_embd + c] += w0 * v0 + w1 * v1;
+}
+
+extern "C" __global__ void dflash2_gather_pred_f32_k(const float* __restrict__ src,
+                                                     float* __restrict__ dst,
+                                                     const int* __restrict__ d_idx,
+                                                     int n_embd) {
+    int j4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = blockIdx.y;
+    int n4 = n_embd >> 2;
+    if (j4 >= n4) return;
+    int srow = d_idx[row];
+    reinterpret_cast<float4*>(dst + (size_t)row * n_embd)[j4] =
+        reinterpret_cast<const float4*>(src + (size_t)srow * n_embd)[j4];
+}
+
+extern "C" __global__ void dflash2_select_path_packed_k(const int* __restrict__ cand_ids,
+                                                        const float* __restrict__ cand_vals,
+                                                        const float* __restrict__ h_proj,
+                                                        const uint16_t* __restrict__ pred_cb,
+                                                        const uint16_t* __restrict__ succ_cb,
+                                                        const int* __restrict__ d_u_off,
+                                                        const int* __restrict__ d_u_len,
+                                                        const int* __restrict__ d_p_off,
+                                                        int* __restrict__ d_draft_toks,
+                                                        int rank, float softcap) {
+    int tid = threadIdx.x;
+    int u = blockIdx.x;
+    int uoff = d_u_off[u];
+    int K_len = d_u_len[u];
+    int poff = d_p_off[u];
+    if (K_len <= 1) return;
+    int* out_toks = d_draft_toks + uoff;
+    const int* cids = cand_ids + poff * 16;
+    const float* cvals = cand_vals + poff * 16;
+    const float* hp_base = h_proj + (size_t)poff * rank;
+
+    __shared__ float cond_s[256];
+    __shared__ float scores_s[16];
+    __shared__ int prev_tok;
+
+    if (tid == 0) prev_tok = out_toks[0];
+    __syncthreads();
+
+    for (int slot = 1; slot < K_len; ++slot) {
+        int pt = prev_tok;
+        const float* hp = hp_base + (size_t)(slot - 1) * rank;
+        const uint16_t* pb = pred_cb + (size_t)pt * rank;
+        if (tid < rank) {
+            cond_s[tid] = df2_bf16_f32(pb[tid]) * hp[tid];
+        }
+        __syncthreads();
+
+        int cand_idx = tid >> 4;
+        int lane16 = tid & 15;
+        int cid = cids[(slot - 1) * 16 + cand_idx];
+        const uint16_t* sb = succ_cb + (size_t)cid * rank;
+        float dot = 0.0f;
+        if ((rank & 3) == 0) {
+            const uint2* sb2 = reinterpret_cast<const uint2*>(sb);
+            const float4* cs4 = reinterpret_cast<const float4*>(cond_s);
+            int rank4 = rank >> 2;
+            for (int r4 = lane16; r4 < rank4; r4 += 16) {
+                uint2 w = sb2[r4];
+                float4 c = cs4[r4];
+                dot = fmaf(df2_bf16_f32((uint16_t)(w.x & 0xFFFFu)), c.x, dot);
+                dot = fmaf(df2_bf16_f32((uint16_t)(w.x >> 16)), c.y, dot);
+                dot = fmaf(df2_bf16_f32((uint16_t)(w.y & 0xFFFFu)), c.z, dot);
+                dot = fmaf(df2_bf16_f32((uint16_t)(w.y >> 16)), c.w, dot);
+            }
+        } else {
+            for (int r = lane16; r < rank; r += 16) {
+                dot = fmaf(df2_bf16_f32(sb[r]), cond_s[r], dot);
+            }
+        }
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            dot += __shfl_down(dot, off, 16);
+        }
+        if (lane16 == 0) {
+            float sc = cvals[(slot - 1) * 16 + cand_idx] + dot;
+            if (softcap > 0.0f) sc = softcap * tanhf(sc / softcap);
+            scores_s[cand_idx] = sc;
+        }
+        __syncthreads();
+
+        if (tid < 16) {
+            float my_s = scores_s[tid];
+            float bv = my_s;
+            int bi = tid;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                float ov = __shfl_down(bv, off, 16);
+                int oi = __shfl_down(bi, off, 16);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (tid == 0) {
+                int chosen = cids[(slot - 1) * 16 + bi];
+                out_toks[slot] = chosen;
+                prev_tok = chosen;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" int rad_dflash2_conv_packed(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, const int* d_is_anchor, float* out, int n_embd, int group_size, int side, int B) {
+    dflash2_conv_packed_k<<<dim3((n_embd + 255) / 256, B), dim3(256), 0, s>>>(hidden, dynamic, base_kernel, d_is_anchor, out, n_embd, group_size, side);
+    return 0;
+}
+
+extern "C" int rad_dflash2_conv_packed_q8(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, const int* d_is_anchor, void* out_q8, int n_embd, int group_size, int side, int B) {
+    if ((n_embd & 31) != 0 || B <= 0) return 1;
+    int nblk = n_embd >> 5;
+    dflash2_conv_packed_q8_k<<<dim3((nblk + 3) / 4, B), dim3(128), 0, s>>>(hidden, dynamic, base_kernel, d_is_anchor, reinterpret_cast<df2_q8_1_blk*>(out_q8), n_embd, group_size, side);
+    return 0;
+}
+
+extern "C" int rad_dflash2_conv_add_packed(hipStream_t s, const float* hidden, const float* dynamic, const float* base_kernel, const int* d_is_anchor, float* x_inout, int n_embd, int group_size, int side, int B) {
+    if ((n_embd & 3) == 0 && (group_size & 3) == 0) {
+        int n4 = n_embd >> 2;
+        dflash2_conv_add_packed_v4_k<<<dim3((n4 + 255) / 256, B), dim3(256), 0, s>>>(hidden, dynamic, base_kernel, d_is_anchor, x_inout, n_embd, group_size, side);
+    } else {
+        dflash2_conv_add_packed_k<<<dim3((n_embd + 255) / 256, B), dim3(256), 0, s>>>(hidden, dynamic, base_kernel, d_is_anchor, x_inout, n_embd, group_size, side);
+    }
+    return 0;
+}
+
+extern "C" int rad_dflash2_gather_pred_f32(hipStream_t s, const float* src, float* dst, const int* d_idx, int n_embd, int n_pred) {
+    if ((n_embd & 3) != 0 || n_pred <= 0) return 1;
+    int n4 = n_embd >> 2;
+    dflash2_gather_pred_f32_k<<<dim3((n4 + 255) / 256, n_pred), dim3(256), 0, s>>>(src, dst, d_idx, n_embd);
+    return 0;
+}
+
+extern "C" int rad_dflash2_select_path_packed(hipStream_t s, const int* cand_ids, const float* cand_vals, const float* h_proj, const uint16_t* pred_cb, const uint16_t* succ_cb, const int* d_u_off, const int* d_u_len, const int* d_p_off, int* d_draft_toks, int n_users, int rank, float softcap) {
+    dflash2_select_path_packed_k<<<dim3(n_users), dim3(256), 0, s>>>(cand_ids, cand_vals, h_proj, pred_cb, succ_cb, d_u_off, d_u_len, d_p_off, d_draft_toks, rank, softcap);
+    return 0;
+}
+
 extern "C" int rad_dspark_swiglu_q8(hipStream_t s, const float* gate, const float* up, void* out_q8, int k, int B) {
     int nblk = k >> 5;
     dspark_swiglu_q8_k<<<dim3((nblk + 3) / 4, B), dim3(128), 0, s>>>(gate, up, (df2_q8_1_blk*)out_q8, k);
@@ -1250,8 +1504,23 @@ __global__ void df2_gu_act_q8_nt_k(
     }
 }
 
+extern "C" int rad_rocm_qkv_q8_wmma_b16_32(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* Xq, float* yq, float* yk, float* yv, int n_q, int n_kv, int k, int B);
+extern "C" int rad_rocm_pair_q8_wmma_b16_32(hipStream_t s, const uint8_t* wa, const uint8_t* wb, const void* Xq, float* ya, float* yb, int n_a, int n_b, int k, int B);
+extern "C" int rad_rocm_gu_act_q8_wmma_b16_32(hipStream_t s, const uint8_t* wg, const uint8_t* wu, const void* Xq, void* act_q8, int n_ff, int k, int B, int act_kind);
+
+static inline int df2_q8_wmma_min_b() {
+    static int v = -1;
+    if (v < 0) {
+        const char* ev = getenv("RAD_Q8_WMMA_MIN_B");
+        v = (ev && ev[0]) ? atoi(ev) : 9;
+    }
+    return v;
+}
+
 extern "C" int rad_dflash2_qkv_q8_rocm(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k, float* v, int n_q, int n_kv, int k_dim, int b) {
-    if (k_dim <= 0 || (k_dim & 31) != 0 || b < 1 || b > 16) return 1;
+    if (k_dim <= 0 || (k_dim & 31) != 0 || b < 1) return 1;
+    if (b >= df2_q8_wmma_min_b() && b <= 128 && rad_rocm_qkv_q8_wmma_b16_32(s, wq, wk, wv, xq, q, k, v, n_q, n_kv, k_dim, b) == 0) return 0;
+    if (b > 16) return 1;
     dim3 g((n_q + 15) / 16 + 2 * ((n_kv + 15) / 16), 1), th(256);
     const df2_q8_1_blk* xqb = reinterpret_cast<const df2_q8_1_blk*>(xq);
     switch (b) {
@@ -1276,7 +1545,9 @@ extern "C" int rad_dflash2_qkv_q8_rocm(hipStream_t s, const uint8_t* wq, const u
 }
 
 extern "C" int rad_dflash2_pair_q8_rocm(hipStream_t s, const uint8_t* wa, const uint8_t* wb, const void* xq, float* ya, float* yb, int n_a, int n_b, int k_dim, int b) {
-    if (k_dim <= 0 || (k_dim & 31) != 0 || b < 1 || b > 16) return 1;
+    if (k_dim <= 0 || (k_dim & 31) != 0 || b < 1) return 1;
+    if (b >= df2_q8_wmma_min_b() && b <= 128 && rad_rocm_pair_q8_wmma_b16_32(s, wa, wb, xq, ya, yb, n_a, n_b, k_dim, b) == 0) return 0;
+    if (b > 16) return 1;
     dim3 g((n_a + 15) / 16 + (n_b + 15) / 16, 1), th(256);
     const df2_q8_1_blk* xqb = reinterpret_cast<const df2_q8_1_blk*>(xq);
     switch (b) {
@@ -1301,7 +1572,9 @@ extern "C" int rad_dflash2_pair_q8_rocm(hipStream_t s, const uint8_t* wa, const 
 }
 
 extern "C" int rad_dflash2_gu_act_q8_rocm(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind) {
-    if (k_dim <= 0 || (n_ff & 31) != 0 || (k_dim & 31) != 0 || b < 1 || b > 16) return 1;
+    if (k_dim <= 0 || (n_ff & 31) != 0 || (k_dim & 31) != 0 || b < 1) return 1;
+    if (b >= df2_q8_wmma_min_b() && b <= 128 && rad_rocm_gu_act_q8_wmma_b16_32(s, w_gate, w_up, xq, act_q8, n_ff, k_dim, b, act_kind) == 0) return 0;
+    if (b > 16) return 1;
     dim3 g((n_ff + 31) / 32, 1), th(512);
     const df2_q8_1_blk* xqb = reinterpret_cast<const df2_q8_1_blk*>(xq);
     df2_q8_1_blk* oqb = reinterpret_cast<df2_q8_1_blk*>(act_q8);

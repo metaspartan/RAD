@@ -162,6 +162,9 @@ int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind, void* stre
 int hipStreamCreate(void** s) {
     return (int)cudaStreamCreate((cudaStream_t*)s);
 }
+int hipStreamDestroy(void* s) {
+    return (int)cudaStreamDestroy((cudaStream_t)s);
+}
 int hipStreamSynchronize(void* s) {
 #if defined(__aarch64__) && defined(__linux__)
     (void)wfet_park_stream(s);

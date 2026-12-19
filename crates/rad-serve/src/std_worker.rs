@@ -328,6 +328,8 @@ struct StdActiveSlot {
     recent: Vec<i32>,
     started_at: Instant,
     spec_acc_ema: f32,
+    spec_ema_m: f32,
+    spec_ema_t: f32,
     spec_rounds: u32,
     spec_wide: bool,
     spec_narrow: bool,
@@ -537,7 +539,8 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
     if max_seqs >= 4 && engine.cfg.n_expert >= 64 {
         engine.warm_multi_graphs(&[4, 8]);
         if let Some(ref mut dr) = ubtree {
-            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 4), (3, 4), (4, 4), (2, 6), (3, 6), (4, 6), (5, 4), (6, 4), (7, 4), (8, 4), (5, 6), (6, 6), (7, 6), (8, 6)]);
+            dr.share_stream(engine.hip_stream());
+            engine.warm_multi_verify_graphs(dr, &[(1, 3), (1, 4), (1, 8), (2, 8), (3, 8), (4, 8), (5, 6), (6, 5), (7, 3), (8, 3), (7, 4), (8, 4), (2, 4), (3, 4), (4, 4), (5, 4), (6, 4)]);
         }
     }
     Ok(LoadedStdEngine { engine, ubtree, mtp, vision, max_seqs, suffix_enabled })
@@ -590,6 +593,11 @@ pub(crate) fn run_standard_worker(
             let _ = dr.enable_multi(max_seqs);
         }
     }
+    if tp_ref.is_none() {
+        if let Some(ref mut dr) = ubtree {
+            dr.share_stream(engine.hip_stream());
+        }
+    }
     if engine.max_batch >= 128 && engine.max_ctx > 130 && !cfg!(target_os = "macos") {
         let wn = if engine.max_batch >= 4096 && engine.max_ctx > 8200 { 8192usize } else { engine.max_batch.min(4096).min(engine.max_ctx.saturating_sub(2)) };
         let warm_toks = vec![1i32; wn];
@@ -603,7 +611,7 @@ pub(crate) fn run_standard_worker(
             engine.warm_multi_graphs(&[4, 8]);
         }
         if let Some(ref mut dr) = ubtree {
-            engine.warm_multi_verify_graphs(dr, &[(2, 2), (3, 2), (4, 2), (2, 4), (3, 4), (4, 4), (2, 6), (3, 6), (4, 6), (5, 4), (6, 4), (7, 4), (8, 4), (5, 6), (6, 6), (7, 6), (8, 6)]);
+            engine.warm_multi_verify_graphs(dr, &[(1, 3), (1, 4), (1, 8), (2, 8), (3, 8), (4, 8), (5, 6), (6, 5), (7, 3), (8, 3), (7, 4), (8, 4), (2, 4), (3, 4), (4, 4), (5, 4), (6, 4)]);
         }
     }
     let _ = ready_tx.send(());
@@ -861,10 +869,12 @@ pub(crate) fn run_standard_worker(
                 let quiet_lim = if free_seqs.len() >= 32 { 5u8 } else { 2u8 };
                 let mut quiet = 0u8;
                 for _ in 0..max_polls {
+                    if pending.len() >= free_seqs.len() { break; }
                     let before = pending.len();
-                    std::thread::sleep(std::time::Duration::from_millis(if before == 1 { 2 } else { 3 }));
+                    std::thread::sleep(std::time::Duration::from_millis(if before == 1 { 2 } else { 1 }));
                     while let Ok(job) = rx.try_recv() { pending.push(job); }
                     if pending.len() >= 2 { last_multi_at = Some(Instant::now()); }
+                    if pending.len() >= free_seqs.len() { break; }
                     if pending.len() == before { quiet += 1; if before == 1 || quiet >= quiet_lim { break; } } else { quiet = 0; }
                 }
             }
@@ -933,7 +943,15 @@ pub(crate) fn run_standard_worker(
                             metrics.prefill_us_total.fetch_add((pp_s * 1e6 / take_n as f64) as u64, Ordering::Relaxed);
                             metrics.observe_ttft(pp_s);
                             ui.on_slot_prefill_done(seq, prompt_n, 0, pp_ms, "none");
-                            active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: want_ubt_batch, mtp_synced: false, suffix: None, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_rounds: 0, spec_wide: false, spec_narrow: false, in_thinking: false, think_toks: 0, first_emitted: false });
+                            let suffix = if runtime_spec_enabled {
+                                let mut si = SuffixIndex::new();
+                                si.index_prompt(&job.prompt_ids);
+                                si.push(cur_tok);
+                                Some(si)
+                            } else {
+                                None
+                            };
+                            active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: want_ubt_batch, mtp_synced: false, suffix, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_ema_m: 1.4, spec_ema_t: 2.0, spec_rounds: 0, spec_wide: false, spec_narrow: false, in_thinking: false, think_toks: 0, first_emitted: false });
                         }
                         metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
                         while let Ok(job) = rx.try_recv() { pending.push(job); }
@@ -948,7 +966,34 @@ pub(crate) fn run_standard_worker(
             }
         }
 
-        while !pending.is_empty() && !free_seqs.is_empty() {
+        let mixed_pf_on = std::env::var("RAD_MIXED_PREFILL_DECODE").map(|v| v == "1").unwrap_or(false);
+        let defer_pending_to_mixed = mixed_pf_on
+            && prefilling.is_empty()
+            && tp_ref.is_none()
+            && !active.is_empty()
+            && !pending.is_empty()
+            && !free_seqs.is_empty()
+            && runtime_spec_enabled
+            && engine.supports_multi_spec()
+            && ubtree.as_ref().map(|dr| {
+                active.len() < dr.multi_max_seqs()
+                    && active.iter().all(|slot| {
+                        slot.ubtree_synced
+                            && slot.seq < dr.multi_max_seqs()
+                            && slot.grammar.is_none()
+                            && (slot.greedy || (slot.job.sampling.repetition_penalty - 1.0).abs() < 1e-4)
+                            && engine.seq_pos(slot.seq) + dr.block_size + 2 < engine.slot_max_ctx(slot.seq)
+                            && dr.slot_ctx_len(slot.seq) + dr.block_size + 2 < dr.slot_max_ctx(slot.seq)
+                    })
+                    && pending[0].prompt_ids.len() >= 1
+                    && pending[0].prompt_ids.len() <= 512
+                    && pending[0].images.is_empty()
+                    && !pending[0].echo_logprobs
+                    && !pending[0].json_grammar
+                    && (pending[0].sampling.is_greedy() || (pending[0].sampling.repetition_penalty - 1.0).abs() < 1e-4)
+            }).unwrap_or(false);
+
+        while !defer_pending_to_mixed && !pending.is_empty() && !free_seqs.is_empty() {
             let mut job = pending.remove(0);
             let mut prompt_n = job.prompt_ids.len();
             if rt_cfg.smart_unload_enabled && prompt_n >= 65536 {
@@ -1897,7 +1942,7 @@ pub(crate) fn run_standard_worker(
                 "none"
             };
             ui.on_slot_prefill_done(seq, prompt_n, cached_n, pp_ms, slot_spec);
-            let suffix = if suffix_enabled && runtime_spec_enabled && grammar.is_none() {
+            let suffix = if runtime_spec_enabled && grammar.is_none() {
                 let mut si = SuffixIndex::new();
                 si.index_prompt(&job.prompt_ids);
                 si.push(cur_tok);
@@ -1929,6 +1974,8 @@ pub(crate) fn run_standard_worker(
                 recent: init_recent,
                 started_at: early_decode_start.unwrap_or_else(Instant::now),
                 spec_acc_ema: 0.0,
+                spec_ema_m: 1.4,
+                spec_ema_t: 2.0,
                 spec_rounds: 0,
                 spec_wide: false,
                 spec_narrow: false,
@@ -2006,6 +2053,8 @@ pub(crate) fn run_standard_worker(
                         recent: Vec::new(),
                         started_at: Instant::now(),
                         spec_acc_ema: 0.0,
+                        spec_ema_m: 1.4,
+                        spec_ema_t: 2.0,
                         spec_rounds: 0,
                         spec_wide: false,
                         spec_narrow: false,
@@ -2038,6 +2087,7 @@ pub(crate) fn run_standard_worker(
             continue;
         }
 
+        let before_drain = active.len();
         let mut keep: Vec<StdActiveSlot> = Vec::with_capacity(active.len());
         for mut slot in active.drain(..) {
             if slot.first_emitted {
@@ -2111,15 +2161,322 @@ pub(crate) fn run_standard_worker(
             continue;
         }
 
+        if active.len() < before_drain
+            && active.len() < 8
+            && pending.is_empty()
+            && !free_seqs.is_empty()
+            && prefilling.is_empty()
+            && last_multi_at.map(|t| t.elapsed() < std::time::Duration::from_secs(2)).unwrap_or(false)
+        {
+            for _ in 0..10 {
+                while let Ok(job) = rx.try_recv() {
+                    pending.push(job);
+                }
+                if !pending.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(150));
+            }
+        }
+        while let Ok(job) = rx.try_recv() {
+            pending.push(job);
+        }
+        if mixed_pf_on
+            && prefilling.is_empty()
+            && tp_ref.is_none()
+            && active.len() >= 4
+            && !pending.is_empty()
+            && !free_seqs.is_empty()
+            && runtime_spec_enabled
+            && engine.supports_multi_spec()
+            && ubtree.as_ref().map(|dr| {
+                active.len() < dr.multi_max_seqs()
+                    && active.iter().any(|slot| slot.emitted + 1 < slot.job.max_tokens)
+                    && active.iter().all(|slot| {
+                        slot.ubtree_synced
+                            && slot.seq < dr.multi_max_seqs()
+                            && slot.grammar.is_none()
+                            && (slot.greedy || (slot.job.sampling.repetition_penalty - 1.0).abs() < 1e-4)
+                            && engine.seq_pos(slot.seq) + dr.block_size + 2 < engine.slot_max_ctx(slot.seq)
+                            && dr.slot_ctx_len(slot.seq) + dr.block_size + 2 < dr.slot_max_ctx(slot.seq)
+                    })
+            }).unwrap_or(false)
+        {
+            free_seqs.sort_unstable_by(|a, b| b.cmp(a));
+            let mut take_n = 0usize;
+            let mut sum_pf = 0usize;
+            let lim_n = pending.len().min(free_seqs.len()).min(4);
+            let dr_max_s = ubtree.as_ref().unwrap().multi_max_seqs();
+            for j in pending.iter().take(lim_n) {
+                let pn = j.prompt_ids.len();
+                let cand_seq = free_seqs[free_seqs.len() - 1 - take_n];
+                if pn == 0
+                    || pn > 512
+                    || pn + 64 >= engine.slot_max_ctx(cand_seq)
+                    || cand_seq >= dr_max_s
+                    || !j.images.is_empty()
+                    || j.echo_logprobs
+                    || j.json_grammar
+                    || !(j.sampling.is_greedy() || (j.sampling.repetition_penalty - 1.0).abs() < 1e-4)
+                    || sum_pf + pn > engine.max_batch.min(1024).saturating_sub(36)
+                {
+                    break;
+                }
+                sum_pf += pn;
+                take_n += 1;
+            }
+            if take_n >= 1 {
+                active.sort_unstable_by_key(|s| s.seq);
+                let n_dec = active.len();
+                let dr = ubtree.as_mut().unwrap();
+                let mut pf_jobs: Vec<GenJob> = pending.drain(..take_n).collect();
+                let pf_seqs: Vec<usize> = (0..take_n).map(|_| free_seqs.pop().unwrap()).collect();
+                engine.clear_gpu_in_place_snap();
+                if let Some(ls) = last_snap.take() {
+                    if ls.target.kv_in_place {
+                        crate::mflash_hook::mflash_spill_in_place(mflash.as_ref(), engine, Some(dr), mtp.as_ref(), ls, &metrics, &ui);
+                    } else {
+                        last_snap = Some(ls);
+                    }
+                }
+                let dec_seqs: Vec<usize> = active.iter().map(|s| s.seq).collect();
+                let anchor_toks: Vec<i32> = active.iter().map(|s| s.cur_tok).collect();
+                let pos0s: Vec<usize> = dec_seqs.iter().map(|&sq| engine.seq_pos(sq)).collect();
+                let b_dec_lim = match n_dec {
+                    7 => 32usize,
+                    6 => 30usize,
+                    5 => 26usize,
+                    4 => 22usize,
+                    3 => 16usize,
+                    2 => 12usize,
+                    _ => 4usize,
+                };
+                let env_mk = std::env::var("RAD_HETERO_MAX_K").ok().and_then(|v| v.parse::<usize>().ok());
+                let def_mk = match n_dec { 8 => 5, 7 => 6, _ => 8 };
+                let hetero_max_k = env_mk.unwrap_or(def_mk).clamp(4, 16).min(dr.block_size);
+                let mut caps = Vec::with_capacity(n_dec);
+                let mut probs = Vec::with_capacity(n_dec);
+                let mut k_vec = Vec::with_capacity(n_dec);
+                let mut sum_k = 0usize;
+                for u in 0..n_dec {
+                    let avail_c = engine.slot_max_ctx(dec_seqs[u]).saturating_sub(pos0s[u] + 2);
+                    let rem_t = active[u].job.max_tokens.saturating_sub(active[u].emitted).max(1);
+                    let cu = hetero_max_k.min(avail_c).min(rem_t).max(1);
+                    caps.push(cu);
+                    probs.push((active[u].spec_ema_m / active[u].spec_ema_t.max(1e-3)).clamp(0.15, 0.96));
+                    let init_k = 2usize.min(cu).max(1);
+                    k_vec.push(init_k);
+                    sum_k += init_k;
+                }
+                while sum_k < b_dec_lim {
+                    let mut best_u: Option<usize> = None;
+                    let mut best_g = -1.0f32;
+                    for u in 0..n_dec {
+                        if k_vec[u] < caps[u] {
+                            let g = probs[u].powi(k_vec[u] as i32);
+                            if g > best_g {
+                                best_g = g;
+                                best_u = Some(u);
+                            }
+                        }
+                    }
+                    if let Some(u) = best_u {
+                        k_vec[u] += 1;
+                        sum_k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let draft_k = (*k_vec.iter().max().unwrap_or(&4)).clamp(2, dr.block_size);
+                let dec_sample_cfgs: Vec<Option<(f32, i32, f32, f32, u64)>> = active.iter_mut().map(|slot| {
+                    if slot.greedy {
+                        None
+                    } else {
+                        let sd = slot.job.sampling.seed;
+                        slot.job.sampling.seed = sd.wrapping_add(draft_k as u64 + 8);
+                        Some((slot.job.sampling.temperature, slot.job.sampling.top_k as i32, slot.job.sampling.top_p, slot.job.sampling.min_p, sd))
+                    }
+                }).collect();
+                let pf_sample_cfgs: Vec<Option<(f32, i32, f32, f32, u64)>> = pf_jobs.iter_mut().map(|job| {
+                    if job.sampling.is_greedy() && !job.json_grammar {
+                        None
+                    } else {
+                        let sd = job.sampling.seed;
+                        job.sampling.seed = sd.wrapping_add(1);
+                        Some((job.sampling.temperature, job.sampling.top_k as i32, job.sampling.top_p, job.sampling.min_p, sd))
+                    }
+                }).collect();
+                metrics.requests_prefilling.store(take_n as i64, Ordering::Relaxed);
+                for (idx, j) in pf_jobs.iter().enumerate() {
+                    ui.on_slot_prefill_start(pf_seqs[idx], j.endpoint, j.prompt_ids.len(), j.max_tokens);
+                }
+                let pf_slices: Vec<&[i32]> = pf_jobs.iter().map(|j| j.prompt_ids.as_slice()).collect();
+                let mix_res = (|| -> anyhow::Result<(Vec<Vec<i32>>, Vec<i32>, Vec<usize>, Vec<i32>, f64)> {
+                    let mut dec_chains = if let Some(ch) = dr.draft_multi_packed(&dec_seqs, &anchor_toks, &k_vec, &mut engine)? {
+                        ch
+                    } else {
+                        let mut ch = dr.draft_multi(&dec_seqs, &anchor_toks, &mut engine, draft_k)?;
+                        for u in 0..n_dec { ch[u].truncate(k_vec[u].max(1)); }
+                        ch
+                    };
+                    let mut dec_offs = Vec::with_capacity(n_dec);
+                    let mut cur_o = 0usize;
+                    for u in 0..n_dec {
+                        let avail = engine.slot_max_ctx(dec_seqs[u]).saturating_sub(pos0s[u] + 2).max(1);
+                        let lim = avail.min(dec_chains[u].len()).max(1);
+                        dec_chains[u].truncate(lim);
+                        dec_offs.push(cur_o);
+                        cur_o += dec_chains[u].len();
+                    }
+                    let t_f0 = Instant::now();
+                    let (dec_preds, pf_first_toks) = engine.mixed_verify_and_prefill(&dec_seqs, &dec_chains, &dec_sample_cfgs, &pf_seqs, &pf_slices, &pf_sample_cfgs, Some(dr))?;
+                    let pp_ms = t_f0.elapsed().as_secs_f64() * 1000.0;
+                    let k_used: Vec<usize> = dec_chains.iter().map(|c| c.len()).collect();
+                    let mut acc_lens = Vec::with_capacity(n_dec);
+                    let mut acc_tokens: Vec<Vec<i32>> = Vec::with_capacity(n_dec);
+                    let mut extras: Vec<Vec<i32>> = Vec::with_capacity(n_dec);
+                    let mut last_preds = Vec::with_capacity(n_dec);
+                    for u in 0..n_dec {
+                        let slot = &active[u];
+                        let ch = &dec_chains[u];
+                        let pr = &dec_preds[u];
+                        let mut n_acc = 1usize;
+                        let mut ex = Vec::with_capacity(ch.len());
+                        for j in 0..ch.len() - 1 {
+                            let p = pr[j];
+                            if p == ch[j + 1]
+                                && (slot.job.ignore_eos || !engine.is_eos(p))
+                                && slot.emitted + ex.len() + 1 < slot.job.max_tokens
+                                && pos0s[u] + n_acc + 1 < engine.slot_max_ctx(dec_seqs[u])
+                            {
+                                ex.push(p);
+                                n_acc += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        last_preds.push(pr[n_acc - 1]);
+                        acc_lens.push(n_acc);
+                        acc_tokens.push(ch[..n_acc].to_vec());
+                        extras.push(ex);
+                    }
+                    engine.commit_multi_chains_async(&dec_seqs, &dec_offs, &acc_lens, &acc_tokens)?;
+                    dr.inject_accepted_multi_dev(&engine, &dec_seqs, &dec_offs, &acc_lens, &pos0s)?;
+                    Ok((extras, last_preds, k_used, pf_first_toks, pp_ms))
+                })();
+                metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                match mix_res {
+                    Ok((extras, last_preds, k_used, pf_first_toks, pp_ms)) => {
+                        let pp_s = pp_ms / 1000.0;
+                        let mut next_active = Vec::with_capacity(n_dec + take_n);
+                        for (((mut slot, ex), last_pred), ku) in active.drain(..).zip(extras.into_iter()).zip(last_preds.into_iter()).zip(k_used.into_iter()) {
+                            let round_acc = (ex.len() + 1) as u64;
+                            slot.spec_acc_ema = if slot.spec_rounds == 0 { round_acc as f32 } else { 0.7 * slot.spec_acc_ema + 0.3 * round_acc as f32 };
+                            if ku >= 2 {
+                                let m = ex.len() as f32;
+                                let t = if round_acc as usize >= ku { (ku - 1) as f32 } else { round_acc as f32 };
+                                slot.spec_ema_m = slot.spec_ema_m * 0.75 + m;
+                                slot.spec_ema_t = slot.spec_ema_t * 0.75 + t;
+                            }
+                            slot.spec_rounds += 1;
+                            metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
+                            metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
+                            if let Some(ref mut si) = slot.suffix {
+                                si.extend(&ex);
+                                si.push(last_pred);
+                            }
+                            let mut cancelled = false;
+                            for tok in ex {
+                                if slot.job.tx.send(GenEvent::Token(tok as u32)).is_err() {
+                                    cancelled = true;
+                                    break;
+                                }
+                                slot.recent.push(tok);
+                                slot.emitted += 1;
+                                metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                            if cancelled {
+                                metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
+                                ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
+                                let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
+                                engine.reset_seq(slot.seq);
+                                free_seqs.push(slot.seq);
+                            } else {
+                                ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
+                                if Some(last_pred) == think_open_id {
+                                    slot.in_thinking = true;
+                                    slot.think_toks = 0;
+                                } else if Some(last_pred) == think_close_id {
+                                    slot.in_thinking = false;
+                                } else if slot.in_thinking {
+                                    slot.think_toks += 1;
+                                }
+                                slot.cur_tok = last_pred;
+                                next_active.push(slot);
+                            }
+                        }
+                        for (idx, (job, cur_tok)) in pf_jobs.into_iter().zip(pf_first_toks.into_iter()).enumerate() {
+                            let seq = pf_seqs[idx];
+                            let prompt_n = job.prompt_ids.len();
+                            let greedy = job.sampling.is_greedy() && !job.json_grammar;
+                            let _ = job.tx.send(GenEvent::Prefill { prompt_n, cached_n: 0, pp_ms });
+                            metrics.prompt_tokens_total.fetch_add(prompt_n as u64, Ordering::Relaxed);
+                            metrics.prefill_us_total.fetch_add((pp_s * 1e6 / take_n as f64) as u64, Ordering::Relaxed);
+                            metrics.observe_ttft(pp_s);
+                            ui.on_slot_prefill_done(seq, prompt_n, 0, pp_ms, "none");
+                            let suffix = if runtime_spec_enabled {
+                                let mut si = SuffixIndex::new();
+                                si.index_prompt(&job.prompt_ids);
+                                si.push(cur_tok);
+                                Some(si)
+                            } else {
+                                None
+                            };
+                            next_active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: true, mtp_synced: false, suffix, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_ema_m: 1.4, spec_ema_t: 2.0, spec_rounds: 0, spec_wide: false, spec_narrow: false, in_thinking: false, think_toks: 0, first_emitted: false });
+                        }
+                        active = next_active;
+                        metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("mixed_verify_and_prefill fallback: {e}");
+                        for sq in pf_seqs {
+                            engine.reset_seq(sq);
+                            free_seqs.push(sq);
+                        }
+                        for j in pf_jobs.into_iter().rev() {
+                            pending.insert(0, j);
+                        }
+                    }
+                }
+            }
+        }
+        if !pending.is_empty() && !free_seqs.is_empty() {
+            continue;
+        }
+
         if active.len() == 1 && active[0].seq == 0 && active[0].ubtree_synced && ubtree.is_some() && (pending.is_empty() || free_seqs.is_empty()) {
             let dr = ubtree.as_mut().unwrap();
             let slot = &mut active[0];
-            let base_nodes = if ubtree_nodes >= 2 { ubtree_nodes } else { dr.default_tree_nodes };
+            let env_ubt_nodes = std::env::var("RAD_UBTREE_NODES").ok().and_then(|v| v.parse::<usize>().ok());
+            let base_nodes = if ubtree_nodes >= 2 {
+                ubtree_nodes
+            } else if let Some(en) = env_ubt_nodes.filter(|&v| v >= 2) {
+                en
+            } else if engine.has_gdn() && !cfg!(target_os = "macos") {
+                dr.default_tree_nodes.min(6)
+            } else {
+                dr.default_tree_nodes
+            };
             let allow_wide = !engine.has_gdn();
             let wide_n = std::env::var("RAD_WIDE_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if dr.block_size >= 16 { 12 } else { 8 });
             let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
+            let very_narrow_n = std::env::var("RAD_VERY_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3);
             let n_nodes = if ubtree_nodes < 2 && allow_wide && !cfg!(target_os = "macos") && wide_n > base_nodes && slot.spec_wide {
                 wide_n
+            } else if ubtree_nodes < 2 && very_narrow_n < narrow_n && slot.spec_rounds >= 8 && slot.spec_acc_ema < 1.85f32 {
+                very_narrow_n
             } else if ubtree_nodes < 2 && narrow_n < base_nodes && slot.spec_narrow {
                 narrow_n
             } else {
@@ -2144,7 +2501,7 @@ pub(crate) fn run_standard_worker(
                 let step_res = (|| -> anyhow::Result<(Vec<i32>, Vec<i32>, i32, bool)> {
                     let mut used_suffix = false;
                     let is_gdn = engine.has_gdn();
-                    let suf_default = if is_gdn { 8 } else { 12 };
+                    let suf_default = if is_gdn { 6 } else { 12 };
                     let suf_max = std::env::var("RAD_SUFFIX_CAP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(suf_default);
                     let suf_cap = eff_nodes
                         .max(suf_max)
@@ -2161,7 +2518,8 @@ pub(crate) fn run_standard_worker(
                         sp
                     } else {
                         let mut dp = dr.draft_tree(slot.cur_tok, &mut engine, eff_nodes)?;
-                        let graft_max = if is_gdn { 8 } else { 16 };
+                        let g_def = if is_gdn { 6 } else { 16 };
+                        let graft_max = std::env::var("RAD_SINGLE_GRAFT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(g_def);
                         dr.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
                         dp
                     };
@@ -2590,10 +2948,14 @@ pub(crate) fn run_standard_worker(
                 long_k.clamp(2, 8)
             } else {
                 env_k.unwrap_or(match n_u {
-                    1 => dr.block_size,
-                    2 => 6,
-                    3..=4 => env_k_c4.unwrap_or(6),
-                    5..=8 => env_k_c8.unwrap_or(4),
+                    1 => {
+                        let lo_k = std::env::var("RAD_NU1_LO_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3);
+                        if active[0].spec_rounds >= 2 && active[0].spec_acc_ema < 2.5 { lo_k } else { 8 }
+                    }
+                    2..=4 => env_k_c4.unwrap_or(8),
+                    5 => 6,
+                    6 => 5,
+                    7..=8 => env_k_c8.unwrap_or(3),
                     9..=128 => 6,
                     _ => if cfg!(target_os = "macos") { 3 } else { 4 },
                 })
@@ -2619,18 +2981,222 @@ pub(crate) fn run_standard_worker(
                     }
                 })
                 .collect();
-            let mres = (|| -> anyhow::Result<(Vec<Vec<i32>>, Vec<i32>)> {
-                let mut chains = dr.draft_multi(&seqs, &anchor_toks, &mut engine, max_k)?;
-                let mut offsets = Vec::with_capacity(n_u);
-                let mut cur_off = 0usize;
-                for u in 0..n_u {
-                    let avail = engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2).max(1);
-                    let lim = avail.min(chains[u].len()).max(1);
-                    chains[u].truncate(lim);
-                    offsets.push(cur_off);
-                    cur_off += chains[u].len();
-                }
-                let preds = tp_exec(tp_ref, || TpCmd::VerifyMulti { seqs: seqs.clone(), chains: chains.clone() }, || engine.verify_multi_chains(&seqs, &chains, &dr.target_layer_ids, &sample_cfgs))?;
+            let mres = (|| -> anyhow::Result<(Vec<Vec<i32>>, Vec<i32>, Vec<usize>)> {
+                let hetero_on = std::env::var("RAD_HETERO_K").map(|v| v != "0").unwrap_or(true);
+                let env_mk = std::env::var("RAD_HETERO_MAX_K").ok().and_then(|v| v.parse::<usize>().ok());
+                let def_mk = match n_u { 8 => 5, 7 => 6, _ => 8 };
+                let hetero_max_k = env_mk.unwrap_or(def_mk).clamp(4, 16).min(dr.block_size);
+                let hetero_b_c8 = std::env::var("RAD_HETERO_B_C8").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).clamp(16, 64);
+                let hetero_b_c7 = std::env::var("RAD_HETERO_B_C7").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).clamp(14, 56);
+                let hetero_urg_pow = std::env::var("RAD_HETERO_URG_POW").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+                let hetero_init_k = std::env::var("RAD_HETERO_INIT_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 4);
+                let nu26_boost = std::env::var("RAD_NU26_BOOST").map(|v| v == "1").unwrap_or(false);
+                let hetero_min_g = std::env::var("RAD_HETERO_MIN_G").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+                let want_hetero = hetero_on
+                    && env_k.is_none()
+                    && !is_long_multi
+                    && tp_ref.is_none()
+                    && n_u >= 2
+                    && n_u <= 8
+                    && active.iter().any(|s| s.spec_rounds >= 1);
+                let hetero_lens: Option<Vec<usize>> = if want_hetero {
+                    let b_target = match n_u {
+                        8 => hetero_b_c8,
+                        7 => hetero_b_c7,
+                        6 => 32usize,
+                        5 => if nu26_boost { 32usize } else { 28usize },
+                        4 => if nu26_boost { 32usize } else { 24usize },
+                        3 => if nu26_boost { 24usize } else { 18usize },
+                        2 => if nu26_boost { 16usize } else { 14usize },
+                        _ => n_u * max_k,
+                    };
+                    let straggler_boost = std::env::var("RAD_STRAGGLER_BOOST").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(if n_u >= 2 && n_u <= 7 && pending.is_empty() && !free_seqs.is_empty() { 2.5 } else { 0.0 });
+                    let mut caps = Vec::with_capacity(n_u);
+                    let mut probs = Vec::with_capacity(n_u);
+                    let mut urgs = Vec::with_capacity(n_u);
+                    let mut rem_ts = Vec::with_capacity(n_u);
+                    let mut est_st = Vec::with_capacity(n_u);
+                    let mut k_vec = Vec::with_capacity(n_u);
+                    let mut sum_k = 0usize;
+                    for u in 0..n_u {
+                        let avail_c = engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2);
+                        let rem_t = active[u].job.max_tokens.saturating_sub(active[u].emitted).max(1);
+                        let cu = hetero_max_k.min(avail_c).min(rem_t).max(1);
+                        caps.push(cu);
+                        rem_ts.push(rem_t);
+                        let p = (active[u].spec_ema_m / active[u].spec_ema_t.max(1e-3)).clamp(0.15, 0.96);
+                        probs.push(p);
+                        let est_steps = (rem_t as f32) * (1.0 - p).max(0.08);
+                        est_st.push(est_steps);
+                        urgs.push(if hetero_urg_pow > 0.0 { est_steps.powf(hetero_urg_pow) } else { 1.0 });
+                        let init_k = hetero_init_k.min(cu).max(1);
+                        k_vec.push(init_k);
+                        sum_k += init_k;
+                    }
+                    let med_steps = if straggler_boost > 1.0 && n_u >= 3 {
+                        let mut s_st = est_st.clone();
+                        s_st.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        s_st[n_u / 2]
+                    } else {
+                        f32::INFINITY
+                    };
+                    while sum_k < b_target {
+                        let mut best_u: Option<usize> = None;
+                        let mut best_g = -1.0f32;
+                        for u in 0..n_u {
+                            if k_vec[u] < caps[u] {
+                                let sb = if straggler_boost > 1.0 && rem_ts[u] >= 400 && est_st[u] > 1.6 * med_steps && k_vec[u] < 4 { straggler_boost } else { 1.0 };
+                                let g = probs[u].powi(k_vec[u] as i32) * urgs[u] * sb;
+                                if g > best_g {
+                                    best_g = g;
+                                    best_u = Some(u);
+                                }
+                            }
+                        }
+                        if let Some(u) = best_u {
+                            if n_u < 7 && hetero_min_g > 0.0 && best_g < hetero_min_g && sum_k >= n_u * 2 {
+                                break;
+                            }
+                            k_vec[u] += 1;
+                            sum_k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let max_ku = *k_vec.iter().max().unwrap_or(&2);
+                    let all_ctx_ok = (0..n_u).all(|u| engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2) >= k_vec[u]);
+                    if all_ctx_ok && max_ku >= 2 && sum_k <= 64 {
+                        Some(k_vec)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let bs_want = max_k.clamp(2, dr.block_size);
+                let can_chain_dev = tp_ref.is_none()
+                    && n_u >= 1
+                    && !engine.has_ple()
+                    && std::env::var("RAD_MULTI_CHAIN_DEV").map(|v| v != "0").unwrap_or(true)
+                    && (0..n_u).all(|u| engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2) >= bs_want);
+                let multi_suf_on = std::env::var("RAD_MULTI_SUFFIX_GRAFT").map(|v| v == "1").unwrap_or(false);
+                let (chains, offsets, preds) = if let Some(ref k_vec) = hetero_lens {
+                    let draft_k = (*k_vec.iter().max().unwrap_or(&4)).clamp(2, dr.block_size);
+                    if !engine.has_ple() && can_chain_dev {
+                        let ev = std::ptr::null_mut();
+                        let packed_on = std::env::var("RAD_PACKED_DRAFT").map(|v| v != "0").unwrap_or(true);
+                        let (d_toks, bs) = if packed_on {
+                            if let Some(pt) = dr.draft_multi_enqueue_packed(&seqs, &anchor_toks, k_vec, &mut engine, ev)? {
+                                (pt, 0usize)
+                            } else {
+                                dr.draft_multi_enqueue(&seqs, &anchor_toks, &mut engine, draft_k, ev)?
+                            }
+                        } else {
+                            dr.draft_multi_enqueue(&seqs, &anchor_toks, &mut engine, draft_k, ev)?
+                        };
+                        if multi_suf_on {
+                            let mut patches: Vec<(usize, Vec<i32>)> = Vec::new();
+                            let mut cur_o = 0usize;
+                            for u in 0..n_u {
+                                let ku = k_vec[u];
+                                let base_o = if bs == 0 { cur_o } else { u * bs };
+                                if ku >= 3 {
+                                    if let Some(ref mut si) = active[u].suffix {
+                                        if let Some(sp) = si.propose_adaptive(suffix_corpus.as_ref(), &suffix_stats, ku - 1, 3, 0.15, 0.0) {
+                                            let take = sp.tokens.len().min(ku - 1);
+                                            if take >= 2 {
+                                                patches.push((base_o + 1, sp.tokens[..take].to_vec()));
+                                            }
+                                        }
+                                    }
+                                }
+                                cur_o += ku;
+                            }
+                            if !patches.is_empty() {
+                                dr.patch_draft_toks_slices(&patches);
+                            }
+                        }
+                        let (ch, pr) = engine.verify_multi_chains_dev_toks_hetero(&seqs, bs, k_vec, d_toks, ev, &dr.target_layer_ids, &sample_cfgs)?;
+                        let mut offs = Vec::with_capacity(n_u);
+                        let mut acc_o = 0usize;
+                        for &ku in k_vec {
+                            offs.push(acc_o);
+                            acc_o += ku;
+                        }
+                        (ch, offs, pr)
+                    } else {
+                        let packed_on = std::env::var("RAD_PACKED_DRAFT").map(|v| v != "0").unwrap_or(true);
+                        let mut chains = if packed_on {
+                            if let Some(ch) = dr.draft_multi_packed(&seqs, &anchor_toks, k_vec, &mut engine)? {
+                                ch
+                            } else {
+                                dr.draft_multi(&seqs, &anchor_toks, &mut engine, draft_k)?
+                            }
+                        } else {
+                            dr.draft_multi(&seqs, &anchor_toks, &mut engine, draft_k)?
+                        };
+                        let mut offsets = Vec::with_capacity(n_u);
+                        let mut cur_off = 0usize;
+                        for u in 0..n_u {
+                            let ku = k_vec[u].min(chains[u].len()).max(1);
+                            chains[u].truncate(ku);
+                            if multi_suf_on && ku >= 3 {
+                                if let Some(ref mut si) = active[u].suffix {
+                                    if let Some(sp) = si.propose_adaptive(suffix_corpus.as_ref(), &suffix_stats, ku - 1, 3, 0.15, 0.0) {
+                                        let take = sp.tokens.len().min(ku - 1);
+                                        if take >= 2 {
+                                            chains[u][1..1 + take].copy_from_slice(&sp.tokens[..take]);
+                                        }
+                                    }
+                                }
+                            }
+                            offsets.push(cur_off);
+                            cur_off += chains[u].len();
+                        }
+                        let preds = tp_exec(tp_ref, || TpCmd::VerifyMulti { seqs: seqs.clone(), chains: chains.clone() }, || engine.verify_multi_chains(&seqs, &chains, &dr.target_layer_ids, &sample_cfgs))?;
+                        (chains, offsets, preds)
+                    }
+                } else if can_chain_dev {
+                    let ev = std::ptr::null_mut();
+                    let (d_toks, bs) = dr.draft_multi_enqueue(&seqs, &anchor_toks, &mut engine, max_k, ev)?;
+                    let (ch, pr) = engine.verify_multi_chains_dev_toks(&seqs, bs, d_toks, ev, &dr.target_layer_ids, &sample_cfgs)?;
+                    let offs: Vec<usize> = (0..n_u).map(|u| u * bs).collect();
+                    (ch, offs, pr)
+                } else {
+                    let packed_on = std::env::var("RAD_PACKED_DRAFT").map(|v| v != "0").unwrap_or(true);
+                    let mut chains = if packed_on && n_u == 1 {
+                        let k_one = [max_k.clamp(2, dr.block_size)];
+                        if let Some(ch) = dr.draft_multi_packed(&seqs, &anchor_toks, &k_one, &mut engine)? {
+                            ch
+                        } else {
+                            dr.draft_multi(&seqs, &anchor_toks, &mut engine, max_k)?
+                        }
+                    } else {
+                        dr.draft_multi(&seqs, &anchor_toks, &mut engine, max_k)?
+                    };
+                    let mut offsets = Vec::with_capacity(n_u);
+                    let mut cur_off = 0usize;
+                    for u in 0..n_u {
+                        let avail = engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2).max(1);
+                        let lim = avail.min(chains[u].len()).max(1);
+                        chains[u].truncate(lim);
+                        if multi_suf_on && lim >= 3 {
+                            if let Some(ref mut si) = active[u].suffix {
+                                if let Some(sp) = si.propose_adaptive(suffix_corpus.as_ref(), &suffix_stats, lim - 1, 3, 0.15, 0.0) {
+                                    let take = sp.tokens.len().min(lim - 1);
+                                    if take >= 2 {
+                                        chains[u][1..1 + take].copy_from_slice(&sp.tokens[..take]);
+                                    }
+                                }
+                            }
+                        }
+                        offsets.push(cur_off);
+                        cur_off += chains[u].len();
+                    }
+                    let preds = tp_exec(tp_ref, || TpCmd::VerifyMulti { seqs: seqs.clone(), chains: chains.clone() }, || engine.verify_multi_chains(&seqs, &chains, &dr.target_layer_ids, &sample_cfgs))?;
+                    (chains, offsets, preds)
+                };
+                let k_used: Vec<usize> = chains.iter().map(|c| c.len()).collect();
                 let mut acc_lens = Vec::with_capacity(n_u);
                 let mut acc_tokens: Vec<Vec<i32>> = Vec::with_capacity(n_u);
                 let mut extras: Vec<Vec<i32>> = Vec::with_capacity(n_u);
@@ -2661,15 +3227,34 @@ pub(crate) fn run_standard_worker(
                 }
                 tp_exec(tp_ref, || TpCmd::CommitMulti { seqs: seqs.clone(), offsets: offsets.clone(), acc_lens: acc_lens.clone(), acc_tokens: acc_tokens.clone() }, || engine.commit_multi_chains_async(&seqs, &offsets, &acc_lens, &acc_tokens))?;
                 dr.inject_accepted_multi_dev(&engine, &seqs, &offsets, &acc_lens, &pos0s)?;
-                Ok((extras, last_preds))
+                Ok((extras, last_preds, k_used))
             })();
             match mres {
-                Ok((extras, last_preds)) => {
+                Ok((extras, last_preds, k_used)) => {
                     let mut next_active = Vec::with_capacity(n_u);
-                    for ((mut slot, ex), last_pred) in active.drain(..).zip(extras.into_iter()).zip(last_preds.into_iter()) {
+                    for (((mut slot, ex), last_pred), ku) in active.drain(..).zip(extras.into_iter()).zip(last_preds.into_iter()).zip(k_used.into_iter()) {
                         let round_acc = (ex.len() + 1) as u64;
+                        slot.spec_acc_ema = if slot.spec_rounds == 0 {
+                            round_acc as f32
+                        } else {
+                            0.7 * slot.spec_acc_ema + 0.3 * round_acc as f32
+                        };
+                        if ku >= 2 {
+                            let m = ex.len() as f32;
+                            let t = if round_acc as usize >= ku { (ku - 1) as f32 } else { round_acc as f32 };
+                            slot.spec_ema_m = slot.spec_ema_m * 0.75 + m;
+                            slot.spec_ema_t = slot.spec_ema_t * 0.75 + t;
+                        } else {
+                            slot.spec_ema_m = slot.spec_ema_m * 0.85 + 0.18;
+                            slot.spec_ema_t = slot.spec_ema_t * 0.85 + 0.30;
+                        }
+                        slot.spec_rounds += 1;
                         metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
                         metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
+                        if let Some(ref mut si) = slot.suffix {
+                            si.extend(&ex);
+                            si.push(last_pred);
+                        }
                         let mut cancelled = false;
                         for tok in ex {
                             if slot.job.tx.send(GenEvent::Token(tok as u32)).is_err() {
@@ -2777,35 +3362,70 @@ pub(crate) fn run_standard_worker(
             active.sort_unstable_by_key(|s| s.seq);
             let seqs: Vec<usize> = active.iter().map(|s| s.seq).collect();
             let toks: Vec<i32> = active.iter().map(|s| s.cur_tok).collect();
-            match tp_exec(tp_ref, || TpCmd::StepMulti { seqs: seqs.clone(), toks: toks.clone() }, || engine.step_multi(&seqs, &toks)) {
-                Ok(next_toks) => {
-                    let mut gpu_reqs: Vec<(usize, f32, i32, f32, f32, u64)> = Vec::new();
-                    for (idx, slot) in active.iter_mut().enumerate() {
-                        if !slot.greedy && slot.grammar.is_none() && (slot.job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
+            let all_gpu_sample = tp_ref.is_none()
+                && active.iter().all(|slot| slot.greedy || (slot.grammar.is_none() && (slot.job.sampling.repetition_penalty - 1.0).abs() < 1e-4));
+            let any_sampled = active.iter().any(|slot| !slot.greedy);
+            let step_res = if all_gpu_sample && any_sampled {
+                let cfgs: Vec<Option<(f32, i32, f32, f32, u64)>> = active
+                    .iter_mut()
+                    .map(|slot| {
+                        if slot.greedy {
+                            None
+                        } else {
                             let sd = slot.job.sampling.seed;
                             slot.job.sampling.seed = sd.wrapping_add(1);
-                            gpu_reqs.push((idx, slot.job.sampling.temperature, slot.job.sampling.top_k as i32, slot.job.sampling.top_p, slot.job.sampling.min_p, sd));
+                            Some((
+                                slot.job.sampling.temperature,
+                                slot.job.sampling.top_k as i32,
+                                slot.job.sampling.top_p,
+                                slot.job.sampling.min_p,
+                                sd,
+                            ))
                         }
-                    }
-                    let gpu_toks = engine.sample_multi_logits_gpu_batch(&gpu_reqs).ok();
-                    let mut gpu_pos = 0usize;
-                    for (idx, (slot, t)) in active.iter_mut().zip(next_toks.into_iter()).enumerate() {
-                        if slot.greedy {
+                    })
+                    .collect();
+                engine.step_multi_sampled(&seqs, &toks, &cfgs).map(|v| (v, true))
+            } else {
+                tp_exec(tp_ref, || TpCmd::StepMulti { seqs: seqs.clone(), toks: toks.clone() }, || engine.step_multi(&seqs, &toks)).map(|v| (v, false))
+            };
+            match step_res {
+                Ok((next_toks, already_sampled)) => {
+                    if already_sampled {
+                        for (slot, t) in active.iter_mut().zip(next_toks.into_iter()) {
                             slot.cur_tok = t;
-                        } else if slot.grammar.is_none() && (slot.job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
-                            slot.cur_tok = gpu_toks.as_ref().and_then(|v| v.get(gpu_pos).copied()).unwrap_or(t);
-                            gpu_pos += 1;
-                        } else if let Ok(logits) = engine.copy_logits_multi(idx) {
-                            if let Some(ref mut g) = slot.grammar {
-                                slot.cur_tok = vocab_grammar.select_best_token(&logits, g);
-                            } else {
-                                slot.cur_tok = sample_from_logits(&logits, &slot.recent, &mut slot.job.sampling);
+                            if let Some(ref mut si) = slot.suffix {
+                                si.push(slot.cur_tok);
                             }
-                        } else {
-                            slot.cur_tok = t;
                         }
-                        if let Some(ref mut si) = slot.suffix {
-                            si.push(slot.cur_tok);
+                    } else {
+                        let mut gpu_reqs: Vec<(usize, f32, i32, f32, f32, u64)> = Vec::new();
+                        for (idx, slot) in active.iter_mut().enumerate() {
+                            if !slot.greedy && slot.grammar.is_none() && (slot.job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
+                                let sd = slot.job.sampling.seed;
+                                slot.job.sampling.seed = sd.wrapping_add(1);
+                                gpu_reqs.push((idx, slot.job.sampling.temperature, slot.job.sampling.top_k as i32, slot.job.sampling.top_p, slot.job.sampling.min_p, sd));
+                            }
+                        }
+                        let gpu_toks = engine.sample_multi_logits_gpu_batch(&gpu_reqs).ok();
+                        let mut gpu_pos = 0usize;
+                        for (idx, (slot, t)) in active.iter_mut().zip(next_toks.into_iter()).enumerate() {
+                            if slot.greedy {
+                                slot.cur_tok = t;
+                            } else if slot.grammar.is_none() && (slot.job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
+                                slot.cur_tok = gpu_toks.as_ref().and_then(|v| v.get(gpu_pos).copied()).unwrap_or(t);
+                                gpu_pos += 1;
+                            } else if let Ok(logits) = engine.copy_logits_multi(idx) {
+                                if let Some(ref mut g) = slot.grammar {
+                                    slot.cur_tok = vocab_grammar.select_best_token(&logits, g);
+                                } else {
+                                    slot.cur_tok = sample_from_logits(&logits, &slot.recent, &mut slot.job.sampling);
+                                }
+                            } else {
+                                slot.cur_tok = t;
+                            }
+                            if let Some(ref mut si) = slot.suffix {
+                                si.push(slot.cur_tok);
+                            }
                         }
                     }
                 }

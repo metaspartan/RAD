@@ -386,6 +386,7 @@ impl StandardLlm {
 
     pub fn restore_prefix_snapshot(&mut self, snap: &StdPrefixSnap) -> Result<()> {
         self.flush_pending_multi_gdn_commit();
+        self.seq0_clean = false;
         let s = self.stream;
         for (layer_kv, (k_src, v_src)) in self.kv.iter().zip(snap.kv_k.iter().zip(snap.kv_v.iter())) {
             if !k_src.is_empty() {
@@ -753,8 +754,9 @@ impl StandardLlm {
                 None => (0, chunk),
             };
             if keep > 0 {
+                let tail_final = if cap_layer_ids.iter().all(|&c| c < self.layers.len()) { 1 } else { 0 };
                 if self.begin_prefill_dev_cap(&cap_layer_ids, skip, keep)? {
-                    self.skip_last_layer_tail = if !is_final { 2 } else { 0 };
+                    self.skip_last_layer_tail = if !is_final { 2 } else { tail_final };
                     let run_res = self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None);
                     let cap_ptr = self.end_prefill_dev_cap();
                     run_res?;
@@ -772,7 +774,7 @@ impl StandardLlm {
                         .iter()
                         .map(|&lid| (lid, Vec::new()))
                         .collect();
-                    self.skip_last_layer_tail = if !is_final { 2 } else { 0 };
+                    self.skip_last_layer_tail = if !is_final { 2 } else { tail_final };
                     self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
                     if is_final {
                         self.pos = off + chunk;

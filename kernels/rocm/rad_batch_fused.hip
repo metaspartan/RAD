@@ -558,8 +558,8 @@ extern "C" int rad_gemm_f32_wmma(hipStream_t s, const float* W, const float* X, 
 extern "C" int rad_rocm_try_gemm_f32_w16(hipStream_t s, const float* W, const float* X, float* Y, int n, int k, int B);
 
 extern "C" int rad_gemm_f32(hipStream_t s, const float* W, const float* X, float* Y, int n, int k, int B) {
-    if (B >= 32) return rad_gemm_f32_wmma(s, W, X, Y, n, k, B);
-    if (B <= 8 && rad_rocm_try_gemm_f32_w16(s, W, X, Y, n, k, B)) return 0;
+    if (B <= 127 && rad_rocm_try_gemm_f32_w16(s, W, X, Y, n, k, B)) return 0;
+    if (B >= 9) return rad_gemm_f32_wmma(s, W, X, Y, n, k, B);
     if ((k & 3) == 0) {
         if (B == 8 || B == 16 || B == 24) {
             gemm_f32_f4_nt_k<8><<<dim3((n + 1) / 2, B / 8), dim3(64), 0, s>>>(W, X, Y, n, k, B);

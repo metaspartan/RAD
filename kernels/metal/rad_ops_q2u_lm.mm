@@ -1450,6 +1450,15 @@ extern "C" int rad_llm_qsa_prep_k_multi(
 }
 
 extern "C" int rad_llm_multi_dev_ptrs_supported() { return 0; }
+extern "C" int rad_llm_gemm_q4_f32_try(void*, const uint8_t*, const float*, float*, int, int, int) { return 1; }
+extern "C" int rad_llm_gemm_q8_f32_try(void*, const uint8_t*, const float*, float*, int, int, int) { return 1; }
+extern "C" int rad_llm_tq_store_kv_multi_dev(void*, const float*, const float*, uint32_t* const*, uint32_t* const*, const int*, const int*, const int*, int, int, int, int, int) { return 1; }
+extern "C" int rad_llm_gqa_batch_tq_dpos_multi(void*, const float*, const uint32_t* const*, const uint32_t* const*, const int*, const int*, const int*, const uint64_t*, float*, const int*, int, int, int, int, int, int, float, int, int) { return 1; }
+extern "C" int rad_llm_qsa_prep_k_multi_caps(void*, const float*, const float*, uint16_t* const*, uint16_t* const*, const int*, const int*, const uint64_t*, const int*, const int*, int, int, int, int, float, float, int, float) { return 1; }
+extern "C" void rad_llm_moe_defer_reduce(const float*, int) {}
+extern "C" int rad_llm_moe_gu_act_grouped_sh_q4_0(void*, const uint8_t*, const uint8_t*, const void*, const int*, const int*, const int*, const int*, void*, int, int, int, int, int, int, const uint8_t*, const uint8_t*, void*, int) { return 1; }
+extern "C" int rad_llm_moe_dn_grouped_sh_q4_0(void*, const uint8_t*, const void*, const float*, const int*, const int*, const int*, const int*, float*, int, int, int, int, int, const uint8_t*, const void*, float*, int) { return 1; }
+extern "C" int rad_llm_lm_head_screen_sample_multi(void*, const uint8_t*, int, const void*, int, int, float, const int*, const float*, const int*, const float*, const float*, const uint64_t*, int, int*) { return 1; }
 
 extern "C" int rad_llm_moe_ep_mask(void* s_v, int* d_itop, float* d_wtop, int total_pairs, int exp_start, int exp_count) {
     if (total_pairs <= 0) return 0;

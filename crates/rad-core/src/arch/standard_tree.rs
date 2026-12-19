@@ -47,6 +47,9 @@ pub struct StdTreeState {
     pub gdn_pending: Option<PendingMultiGdn>,
     pub d_prev_offs: DevBuf,
     pub d_prev_accs: DevBuf,
+    pub d_cur_offs: DevBuf,
+    pub d_cur_lens: DevBuf,
+    pub d_verify_meta: DevBuf,
     pub d_multi_ptrs: DevBuf,
     pub d_multi_ptrs_seqs: Vec<usize>,
     pub sc_saved: Vec<ShortConvTreeSaved>,
@@ -61,6 +64,18 @@ pub struct StdTreeState {
     pub multi_verify_graphs: Vec<(Vec<usize>, Vec<usize>, u64, bool, usize, Vec<usize>, rad_hip::CapturedGraph)>,
     pub multi_verify_warmed: Vec<(Vec<usize>, Vec<usize>, u64, bool, usize)>,
     pub multi_verify_failed: Vec<(Vec<usize>, Vec<usize>, u64, bool, usize)>,
+    pub chain_meta_len: usize,
+    pub draft_done_ev: rad_hip::HipEvent,
+    pub h_pin_multi: Option<rad_hip::PinnedBuf>,
+}
+
+impl Drop for StdTreeState {
+    fn drop(&mut self) {
+        if !self.draft_done_ev.is_null() {
+            unsafe { let _ = rad_hip::hipEventDestroy(self.draft_done_ev); }
+            self.draft_done_ev = std::ptr::null_mut();
+        }
+    }
 }
 
 impl StandardLlm {
@@ -358,7 +373,10 @@ impl StandardLlm {
             gdn_pending: None,
             d_prev_offs: dev_alloc(256 * 4)?,
             d_prev_accs: dev_alloc(256 * 4)?,
-            d_multi_ptrs: dev_alloc((self.layers.len() * 64 + self.ple.as_ref().map(|p| p.layers.len()).unwrap_or(0) * 16).max(64) * 8)?,
+            d_cur_offs: dev_alloc(256 * 4)?,
+            d_cur_lens: dev_alloc(256 * 4)?,
+            d_verify_meta: dev_alloc(256 * 4)?,
+            d_multi_ptrs: dev_alloc((self.layers.len() * 64 + self.ple.as_ref().map(|p| p.layers.len()).unwrap_or(0) * 16 + 16).max(64) * 8)?,
             d_multi_ptrs_seqs: Vec::new(),
             sc_saved,
             last_pos0: 0,
@@ -372,6 +390,14 @@ impl StandardLlm {
             multi_verify_graphs: Vec::new(),
             multi_verify_warmed: Vec::new(),
             multi_verify_failed: Vec::new(),
+            chain_meta_len: 0,
+            draft_done_ev: {
+                let mut ev: rad_hip::HipEvent = std::ptr::null_mut();
+                #[cfg(not(target_os = "macos"))]
+                unsafe { let _ = rad_hip::hipEventCreateWithFlags(&mut ev, 2); }
+                ev
+            },
+            h_pin_multi: rad_hip::PinnedBuf::new(2048 * 4).ok(),
         });
         Ok(())
     }
@@ -500,6 +526,7 @@ impl StandardLlm {
         target_layer_ids: &[usize],
         sample_cfg: Option<(f32, i32, f32, f32, u64)>,
     ) -> Result<Vec<i32>> {
+        self.seq0_clean = false;
         let b = tree_tokens.len();
         let is_linear_chain = b > 0 && (0..b).all(|i| tree_parents[i] == i as i32 - 1);
         let has_gdn = self.layers.iter().any(|l| matches!(l.attn, StdAttn::Gdn(_)));
@@ -533,15 +560,16 @@ impl StandardLlm {
         } else {
             self.flush_pending_multi_gdn_commit();
         }
+        let use_packed_t = b <= 64 && is_linear_chain && (0..b).all(|i| tree_depths[i] == i as i32);
         let roll_mode = {
-            let tb = unsafe { std::slice::from_raw_parts(tree_tokens.as_ptr() as *const u8, b * 4) };
-            let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
-            let kb = unsafe { std::slice::from_raw_parts(kv_pos.as_ptr() as *const u8, b * 4) };
-            let parb = unsafe { std::slice::from_raw_parts(tree_parents.as_ptr() as *const u8, b * 4) };
-            let ancb = unsafe { std::slice::from_raw_parts(tree_anc.as_ptr() as *const u8, b * 8) };
-            dev_copy_from(&mut self.d_toks, tb, Some(s))?;
-            dev_copy_from(&mut self.d_pos, pb, Some(s))?;
-            dev_copy_from(&mut self.d_kv_pos, kb, Some(s))?;
+            if !use_packed_t {
+                let tb = unsafe { std::slice::from_raw_parts(tree_tokens.as_ptr() as *const u8, b * 4) };
+                let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
+                let kb = unsafe { std::slice::from_raw_parts(kv_pos.as_ptr() as *const u8, b * 4) };
+                dev_copy_from(&mut self.d_toks, tb, Some(s))?;
+                dev_copy_from(&mut self.d_pos, pb, Some(s))?;
+                dev_copy_from(&mut self.d_kv_pos, kb, Some(s))?;
+            }
             let st = self.tree_state.as_mut().unwrap();
             let need_cap_bytes = st.max_nodes * n_cap * n_embd * 4;
             if st.d_cap_feats.as_ref().map(|buf| buf.len < need_cap_bytes).unwrap_or(true) || st.cap_n_layers < n_cap {
@@ -557,23 +585,75 @@ impl StandardLlm {
             st.last_b1_roll = can_roll_b1 && !st.gdn_saved_alt.is_empty();
             st.last_tree_tokens.clear();
             st.last_tree_tokens.extend_from_slice(tree_tokens);
-            dev_copy_from(&mut st.d_parent, parb, Some(s))?;
-            if b <= 64 {
-                dev_copy_from(&mut st.d_anc, ancb, Some(s))?;
-            }
-            if st.last_b1_roll {
-                let (po, pa) = if let Some(p) = st.gdn_pending.take() {
-                    (p.offsets[0] as i32, p.acc_lens[0] as i32)
+            if use_packed_t {
+                if st.chain_meta_len < b {
+                    let meta_n = b.max(16).min(st.max_nodes);
+                    let chain_parents: Vec<i32> = (0..meta_n).map(|i| i as i32 - 1).collect();
+                    let chain_anc: Vec<u64> = (0..meta_n).map(|i| if i == 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 }).collect();
+                    let parb = unsafe { std::slice::from_raw_parts(chain_parents.as_ptr() as *const u8, meta_n * 4) };
+                    let ancb = unsafe { std::slice::from_raw_parts(chain_anc.as_ptr() as *const u8, meta_n * 8) };
+                    dev_copy_from(&mut st.d_parent, parb, Some(s))?;
+                    dev_copy_from(&mut st.d_anc, ancb, Some(s))?;
+                    st.chain_meta_len = meta_n;
+                }
+                let mut meta = [0i32; 160];
+                for i in 0..b {
+                    meta[i] = tree_tokens[i];
+                    meta[64 + i] = pos_ids[i];
+                }
+                let rm = if st.last_b1_roll {
+                    let (po, pa) = if let Some(p) = st.gdn_pending.take() {
+                        (p.offsets[0] as i32, p.acc_lens[0] as i32)
+                    } else {
+                        (0i32, 0i32)
+                    };
+                    meta[128] = po;
+                    meta[144] = pa;
+                    1 + st.gdn_cur_bank
                 } else {
-                    (0i32, 0i32)
+                    0
                 };
-                let pob = po.to_le_bytes();
-                let pab = pa.to_le_bytes();
-                dev_copy_from(&mut st.d_prev_offs, &pob, Some(s))?;
-                dev_copy_from(&mut st.d_prev_accs, &pab, Some(s))?;
-                1 + st.gdn_cur_bank
+                let used_pin_vm = if let Some(ref pin) = st.h_pin_multi {
+                    if pin.len >= 2048 + 160 * 4 {
+                        unsafe {
+                            let dst_h = (pin.ptr as *mut u8).add(2048);
+                            std::ptr::copy_nonoverlapping(meta.as_ptr() as *const u8, dst_h, 160 * 4);
+                            let rc = rad_hip::hipMemcpyAsync(st.d_verify_meta.ptr, dst_h as *const core::ffi::c_void, 160 * 4, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                            rc == rad_hip::HIP_SUCCESS
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !used_pin_vm {
+                    let mb = unsafe { std::slice::from_raw_parts(meta.as_ptr() as *const u8, 160 * 4) };
+                    dev_copy_from(&mut st.d_verify_meta, mb, Some(s))?;
+                }
+                rm
             } else {
-                0
+                let parb = unsafe { std::slice::from_raw_parts(tree_parents.as_ptr() as *const u8, b * 4) };
+                let ancb = unsafe { std::slice::from_raw_parts(tree_anc.as_ptr() as *const u8, b * 8) };
+                st.chain_meta_len = 0;
+                dev_copy_from(&mut st.d_parent, parb, Some(s))?;
+                if b <= 64 {
+                    dev_copy_from(&mut st.d_anc, ancb, Some(s))?;
+                }
+                if st.last_b1_roll {
+                    let (po, pa) = if let Some(p) = st.gdn_pending.take() {
+                        (p.offsets[0] as i32, p.acc_lens[0] as i32)
+                    } else {
+                        (0i32, 0i32)
+                    };
+                    let pob = po.to_le_bytes();
+                    let pab = pa.to_le_bytes();
+                    dev_copy_from(&mut st.d_prev_offs, &pob, Some(s))?;
+                    dev_copy_from(&mut st.d_prev_accs, &pab, Some(s))?;
+                    1 + st.gdn_cur_bank
+                } else {
+                    0
+                }
             }
         };
         if let Some(ref mut ple) = self.ple {
@@ -602,7 +682,7 @@ impl StandardLlm {
             && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
         let short_qsa = self.qsa.as_ref().map(|q| pos0 + b <= q.top_k_blocks * q.kpool).unwrap_or(false);
         let dec_tk = crate::arch::standard::DECODE_MOE_TOPK.load(std::sync::atomic::Ordering::Relaxed);
-        let roll_mode = roll_mode | if short_qsa { 4 } else { 0 } | (dec_tk << 8);
+        let roll_mode = roll_mode | if short_qsa { 4 } else { 0 } | if use_packed_t { 8 } else { 0 } | (dec_tk << 8);
         let mut ran_graph = false;
         let mut screened_done = false;
         if can_graph {
@@ -692,24 +772,35 @@ impl StandardLlm {
         screen_greedy: bool,
         roll_mode: usize,
     ) -> Result<bool> {
+        let use_packed_t = (roll_mode & 8) != 0;
         let short_qsa = (roll_mode & 4) != 0;
         let roll_mode = roll_mode & 3;
         let _bf16_guard = if b >= 64 { Some(crate::arch::standard_multi_spec::Bf16SuppressGuard::enter()) } else { None };
         let n_embd = self.cfg.n_embd;
         let n_embd_i = n_embd as i32;
-        let d_parent_ptr = self.tree_state.as_ref().unwrap().d_parent.ptr as *const i32;
-        let d_anc_ptr = self.tree_state.as_ref().unwrap().d_anc.ptr as *const u64;
-        let d_cap_ptr = self.tree_state.as_ref().unwrap().d_cap_feats.as_ref().unwrap().ptr as *mut f32;
-        let tree_ssm_ptr = self
-            .tree_state
-            .as_ref()
-            .unwrap()
+        let st_v = self.tree_state.as_ref().unwrap();
+        let d_parent_ptr = st_v.d_parent.ptr as *const i32;
+        let d_anc_ptr = st_v.d_anc.ptr as *const u64;
+        let d_cap_ptr = st_v.d_cap_feats.as_ref().unwrap().ptr as *mut f32;
+        let (d_toks_p, d_pos_p, d_kv_pos_p, d_prev_offs_p, d_prev_accs_p) = if use_packed_t {
+            let vm = st_v.d_verify_meta.ptr as *const i32;
+            unsafe { (vm, vm.add(64), vm.add(64), vm.add(128), vm.add(144)) }
+        } else {
+            (
+                self.d_toks.ptr as *const i32,
+                self.d_pos.ptr as *const i32,
+                self.d_kv_pos.ptr as *const i32,
+                st_v.d_prev_offs.ptr as *const i32,
+                st_v.d_prev_accs.ptr as *const i32,
+            )
+        };
+        let tree_ssm_ptr = st_v
             .tree_ssm
             .as_ref()
             .map(|x| x.ptr as *mut f32)
             .unwrap_or(std::ptr::null_mut());
 
-        self.embed_tokens_into_dev_on(s, self.d_toks.ptr as *const i32, self.cur.ptr as *mut f32, b)?;
+        self.embed_tokens_into_dev_on(s, d_toks_p, self.cur.ptr as *mut f32, b)?;
         unsafe {
             if self.inv_embd {
                 if let Some(ref h) = self.hadamard {
@@ -816,8 +907,10 @@ impl StandardLlm {
                 if use_block_input_tap {
                     if let Some(ci) = target_layer_ids.iter().position(|&lid| lid + 1 == li) {
                         unsafe {
-                            let dst = d_cap_ptr.add(ci * b * n_embd) as *mut core::ffi::c_void;
-                            rad_hip::hipMemcpyAsync(dst, self.norm_buf.ptr, b * n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                            let dst = d_cap_ptr.add(ci * b * n_embd);
+                            if ops_ext::rad_llm_cap_gather_f32(s, self.norm_buf.ptr as *const f32, dst, std::ptr::null(), 1, n_embd_i, -1, b as i32) != 0 {
+                                rad_hip::hipMemcpyAsync(dst as *mut core::ffi::c_void, self.norm_buf.ptr, b * n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                            }
                         }
                     }
                 }
@@ -950,7 +1043,7 @@ impl StandardLlm {
                         self.gdn_alpha_buf.ptr as *mut f32,
                         self.gdn_beta_buf.ptr as *mut f32,
                     ));
-                    let max_pair_b = if cfg!(target_os = "macos") { 64 } else if gdn.wqkv.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+                    let max_pair_b = if cfg!(target_os = "macos") { 64 } else { 128 };
                     let mut gdn_pair_done = false;
                     if b >= 1 && b <= max_pair_b && matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gdn.wqkv.fmt == gdn.wgate.fmt && gdn.wqkv.bias.is_none() && gdn.wgate.bias.is_none() {
                         let k_arg = if gdn.wqkv.fmt == LinearFormat::Q8_0 { -(gdn.wqkv.n_in as i32) } else { gdn.wqkv.n_in as i32 };
@@ -960,7 +1053,7 @@ impl StandardLlm {
                         gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, qkv_raw_ptr, b)?;
                         gdn.wgate.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.gdn_z_buf.ptr as *mut f32, b)?;
                     }
-                    let max_ab_b = 16;
+                    let max_ab_b = 128;
                     let mut ab_done = false;
                     if b >= 2 && b <= max_ab_b && gdn.walpha.fmt == LinearFormat::F32 && gdn.wbeta.fmt == LinearFormat::F32 && gdn.walpha.bias.is_none() && gdn.wbeta.bias.is_none() {
                         ab_done = unsafe {
@@ -977,59 +1070,89 @@ impl StandardLlm {
                     let gdn_eps = if self.cfg.arch_name.contains("qwen4") { -self.cfg.rms_eps } else { self.cfg.rms_eps };
                     let nk_arg = if gdn.v_grouped { -(gdn.n_k_heads as i32) } else { gdn.n_k_heads as i32 };
                     let mut rolled = false;
+                    let mut gdn_wo_q8_ready = false;
+                    let want_gdn_q8 = !cfg!(target_os = "macos") && !gdn.rot_o && gdn.head_dim == 128 && matches!(gdn.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
                     if roll_mode > 0 {
                         if let Some(st_ref) = self.tree_state.as_ref() {
                             let prev_vec = if cur_bank == 1 { &st_ref.gdn_saved } else { &st_ref.gdn_saved_alt };
                             if let Some(gp) = prev_vec.iter().find(|x| x.layer_idx == li) {
                                 let (c_p, s_p, offs, lens) = ([c_st_m], [s_st_m], [0i32], [b as i32]);
-                                rolled = unsafe {
-                                    ops_ext::rad_llm_gdn_recur_chain_multi_roll(
-                                        s, gp.qkv_raw.ptr as *const f32, gp.qkv_conv.ptr as *const f32,
-                                        gp.alpha.ptr as *const f32, gp.beta.ptr as *const f32,
-                                        st_ref.d_prev_offs.ptr as *const i32, st_ref.d_prev_accs.ptr as *const i32,
-                                        qkv_raw_ptr as *const f32, gdn.conv_w.ptr as *const f32, qkv_conv_ptr,
-                                        self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32,
-                                        gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32,
-                                        c_p.as_ptr(), s_p.as_ptr(), offs.as_ptr(), lens.as_ptr(),
-                                        self.attn_out.ptr as *mut f32, conv_dim, gdn.d_conv as i32,
-                                        nk_arg, gdn.n_v_heads as i32, gdn.head_dim as i32, 1, gdn_eps,
-                                    ) == 0
-                                };
+                                if want_gdn_q8 {
+                                    rolled = unsafe {
+                                        ops_ext::rad_llm_gdn_recur_chain_multi_roll(
+                                            s, gp.qkv_raw.ptr as *const f32, gp.qkv_conv.ptr as *const f32,
+                                            gp.alpha.ptr as *const f32, gp.beta.ptr as *const f32,
+                                            d_prev_offs_p, d_prev_accs_p,
+                                            qkv_raw_ptr as *const f32, gdn.conv_w.ptr as *const f32, qkv_conv_ptr,
+                                            self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32,
+                                            gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32,
+                                            c_p.as_ptr(), s_p.as_ptr(), offs.as_ptr(), lens.as_ptr(),
+                                            self.xq_buf.ptr as *mut f32, conv_dim, gdn.d_conv as i32,
+                                            nk_arg, gdn.n_v_heads as i32, -(gdn.head_dim as i32), 1, gdn_eps,
+                                        ) == 0
+                                    };
+                                    if rolled {
+                                        gdn_wo_q8_ready = true;
+                                    }
+                                }
+                                if !rolled {
+                                    rolled = unsafe {
+                                        ops_ext::rad_llm_gdn_recur_chain_multi_roll(
+                                            s, gp.qkv_raw.ptr as *const f32, gp.qkv_conv.ptr as *const f32,
+                                            gp.alpha.ptr as *const f32, gp.beta.ptr as *const f32,
+                                            d_prev_offs_p, d_prev_accs_p,
+                                            qkv_raw_ptr as *const f32, gdn.conv_w.ptr as *const f32, qkv_conv_ptr,
+                                            self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32,
+                                            gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32,
+                                            c_p.as_ptr(), s_p.as_ptr(), offs.as_ptr(), lens.as_ptr(),
+                                            self.attn_out.ptr as *mut f32, conv_dim, gdn.d_conv as i32,
+                                            nk_arg, gdn.n_v_heads as i32, gdn.head_dim as i32, 1, gdn_eps,
+                                        ) == 0
+                                    };
+                                }
                             }
                         }
                     }
                     if !rolled {
                         unsafe {
                             ops_ext::rad_llm_gdn_conv_silu_tree(s, qkv_raw_ptr as *const f32, gdn.conv_w.ptr as *const f32, c_st_m as *const f32, d_parent_ptr, qkv_conv_ptr, conv_dim, gdn.d_conv as i32, b as i32);
-                            ops_ext::rad_llm_gdn_recur_tree(s, qkv_conv_ptr as *const f32, self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32, gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32, s_st_m as *const f32, tree_ssm_ptr, d_parent_ptr, self.attn_out.ptr as *mut f32, nk_arg, gdn.n_v_heads as i32, gdn.head_dim as i32, b as i32, gdn_eps);
+                            if want_gdn_q8 && ops_ext::rad_llm_gdn_recur_tree(s, qkv_conv_ptr as *const f32, self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32, gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32, s_st_m as *const f32, tree_ssm_ptr, d_parent_ptr, self.xq_buf.ptr as *mut f32, nk_arg, gdn.n_v_heads as i32, -(gdn.head_dim as i32), b as i32, gdn_eps) == 0 {
+                                gdn_wo_q8_ready = true;
+                            } else {
+                                ops_ext::rad_llm_gdn_recur_tree(s, qkv_conv_ptr as *const f32, self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32, gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32, s_st_m as *const f32, tree_ssm_ptr, d_parent_ptr, self.attn_out.ptr as *mut f32, nk_arg, gdn.n_v_heads as i32, gdn.head_dim as i32, b as i32, gdn_eps);
+                            }
                         }
                     }
-                    let wo_in = if gdn.rot_o {
-                        if let Some(ref h) = self.hadamard {
-                            let rep = if h.gdn_v_grouped { gdn.n_v_heads / gdn.n_k_heads.max(1) } else { 1 };
-                            unsafe {
-                                ops_ext::rad_llm_fwht(
-                                    s,
-                                    self.attn_out.ptr as *const f32,
-                                    h.signs_ptr(gdn.wo.n_in),
-                                    self.rot_buf.ptr as *mut f32,
-                                    gdn.wo.n_in as i32,
-                                    b as i32,
-                                    h.block_size as i32,
-                                    h.fwd_mode(),
-                                    gdn.head_dim as i32,
-                                    gdn.n_k_heads as i32,
-                                    rep as i32,
-                                );
+                    if gdn_wo_q8_ready {
+                        gdn.wo.matmul_prequant(s, self.xq_buf.ptr, self.attn_out.ptr as *const f32, self.proj_out.ptr as *mut f32, b)?;
+                    } else {
+                        let wo_in = if gdn.rot_o {
+                            if let Some(ref h) = self.hadamard {
+                                let rep = if h.gdn_v_grouped { gdn.n_v_heads / gdn.n_k_heads.max(1) } else { 1 };
+                                unsafe {
+                                    ops_ext::rad_llm_fwht(
+                                        s,
+                                        self.attn_out.ptr as *const f32,
+                                        h.signs_ptr(gdn.wo.n_in),
+                                        self.rot_buf.ptr as *mut f32,
+                                        gdn.wo.n_in as i32,
+                                        b as i32,
+                                        h.block_size as i32,
+                                        h.fwd_mode(),
+                                        gdn.head_dim as i32,
+                                        gdn.n_k_heads as i32,
+                                        rep as i32,
+                                    );
+                                }
+                                self.rot_buf.ptr as *const f32
+                            } else {
+                                self.attn_out.ptr as *const f32
                             }
-                            self.rot_buf.ptr as *const f32
                         } else {
                             self.attn_out.ptr as *const f32
-                        }
-                    } else {
-                        self.attn_out.ptr as *const f32
-                    };
-                    gdn.wo.matmul(s, wo_in, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+                        };
+                        gdn.wo.matmul(s, wo_in, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+                    }
                 }
                 StdAttn::Gqa(gqa) => {
                     let q_proj_dst = if gqa.q_has_gate {
@@ -1037,7 +1160,7 @@ impl StandardLlm {
                     } else {
                         self.q_buf.ptr as *mut f32
                     };
-                    let max_qkv_b = if cfg!(target_os = "macos") { 64 } else if gqa.wq.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+                    let max_qkv_b = if cfg!(target_os = "macos") { 64 } else { 128 };
                     let min_qkv_b = if gqa.wq.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
                     let mut qkv_done = false;
                     if b >= min_qkv_b && b <= max_qkv_b && matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && gqa.wq.fmt == gqa.wk.fmt && gqa.wq.fmt == gqa.wv.fmt && gqa.wq.bias.is_none() && gqa.wk.bias.is_none() && gqa.wv.bias.is_none() {
@@ -1068,21 +1191,21 @@ impl StandardLlm {
                     let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                     let qsa_tree_ready = if layer_swa == 0 {
                         if let Some(ref qsa) = self.qsa {
-                            let d_p0 = if use_dpos { self.d_kv_pos.ptr as *const i32 } else { std::ptr::null() };
+                            let d_p0 = if use_dpos { d_kv_pos_p } else { std::ptr::null() };
                             if b > 64 {
                                 if short_qsa {
-                                    qsa.run_prep_k_only(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset)?;
+                                    qsa.run_prep_k_only(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, d_pos_p, d_kv_pos_p, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset)?;
                                     false
                                 } else {
-                                    qsa.run_prep_and_select(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, std::ptr::null(), pos0 as i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, false)?
+                                    qsa.run_prep_and_select(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, d_pos_p, d_kv_pos_p, std::ptr::null(), pos0 as i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, false)?
                                 }
                             } else {
-                                qsa.run_verify_step(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, d_p0, pos0 as i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, short_qsa)?
+                                qsa.run_verify_step(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, d_pos_p, d_kv_pos_p, d_p0, pos0 as i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, short_qsa)?
                             }
                         } else { false }
                     } else { false };
                     let gqa_max_ctx = if short_qsa { self.qsa.as_ref().map(|q| (q.top_k_blocks * q.kpool).min(self.max_ctx)).unwrap_or(self.max_ctx) } else { self.max_ctx };
-                    let d_p0_tree = if use_dpos { self.d_kv_pos.ptr as *const i32 } else { std::ptr::null() };
+                    let d_p0_tree = if use_dpos { d_kv_pos_p } else { std::ptr::null() };
                     unsafe {
                         let use_tq = self.kv_tq_bits > 0;
                         ops_ext::rad_llm_qk_norm_rope_kv(
@@ -1094,8 +1217,8 @@ impl StandardLlm {
                             kn_ptr,
                             self.kv[kv_idx].k.ptr as *mut u16,
                             self.kv[kv_idx].v.ptr as *mut u16,
-                            self.d_pos.ptr as *const i32,
-                            self.d_kv_pos.ptr as *const i32,
+                            d_pos_p,
+                            d_kv_pos_p,
                             b as i32,
                             self.cfg.n_head as i32,
                             self.cfg.n_head_kv as i32,
@@ -1115,7 +1238,7 @@ impl StandardLlm {
                                 self.v_buf.ptr as *const f32,
                                 self.kv[kv_idx].k.ptr as *mut u32,
                                 self.kv[kv_idx].v.ptr as *mut u32,
-                                self.d_kv_pos.ptr as *const i32,
+                                d_kv_pos_p,
                                 b as i32,
                                 self.cfg.n_head_kv as i32,
                                 self.cfg.head_dim as i32,
@@ -1130,7 +1253,7 @@ impl StandardLlm {
                                     self.kv[kv_idx].v.ptr as *const u32,
                                     d_anc_ptr,
                                     self.attn_out.ptr as *mut f32,
-                                    self.d_kv_pos.ptr as *const i32,
+                                    d_kv_pos_p,
                                     b as i32,
                                     self.cfg.n_head as i32,
                                     self.cfg.n_head_kv as i32,
@@ -1191,7 +1314,7 @@ impl StandardLlm {
                                 self.kv[kv_idx].v.ptr as *const u16,
                                 d_anc_ptr,
                                 self.attn_out.ptr as *mut f32,
-                                self.d_kv_pos.ptr as *const i32,
+                                d_kv_pos_p,
                                 b as i32,
                                 self.cfg.n_head as i32,
                                 self.cfg.n_head_kv as i32,
@@ -1220,9 +1343,11 @@ impl StandardLlm {
                         }
                         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
                         let mut gqa_rot_fused = false;
+                        let mut gqa_wo_q8_ready = false;
+                        let q_stride_gqa = self.cfg.n_head * self.cfg.head_dim;
                         if gqa.q_has_gate {
                             #[cfg(target_os = "macos")]
-                            if gqa.rot_o && (gqa.wo.n_in & 1023) == 0 && gqa.wo.n_in == self.cfg.n_head * self.cfg.head_dim {
+                            if gqa.rot_o && (gqa.wo.n_in & 1023) == 0 && gqa.wo.n_in == q_stride_gqa {
                                 if let Some(ref h) = self.hadamard {
                                     if h.block_size == 1024 && !h.signs_after {
                                         ops_ext::rad_llm_elem_gate_mul_fwht(
@@ -1239,13 +1364,27 @@ impl StandardLlm {
                                 }
                             }
                             if !gqa_rot_fused {
-                                ops_ext::rad_llm_elem_gate_mul(
-                                    s,
-                                    self.attn_out.ptr as *mut f32,
-                                    self.head_gate_buf.ptr as *const f32,
-                                    (self.cfg.n_head * self.cfg.head_dim) as i32,
-                                    b as i32,
-                                );
+                                if !cfg!(target_os = "macos") && b <= 64 && !gqa.rot_o && matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (q_stride_gqa & 31) == 0 {
+                                    ops_ext::rad_llm_head_gate_mul(
+                                        s,
+                                        self.attn_out.ptr as *mut f32,
+                                        self.head_gate_buf.ptr as *const f32,
+                                        self.xq_buf.ptr,
+                                        self.cfg.n_head as i32,
+                                        self.cfg.head_dim as i32,
+                                        b as i32,
+                                        2,
+                                    );
+                                    gqa_wo_q8_ready = true;
+                                } else {
+                                    ops_ext::rad_llm_elem_gate_mul(
+                                        s,
+                                        self.attn_out.ptr as *mut f32,
+                                        self.head_gate_buf.ptr as *const f32,
+                                        q_stride_gqa as i32,
+                                        b as i32,
+                                    );
+                                }
                             }
                         } else if gqa.attn_gate.is_some() {
                             ops_ext::rad_llm_head_gate_mul(
@@ -1259,7 +1398,9 @@ impl StandardLlm {
                                 0,
                             );
                         }
-                        if gqa_rot_fused {
+                        if gqa_wo_q8_ready {
+                            gqa.wo.matmul_prequant(s, self.xq_buf.ptr, self.attn_out.ptr as *const f32, self.proj_out.ptr as *mut f32, b)?;
+                        } else if gqa_rot_fused {
                             gqa.wo.matmul(s, self.rot_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
                         } else if gqa.rot_o {
                             if let Some(ref h) = self.hadamard {
@@ -1437,15 +1578,29 @@ impl StandardLlm {
                 StdFfn::MoeStacked(moe) => {
                     let sc = self.stacked_moe_scratch.as_ref().ok_or_else(|| anyhow::anyhow!("missing stacked moe scratch"))?;
                     let dst_routed = if moe.shared.is_some() { &self.moe_accum } else { &self.proj_out };
+                    let defer_moe_red = b >= 2
+                        && moe.shared.is_some()
+                        && moe.shared_gate.is_some()
+                        && self.tp_world <= 1
+                        && (n_embd & 3) == 0
+                        && self.hc.as_ref().map_or(false, |h| h.hc_mult <= 4 && h.layers[li].ffn.fused_inject);
+                    if defer_moe_red {
+                        unsafe { ops_ext::rad_llm_moe_defer_reduce(self.moe_accum.ptr as *const f32, 1); }
+                    }
                     let dec_tk = crate::arch::standard::DECODE_MOE_TOPK.load(std::sync::atomic::Ordering::Relaxed);
                     let topk_ov = if dec_tk > 0 { Some(dec_tk) } else { None };
-                    crate::arch::q4hc::run_stacked_moe_routed_topk(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_routed, b, act_i, hc_ffn_q8_ready, topk_ov)?;
+                    let sh_fused = crate::arch::q4hc::run_stacked_moe_routed_with_shared(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_routed, &self.act_buf, &self.proj_out, b, act_i, hc_ffn_q8_ready, topk_ov)?;
+                    if defer_moe_red {
+                        unsafe { ops_ext::rad_llm_moe_defer_reduce(std::ptr::null(), 0); }
+                    }
                     if let Some(ref sh) = moe.shared {
-                        Self::run_dense_mlp_on(
-                            s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32,
-                            self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32,
-                            self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i,
-                        )?;
+                        if !sh_fused {
+                            Self::run_dense_mlp_on(
+                                s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32,
+                                self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32,
+                                self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i,
+                            )?;
+                        }
                         if self.tp_world <= 1 { if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
                             let can_fuse_next = li + 1 < self.layers.len() && (use_block_input_tap || !target_layer_ids.contains(&li)) && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(li + 1).is_none());
                             if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) {

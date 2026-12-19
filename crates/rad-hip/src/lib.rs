@@ -59,11 +59,11 @@ impl DevBuf {
             Some(s) => {
                 #[cfg(not(target_os = "macos"))]
                 {
-                    if host.len() <= 65536 {
+                    if host.len() <= 524288 {
                         if let Ok(mut st) = H2D_STAGING.lock() {
                             if !st.inited {
                                 st.inited = true;
-                                let cap = 2 * 1024 * 1024;
+                                let cap = 4 * 1024 * 1024;
                                 let mut p = std::ptr::null_mut();
                                 if unsafe { hipHostMalloc(&mut p, cap, 0) } == HIP_SUCCESS && !p.is_null() {
                                     st.ptr = p as *mut u8;

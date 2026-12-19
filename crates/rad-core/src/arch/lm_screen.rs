@@ -116,6 +116,53 @@ impl StandardLlm {
         self.try_lm_head_screen_topk16_sub_on(s, hidden_f32, xq_scratch, n_rows, 0, 0, d_ids_out, d_vals_out)
     }
 
+    pub fn try_lm_head_screen_topk16_sub_prequant_on(
+        &self,
+        s: rad_hip::HipStream,
+        hidden_f32: *const f32,
+        xq_prequant: *const std::ffi::c_void,
+        n_rows: usize,
+        use_subset: i32,
+        n_sub: usize,
+        d_ids_out: *mut i32,
+        d_vals_out: *mut f32,
+    ) -> bool {
+        if !self.can_screen_lm_head(n_rows) {
+            return false;
+        }
+        let head = match self.lm_head.as_ref() {
+            Some(h) => h,
+            None => return false,
+        };
+        let xq_p = if cfg!(target_os = "macos") {
+            std::ptr::null()
+        } else {
+            xq_prequant
+        };
+        unsafe {
+            ops_ext::rad_llm_lm_head_screen_sample(
+                s,
+                head.w.ptr as *const u8,
+                8,
+                xq_p,
+                hidden_f32,
+                self.cfg.vocab_size as i32,
+                self.cfg.n_embd as i32,
+                n_rows as i32,
+                use_subset,
+                n_sub as i32,
+                0.0,
+                0.0,
+                -16,
+                1.0,
+                0.0,
+                0,
+                d_ids_out,
+                d_vals_out,
+            ) == 0
+        }
+    }
+
     pub fn try_lm_head_screen_topk16_sub_on(
         &self,
         s: rad_hip::HipStream,

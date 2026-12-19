@@ -132,6 +132,7 @@ extern "C" {
     pub fn hipMemcpy(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, size: usize, kind: i32) -> HipError;
     pub fn hipMemcpyAsync(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, size: usize, kind: i32, stream: HipStream) -> HipError;
     pub fn hipStreamCreate(s: *mut HipStream) -> HipError;
+    pub fn hipStreamDestroy(s: HipStream) -> HipError;
     pub fn hipStreamSynchronize(s: HipStream) -> HipError;
     pub fn hipEventCreateWithFlags(ev: *mut HipEvent, flags: u32) -> HipError;
     pub fn hipEventDestroy(ev: HipEvent) -> HipError;

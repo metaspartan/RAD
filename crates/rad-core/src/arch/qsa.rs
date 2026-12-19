@@ -468,14 +468,14 @@ impl QsaState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn run_multi_prep_k_dev(
+    pub fn run_multi_prep_k_dev_raw(
         &self,
         s: HipStream,
         li: usize,
         kr_ptrs: *const *mut u16,
         kp_ptrs: *const *mut u16,
-        offs: &[i32],
-        lens: &[i32],
+        offs: *const i32,
+        lens: *const i32,
         d_pos: *const i32,
         d_kv_pos: *const i32,
         n_users_arg: i32,
@@ -493,8 +493,8 @@ impl QsaState {
                 lw.k_norm.ptr as *const f32,
                 kr_ptrs,
                 kp_ptrs,
-                offs.as_ptr(),
-                lens.as_ptr(),
+                offs,
+                lens,
                 d_pos,
                 d_kv_pos,
                 n_users_arg,
@@ -508,6 +508,93 @@ impl QsaState {
                 norm_offset,
             ) == 0
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_multi_prep_k_dev(
+        &self,
+        s: HipStream,
+        li: usize,
+        kr_ptrs: *const *mut u16,
+        kp_ptrs: *const *mut u16,
+        offs: &[i32],
+        lens: &[i32],
+        d_pos: *const i32,
+        d_kv_pos: *const i32,
+        n_users_arg: i32,
+        rope_dim: i32,
+        rope_theta: f32,
+        eps: f32,
+        neox: i32,
+        norm_offset: f32,
+    ) -> bool {
+        self.run_multi_prep_k_dev_raw(s, li, kr_ptrs, kp_ptrs, offs.as_ptr(), lens.as_ptr(), d_pos, d_kv_pos, n_users_arg, rope_dim, rope_theta, eps, neox, norm_offset)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_multi_prep_k_dev_caps_raw(
+        &self,
+        s: HipStream,
+        li: usize,
+        kr_ptrs: *const *mut u16,
+        kp_ptrs: *const *mut u16,
+        offs: *const i32,
+        lens: *const i32,
+        caps: *const u64,
+        d_pos: *const i32,
+        d_kv_pos: *const i32,
+        n_users_arg: i32,
+        rope_dim: i32,
+        rope_theta: f32,
+        eps: f32,
+        neox: i32,
+        norm_offset: f32,
+    ) -> bool {
+        let Some(lw) = self.layers.get(li).and_then(|o| o.as_ref()) else { return false };
+        unsafe {
+            ops_ext::rad_llm_qsa_prep_k_multi_caps(
+                s,
+                self.k_f32.ptr as *const f32,
+                lw.k_norm.ptr as *const f32,
+                kr_ptrs,
+                kp_ptrs,
+                offs,
+                lens,
+                caps,
+                d_pos,
+                d_kv_pos,
+                n_users_arg,
+                self.idx_dim as i32,
+                self.kpool as i32,
+                rope_dim,
+                rope_theta,
+                eps,
+                neox,
+                norm_offset,
+            ) == 0
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_multi_prep_k_dev_caps(
+        &self,
+        s: HipStream,
+        li: usize,
+        kr_ptrs: *const *mut u16,
+        kp_ptrs: *const *mut u16,
+        offs: &[i32],
+        lens: &[i32],
+        caps: *const u64,
+        d_pos: *const i32,
+        d_kv_pos: *const i32,
+        n_users_arg: i32,
+        rope_dim: i32,
+        rope_theta: f32,
+        eps: f32,
+        neox: i32,
+        norm_offset: f32,
+    ) -> bool {
+        self.run_multi_prep_k_dev_caps_raw(s, li, kr_ptrs, kp_ptrs, offs.as_ptr(), lens.as_ptr(), caps, d_pos, d_kv_pos, n_users_arg, rope_dim, rope_theta, eps, neox, norm_offset)
     }
 
     pub fn run_multi_slot_prep_only(

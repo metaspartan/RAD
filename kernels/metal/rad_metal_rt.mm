@@ -1095,6 +1095,18 @@ int hipStreamCreate(hipStream_t* s) {
     return 0;
 }
 
+int hipStreamDestroy(hipStream_t s) {
+    if (!s) return 0;
+    rad_mtl_sync(s);
+    RadMtlStream* st = reinterpret_cast<RadMtlStream*>(s);
+    {
+        std::lock_guard<std::mutex> lk(g_streams_mtx);
+        g_streams.erase(std::remove(g_streams.begin(), g_streams.end(), st), g_streams.end());
+    }
+    delete st;
+    return 0;
+}
+
 int hipStreamSynchronize(hipStream_t s) {
     rad_mtl_sync(s);
     return 0;

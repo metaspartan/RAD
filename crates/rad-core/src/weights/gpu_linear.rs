@@ -166,21 +166,29 @@ impl GpuLinear {
                     crate::arch::ops_ext::rad_llm_gemm_q2_0(stream, self.w.ptr as *const u8, x_f32, y_f32, n, k, b)
                 }
                 LinearFormat::Q4_0 => {
-                    let qrc = ops::rad_quantize_q8_1(stream, x_f32, x_q8_scratch, k, b);
-                    if qrc != 0 {
-                        qrc
-                    } else if b >= 8 {
-                        ops::rad_gemm_q4_0_wmma(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
+                    if b >= 64 && crate::arch::ops_ext::rad_llm_gemm_q4_f32_try(stream, self.w.ptr as *const u8, x_f32, y_f32, n, k, b) == 0 {
+                        0
                     } else {
-                        ops::rad_gemm_q4_0_sudot4(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
+                        let qrc = ops::rad_quantize_q8_1(stream, x_f32, x_q8_scratch, k, b);
+                        if qrc != 0 {
+                            qrc
+                        } else if b >= 8 {
+                            ops::rad_gemm_q4_0_wmma(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
+                        } else {
+                            ops::rad_gemm_q4_0_sudot4(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
+                        }
                     }
                 }
                 LinearFormat::Q8_0 => {
-                    let qrc = ops::rad_quantize_q8_1(stream, x_f32, x_q8_scratch, k, b);
-                    if qrc != 0 {
-                        qrc
+                    if b >= 64 && crate::arch::ops_ext::rad_llm_gemm_q8_f32_try(stream, self.w.ptr as *const u8, x_f32, y_f32, n, k, b) == 0 {
+                        0
                     } else {
-                        ops::rad_gemm_q8_0_sudot4(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
+                        let qrc = ops::rad_quantize_q8_1(stream, x_f32, x_q8_scratch, k, b);
+                        if qrc != 0 {
+                            qrc
+                        } else {
+                            ops::rad_gemm_q8_0_sudot4(stream, self.w.ptr as *const u8, x_q8_scratch, y_f32, n, k, b)
+                        }
                     }
                 }
                 LinearFormat::Exl3I8(bits) => {

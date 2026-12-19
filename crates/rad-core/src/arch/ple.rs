@@ -257,6 +257,19 @@ impl PleTable {
         }
     }
 
+    fn read_row_raw(&self, row: usize, dst: &mut [u8]) {
+        if let Self::Gguf { mmap, table_off, table_rows, row_bytes, .. } = self {
+            if row < *table_rows {
+                let bo = table_off + row * row_bytes;
+                dst.copy_from_slice(&mmap[bo..bo + row_bytes]);
+            } else {
+                dst.fill(0);
+            }
+        } else {
+            dst.fill(0);
+        }
+    }
+
     fn read_row(&self, row: usize, dst: &mut [f32]) {
         match self {
             Self::Gguf { mmap, table_off, table_rows, table_ggml_type, row_bytes } => {
@@ -404,8 +417,13 @@ pub struct PleState {
     head_vocab_sizes: Vec<u64>,
     prev_tokens: Vec<i32>,
     host_emb: Vec<f32>,
+    host_raw: Vec<u8>,
+    raw_row_bytes: usize,
+    raw_tok_bytes: usize,
+    use_raw_iq4nl: bool,
     pub layers: Vec<PleLayer>,
     d_ple_emb: DevBuf,
+    d_ple_raw: Option<DevBuf>,
     d_key: DevBuf,
     d_val: DevBuf,
     d_key_norm: DevBuf,
@@ -543,6 +561,16 @@ impl PleState {
             return Ok(None);
         }
         let n_prev = ngram_size - 1;
+        let raw_row_bytes = (head_dim / 32) * 18;
+        let raw_tok_bytes = n_heads * raw_row_bytes;
+        let use_raw_iq4nl = !cfg!(target_os = "macos")
+            && std::env::var("RAD_PLE_GPU_DEQUANT").map(|v| v != "0").unwrap_or(true)
+            && (head_dim & 31) == 0
+            && (ple_embed_dim & 31) == 0
+            && matches!(table, PleTable::Gguf { table_ggml_type: 20, row_bytes, .. } if row_bytes == raw_row_bytes)
+            && layers.iter().all(|l| matches!(l.key_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && matches!(l.value_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0));
+        let host_raw = if use_raw_iq4nl { vec![0u8; max_batch * raw_tok_bytes] } else { Vec::new() };
+        let d_ple_raw = if use_raw_iq4nl { Some(dev_alloc(max_batch * raw_tok_bytes)?) } else { None };
         Ok(Some(Self {
             table,
             head_dim,
@@ -562,8 +590,13 @@ impl PleState {
             head_vocab_sizes,
             prev_tokens: vec![eos_token_id; n_prev],
             host_emb: vec![0.0f32; max_batch * ple_embed_dim],
+            host_raw,
+            raw_row_bytes,
+            raw_tok_bytes,
+            use_raw_iq4nl,
             layers,
             d_ple_emb: dev_alloc(max_batch * ple_embed_dim * 4)?,
+            d_ple_raw,
             d_key: dev_alloc(max_batch * hc_dim * 4)?,
             d_val: dev_alloc(max_batch * n_embd * 4)?,
             d_key_norm: dev_alloc(max_batch * hc_dim * 4)?,
@@ -1058,8 +1091,13 @@ impl PleState {
             head_vocab_sizes,
             prev_tokens: vec![eos_token_id; n_prev],
             host_emb: vec![0.0f32; max_batch * ple_embed_dim],
+            host_raw: Vec::new(),
+            raw_row_bytes: 0,
+            raw_tok_bytes: 0,
+            use_raw_iq4nl: false,
             layers,
             d_ple_emb: dev_alloc(max_batch * ple_embed_dim * 4)?,
+            d_ple_raw: None,
             d_key: dev_alloc(max_batch * hc_dim * 4)?,
             d_val: dev_alloc(max_batch * n_embd * 4)?,
             d_key_norm: dev_alloc(max_batch * hc_dim * 4)?,
@@ -1125,7 +1163,64 @@ impl PleState {
         }
     }
 
+    fn fill_row_raw_into(
+        table: &PleTable,
+        ngram_size: usize,
+        heads_per_ngram: usize,
+        raw_row_bytes: usize,
+        multipliers: &[u64],
+        head_vocab_sizes: &[u64],
+        head_offsets: &[u64],
+        dst_row: &mut [u8],
+        ctx: &[i32],
+    ) {
+        for n in 2..=ngram_size {
+            let mut mixed = (ctx[0] as u64).wrapping_mul(multipliers[0]);
+            for j in 1..n {
+                mixed ^= (ctx[j] as u64).wrapping_mul(multipliers[j]);
+            }
+            let h_base = (n - 2) * heads_per_ngram;
+            for g in 0..heads_per_ngram {
+                let h_i = h_base + g;
+                let row = ((mixed % head_vocab_sizes[h_i]) + head_offsets[h_i]) as usize;
+                let dst = &mut dst_row[h_i * raw_row_bytes..(h_i + 1) * raw_row_bytes];
+                table.read_row_raw(row, dst);
+            }
+        }
+    }
+
+    fn quantize_ple_q8(&self, s: HipStream, xq_ptr: *mut core::ffi::c_void, b: usize) {
+        if self.use_raw_iq4nl {
+            if let Some(ref d_raw) = self.d_ple_raw {
+                unsafe {
+                    if ops_ext::rad_llm_ple_dequant_iq4nl_q8(s, d_raw.ptr as *const u8, xq_ptr, self.ple_embed_dim as i32, b as i32) == 0 {
+                        return;
+                    }
+                }
+            }
+        }
+        unsafe {
+            crate::ops::rad_quantize_q8_1(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.ple_embed_dim as i32, b as i32);
+        }
+    }
+
     fn fill_row_for_ctx(&mut self, tok_idx: usize, ctx: &[i32]) {
+        if self.use_raw_iq4nl {
+            let base_off = tok_idx * self.raw_tok_bytes;
+            let dst_row = &mut self.host_raw[base_off..base_off + self.raw_tok_bytes];
+            Self::fill_row_raw_into(
+                &self.table,
+                self.ngram_size,
+                self.heads_per_ngram,
+                self.raw_row_bytes,
+                &self.multipliers,
+                &self.head_vocab_sizes,
+                &self.head_offsets,
+                dst_row,
+                ctx,
+            );
+            return;
+        }
         let base_off = tok_idx * self.ple_embed_dim;
         let dst_row = &mut self.host_emb[base_off..base_off + self.ple_embed_dim];
         Self::fill_row_into(
@@ -1146,12 +1241,105 @@ impl PleState {
         if b == 0 {
             return Ok(());
         }
+        let n_prev = self.ngram_size - 1;
+        let prev_snap = self.prev_tokens.clone();
+        if self.use_raw_iq4nl {
+            let need_raw = b * self.raw_tok_bytes;
+            if self.host_raw.len() < need_raw {
+                self.host_raw.resize(need_raw, 0);
+            }
+            if b >= 64 {
+                let n_thr = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(8)
+                    .min((b + 31) / 32)
+                    .max(1);
+                let rows_per_thr = (b + n_thr - 1) / n_thr;
+                let table = &self.table;
+                let ngram_size = self.ngram_size;
+                let heads_per_ngram = self.heads_per_ngram;
+                let raw_row_bytes = self.raw_row_bytes;
+                let raw_tok_bytes = self.raw_tok_bytes;
+                let eos_token_id = self.eos_token_id;
+                let multipliers = &self.multipliers;
+                let head_vocab_sizes = &self.head_vocab_sizes;
+                let head_offsets = &self.head_offsets;
+                let prev_ref = &prev_snap;
+                std::thread::scope(|sc| {
+                    for (ti, chunk) in self.host_raw[..need_raw].chunks_mut(rows_per_thr * raw_tok_bytes).enumerate() {
+                        let row_start = ti * rows_per_thr;
+                        let row_cnt = chunk.len() / raw_tok_bytes;
+                        sc.spawn(move || {
+                            let mut ctx = vec![eos_token_id; ngram_size];
+                            for li in 0..row_cnt {
+                                let i = row_start + li;
+                                ctx[0] = tokens[i];
+                                let mut cut = false;
+                                for shift in 1..ngram_size {
+                                    let t = if cut {
+                                        -1
+                                    } else if i >= shift {
+                                        tokens[i - shift]
+                                    } else {
+                                        let need_back = shift - i;
+                                        if need_back <= n_prev { prev_ref[n_prev - need_back] } else { -1 }
+                                    };
+                                    if t < 0 || t == eos_token_id {
+                                        cut = true;
+                                        ctx[shift] = eos_token_id;
+                                    } else {
+                                        ctx[shift] = t;
+                                    }
+                                }
+                                let dst_row = &mut chunk[li * raw_tok_bytes..(li + 1) * raw_tok_bytes];
+                                Self::fill_row_raw_into(table, ngram_size, heads_per_ngram, raw_row_bytes, multipliers, head_vocab_sizes, head_offsets, dst_row, &ctx);
+                            }
+                        });
+                    }
+                });
+            } else {
+                let mut ctx = vec![self.eos_token_id; self.ngram_size];
+                for i in 0..b {
+                    ctx[0] = tokens[i];
+                    let mut cut = false;
+                    for shift in 1..self.ngram_size {
+                        let t = if cut {
+                            -1
+                        } else if i >= shift {
+                            tokens[i - shift]
+                        } else {
+                            let need_back = shift - i;
+                            if need_back <= n_prev { prev_snap[n_prev - need_back] } else { -1 }
+                        };
+                        if t < 0 || t == self.eos_token_id {
+                            cut = true;
+                            ctx[shift] = self.eos_token_id;
+                        } else {
+                            ctx[shift] = t;
+                        }
+                    }
+                    self.fill_row_for_ctx(i, &ctx);
+                }
+            }
+            if advance_prev {
+                if b >= n_prev {
+                    self.prev_tokens.copy_from_slice(&tokens[b - n_prev..b]);
+                } else {
+                    self.prev_tokens.rotate_left(b);
+                    let keep = n_prev - b;
+                    self.prev_tokens[keep..].copy_from_slice(tokens);
+                }
+            }
+            if let Some(ref mut d_raw) = self.d_ple_raw {
+                dev_copy_from(d_raw, &self.host_raw[..need_raw], Some(s))?;
+            }
+            return Ok(());
+        }
         let need = b * self.ple_embed_dim;
         if self.host_emb.len() < need {
             self.host_emb.resize(need, 0.0);
         }
-        let n_prev = self.ngram_size - 1;
-        let prev_snap = self.prev_tokens.clone();
         if b >= 64 {
             let n_thr = std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -1264,7 +1452,12 @@ impl PleState {
             return Ok(());
         }
         let need = b * self.ple_embed_dim;
-        if self.host_emb.len() < need {
+        if self.use_raw_iq4nl {
+            let need_raw = b * self.raw_tok_bytes;
+            if self.host_raw.len() < need_raw {
+                self.host_raw.resize(need_raw, 0);
+            }
+        } else if self.host_emb.len() < need {
             self.host_emb.resize(need, 0.0);
         }
         let n_prev = self.ngram_size - 1;
@@ -1301,6 +1494,13 @@ impl PleState {
             }
             self.fill_row_for_ctx(i, &ctx);
         }
+        if self.use_raw_iq4nl {
+            let need_raw = b * self.raw_tok_bytes;
+            if let Some(ref mut d_raw) = self.d_ple_raw {
+                dev_copy_from(d_raw, &self.host_raw[..need_raw], Some(s))?;
+            }
+            return Ok(());
+        }
         let raw = unsafe { std::slice::from_raw_parts(self.host_emb.as_ptr() as *const u8, need * 4) };
         dev_copy_from(&mut self.d_ple_emb, raw, Some(s))?;
         Ok(())
@@ -1322,9 +1522,7 @@ impl PleState {
         let can_pq = matches!(layer.key_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
             && matches!(layer.value_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
         if can_pq {
-            unsafe {
-                crate::ops::rad_quantize_q8_1(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.ple_embed_dim as i32, b as i32);
-            }
+            self.quantize_ple_q8(s, xq_ptr, b);
             layer.key_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_key.ptr as *mut f32, b)?;
             layer.value_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_val.ptr as *mut f32, b)?;
         } else {
@@ -1410,9 +1608,7 @@ impl PleState {
         let can_pq = matches!(layer.key_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
             && matches!(layer.value_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
         if can_pq {
-            unsafe {
-                crate::ops::rad_quantize_q8_1(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.ple_embed_dim as i32, b as i32);
-            }
+            self.quantize_ple_q8(s, xq_ptr, b);
             layer.key_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_key.ptr as *mut f32, b)?;
             layer.value_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_val.ptr as *mut f32, b)?;
         } else {
@@ -1566,9 +1762,16 @@ impl PleState {
     }
 
     pub fn fill_multi_slot(&mut self, tok_idx: usize, tok: i32, prev: Option<&mut Vec<i32>>) {
-        let need = (tok_idx + 1) * self.ple_embed_dim;
-        if self.host_emb.len() < need {
-            self.host_emb.resize(need, 0.0);
+        if self.use_raw_iq4nl {
+            let need_raw = (tok_idx + 1) * self.raw_tok_bytes;
+            if self.host_raw.len() < need_raw {
+                self.host_raw.resize(need_raw, 0);
+            }
+        } else {
+            let need = (tok_idx + 1) * self.ple_embed_dim;
+            if self.host_emb.len() < need {
+                self.host_emb.resize(need, 0.0);
+            }
         }
         let n_prev = self.ngram_size - 1;
         let mut ctx = vec![self.eos_token_id; self.ngram_size];
@@ -1601,6 +1804,13 @@ impl PleState {
     }
 
     pub fn upload_multi_emb(&mut self, s: HipStream, b: usize) -> Result<()> {
+        if self.use_raw_iq4nl {
+            let need_raw = b * self.raw_tok_bytes;
+            if let Some(ref mut d_raw) = self.d_ple_raw {
+                dev_copy_from(d_raw, &self.host_raw[..need_raw], Some(s))?;
+            }
+            return Ok(());
+        }
         let need = b * self.ple_embed_dim;
         let raw = unsafe { std::slice::from_raw_parts(self.host_emb.as_ptr() as *const u8, need * 4) };
         dev_copy_from(&mut self.d_ple_emb, raw, Some(s))?;
@@ -1624,9 +1834,7 @@ impl PleState {
         let can_pq = matches!(layer.key_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
             && matches!(layer.value_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
         if can_pq {
-            unsafe {
-                crate::ops::rad_quantize_q8_1(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.ple_embed_dim as i32, b as i32);
-            }
+            self.quantize_ple_q8(s, xq_ptr, b);
             layer.key_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_key.ptr as *mut f32, b)?;
             layer.value_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_val.ptr as *mut f32, b)?;
         } else {
@@ -1694,9 +1902,16 @@ impl PleState {
     }
 
     pub fn fill_multi_chain_slot(&mut self, base_off: usize, chain: &[i32], prev: Option<&[i32]>) {
-        let need = (base_off + chain.len()) * self.ple_embed_dim;
-        if self.host_emb.len() < need {
-            self.host_emb.resize(need, 0.0);
+        if self.use_raw_iq4nl {
+            let need_raw = (base_off + chain.len()) * self.raw_tok_bytes;
+            if self.host_raw.len() < need_raw {
+                self.host_raw.resize(need_raw, 0);
+            }
+        } else {
+            let need = (base_off + chain.len()) * self.ple_embed_dim;
+            if self.host_emb.len() < need {
+                self.host_emb.resize(need, 0.0);
+            }
         }
         let n_prev = self.ngram_size - 1;
         let mut ctx = vec![self.eos_token_id; self.ngram_size];
@@ -1758,6 +1973,25 @@ impl PleState {
         b: usize,
         eps: f32,
     ) -> Result<()> {
+        self.apply_multi_chains_dev_ol(s, li, streams, xq_ptr, conv_ptrs, d_conv_ptrs, None, offsets, lengths, d_parent, b, eps)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_multi_chains_dev_ol(
+        &self,
+        s: HipStream,
+        li: usize,
+        streams: &DevBuf,
+        xq_ptr: *mut core::ffi::c_void,
+        conv_ptrs: &[*mut f32],
+        d_conv_ptrs: Option<*const *const f32>,
+        d_offs_lens: Option<(*const i32, *const i32, usize)>,
+        offsets: &[usize],
+        lengths: &[usize],
+        d_parent: *const i32,
+        b: usize,
+        eps: f32,
+    ) -> Result<()> {
         let layer = match self.layers.iter().find(|l| l.layer_idx == li) {
             Some(l) => l,
             None => return Ok(()),
@@ -1770,9 +2004,7 @@ impl PleState {
         let can_pq = matches!(layer.key_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
             && matches!(layer.value_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
         if can_pq {
-            unsafe {
-                crate::ops::rad_quantize_q8_1(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.ple_embed_dim as i32, b as i32);
-            }
+            self.quantize_ple_q8(s, xq_ptr, b);
             layer.key_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_key.ptr as *mut f32, b)?;
             layer.value_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_val.ptr as *mut f32, b)?;
         } else {
@@ -1795,9 +2027,10 @@ impl PleState {
                     lens_i[u] = lengths[u] as i32;
                     if lens_i[u] > max_ku { max_ku = lens_i[u]; }
                 }
-                let (c_arg, nu_arg) = match d_conv_ptrs {
-                    Some(dp) => (dp, -(nu as i32)),
-                    None => (conv_ptrs.as_ptr() as *const *const f32, nu as i32),
+                let (c_arg, offs_arg, lens_arg, nu_arg, max_ku_arg) = match (d_conv_ptrs, d_offs_lens) {
+                    (Some(dp), Some((d_off, d_len, cap_mk))) => (dp, d_off, d_len, -(1000 + nu as i32), cap_mk as i32),
+                    (Some(dp), None) => (dp, offs_i.as_ptr(), lens_i.as_ptr(), -(nu as i32), max_ku),
+                    (None, _) => (conv_ptrs.as_ptr() as *const *const f32, offs_i.as_ptr(), lens_i.as_ptr(), nu as i32, max_ku),
                 };
                 batched = ops_ext::rad_llm_ple_conv_add_tree_multi(
                     s,
@@ -1805,15 +2038,15 @@ impl PleState {
                     gv_norm_dst as *const f32,
                     layer.conv_w.ptr as *const f32,
                     c_arg,
-                    offs_i.as_ptr(),
-                    lens_i.as_ptr(),
+                    offs_arg,
+                    lens_arg,
                     d_parent,
                     streams.ptr as *mut f32,
                     self.hc_dim as i32,
                     self.conv_kernel as i32,
                     self.conv_dilation as i32,
                     nu_arg,
-                    max_ku,
+                    max_ku_arg,
                 ) == 0;
             }
             if !batched {
@@ -1908,9 +2141,7 @@ impl PleState {
         let can_pq = matches!(layer.key_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
             && matches!(layer.value_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
         if can_pq {
-            unsafe {
-                crate::ops::rad_quantize_q8_1(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.ple_embed_dim as i32, b as i32);
-            }
+            self.quantize_ple_q8(s, xq_ptr, b);
             layer.key_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_key.ptr as *mut f32, b)?;
             layer.value_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_val.ptr as *mut f32, b)?;
         } else {
@@ -1935,6 +2166,110 @@ impl PleState {
                     self.conv_kernel as i32,
                     self.conv_dilation as i32,
                     lengths[u] as i32,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_multi_mixed(
+        &self,
+        s: HipStream,
+        li: usize,
+        streams: &DevBuf,
+        xq_ptr: *mut core::ffi::c_void,
+        dec_conv_ptrs: &[*mut f32],
+        dec_offsets: &[usize],
+        dec_lengths: &[usize],
+        b_dec: usize,
+        d_parent: *const i32,
+        pf_conv_ptrs: &[*mut f32],
+        pf_offsets: &[usize],
+        pf_lengths: &[usize],
+        b: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let layer = match self.layers.iter().find(|l| l.layer_idx == li) {
+            Some(l) => l,
+            None => return Ok(()),
+        };
+        let can_pq = matches!(layer.key_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+            && matches!(layer.value_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+        if can_pq {
+            self.quantize_ple_q8(s, xq_ptr, b);
+            layer.key_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_key.ptr as *mut f32, b)?;
+            layer.value_proj.matmul_prequant(s, xq_ptr, self.d_ple_emb.ptr as *const f32, self.d_val.ptr as *mut f32, b)?;
+        } else {
+            layer.key_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_key.ptr as *mut f32, b)?;
+            layer.value_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_val.ptr as *mut f32, b)?;
+        }
+        unsafe {
+            ops_ext::rad_llm_hc_group_rmsnorm(s, self.d_key.ptr as *const f32, layer.norm_key.ptr as *const f32, self.d_key_norm.ptr as *mut f32, self.n_embd as i32, self.hc_mult as i32, b as i32, eps);
+            ops_ext::rad_llm_hc_group_rmsnorm(s, streams.ptr as *const f32, layer.norm_query.ptr as *const f32, self.d_q_norm.ptr as *mut f32, self.n_embd as i32, self.hc_mult as i32, b as i32, eps);
+            ops_ext::rad_llm_ple_gate_val(s, self.d_key_norm.ptr as *const f32, self.d_q_norm.ptr as *const f32, self.d_val.ptr as *const f32, self.d_gv.ptr as *mut f32, self.n_embd as i32, self.hc_mult as i32, b as i32);
+            ops_ext::rad_llm_hc_group_rmsnorm(s, self.d_gv.ptr as *const f32, layer.norm_conv.ptr as *const f32, self.d_gv_norm.ptr as *mut f32, self.n_embd as i32, self.hc_mult as i32, b as i32, eps);
+            if b_dec > 0 {
+                if let Some(ref tbuf) = layer.tree_gv_norm {
+                    rad_hip::hipMemcpyAsync(tbuf.ptr, self.d_gv_norm.ptr, b_dec * self.hc_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                }
+                let nu = dec_offsets.len();
+                let mut offs_i = vec![0i32; nu];
+                let mut lens_i = vec![0i32; nu];
+                let mut max_ku = 0i32;
+                for u in 0..nu {
+                    offs_i[u] = dec_offsets[u] as i32;
+                    lens_i[u] = dec_lengths[u] as i32;
+                    if lens_i[u] > max_ku { max_ku = lens_i[u]; }
+                }
+                let batched = nu >= 1 && nu <= 256 && ops_ext::rad_llm_ple_conv_add_tree_multi(
+                    s,
+                    self.d_gv.ptr as *const f32,
+                    self.d_gv_norm.ptr as *const f32,
+                    layer.conv_w.ptr as *const f32,
+                    dec_conv_ptrs.as_ptr() as *const *const f32,
+                    offs_i.as_ptr(),
+                    lens_i.as_ptr(),
+                    d_parent,
+                    streams.ptr as *mut f32,
+                    self.hc_dim as i32,
+                    self.conv_kernel as i32,
+                    self.conv_dilation as i32,
+                    nu as i32,
+                    max_ku,
+                ) == 0;
+                if !batched {
+                    for u in 0..nu {
+                        let off_e = dec_offsets[u] * self.hc_dim;
+                        ops_ext::rad_llm_ple_conv_add_tree(
+                            s,
+                            (self.d_gv.ptr as *const f32).add(off_e),
+                            (self.d_gv_norm.ptr as *const f32).add(off_e),
+                            layer.conv_w.ptr as *const f32,
+                            dec_conv_ptrs[u] as *const f32,
+                            d_parent,
+                            (streams.ptr as *mut f32).add(off_e),
+                            self.hc_dim as i32,
+                            self.conv_kernel as i32,
+                            self.conv_dilation as i32,
+                            dec_lengths[u] as i32,
+                        );
+                    }
+                }
+            }
+            for u in 0..pf_conv_ptrs.len() {
+                let off_e = pf_offsets[u] * self.hc_dim;
+                ops_ext::rad_llm_ple_conv_add(
+                    s,
+                    (self.d_gv.ptr as *const f32).add(off_e),
+                    (self.d_gv_norm.ptr as *const f32).add(off_e),
+                    layer.conv_w.ptr as *const f32,
+                    pf_conv_ptrs[u],
+                    (streams.ptr as *mut f32).add(off_e),
+                    self.hc_dim as i32,
+                    self.conv_kernel as i32,
+                    self.conv_dilation as i32,
+                    pf_lengths[u] as i32,
                 );
             }
         }
