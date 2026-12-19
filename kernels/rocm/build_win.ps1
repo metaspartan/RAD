@@ -109,7 +109,8 @@ try {
         "rad_qsa_tq.hip",
         "rad_exl3.hip",
         "rad_3d.hip",
-        "rad_dstreamer.hip"
+        "rad_dstreamer.hip",
+        "rad_janght.hip"
     )
 
     $MaxJobs = if ($env:RAD_JOBS) { [int]$env:RAD_JOBS } else { [Math]::Min(4, [Environment]::ProcessorCount) }

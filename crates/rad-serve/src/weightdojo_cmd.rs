@@ -17,8 +17,8 @@ fn print_weightdojo_usage() {
     println!();
     println!("FORMATS (-f / --format):");
     println!("  GGUF v3      : q8_0, q4_0, q4_k, q4_k_m, q5_k, q5_k_m, q6_k, q2_k, iq4_nl, f16, bf16, f32");
-    println!("  Safetensors  : exl3 (default), fp8 (ue8m0), nvfp4, mlx4, mlx8, st_bf16, st_f16");
-    println!("  Inputs       : Safetensors (BF16/F16/F32/FP8/NVFP4/MLX/EXL3) or GGUF (any GGML type)");
+    println!("  Safetensors  : exl3 (default), janght3.0, janght1.4, jangt, jangh, fp8 (ue8m0), nvfp4, mlx4, mlx8, st_bf16, st_f16");
+    println!("  Inputs       : Safetensors (BF16/F16/F32/FP8/MXFP8/NVFP4/MLX/EXL3/JANGHT) or GGUF (any GGML type)");
     println!();
     println!("OPTIONS:");
     println!("  -o, --out <PATH>            Output file (.gguf) or directory (safetensors / gguf)");

@@ -1,8 +1,92 @@
 use anyhow::{anyhow, Result};
+use core::ffi::c_void;
 use rad_cuda::comm::Tp2Comm;
 use rad_cuda::{CudaBuf, CudaFail};
+use std::sync::OnceLock;
 use crate::config::DeepseekV41Config;
+use crate::cuda_ops;
 use crate::safetensors::SafetensorsIndex;
+
+fn use_janght_dense_i4() -> bool {
+    static USE_I4: OnceLock<bool> = OnceLock::new();
+    *USE_I4.get_or_init(|| {
+        std::env::var("RAD_JANGHT_DENSE_INT4")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+pub fn jangt_words_for_k(k: usize, bits_x2: usize) -> usize {
+    let t_last = (k / 2).saturating_sub(1);
+    let off = t_last * bits_x2 - if (bits_x2 & 1) != 0 { t_last & 1 } else { 0 };
+    ((off + 12 + 31) / 32) + 1
+}
+
+pub fn jangt_infer_bits_x2(k: usize, words: usize) -> Option<usize> {
+    (2..=6).find(|&b2| jangt_words_for_k(k, b2) == words)
+}
+
+pub enum EmbedWeights {
+    Bf16(CudaBuf),
+    Affine {
+        weight: CudaBuf,
+        scales: CudaBuf,
+        biases: CudaBuf,
+        bits: usize,
+    },
+}
+
+impl EmbedWeights {
+    pub fn load(idx: Option<&mut SafetensorsIndex>, comm: &mut Tp2Comm) -> Result<Self> {
+        let world = comm.world_size();
+        if world > 1 && !comm.is_weights_owner() {
+            let meta = comm.recv_u64_slice()?;
+            if meta[0] == 0 {
+                let bytes = comm.recv_bytes()?;
+                return Ok(Self::Bf16(buf_from_slice(&bytes)?));
+            }
+            let bits = meta[1] as usize;
+            let w = comm.recv_bytes()?;
+            let sc = comm.recv_bytes()?;
+            let bi = comm.recv_bytes()?;
+            return Ok(Self::Affine {
+                weight: buf_from_slice(&w)?,
+                scales: buf_from_slice(&sc)?,
+                biases: buf_from_slice(&bi)?,
+                bits,
+            });
+        }
+        let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
+        if idx.is_affine_g64("embed") {
+            let (wm, wb) = idx.get_tensor("embed.weight")?;
+            let w_cols = wm.shape[1];
+            let w = wb.to_vec();
+            let (sm, sb) = idx.get_tensor("embed.scales")?;
+            let k = sm.shape[1] * 64;
+            let sc = sb.to_vec();
+            let bi = idx.get_tensor("embed.biases")?.1.to_vec();
+            let bits = (w_cols * 32) / k;
+            if world > 1 {
+                comm.send_u64_slice(&[1, bits as u64])?;
+                comm.send_bytes(&w)?;
+                comm.send_bytes(&sc)?;
+                comm.send_bytes(&bi)?;
+            }
+            return Ok(Self::Affine {
+                weight: buf_from_slice(&w)?,
+                scales: buf_from_slice(&sc)?,
+                biases: buf_from_slice(&bi)?,
+                bits,
+            });
+        }
+        let bytes = idx.get_tensor("embed.weight")?.1.to_vec();
+        if world > 1 {
+            comm.send_u64_slice(&[0, 0])?;
+            comm.send_bytes(&bytes)?;
+        }
+        Ok(Self::Bf16(buf_from_slice(&bytes)?))
+    }
+}
 
 pub fn exl3_halves(bits: usize) -> usize {
     if bits >= 200 {
@@ -18,6 +102,9 @@ pub struct Exl3Linear {
     pub trellis: CudaBuf,
     pub suh: CudaBuf,
     pub svh: CudaBuf,
+    pub mxfp8_swz: Option<CudaBuf>,
+    pub i4_w: Option<CudaBuf>,
+    pub i4_s: Option<CudaBuf>,
     pub k: usize,
     pub n: usize,
     pub bits: usize,
@@ -27,6 +114,21 @@ impl Exl3Linear {
     #[inline]
     pub fn is_fp8(&self) -> bool {
         self.bits == 0
+    }
+
+    #[inline]
+    pub fn is_mxfp8(&self) -> bool {
+        self.bits == 32
+    }
+
+    #[inline]
+    pub fn is_affine(&self) -> bool {
+        self.bits == 64 || self.bits == 68
+    }
+
+    #[inline]
+    pub fn affine_bits(&self) -> usize {
+        if self.bits == 68 { 8 } else { 6 }
     }
 
     #[allow(dead_code)]
@@ -42,7 +144,7 @@ impl Exl3Linear {
 
     #[inline]
     pub fn suh_or_null(&self) -> *const core::ffi::c_void {
-        if self.bits < 2 || self.bits == 16 {
+        if self.bits < 2 || self.bits == 16 || self.bits == 32 || self.bits == 64 || self.bits == 68 {
             std::ptr::null()
         } else {
             self.suh.ptr
@@ -198,6 +300,15 @@ fn slice_row_shard(
 }
 
 fn read_fp8_or_fp4(idx: &mut SafetensorsIndex, prefix: &str) -> Result<Option<(Vec<u8>, Vec<u8>, usize, usize, usize)>> {
+    if idx.is_mxfp8_vec32(prefix) {
+        let (wm, wb) = idx.get_tensor(&format!("{prefix}.weight"))?;
+        let n = wm.shape[0];
+        let w = wb.to_vec();
+        let (sm, sb) = idx.get_tensor(&format!("{prefix}.scales"))?;
+        let k = sm.shape[1] * 32;
+        let sc = sb.to_vec();
+        return Ok(Some((w, sc, k, n, 32)));
+    }
     if idx.is_fp8_linear(prefix) {
         let (wm, wb) = idx.get_tensor(&format!("{prefix}.weight"))?;
         let (n, k) = (wm.shape[0], wm.shape[1]);
@@ -213,6 +324,63 @@ fn read_fp8_or_fp4(idx: &mut SafetensorsIndex, prefix: &str) -> Result<Option<(V
         return Ok(Some((w, sc, k_half * 2, n, 1)));
     }
     Ok(None)
+}
+
+fn slice_mxfp8_col_shard(w: &[u8], sc: &[u8], k: usize, n: usize, rank: usize, world: usize) -> Result<(Vec<u8>, Vec<u8>, usize)> {
+    let n_local = n / world;
+    let s_cols = k / 32;
+    let w_off = rank * n_local * k;
+    let s_off = rank * n_local * s_cols;
+    Ok((
+        w[w_off..w_off + n_local * k].to_vec(),
+        sc[s_off..s_off + n_local * s_cols].to_vec(),
+        n_local,
+    ))
+}
+
+fn slice_mxfp8_row_shard(w: &[u8], sc: &[u8], k: usize, n: usize, rank: usize, world: usize) -> Result<(Vec<u8>, Vec<u8>, usize)> {
+    let k_local = k / world;
+    if (k_local % 32) != 0 {
+        return Err(anyhow!("mxfp8 row shard k_local={k_local} not multiple of 32"));
+    }
+    let k_off = rank * k_local;
+    let mut w_out = Vec::with_capacity(n * k_local);
+    for r in 0..n {
+        let base = r * k + k_off;
+        w_out.extend_from_slice(&w[base..base + k_local]);
+    }
+    let s_cols = k / 32;
+    let s_cols_l = k_local / 32;
+    let s_off = rank * s_cols_l;
+    let mut s_out = Vec::with_capacity(n * s_cols_l);
+    for r in 0..n {
+        let base = r * s_cols + s_off;
+        s_out.extend_from_slice(&sc[base..base + s_cols_l]);
+    }
+    Ok((w_out, s_out, k_local))
+}
+
+fn slice_affine_col_shard(
+    w: &[u8],
+    sc: &[u8],
+    bi: &[u8],
+    k: usize,
+    n: usize,
+    bits: usize,
+    rank: usize,
+    world: usize,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, usize)> {
+    let n_local = n / world;
+    let row_w_bytes = ((k * bits) / 32) * 4;
+    let row_g_bytes = (k / 64) * 2;
+    let w_off = rank * n_local * row_w_bytes;
+    let g_off = rank * n_local * row_g_bytes;
+    Ok((
+        w[w_off..w_off + n_local * row_w_bytes].to_vec(),
+        sc[g_off..g_off + n_local * row_g_bytes].to_vec(),
+        bi[g_off..g_off + n_local * row_g_bytes].to_vec(),
+        n_local,
+    ))
 }
 
 fn tile_fp8_n32k128(src: &[u8], k: usize, n: usize) -> Vec<u8> {
@@ -272,16 +440,55 @@ impl Exl3Linear {
         let trellis = if bits == 0 && (k & 127) == 0 && (n & 31) == 0 {
             let tiled = tile_fp8_n32k128(trel, k, n);
             buf_from_slice(&tiled)?
-        } else if bits >= 2 && bits != 16 && (k & 15) == 0 && (n & 127) == 0 {
+        } else if bits >= 2 && bits != 16 && bits != 32 && bits != 64 && bits != 68 && (k & 15) == 0 && (n & 127) == 0 {
             let tiled = tile_exl3_nbk8(trel, k, n, bits);
             buf_from_slice(&tiled)?
         } else {
             buf_from_slice(trel)?
         };
+        let suh_buf = buf_from_slice(suh)?;
+        let svh_buf = buf_from_slice(svh)?;
+        let mut mxfp8_swz = None;
+        let mut i4_w = None;
+        let mut i4_s = None;
+        if bits == 32 && (k & 31) == 0 {
+            let swz_bytes = unsafe { cuda_ops::rad_cuda_janght_mxfp8_swz_bytes(n as i32, k as i32) };
+            let swz_buf = CudaBuf::new(swz_bytes).map_err(CudaFail)?;
+            unsafe {
+                cuda_ops::rad_cuda_janght_mxfp8_swizzle_scales(
+                    suh_buf.ptr,
+                    swz_buf.ptr,
+                    n as i32,
+                    k as i32,
+                    std::ptr::null_mut(),
+                );
+            }
+            mxfp8_swz = Some(swz_buf);
+            if use_janght_dense_i4() {
+                let iw = CudaBuf::new(n * (k / 2)).map_err(CudaFail)?;
+                let isc = CudaBuf::new(n * (k / 32) * 2).map_err(CudaFail)?;
+                unsafe {
+                    cuda_ops::rad_cuda_janght_mxfp8_to_int4_g32(
+                        trellis.ptr,
+                        suh_buf.ptr,
+                        iw.ptr,
+                        isc.ptr,
+                        n as i32,
+                        k as i32,
+                        std::ptr::null_mut(),
+                    );
+                }
+                i4_w = Some(iw);
+                i4_s = Some(isc);
+            }
+        }
         Ok(Self {
             trellis,
-            suh: buf_from_slice(suh)?,
-            svh: buf_from_slice(svh)?,
+            suh: suh_buf,
+            svh: svh_buf,
+            mxfp8_swz,
+            i4_w,
+            i4_s,
             k,
             n,
             bits,
@@ -311,10 +518,26 @@ impl Exl3Linear {
         comm: &mut Tp2Comm,
     ) -> Result<Self> {
         let world = comm.world_size();
-        if world > 1 && comm.rank != 0 {
+        if world > 1 && !comm.is_weights_owner() {
             return Self::recv(comm);
         }
-        let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+        let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
+        if idx.is_affine_g64(prefix) {
+            let (wm, wb) = idx.get_tensor(&format!("{prefix}.weight"))?;
+            let n = wm.shape[0];
+            let w_cols = wm.shape[1];
+            let w = wb.to_vec();
+            let (sm, sb) = idx.get_tensor(&format!("{prefix}.scales"))?;
+            let k = sm.shape[1] * 64;
+            let sc = sb.to_vec();
+            let bi = idx.get_tensor(&format!("{prefix}.biases"))?.1.to_vec();
+            let abits = (w_cols * 32) / k;
+            let bcode = if abits == 8 { 68 } else { 64 };
+            if world > 1 {
+                Self::send_raw(comm, &w, &sc, &bi, k, n, bcode)?;
+            }
+            return Self::from_parts(&w, &sc, &bi, k, n, bcode);
+        }
         if let Some((w, sc, k, n, bits)) = read_fp8_or_fp4(idx, prefix)? {
             let dummy = [0u8; 16];
             if world > 1 {
@@ -348,10 +571,10 @@ impl Exl3Linear {
         comm: &mut Tp2Comm,
     ) -> Result<Self> {
         let world = comm.world_size();
-        if world > 1 && comm.rank != 0 {
+        if world > 1 && !comm.is_weights_owner() {
             return Self::recv(comm);
         }
-        let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+        let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
         if let Some((w, sc, k, n, bits)) = read_fp8_or_fp4(idx, prefix)? {
             let dummy = [0u8; 16];
             if world > 1 {
@@ -389,21 +612,43 @@ impl Exl3Linear {
         if world <= 1 {
             return Self::load_replicated(idx, prefix, comm);
         }
-        if comm.rank != 0 {
+        if !comm.is_weights_owner() {
             return Self::recv(comm);
         }
-        let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+        let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
+        let mine_r = comm.rank;
+        let peer_r = 1 - mine_r;
+        if idx.is_affine_g64(prefix) {
+            let (wm, wb) = idx.get_tensor(&format!("{prefix}.weight"))?;
+            let n = wm.shape[0];
+            let w_cols = wm.shape[1];
+            let w_all = wb.to_vec();
+            let (sm, sb) = idx.get_tensor(&format!("{prefix}.scales"))?;
+            let k = sm.shape[1] * 64;
+            let sc_all = sb.to_vec();
+            let bi_all = idx.get_tensor(&format!("{prefix}.biases"))?.1.to_vec();
+            let abits = (w_cols * 32) / k;
+            let bcode = if abits == 8 { 68 } else { 64 };
+            let (wm0, sm0, bm0, nl) = slice_affine_col_shard(&w_all, &sc_all, &bi_all, k, n, abits, mine_r, world)?;
+            let (wp1, sp1, bp1, _) = slice_affine_col_shard(&w_all, &sc_all, &bi_all, k, n, abits, peer_r, world)?;
+            Self::send_raw(comm, &wp1, &sp1, &bp1, k, nl, bcode)?;
+            return Self::from_parts(&wm0, &sm0, &bm0, k, nl, bcode);
+        }
         if let Some((w_all, sc_all, k, n, bits)) = read_fp8_or_fp4(idx, prefix)? {
             let dummy = [0u8; 16];
-            let (w0, s0, nl) = if bits == 0 {
-                slice_fp8_col_shard(&w_all, &sc_all, k, n, 0, world)?
+            let (w0, s0, nl) = if bits == 32 {
+                slice_mxfp8_col_shard(&w_all, &sc_all, k, n, mine_r, world)?
+            } else if bits == 0 {
+                slice_fp8_col_shard(&w_all, &sc_all, k, n, mine_r, world)?
             } else {
-                slice_fp4_col_shard(&w_all, &sc_all, k, n, 0, world)?
+                slice_fp4_col_shard(&w_all, &sc_all, k, n, mine_r, world)?
             };
-            let (w1, s1, _) = if bits == 0 {
-                slice_fp8_col_shard(&w_all, &sc_all, k, n, 1, world)?
+            let (w1, s1, _) = if bits == 32 {
+                slice_mxfp8_col_shard(&w_all, &sc_all, k, n, peer_r, world)?
+            } else if bits == 0 {
+                slice_fp8_col_shard(&w_all, &sc_all, k, n, peer_r, world)?
             } else {
-                slice_fp4_col_shard(&w_all, &sc_all, k, n, 1, world)?
+                slice_fp4_col_shard(&w_all, &sc_all, k, n, peer_r, world)?
             };
             Self::send_raw(comm, &w1, &s1, &dummy, k, nl, bits)?;
             return Self::from_parts(&w0, &s0, &dummy, k, nl, bits);
@@ -415,15 +660,20 @@ impl Exl3Linear {
             let nl = n / world;
             let half = nl * k * 2;
             let dummy = [0u8; 16];
-            Self::send_raw(comm, &w_all[half..half * 2], &dummy, &dummy, k, nl, 16)?;
-            return Self::from_parts(&w_all[..half], &dummy, &dummy, k, nl, 16);
+            let (mine_sl, peer_sl) = if mine_r == 0 {
+                (&w_all[..half], &w_all[half..half * 2])
+            } else {
+                (&w_all[half..half * 2], &w_all[..half])
+            };
+            Self::send_raw(comm, peer_sl, &dummy, &dummy, k, nl, 16)?;
+            return Self::from_parts(mine_sl, &dummy, &dummy, k, nl, 16);
         }
         let (k, n, bits) = idx.exl3_shape_and_bits(prefix)?;
         let trel_all = idx.get_tensor(&format!("{prefix}.trellis"))?.1.to_vec();
         let suh_all = idx.get_tensor(&format!("{prefix}.suh"))?.1.to_vec();
         let svh_all = idx.get_tensor(&format!("{prefix}.svh"))?.1.to_vec();
-        let (t0, su0, sv0, nl) = slice_col_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 0, world)?;
-        let (t1, su1, sv1, _) = slice_col_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 1, world)?;
+        let (t0, su0, sv0, nl) = slice_col_shard(&trel_all, &suh_all, &svh_all, k, n, bits, mine_r, world)?;
+        let (t1, su1, sv1, _) = slice_col_shard(&trel_all, &suh_all, &svh_all, k, n, bits, peer_r, world)?;
         Self::send_raw(comm, &t1, &su1, &sv1, k, nl, bits)?;
         Self::from_parts(&t0, &su0, &sv0, k, nl, bits)
     }
@@ -437,21 +687,27 @@ impl Exl3Linear {
         if world <= 1 {
             return Self::load_replicated(idx, prefix, comm);
         }
-        if comm.rank != 0 {
+        if !comm.is_weights_owner() {
             return Self::recv(comm);
         }
-        let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+        let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
+        let mine_r = comm.rank;
+        let peer_r = 1 - mine_r;
         if let Some((w_all, sc_all, k, n, bits)) = read_fp8_or_fp4(idx, prefix)? {
             let dummy = [0u8; 16];
-            let (w0, s0, kl) = if bits == 0 {
-                slice_fp8_row_shard(&w_all, &sc_all, k, n, 0, world)?
+            let (w0, s0, kl) = if bits == 32 {
+                slice_mxfp8_row_shard(&w_all, &sc_all, k, n, mine_r, world)?
+            } else if bits == 0 {
+                slice_fp8_row_shard(&w_all, &sc_all, k, n, mine_r, world)?
             } else {
-                slice_fp4_row_shard(&w_all, &sc_all, k, n, 0, world)?
+                slice_fp4_row_shard(&w_all, &sc_all, k, n, mine_r, world)?
             };
-            let (w1, s1, _) = if bits == 0 {
-                slice_fp8_row_shard(&w_all, &sc_all, k, n, 1, world)?
+            let (w1, s1, _) = if bits == 32 {
+                slice_mxfp8_row_shard(&w_all, &sc_all, k, n, peer_r, world)?
+            } else if bits == 0 {
+                slice_fp8_row_shard(&w_all, &sc_all, k, n, peer_r, world)?
             } else {
-                slice_fp4_row_shard(&w_all, &sc_all, k, n, 1, world)?
+                slice_fp4_row_shard(&w_all, &sc_all, k, n, peer_r, world)?
             };
             Self::send_raw(comm, &w1, &s1, &dummy, kl, n, bits)?;
             return Self::from_parts(&w0, &s0, &dummy, kl, n, bits);
@@ -471,15 +727,16 @@ impl Exl3Linear {
                 w1.extend_from_slice(&w_all[b + half_row..b + row_bytes]);
             }
             let dummy = [0u8; 16];
-            Self::send_raw(comm, &w1, &dummy, &dummy, kl, n, 16)?;
-            return Self::from_parts(&w0, &dummy, &dummy, kl, n, 16);
+            let (mine_w, peer_w) = if mine_r == 0 { (&w0, &w1) } else { (&w1, &w0) };
+            Self::send_raw(comm, peer_w, &dummy, &dummy, kl, n, 16)?;
+            return Self::from_parts(mine_w, &dummy, &dummy, kl, n, 16);
         }
         let (k, n, bits) = idx.exl3_shape_and_bits(prefix)?;
         let trel_all = idx.get_tensor(&format!("{prefix}.trellis"))?.1.to_vec();
         let suh_all = idx.get_tensor(&format!("{prefix}.suh"))?.1.to_vec();
         let svh_all = idx.get_tensor(&format!("{prefix}.svh"))?.1.to_vec();
-        let (t0, su0, sv0, kl) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 0, world)?;
-        let (t1, su1, sv1, _) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 1, world)?;
+        let (t0, su0, sv0, kl) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, mine_r, world)?;
+        let (t1, su1, sv1, _) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, peer_r, world)?;
         Self::send_raw(comm, &t1, &su1, &sv1, kl, n, bits)?;
         Self::from_parts(&t0, &su0, &sv0, kl, n, bits)
     }
@@ -495,12 +752,33 @@ impl Exl3Linear {
         let p0 = format!("{base_prefix}.slice.{g0}");
         let p1 = format!("{base_prefix}.slice.{g1}");
         let world = comm.world_size();
-        if world > 1 && comm.rank != 0 {
+        if world > 1 && !comm.is_weights_owner() {
             return Self::recv(comm);
         }
-        let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+        let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
         if idx.contains(&format!("{p0}.trellis")) || idx.is_fp8_linear(&p0) {
             return Self::load_rank_only(Some(idx), &p0, &p1, comm);
+        }
+        let mine_g = if comm.rank == 0 { g0 } else { g1 };
+        let peer_g = if comm.rank == 0 { g1 } else { g0 };
+        if idx.is_mxfp8_vec32(base_prefix) {
+            let (wm, wb) = idx.get_tensor(&format!("{base_prefix}.weight"))?;
+            let n_tot = wm.shape[0];
+            let n_g = n_tot / n_groups;
+            let w_all = wb.to_vec();
+            let (sm, sb) = idx.get_tensor(&format!("{base_prefix}.scales"))?;
+            let s_cols = sm.shape[1];
+            let k = s_cols * 32;
+            let sc_all = sb.to_vec();
+            let dummy = [0u8; 16];
+            if world > 1 {
+                let wp = &w_all[peer_g * n_g * k..(peer_g + 1) * n_g * k];
+                let sp = &sc_all[peer_g * n_g * s_cols..(peer_g + 1) * n_g * s_cols];
+                Self::send_raw(comm, wp, sp, &dummy, k, n_g, 32)?;
+            }
+            let wm_s = &w_all[mine_g * n_g * k..(mine_g + 1) * n_g * k];
+            let sm_s = &sc_all[mine_g * n_g * s_cols..(mine_g + 1) * n_g * s_cols];
+            return Self::from_parts(wm_s, sm_s, &dummy, k, n_g, 32);
         }
         let (wm, wb) = idx.get_tensor(&format!("{base_prefix}.weight"))?;
         let (n_tot, k) = (wm.shape[0], wm.shape[1]);
@@ -511,12 +789,12 @@ impl Exl3Linear {
         let s_cols = k / 32;
         let dummy = [0u8; 16];
         if world > 1 {
-            let w1 = &w_all[g1 * n_g * k..(g1 + 1) * n_g * k];
-            let s1 = &sc_all[g1 * s_rows_g * s_cols..(g1 + 1) * s_rows_g * s_cols];
+            let w1 = &w_all[peer_g * n_g * k..(peer_g + 1) * n_g * k];
+            let s1 = &sc_all[peer_g * s_rows_g * s_cols..(peer_g + 1) * s_rows_g * s_cols];
             Self::send_raw(comm, w1, s1, &dummy, k, n_g, 0)?;
         }
-        let w0 = &w_all[g0 * n_g * k..(g0 + 1) * n_g * k];
-        let s0 = &sc_all[g0 * s_rows_g * s_cols..(g0 + 1) * s_rows_g * s_cols];
+        let w0 = &w_all[mine_g * n_g * k..(mine_g + 1) * n_g * k];
+        let s0 = &sc_all[mine_g * s_rows_g * s_cols..(mine_g + 1) * s_rows_g * s_cols];
         Self::from_parts(w0, s0, &dummy, k, n_g, 0)
     }
 
@@ -530,27 +808,28 @@ impl Exl3Linear {
         if world <= 1 {
             return Self::load_replicated(idx, prefix_r0, comm);
         }
-        if comm.rank != 0 {
+        if !comm.is_weights_owner() {
             return Self::recv(comm);
         }
-        let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
-        if let Some((w1, s1, k1, n1, b1)) = read_fp8_or_fp4(idx, prefix_r1)? {
+        let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
+        let (p_mine, p_peer) = if comm.rank == 0 { (prefix_r0, prefix_r1) } else { (prefix_r1, prefix_r0) };
+        if let Some((w1, s1, k1, n1, b1)) = read_fp8_or_fp4(idx, p_peer)? {
             let dummy = [0u8; 16];
             Self::send_raw(comm, &w1, &s1, &dummy, k1, n1, b1)?;
-            let (w0, s0, k0, n0, b0) = read_fp8_or_fp4(idx, prefix_r0)?
-                .ok_or_else(|| anyhow!("expected fp8/fp4 for {prefix_r0}"))?;
+            let (w0, s0, k0, n0, b0) = read_fp8_or_fp4(idx, p_mine)?
+                .ok_or_else(|| anyhow!("expected fp8/fp4 for {p_mine}"))?;
             return Self::from_parts(&w0, &s0, &dummy, k0, n0, b0);
         }
-        let (k1, n1, b1) = idx.exl3_shape_and_bits(prefix_r1)?;
-        let t1 = idx.get_tensor(&format!("{prefix_r1}.trellis"))?.1.to_vec();
-        let su1 = idx.get_tensor(&format!("{prefix_r1}.suh"))?.1.to_vec();
-        let sv1 = idx.get_tensor(&format!("{prefix_r1}.svh"))?.1.to_vec();
+        let (k1, n1, b1) = idx.exl3_shape_and_bits(p_peer)?;
+        let t1 = idx.get_tensor(&format!("{p_peer}.trellis"))?.1.to_vec();
+        let su1 = idx.get_tensor(&format!("{p_peer}.suh"))?.1.to_vec();
+        let sv1 = idx.get_tensor(&format!("{p_peer}.svh"))?.1.to_vec();
         Self::send_raw(comm, &t1, &su1, &sv1, k1, n1, b1)?;
 
-        let (k0, n0, b0) = idx.exl3_shape_and_bits(prefix_r0)?;
-        let t0 = idx.get_tensor(&format!("{prefix_r0}.trellis"))?.1.to_vec();
-        let su0 = idx.get_tensor(&format!("{prefix_r0}.suh"))?.1.to_vec();
-        let sv0 = idx.get_tensor(&format!("{prefix_r0}.svh"))?.1.to_vec();
+        let (k0, n0, b0) = idx.exl3_shape_and_bits(p_mine)?;
+        let t0 = idx.get_tensor(&format!("{p_mine}.trellis"))?.1.to_vec();
+        let su0 = idx.get_tensor(&format!("{p_mine}.suh"))?.1.to_vec();
+        let sv0 = idx.get_tensor(&format!("{p_mine}.svh"))?.1.to_vec();
         Self::from_parts(&t0, &su0, &sv0, k0, n0, b0)
     }
 }
@@ -583,11 +862,11 @@ pub fn load_f32_buf_replicated(
     comm: &mut Tp2Comm,
 ) -> Result<CudaBuf> {
     let world = comm.world_size();
-    if world > 1 && comm.rank != 0 {
+    if world > 1 && !comm.is_weights_owner() {
         let bytes = comm.recv_bytes()?;
         return buf_from_slice(&bytes);
     }
-    let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+    let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
     let (meta, raw) = idx.get_tensor(name)?;
     let bytes = match meta.dtype.as_str() {
         "F32" => raw.to_vec(),
@@ -668,11 +947,11 @@ pub fn load_f16_buf_replicated(
     comm: &mut Tp2Comm,
 ) -> Result<CudaBuf> {
     let world = comm.world_size();
-    if world > 1 && comm.rank != 0 {
+    if world > 1 && !comm.is_weights_owner() {
         let bytes = comm.recv_bytes()?;
         return buf_from_slice(&bytes);
     }
-    let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+    let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
     let (meta, raw) = idx.get_tensor(name)?;
     let bytes = convert_bytes_to_f16(&meta.dtype, raw);
     if world > 1 {
@@ -687,11 +966,11 @@ pub fn load_f16_bytes_replicated_opt(
     comm: &mut Tp2Comm,
 ) -> Result<Option<Vec<u8>>> {
     let world = comm.world_size();
-    if world > 1 && comm.rank != 0 {
+    if world > 1 && !comm.is_weights_owner() {
         let bytes = comm.recv_bytes()?;
         return Ok(if bytes.is_empty() { None } else { Some(bytes) });
     }
-    let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+    let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
     let bytes = if idx.contains(name) {
         let (meta, raw) = idx.get_tensor(name)?;
         convert_bytes_to_f16(&meta.dtype, raw)
@@ -710,10 +989,10 @@ pub fn load_raw_bytes_replicated(
     comm: &mut Tp2Comm,
 ) -> Result<Vec<u8>> {
     let world = comm.world_size();
-    if world > 1 && comm.rank != 0 {
+    if world > 1 && !comm.is_weights_owner() {
         return Ok(comm.recv_bytes()?);
     }
-    let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+    let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
     let (_meta, raw) = idx.get_tensor(name)?;
     let bytes = raw.to_vec();
     if world > 1 {
@@ -730,16 +1009,21 @@ pub fn load_f16_and_i8_row_shard(
 ) -> Result<(CudaBuf, CudaBuf, CudaBuf)> {
     let f16_bytes = {
         let world = comm.world_size();
-        if world > 1 && comm.rank != 0 {
+        if world > 1 && !comm.is_weights_owner() {
             comm.recv_bytes()?
         } else {
-            let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+            let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
             let (meta, raw) = idx.get_tensor(name)?;
             let bytes = convert_bytes_to_f16(&meta.dtype, raw);
             if world > 1 {
                 let half = bytes.len() / world;
-                comm.send_bytes(&bytes[half..])?;
-                bytes[..half].to_vec()
+                if comm.rank == 0 {
+                    comm.send_bytes(&bytes[half..])?;
+                    bytes[..half].to_vec()
+                } else {
+                    comm.send_bytes(&bytes[..half])?;
+                    bytes[half..].to_vec()
+                }
             } else {
                 bytes
             }
@@ -830,11 +1114,11 @@ pub fn load_bf16_buf_replicated(
     comm: &mut Tp2Comm,
 ) -> Result<CudaBuf> {
     let world = comm.world_size();
-    if world > 1 && comm.rank != 0 {
+    if world > 1 && !comm.is_weights_owner() {
         let bytes = comm.recv_bytes()?;
         return buf_from_slice(&bytes);
     }
-    let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+    let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
     let (meta, raw) = idx.get_tensor(name)?;
     let bytes = convert_bytes_to_bf16(&meta.dtype, raw);
     if world > 1 {
@@ -849,11 +1133,11 @@ pub fn load_raw_buf_replicated(
     comm: &mut Tp2Comm,
 ) -> Result<CudaBuf> {
     let world = comm.world_size();
-    if world > 1 && comm.rank != 0 {
+    if world > 1 && !comm.is_weights_owner() {
         let bytes = comm.recv_bytes()?;
         return buf_from_slice(&bytes);
     }
-    let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+    let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
     let bytes = idx.get_tensor(name)?.1.to_vec();
     if world > 1 {
         comm.send_bytes(&bytes)?;
@@ -918,6 +1202,404 @@ impl IndexerWeights {
     }
 }
 
+pub struct JanghtMoeWeights {
+    pub e_cnt: usize,
+    pub k_gu: usize,
+    pub i_rank: usize,
+    pub gu_bits_x2: usize,
+    pub g_packed: CudaBuf,
+    pub g_scale: CudaBuf,
+    pub g_su: CudaBuf,
+    pub g_ocol: Option<CudaBuf>,
+    pub g_wout: Option<CudaBuf>,
+    pub g_nout: usize,
+    pub u_packed: CudaBuf,
+    pub u_scale: CudaBuf,
+    pub u_ocol: Option<CudaBuf>,
+    pub u_wout: Option<CudaBuf>,
+    pub u_nout: usize,
+    pub dn_is_jangh: bool,
+    pub dn_param: usize,
+    pub d_packed: CudaBuf,
+    pub d_scale: CudaBuf,
+    pub d_su: Option<CudaBuf>,
+    pub d_cs: Option<CudaBuf>,
+    pub d_ocol: Option<CudaBuf>,
+    pub d_wout: Option<CudaBuf>,
+    pub d_nout: usize,
+}
+
+fn slice_3d_dim1_range(raw: &[u8], e_cnt: usize, n_full: usize, n_start: usize, n_len: usize, tail_bytes: usize) -> Vec<u8> {
+    let chunk_bytes = n_len * tail_bytes;
+    let mut out = vec![0u8; e_cnt * chunk_bytes];
+    let n_threads = 8usize.min(e_cnt.max(1));
+    let per = (e_cnt + n_threads - 1) / n_threads;
+    std::thread::scope(|s| {
+        for (t, dst_chunk) in out.chunks_mut(per * chunk_bytes).enumerate() {
+            let e0 = t * per;
+            let e1 = (e0 + per).min(e_cnt);
+            s.spawn(move || {
+                for e in e0..e1 {
+                    let src_off = (e * n_full + n_start) * tail_bytes;
+                    let dst_off = (e - e0) * chunk_bytes;
+                    dst_chunk[dst_off..dst_off + chunk_bytes].copy_from_slice(&raw[src_off..src_off + chunk_bytes]);
+                }
+            });
+        }
+    });
+    out
+}
+
+fn slice_down_jangh(raw: &[u8], e_cnt: usize, n: usize, w_full: usize, i_full: usize, i_start: usize, i_len: usize) -> Vec<u8> {
+    let w_start = (w_full * i_start) / i_full;
+    let w_len = (w_full * i_len) / i_full;
+    let total_rows = e_cnt * n;
+    let row_dst = w_len * 4;
+    let mut out = vec![0u8; total_rows * row_dst];
+    let n_threads = 8usize.min(total_rows.max(1));
+    let per = (total_rows + n_threads - 1) / n_threads;
+    std::thread::scope(|s| {
+        for (t, dst_chunk) in out.chunks_mut(per * row_dst).enumerate() {
+            let r0 = t * per;
+            let r1 = (r0 + per).min(total_rows);
+            s.spawn(move || {
+                for row in r0..r1 {
+                    let src_off = (row * w_full + w_start) * 4;
+                    let dst_off = (row - r0) * row_dst;
+                    dst_chunk[dst_off..dst_off + row_dst].copy_from_slice(&raw[src_off..src_off + row_dst]);
+                }
+            });
+        }
+    });
+    out
+}
+
+fn slice_down_jangt(raw: &[u8], e_cnt: usize, n: usize, w_full: usize, bits_x2: usize, i_start: usize, i_len: usize) -> Vec<u8> {
+    let t_start = i_start / 2;
+    let src_w_off = (t_start * bits_x2) / 32;
+    let w_rank = jangt_words_for_k(i_len, bits_x2);
+    let copy_w = w_rank.min(w_full.saturating_sub(src_w_off));
+    let total_rows = e_cnt * n;
+    let row_dst = w_rank * 4;
+    let copy_bytes = copy_w * 4;
+    let mut out = vec![0u8; total_rows * row_dst];
+    let n_threads = 8usize.min(total_rows.max(1));
+    let per = (total_rows + n_threads - 1) / n_threads;
+    std::thread::scope(|s| {
+        for (t, dst_chunk) in out.chunks_mut(per * row_dst).enumerate() {
+            let r0 = t * per;
+            let r1 = (r0 + per).min(total_rows);
+            s.spawn(move || {
+                for row in r0..r1 {
+                    let src_off = (row * w_full + src_w_off) * 4;
+                    let dst_off = (row - r0) * row_dst;
+                    dst_chunk[dst_off..dst_off + copy_bytes].copy_from_slice(&raw[src_off..src_off + copy_bytes]);
+                }
+            });
+        }
+    });
+    out
+}
+
+fn slice_2d_col_f32(raw: &[u8], rows: usize, k_full: usize, k_start: usize, k_len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; rows * k_len * 4];
+    for r in 0..rows {
+        let src_off = (r * k_full + k_start) * 4;
+        let dst_off = r * k_len * 4;
+        out[dst_off..dst_off + k_len * 4].copy_from_slice(&raw[src_off..src_off + k_len * 4]);
+    }
+    out
+}
+
+fn has_active_ocol(raw: &[u8]) -> bool {
+    raw.chunks_exact(4)
+        .any(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) >= 0)
+}
+
+fn shift_down_ocol(raw: &[u8], i_start: usize, i_len: usize) -> Vec<u8> {
+    let mut out = raw.to_vec();
+    let lo = i_start as i32;
+    let hi = (i_start + i_len) as i32;
+    for ch in out.chunks_exact_mut(4) {
+        let v = i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        let nv = if v >= lo && v < hi { v - lo } else { -1 };
+        ch.copy_from_slice(&nv.to_le_bytes());
+    }
+    out
+}
+
+fn opt_buf_from_slice(bytes: &[u8]) -> Result<Option<CudaBuf>> {
+    if bytes.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(buf_from_slice(bytes)?))
+    }
+}
+
+impl JanghtMoeWeights {
+    pub fn load(
+        idx: Option<&mut SafetensorsIndex>,
+        p: &str,
+        n_experts: usize,
+        inter_full: usize,
+        hidden_size: usize,
+        comm: &mut Tp2Comm,
+    ) -> Result<Self> {
+        let world = comm.world_size();
+        if world > 1 && !comm.is_weights_owner() {
+            let meta = comm.recv_u64_slice()?;
+            let e_cnt = meta[0] as usize;
+            let k_gu = meta[1] as usize;
+            let i_rank = meta[2] as usize;
+            let gu_bits_x2 = meta[3] as usize;
+            let g_nout = meta[4] as usize;
+            let u_nout = meta[5] as usize;
+            let dn_is_jangh = meta[6] != 0;
+            let dn_param = meta[7] as usize;
+            let d_nout = meta[8] as usize;
+            let g_packed = buf_from_slice(&comm.recv_bytes()?)?;
+            let g_scale = buf_from_slice(&comm.recv_bytes()?)?;
+            let g_su = buf_from_slice(&comm.recv_bytes()?)?;
+            let g_ocol = opt_buf_from_slice(&comm.recv_bytes()?)?;
+            let g_wout = opt_buf_from_slice(&comm.recv_bytes()?)?;
+            let u_packed = buf_from_slice(&comm.recv_bytes()?)?;
+            let u_scale = buf_from_slice(&comm.recv_bytes()?)?;
+            let u_ocol = opt_buf_from_slice(&comm.recv_bytes()?)?;
+            let u_wout = opt_buf_from_slice(&comm.recv_bytes()?)?;
+            let d_packed = buf_from_slice(&comm.recv_bytes()?)?;
+            let d_scale = buf_from_slice(&comm.recv_bytes()?)?;
+            let d_su = opt_buf_from_slice(&comm.recv_bytes()?)?;
+            let d_cs = opt_buf_from_slice(&comm.recv_bytes()?)?;
+            let d_ocol = opt_buf_from_slice(&comm.recv_bytes()?)?;
+            let d_wout = opt_buf_from_slice(&comm.recv_bytes()?)?;
+            return Ok(Self {
+                e_cnt,
+                k_gu,
+                i_rank,
+                gu_bits_x2,
+                g_packed,
+                g_scale,
+                g_su,
+                g_ocol,
+                g_wout,
+                g_nout,
+                u_packed,
+                u_scale,
+                u_ocol,
+                u_wout,
+                u_nout,
+                dn_is_jangh,
+                dn_param,
+                d_packed,
+                d_scale,
+                d_su,
+                d_cs,
+                d_ocol,
+                d_wout,
+                d_nout,
+            });
+        }
+
+        let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
+        let gp_pfx = format!("{p}.ffn.experts.gate_proj");
+        let up_pfx = format!("{p}.ffn.experts.up_proj");
+        let dn_pfx = format!("{p}.ffn.experts.down_proj");
+
+        let (gpm, gpb) = idx.get_tensor(&format!("{gp_pfx}.jt_packed"))?;
+        let e_cnt = gpm.shape[0];
+        let n_full = gpm.shape[1];
+        let w_gu = gpm.shape[2];
+        let gu_bits_x2 = jangt_infer_bits_x2(hidden_size, w_gu)
+            .ok_or_else(|| anyhow!("cannot infer gu_bits_x2 for {gp_pfx} k={hidden_size} w={w_gu}"))?;
+        let gp_all = gpb.to_vec();
+        let gs_all = idx.get_tensor(&format!("{gp_pfx}.jt_scale"))?.1.to_vec();
+        let g_su_all = idx.get_tensor(&format!("{gp_pfx}.jt_su"))?.1.to_vec();
+        let (goc_all, gwo_all, g_nout) = if idx.contains(&format!("{gp_pfx}.jt_ocol")) {
+            let (om, ob) = idx.get_tensor(&format!("{gp_pfx}.jt_ocol"))?;
+            let nout = om.shape[1];
+            let oc = ob.to_vec();
+            if has_active_ocol(&oc) {
+                let wo = idx.get_tensor(&format!("{gp_pfx}.jt_wout"))?.1.to_vec();
+                (oc, wo, nout)
+            } else {
+                (Vec::new(), Vec::new(), 0)
+            }
+        } else {
+            (Vec::new(), Vec::new(), 0)
+        };
+
+        let up_all = idx.get_tensor(&format!("{up_pfx}.jt_packed"))?.1.to_vec();
+        let us_all = idx.get_tensor(&format!("{up_pfx}.jt_scale"))?.1.to_vec();
+        let (uoc_all, uwo_all, u_nout) = if idx.contains(&format!("{up_pfx}.jt_ocol")) {
+            let (om, ob) = idx.get_tensor(&format!("{up_pfx}.jt_ocol"))?;
+            let nout = om.shape[1];
+            let oc = ob.to_vec();
+            if has_active_ocol(&oc) {
+                let wo = idx.get_tensor(&format!("{up_pfx}.jt_wout"))?.1.to_vec();
+                (oc, wo, nout)
+            } else {
+                (Vec::new(), Vec::new(), 0)
+            }
+        } else {
+            (Vec::new(), Vec::new(), 0)
+        };
+
+        let dn_is_jangh = idx.contains(&format!("{dn_pfx}.tq2_packed"));
+        let (dn_param, dp_all, ds_all, d_w_full, dsu_all, dcs_all, doc_all, dwo_all, d_nout) = if dn_is_jangh {
+            let (dpm, dpb) = idx.get_tensor(&format!("{dn_pfx}.tq2_packed"))?;
+            let w_full = dpm.shape[2];
+            let jh_bits = (w_full * 32) / inter_full;
+            let dp = dpb.to_vec();
+            let ds = idx.get_tensor(&format!("{dn_pfx}.tq2_scales"))?.1.to_vec();
+            (jh_bits, dp, ds, w_full, Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0usize)
+        } else {
+            let (dpm, dpb) = idx.get_tensor(&format!("{dn_pfx}.jt_packed"))?;
+            let w_full = dpm.shape[2];
+            let dn_b2 = jangt_infer_bits_x2(inter_full, w_full)
+                .ok_or_else(|| anyhow!("cannot infer dn bits_x2 for {dn_pfx} k={inter_full} w={w_full}"))?;
+            let dp = dpb.to_vec();
+            let ds = idx.get_tensor(&format!("{dn_pfx}.jt_scale"))?.1.to_vec();
+            let dsu = idx.get_tensor(&format!("{dn_pfx}.jt_su"))?.1.to_vec();
+            let dcs = if idx.contains(&format!("{dn_pfx}.jt_cs")) {
+                idx.get_tensor(&format!("{dn_pfx}.jt_cs"))?.1.to_vec()
+            } else {
+                Vec::new()
+            };
+            let (doc, dwo, dnout) = if idx.contains(&format!("{dn_pfx}.jt_ocol")) {
+                let (om, ob) = idx.get_tensor(&format!("{dn_pfx}.jt_ocol"))?;
+                let nout = om.shape[1];
+                let oc = ob.to_vec();
+                if has_active_ocol(&oc) {
+                    let wo = idx.get_tensor(&format!("{dn_pfx}.jt_wout"))?.1.to_vec();
+                    (oc, wo, nout)
+                } else {
+                    (Vec::new(), Vec::new(), 0)
+                }
+            } else {
+                (Vec::new(), Vec::new(), 0)
+            };
+            (dn_b2, dp, ds, w_full, dsu, dcs, doc, dwo, dnout)
+        };
+
+        let i_rank = inter_full / world;
+        let _ = n_experts;
+        let slice_for = |r: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+            if world <= 1 {
+                return (
+                    gp_all.clone(),
+                    gs_all.clone(),
+                    gwo_all.clone(),
+                    up_all.clone(),
+                    us_all.clone(),
+                    uwo_all.clone(),
+                    dp_all.clone(),
+                    ds_all.clone(),
+                    dsu_all.clone(),
+                    dcs_all.clone(),
+                    doc_all.clone(),
+                    dwo_all.clone(),
+                    Vec::new(),
+                );
+            }
+            let i_start = r * i_rank;
+            let gp_r = slice_3d_dim1_range(&gp_all, e_cnt, n_full, i_start, i_rank, w_gu * 4);
+            let gs_r = slice_3d_dim1_range(&gs_all, e_cnt, n_full, i_start, i_rank, 4);
+            let gwo_r = if g_nout > 0 {
+                slice_3d_dim1_range(&gwo_all, e_cnt, n_full, i_start, i_rank, g_nout * 2)
+            } else {
+                Vec::new()
+            };
+            let up_r = slice_3d_dim1_range(&up_all, e_cnt, n_full, i_start, i_rank, w_gu * 4);
+            let us_r = slice_3d_dim1_range(&us_all, e_cnt, n_full, i_start, i_rank, 4);
+            let uwo_r = if u_nout > 0 {
+                slice_3d_dim1_range(&uwo_all, e_cnt, n_full, i_start, i_rank, u_nout * 2)
+            } else {
+                Vec::new()
+            };
+            let dp_r = if dn_is_jangh {
+                slice_down_jangh(&dp_all, e_cnt, hidden_size, d_w_full, inter_full, i_start, i_rank)
+            } else {
+                slice_down_jangt(&dp_all, e_cnt, hidden_size, d_w_full, dn_param, i_start, i_rank)
+            };
+            let dsu_r = if !dsu_all.is_empty() {
+                dsu_all[i_start * 4..(i_start + i_rank) * 4].to_vec()
+            } else {
+                Vec::new()
+            };
+            let dcs_r = if !dcs_all.is_empty() {
+                slice_2d_col_f32(&dcs_all, e_cnt, inter_full, i_start, i_rank)
+            } else {
+                Vec::new()
+            };
+            let doc_r = if !doc_all.is_empty() {
+                shift_down_ocol(&doc_all, i_start, i_rank)
+            } else {
+                Vec::new()
+            };
+            (gp_r, gs_r, gwo_r, up_r, us_r, uwo_r, dp_r, ds_all.clone(), dsu_r, dcs_r, doc_r, dwo_all.clone(), Vec::new())
+        };
+
+        if world > 1 {
+            let peer_r = 1 - comm.rank;
+            let (gp1, gs1, gwo1, up1, us1, uwo1, dp1, ds1, dsu1, dcs1, doc1, dwo1, _) = slice_for(peer_r);
+            comm.send_u64_slice(&[
+                e_cnt as u64,
+                hidden_size as u64,
+                i_rank as u64,
+                gu_bits_x2 as u64,
+                g_nout as u64,
+                u_nout as u64,
+                if dn_is_jangh { 1 } else { 0 },
+                dn_param as u64,
+                d_nout as u64,
+            ])?;
+            comm.send_bytes(&gp1)?;
+            comm.send_bytes(&gs1)?;
+            comm.send_bytes(&g_su_all)?;
+            comm.send_bytes(&goc_all)?;
+            comm.send_bytes(&gwo1)?;
+            comm.send_bytes(&up1)?;
+            comm.send_bytes(&us1)?;
+            comm.send_bytes(&uoc_all)?;
+            comm.send_bytes(&uwo1)?;
+            comm.send_bytes(&dp1)?;
+            comm.send_bytes(&ds1)?;
+            comm.send_bytes(&dsu1)?;
+            comm.send_bytes(&dcs1)?;
+            comm.send_bytes(&doc1)?;
+            comm.send_bytes(&dwo1)?;
+        }
+
+        let (gp0, gs0, gwo0, up0, us0, uwo0, dp0, ds0, dsu0, dcs0, doc0, dwo0, _) = slice_for(comm.rank);
+        Ok(Self {
+            e_cnt,
+            k_gu: hidden_size,
+            i_rank,
+            gu_bits_x2,
+            g_packed: buf_from_slice(&gp0)?,
+            g_scale: buf_from_slice(&gs0)?,
+            g_su: buf_from_slice(&g_su_all)?,
+            g_ocol: opt_buf_from_slice(&goc_all)?,
+            g_wout: opt_buf_from_slice(&gwo0)?,
+            g_nout,
+            u_packed: buf_from_slice(&up0)?,
+            u_scale: buf_from_slice(&us0)?,
+            u_ocol: opt_buf_from_slice(&uoc_all)?,
+            u_wout: opt_buf_from_slice(&uwo0)?,
+            u_nout,
+            dn_is_jangh,
+            dn_param,
+            d_packed: buf_from_slice(&dp0)?,
+            d_scale: buf_from_slice(&ds0)?,
+            d_su: opt_buf_from_slice(&dsu0)?,
+            d_cs: opt_buf_from_slice(&dcs0)?,
+            d_ocol: opt_buf_from_slice(&doc0)?,
+            d_wout: opt_buf_from_slice(&dwo0)?,
+            d_nout,
+        })
+    }
+}
+
 pub struct ExpertSlab {
     pub _trel: CudaBuf,
     pub _suh: CudaBuf,
@@ -927,6 +1609,21 @@ pub struct ExpertSlab {
     pub d_svh: CudaBuf,
     pub n_dim: usize,
     pub bits: usize,
+}
+
+impl ExpertSlab {
+    pub fn empty(n_dim: usize) -> Result<Self> {
+        Ok(Self {
+            _trel: CudaBuf::new(16).map_err(CudaFail)?,
+            _suh: CudaBuf::new(16).map_err(CudaFail)?,
+            _svh: CudaBuf::new(16).map_err(CudaFail)?,
+            d_trel: CudaBuf::new(16).map_err(CudaFail)?,
+            d_suh: CudaBuf::new(16).map_err(CudaFail)?,
+            d_svh: CudaBuf::new(16).map_err(CudaFail)?,
+            n_dim,
+            bits: 0,
+        })
+    }
 }
 
 fn align256(v: &mut Vec<u8>) {
@@ -951,7 +1648,7 @@ fn load_expert_proj_slab(
     comm: &mut Tp2Comm,
 ) -> Result<ExpertSlab> {
     let world = comm.world_size();
-    if world > 1 && comm.rank != 0 {
+    if world > 1 && !comm.is_weights_owner() {
         let meta = comm.recv_u64_slice()?;
         let (n_dim, bits, n_e) = (meta[0] as usize, meta[1] as usize, meta[2] as usize);
         let offs = comm.recv_u64_slice()?;
@@ -966,7 +1663,9 @@ fn load_expert_proj_slab(
         let d_svh = ptr_table_from_offs(svh.ptr, &offs[2 * n_e..3 * n_e])?;
         return Ok(ExpertSlab { _trel: trel, _suh: suh, _svh: svh, d_trel, d_suh, d_svh, n_dim, bits });
     }
-    let idx = idx.ok_or_else(|| anyhow!("rank 0 missing safetensors index"))?;
+    let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
+    let mine_r = comm.rank;
+    let peer_r = if world > 1 { 1 - mine_r } else { 0 };
     let mut r0_t = Vec::new();
     let mut r0_su = Vec::new();
     let mut r0_sv = Vec::new();
@@ -993,8 +1692,8 @@ fn load_expert_proj_slab(
                 r0_svo.push(r0_sv.len() as u64); r0_sv.extend_from_slice(&dummy); align256(&mut r0_sv);
             } else if row_shard {
                 n_dim = n;
-                let (w0, s0, _) = if bits == 0 { slice_fp8_row_shard(&w_all, &sc_all, k, n, 0, world)? } else { slice_fp4_row_shard(&w_all, &sc_all, k, n, 0, world)? };
-                let (w1, s1, _) = if bits == 0 { slice_fp8_row_shard(&w_all, &sc_all, k, n, 1, world)? } else { slice_fp4_row_shard(&w_all, &sc_all, k, n, 1, world)? };
+                let (w0, s0, _) = if bits == 0 { slice_fp8_row_shard(&w_all, &sc_all, k, n, mine_r, world)? } else { slice_fp4_row_shard(&w_all, &sc_all, k, n, mine_r, world)? };
+                let (w1, s1, _) = if bits == 0 { slice_fp8_row_shard(&w_all, &sc_all, k, n, peer_r, world)? } else { slice_fp4_row_shard(&w_all, &sc_all, k, n, peer_r, world)? };
                 r0_to.push(r0_t.len() as u64); r0_t.extend_from_slice(&w0); align256(&mut r0_t);
                 r0_suo.push(r0_su.len() as u64); r0_su.extend_from_slice(&s0); align256(&mut r0_su);
                 r0_svo.push(r0_sv.len() as u64); r0_sv.extend_from_slice(&dummy); align256(&mut r0_sv);
@@ -1002,8 +1701,8 @@ fn load_expert_proj_slab(
                 r1_suo.push(r1_su.len() as u64); r1_su.extend_from_slice(&s1); align256(&mut r1_su);
                 r1_svo.push(r1_sv.len() as u64); r1_sv.extend_from_slice(&dummy); align256(&mut r1_sv);
             } else {
-                let (w0, s0, nl) = if bits == 0 { slice_fp8_col_shard(&w_all, &sc_all, k, n, 0, world)? } else { slice_fp4_col_shard(&w_all, &sc_all, k, n, 0, world)? };
-                let (w1, s1, _) = if bits == 0 { slice_fp8_col_shard(&w_all, &sc_all, k, n, 1, world)? } else { slice_fp4_col_shard(&w_all, &sc_all, k, n, 1, world)? };
+                let (w0, s0, nl) = if bits == 0 { slice_fp8_col_shard(&w_all, &sc_all, k, n, mine_r, world)? } else { slice_fp4_col_shard(&w_all, &sc_all, k, n, mine_r, world)? };
+                let (w1, s1, _) = if bits == 0 { slice_fp8_col_shard(&w_all, &sc_all, k, n, peer_r, world)? } else { slice_fp4_col_shard(&w_all, &sc_all, k, n, peer_r, world)? };
                 n_dim = nl;
                 r0_to.push(r0_t.len() as u64); r0_t.extend_from_slice(&w0); align256(&mut r0_t);
                 r0_suo.push(r0_su.len() as u64); r0_su.extend_from_slice(&s0); align256(&mut r0_su);
@@ -1028,8 +1727,8 @@ fn load_expert_proj_slab(
                 r0_svo.push(r0_sv.len() as u64); r0_sv.extend_from_slice(&svh_all); align256(&mut r0_sv);
             } else if row_shard {
                 n_dim = n;
-                let (t0, su0, sv0, kl) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 0, world)?;
-                let (t1, su1, sv1, _) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 1, world)?;
+                let (t0, su0, sv0, kl) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, mine_r, world)?;
+                let (t1, su1, sv1, _) = slice_row_shard(&trel_all, &suh_all, &svh_all, k, n, bits, peer_r, world)?;
                 if e == 0 {
                     r0_t.reserve(n_experts * (t0.len() + 256));
                     r1_t.reserve(n_experts * (t1.len() + 256));
@@ -1041,8 +1740,8 @@ fn load_expert_proj_slab(
                 r1_suo.push(r1_su.len() as u64); r1_su.extend_from_slice(&su1); align256(&mut r1_su);
                 r1_svo.push(r1_sv.len() as u64); r1_sv.extend_from_slice(&sv1); align256(&mut r1_sv);
             } else {
-                let (t0, su0, sv0, nl) = slice_col_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 0, world)?;
-                let (t1, su1, sv1, _) = slice_col_shard(&trel_all, &suh_all, &svh_all, k, n, bits, 1, world)?;
+                let (t0, su0, sv0, nl) = slice_col_shard(&trel_all, &suh_all, &svh_all, k, n, bits, mine_r, world)?;
+                let (t1, su1, sv1, _) = slice_col_shard(&trel_all, &suh_all, &svh_all, k, n, bits, peer_r, world)?;
                 n_dim = nl;
                 if e == 0 {
                     r0_t.reserve(n_experts * (t0.len() + 256));
@@ -1098,6 +1797,8 @@ pub struct LayerWeights {
     pub d_wo_a_svh: CudaBuf,
     pub wo_b: Exl3Linear,
     pub gate_w: CudaBuf,
+    pub gate_w_i8: Option<CudaBuf>,
+    pub gate_s_i8: Option<CudaBuf>,
     pub gate_bias: CudaBuf,
     pub shared_w1: Exl3Linear,
     pub shared_w2: Exl3Linear,
@@ -1111,9 +1812,18 @@ pub struct LayerWeights {
     pub w1_slab: ExpertSlab,
     pub w2_slab: ExpertSlab,
     pub w3_slab: ExpertSlab,
+    pub janght_moe: Option<JanghtMoeWeights>,
+    pub wo_a_mxfp8_w: Vec<*const c_void>,
+    pub wo_a_mxfp8_sc: Vec<*const c_void>,
+    pub wo_a_mxfp8_swz: Vec<*const c_void>,
+    pub wo_a_mxfp8_i4w: Vec<*const c_void>,
+    pub wo_a_mxfp8_i4s: Vec<*const c_void>,
     pub n_local_experts: usize,
     pub expert_start: usize,
 }
+
+unsafe impl Send for LayerWeights {}
+unsafe impl Sync for LayerWeights {}
 
 fn upload_ptr_table(ptrs: &[u64]) -> Result<CudaBuf> {
     let bytes = unsafe { std::slice::from_raw_parts(ptrs.as_ptr() as *const u8, ptrs.len() * 8) };
@@ -1160,13 +1870,77 @@ impl LayerWeights {
         }
 
         let expert_start = 0usize;
-        let w1_slab = load_expert_proj_slab(idx.as_deref_mut(), p, "w1", n_routed_experts, false, comm)?;
-        let w2_slab = load_expert_proj_slab(idx.as_deref_mut(), p, "w2", n_routed_experts, true, comm)?;
-        let w3_slab = load_expert_proj_slab(idx.as_deref_mut(), p, "w3", n_routed_experts, false, comm)?;
+        let is_janght_layer = if world > 1 && !comm.is_weights_owner() {
+            comm.recv_u64_slice()?[0] != 0
+        } else {
+            let has_jt = idx
+                .as_ref()
+                .map(|i| i.contains(&format!("{p}.ffn.experts.gate_proj.jt_packed")))
+                .unwrap_or(false);
+            if world > 1 {
+                comm.send_u64_slice(&[if has_jt { 1 } else { 0 }])?;
+            }
+            has_jt
+        };
+        let (w1_slab, w2_slab, w3_slab, janght_moe) = if is_janght_layer {
+            let jm = JanghtMoeWeights::load(
+                idx.as_deref_mut(),
+                p,
+                n_routed_experts,
+                tc.moe_intermediate_size,
+                tc.hidden_size,
+                comm,
+            )?;
+            let i_local = tc.moe_intermediate_size / world;
+            (
+                ExpertSlab::empty(i_local)?,
+                ExpertSlab::empty(tc.hidden_size)?,
+                ExpertSlab::empty(i_local)?,
+                Some(jm),
+            )
+        } else {
+            let w1 = load_expert_proj_slab(idx.as_deref_mut(), p, "w1", n_routed_experts, false, comm)?;
+            let w2 = load_expert_proj_slab(idx.as_deref_mut(), p, "w2", n_routed_experts, true, comm)?;
+            let w3 = load_expert_proj_slab(idx.as_deref_mut(), p, "w3", n_routed_experts, false, comm)?;
+            (w1, w2, w3, None)
+        };
 
         let d_wo_a_trel = upload_ptr_table(&wo_a_slices.iter().map(|s| s.trellis.ptr as u64).collect::<Vec<_>>())?;
         let d_wo_a_suh = upload_ptr_table(&wo_a_slices.iter().map(|s| s.suh.ptr as u64).collect::<Vec<_>>())?;
         let d_wo_a_svh = upload_ptr_table(&wo_a_slices.iter().map(|s| s.svh.ptr as u64).collect::<Vec<_>>())?;
+        let wo_a_mxfp8_w = wo_a_slices.iter().map(|s| s.trellis.ptr as *const c_void).collect();
+        let wo_a_mxfp8_sc = wo_a_slices.iter().map(|s| s.suh.ptr as *const c_void).collect();
+        let wo_a_mxfp8_swz = wo_a_slices
+            .iter()
+            .map(|s| s.mxfp8_swz.as_ref().map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null()))
+            .collect();
+        let wo_a_mxfp8_i4w = wo_a_slices
+            .iter()
+            .map(|s| s.i4_w.as_ref().map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null()))
+            .collect();
+        let wo_a_mxfp8_i4s = wo_a_slices
+            .iter()
+            .map(|s| s.i4_s.as_ref().map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null()))
+            .collect();
+
+        let gate_w = load_f16_buf_replicated(idx.as_deref_mut(), &format!("{p}.ffn.gate.weight"), comm)?;
+        let (gate_w_i8, gate_s_i8) = if is_janght_layer && (n_routed_experts & 7) == 0 && (tc.hidden_size & 63) == 0 {
+            let d_wi8 = CudaBuf::new(n_routed_experts * tc.hidden_size).map_err(CudaFail)?;
+            let d_si8 = CudaBuf::new(n_routed_experts * 4).map_err(CudaFail)?;
+            unsafe {
+                crate::cuda_ops::rad_cuda_build_router_i8_swz_f16(
+                    gate_w.ptr,
+                    d_wi8.ptr,
+                    d_si8.ptr,
+                    n_routed_experts as i32,
+                    tc.hidden_size as i32,
+                    std::ptr::null_mut(),
+                );
+            }
+            (Some(d_wi8), Some(d_si8))
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             attn_norm: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.attn_norm.weight"), comm)?,
@@ -1182,7 +1956,9 @@ impl LayerWeights {
             d_wo_a_suh,
             d_wo_a_svh,
             wo_b: Exl3Linear::load_row_shard(idx.as_deref_mut(), &format!("{p}.attn.wo_b"), comm)?,
-            gate_w: load_f16_buf_replicated(idx.as_deref_mut(), &format!("{p}.ffn.gate.weight"), comm)?,
+            gate_w,
+            gate_w_i8,
+            gate_s_i8,
             gate_bias: load_f32_buf_replicated(idx.as_deref_mut(), &format!("{p}.ffn.gate.bias"), comm)?,
             shared_w1: Exl3Linear::load_col_shard(idx.as_deref_mut(), &format!("{p}.ffn.shared_experts.w1"), comm)?,
             shared_w2: Exl3Linear::load_row_shard(idx.as_deref_mut(), &format!("{p}.ffn.shared_experts.w2"), comm)?,
@@ -1196,6 +1972,12 @@ impl LayerWeights {
             w1_slab,
             w2_slab,
             w3_slab,
+            janght_moe,
+            wo_a_mxfp8_w,
+            wo_a_mxfp8_sc,
+            wo_a_mxfp8_swz,
+            wo_a_mxfp8_i4w,
+            wo_a_mxfp8_i4s,
             n_local_experts: n_routed_experts,
             expert_start,
         })

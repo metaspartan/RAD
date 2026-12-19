@@ -2360,6 +2360,45 @@ extern "C" {
         k_dim: i32,
         softcap: f32,
     ) -> i32;
+    pub fn rad_jangt_gemm_f32(
+        s: HipStream,
+        jt_packed: *const u32,
+        jt_scale: *const f32,
+        jt_su: *const f32,
+        jt_cs: *const f32,
+        jt_ocol: *const i32,
+        jt_wout: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        n: i32,
+        k: i32,
+        b: i32,
+        bits_x2: i32,
+        n_out: i32,
+    ) -> i32;
+    pub fn rad_jangh_gemm_f32(
+        s: HipStream,
+        tq2_packed: *const u32,
+        tq2_scales: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        n: i32,
+        k: i32,
+        b: i32,
+        bits: i32,
+    ) -> i32;
+    pub fn rad_affine_g64_gemm_f32(
+        s: HipStream,
+        weight: *const u32,
+        scales_bf16: *const u16,
+        biases_bf16: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        n: i32,
+        k: i32,
+        b: i32,
+        bits: i32,
+    ) -> i32;
 }
 
 pub mod tt_dispatch {

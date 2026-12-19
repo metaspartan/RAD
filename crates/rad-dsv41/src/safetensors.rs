@@ -35,12 +35,38 @@ impl SafetensorsIndex {
     pub fn open(model_dir: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(model_dir.join("model.safetensors.index.json"))?;
         let idx: IndexJson = serde_json::from_str(&raw)?;
-        Ok(Self {
+        let mut s = Self {
             model_dir: model_dir.to_path_buf(),
             weight_map: idx.weight_map,
             overlaid: HashSet::new(),
             shards: HashMap::new(),
-        })
+        };
+        let dspark_path = model_dir.join("dspark").join("dspark.safetensors");
+        if dspark_path.is_file() {
+            let _ = s.add_extra_file(&dspark_path, "__dspark__");
+        }
+        let engram_aux_path = model_dir.join("engram").join("engram_aux.safetensors");
+        if engram_aux_path.is_file() {
+            let _ = s.add_extra_file(&engram_aux_path, "__engram_aux__");
+        }
+        Ok(s)
+    }
+
+    fn add_extra_file(&mut self, file_path: &Path, key: &str) -> Result<usize> {
+        let shard = Self::load_shard_path(file_path)?;
+        let mut cnt = 0usize;
+        for name in shard.tensors.keys() {
+            self.weight_map.entry(name.clone()).or_insert_with(|| key.to_string());
+            cnt += 1;
+        }
+        self.shards.insert(key.to_string(), shard);
+        Ok(cnt)
+    }
+
+    pub fn is_janght(&self) -> bool {
+        self.contains("layers.0.ffn.experts.gate_proj.jt_packed")
+            || self.contains("layers.0.ffn.experts.down_proj.tq2_packed")
+            || self.contains("layers.0.ffn.experts.down_proj.jt_packed")
     }
 
     #[allow(dead_code)]
@@ -50,6 +76,10 @@ impl SafetensorsIndex {
 
     pub fn tensor_count(&self) -> usize {
         self.weight_map.len()
+    }
+
+    pub fn evict_non_aux_shards(&mut self) {
+        self.shards.retain(|k, _| k.starts_with("__"));
     }
 
     pub fn tensor_names(&self) -> Vec<String> {
@@ -178,9 +208,49 @@ impl SafetensorsIndex {
         self.get_tensor(&wname).map(|(m, _)| m.dtype == "I8" || m.dtype == "U8").unwrap_or(false)
     }
 
+    pub fn is_mxfp8_vec32(&mut self, prefix: &str) -> bool {
+        let wname = format!("{prefix}.weight");
+        let sname = format!("{prefix}.scales");
+        let bname = format!("{prefix}.biases");
+        if !self.contains(&wname) || !self.contains(&sname) || self.contains(&bname) {
+            return false;
+        }
+        let Some(wm) = self.get_meta(&wname) else {
+            return false;
+        };
+        let Some(sm) = self.get_meta(&sname) else {
+            return false;
+        };
+        if wm.shape.len() != 2 || sm.shape.len() != 2 || sm.shape[0] != wm.shape[0] {
+            return false;
+        }
+        let k = sm.shape[1] * 32;
+        match wm.dtype.as_str() {
+            "F8_E4M3" | "U8" => wm.shape[1] == k,
+            "U32" => wm.shape[1] * 4 == k,
+            _ => false,
+        }
+    }
+
+    pub fn is_affine_g64(&mut self, prefix: &str) -> bool {
+        let wname = format!("{prefix}.weight");
+        let sname = format!("{prefix}.scales");
+        let bname = format!("{prefix}.biases");
+        if !self.contains(&wname) || !self.contains(&sname) || !self.contains(&bname) {
+            return false;
+        }
+        self.get_tensor(&wname)
+            .map(|(m, _)| m.shape.len() == 2 && m.dtype == "U32")
+            .unwrap_or(false)
+    }
+
     pub fn is_dense_f16_linear(&mut self, prefix: &str) -> bool {
         let wname = format!("{prefix}.weight");
-        if !self.contains(&wname) || self.contains(&format!("{prefix}.scale")) || self.contains(&format!("{prefix}.trellis")) {
+        if !self.contains(&wname)
+            || self.contains(&format!("{prefix}.scale"))
+            || self.contains(&format!("{prefix}.scales"))
+            || self.contains(&format!("{prefix}.trellis"))
+        {
             return false;
         }
         self.get_tensor(&wname)

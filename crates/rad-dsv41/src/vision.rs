@@ -2,6 +2,7 @@ use anyhow::{anyhow, Result};
 use base64::Engine as _;
 use image::imageops::FilterType;
 use image::{Rgb, RgbImage};
+use rad_cuda::comm::Tp2Comm;
 use rad_cuda::{CudaBuf, CudaFail, CudaStream};
 use serde_json::Value;
 
@@ -38,11 +39,111 @@ pub struct Dsv41Vision {
     pub image_end: CudaBuf,
 }
 
-fn load_cuda_tensor(idx: &mut SafetensorsIndex, name: &str) -> Result<CudaBuf> {
-    let (_, raw) = idx.get_tensor(name)?;
+fn load_vis_raw_to_r0(idx: Option<&mut SafetensorsIndex>, name: &str, comm: &mut Tp2Comm) -> Result<Option<CudaBuf>> {
+    let world = comm.world_size();
+    let owner = comm.is_weights_owner();
+    let bytes_opt = if world > 1 {
+        if owner && comm.rank == 0 {
+            let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
+            Some(idx.get_tensor(name)?.1.to_vec())
+        } else if owner {
+            let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
+            let raw = idx.get_tensor(name)?.1.to_vec();
+            comm.send_bytes(&raw)?;
+            None
+        } else if comm.rank == 0 {
+            Some(comm.recv_bytes()?)
+        } else {
+            None
+        }
+    } else {
+        let idx = idx.ok_or_else(|| anyhow!("missing safetensors index"))?;
+        Some(idx.get_tensor(name)?.1.to_vec())
+    };
+    if let Some(raw) = bytes_opt {
+        let mut buf = CudaBuf::new(raw.len()).map_err(CudaFail)?;
+        buf.copy_from(&raw, None).map_err(CudaFail)?;
+        Ok(Some(buf))
+    } else {
+        Ok(None)
+    }
+}
+
+fn dequant_affine_bf16_buf(w: &[u8], sc: &[u8], bi: &[u8], n: usize, k: usize, bits: usize) -> Result<CudaBuf> {
+    let mut dw = CudaBuf::new(w.len().max(16)).map_err(CudaFail)?;
+    dw.copy_from(w, None).map_err(CudaFail)?;
+    let mut dsc = CudaBuf::new(sc.len().max(16)).map_err(CudaFail)?;
+    dsc.copy_from(sc, None).map_err(CudaFail)?;
+    let mut dbi = CudaBuf::new(bi.len().max(16)).map_err(CudaFail)?;
+    dbi.copy_from(bi, None).map_err(CudaFail)?;
+    let out = CudaBuf::new(n * k * 2).map_err(CudaFail)?;
+    unsafe {
+        cuda_ops::rad_cuda_janght_affine_dequant_bf16(
+            dw.ptr,
+            dsc.ptr,
+            dbi.ptr,
+            out.ptr,
+            n as i32,
+            k as i32,
+            bits as i32,
+            std::ptr::null_mut(),
+        );
+    }
+    rad_cuda::sync_device().map_err(CudaFail)?;
+    Ok(out)
+}
+
+fn load_vis_linear_to_r0(idx: Option<&mut SafetensorsIndex>, prefix: &str, comm: &mut Tp2Comm) -> Result<Option<CudaBuf>> {
+    let world = comm.world_size();
+    let owner = comm.is_weights_owner();
+    if world > 1 && !owner && comm.rank != 0 {
+        return Ok(None);
+    }
+    if world > 1 && !owner && comm.rank == 0 {
+        let meta = comm.recv_u64_slice()?;
+        if meta[0] == 0 {
+            let raw = comm.recv_bytes()?;
+            let mut buf = CudaBuf::new(raw.len()).map_err(CudaFail)?;
+            buf.copy_from(&raw, None).map_err(CudaFail)?;
+            return Ok(Some(buf));
+        }
+        let n = meta[1] as usize;
+        let k = meta[2] as usize;
+        let bits = meta[3] as usize;
+        let w = comm.recv_bytes()?;
+        let sc = comm.recv_bytes()?;
+        let bi = comm.recv_bytes()?;
+        return Ok(Some(dequant_affine_bf16_buf(&w, &sc, &bi, n, k, bits)?));
+    }
+    let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
+    if idx.is_affine_g64(prefix) {
+        let (wm, wb) = idx.get_tensor(&format!("{prefix}.weight"))?;
+        let n = wm.shape[0];
+        let w_cols = wm.shape[1];
+        let w = wb.to_vec();
+        let (sm, sb) = idx.get_tensor(&format!("{prefix}.scales"))?;
+        let k = sm.shape[1] * 64;
+        let sc = sb.to_vec();
+        let bi = idx.get_tensor(&format!("{prefix}.biases"))?.1.to_vec();
+        let bits = (w_cols * 32) / k;
+        if world > 1 && comm.rank != 0 {
+            comm.send_u64_slice(&[1, n as u64, k as u64, bits as u64])?;
+            comm.send_bytes(&w)?;
+            comm.send_bytes(&sc)?;
+            comm.send_bytes(&bi)?;
+            return Ok(None);
+        }
+        return Ok(Some(dequant_affine_bf16_buf(&w, &sc, &bi, n, k, bits)?));
+    }
+    let raw = idx.get_tensor(&format!("{prefix}.weight"))?.1.to_vec();
+    if world > 1 && comm.rank != 0 {
+        comm.send_u64_slice(&[0, 0, 0, 0])?;
+        comm.send_bytes(&raw)?;
+        return Ok(None);
+    }
     let mut buf = CudaBuf::new(raw.len()).map_err(CudaFail)?;
-    buf.copy_from(raw, None).map_err(CudaFail)?;
-    Ok(buf)
+    buf.copy_from(&raw, None).map_err(CudaFail)?;
+    Ok(Some(buf))
 }
 
 fn f32_to_bf16(v: f32) -> u16 {
@@ -214,46 +315,79 @@ fn preprocess_image(img_bytes: &[u8], cfg: &VisionConfig) -> Result<(Vec<u16>, u
 }
 
 impl Dsv41Vision {
-    pub fn load(idx: &mut SafetensorsIndex, cfg: VisionConfig, llm_dim: usize) -> Result<Self> {
-        let patch_w = load_cuda_tensor(idx, "vision.patch_embed.proj.weight")?;
-        let patch_b = load_cuda_tensor(idx, "vision.patch_embed.proj.bias")?;
+    pub fn load(
+        mut idx: Option<&mut SafetensorsIndex>,
+        cfg: VisionConfig,
+        llm_dim: usize,
+        comm: &mut Tp2Comm,
+    ) -> Result<Option<Self>> {
+        let has_vis = if comm.world_size() > 1 && !comm.is_weights_owner() {
+            comm.recv_u64_slice()?[0] != 0
+        } else {
+            let h = idx
+                .as_ref()
+                .map(|i| i.contains("vision.patch_embed.proj.weight"))
+                .unwrap_or(false);
+            if comm.world_size() > 1 {
+                comm.send_u64_slice(&[if h { 1 } else { 0 }])?;
+            }
+            h
+        };
+        if !has_vis {
+            return Ok(None);
+        }
+        let patch_w = load_vis_linear_to_r0(idx.as_deref_mut(), "vision.patch_embed.proj", comm)?;
+        let patch_b = load_vis_raw_to_r0(idx.as_deref_mut(), "vision.patch_embed.proj.bias", comm)?;
         let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let p = format!("vision.blocks.{l}");
-            blocks.push(VitBlockWeights {
-                norm1: load_cuda_tensor(idx, &format!("{p}.norm1.weight"))?,
-                wqkv_w: load_cuda_tensor(idx, &format!("{p}.attn.wqkv.weight"))?,
-                wqkv_b: load_cuda_tensor(idx, &format!("{p}.attn.wqkv.bias"))?,
-                wo_w: load_cuda_tensor(idx, &format!("{p}.attn.wo.weight"))?,
-                wo_b: load_cuda_tensor(idx, &format!("{p}.attn.wo.bias"))?,
-                norm2: load_cuda_tensor(idx, &format!("{p}.norm2.weight"))?,
-                mlp_w1: load_cuda_tensor(idx, &format!("{p}.mlp.w1.weight"))?,
-                mlp_w2: load_cuda_tensor(idx, &format!("{p}.mlp.w2.weight"))?,
-            });
+            let norm1 = load_vis_raw_to_r0(idx.as_deref_mut(), &format!("{p}.norm1.weight"), comm)?;
+            let wqkv_w = load_vis_linear_to_r0(idx.as_deref_mut(), &format!("{p}.attn.wqkv"), comm)?;
+            let wqkv_b = load_vis_raw_to_r0(idx.as_deref_mut(), &format!("{p}.attn.wqkv.bias"), comm)?;
+            let wo_w = load_vis_linear_to_r0(idx.as_deref_mut(), &format!("{p}.attn.wo"), comm)?;
+            let wo_b = load_vis_raw_to_r0(idx.as_deref_mut(), &format!("{p}.attn.wo.bias"), comm)?;
+            let norm2 = load_vis_raw_to_r0(idx.as_deref_mut(), &format!("{p}.norm2.weight"), comm)?;
+            let mlp_w1 = load_vis_linear_to_r0(idx.as_deref_mut(), &format!("{p}.mlp.w1"), comm)?;
+            let mlp_w2 = load_vis_linear_to_r0(idx.as_deref_mut(), &format!("{p}.mlp.w2"), comm)?;
+            if comm.rank == 0 {
+                blocks.push(VitBlockWeights {
+                    norm1: norm1.unwrap(),
+                    wqkv_w: wqkv_w.unwrap(),
+                    wqkv_b: wqkv_b.unwrap(),
+                    wo_w: wo_w.unwrap(),
+                    wo_b: wo_b.unwrap(),
+                    norm2: norm2.unwrap(),
+                    mlp_w1: mlp_w1.unwrap(),
+                    mlp_w2: mlp_w2.unwrap(),
+                });
+            }
         }
-        let norm = load_cuda_tensor(idx, "vision.norm.weight")?;
-        let aligner_w1 = load_cuda_tensor(idx, "aligner.w1.weight")?;
-        let aligner_b1 = load_cuda_tensor(idx, "aligner.w1.bias")?;
-        let aligner_w2 = load_cuda_tensor(idx, "aligner.w2.weight")?;
-        let aligner_b2 = load_cuda_tensor(idx, "aligner.w2.bias")?;
-        let image_start = load_cuda_tensor(idx, "image_start")?;
-        let image_newline = load_cuda_tensor(idx, "image_newline")?;
-        let image_end = load_cuda_tensor(idx, "image_end")?;
-        Ok(Self {
+        let norm = load_vis_raw_to_r0(idx.as_deref_mut(), "vision.norm.weight", comm)?;
+        let aligner_w1 = load_vis_linear_to_r0(idx.as_deref_mut(), "aligner.w1", comm)?;
+        let aligner_b1 = load_vis_raw_to_r0(idx.as_deref_mut(), "aligner.w1.bias", comm)?;
+        let aligner_w2 = load_vis_linear_to_r0(idx.as_deref_mut(), "aligner.w2", comm)?;
+        let aligner_b2 = load_vis_raw_to_r0(idx.as_deref_mut(), "aligner.w2.bias", comm)?;
+        let image_start = load_vis_raw_to_r0(idx.as_deref_mut(), "image_start", comm)?;
+        let image_newline = load_vis_raw_to_r0(idx.as_deref_mut(), "image_newline", comm)?;
+        let image_end = load_vis_raw_to_r0(idx.as_deref_mut(), "image_end", comm)?;
+        if comm.rank != 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
             cfg,
             llm_dim,
-            patch_w,
-            patch_b,
+            patch_w: patch_w.unwrap(),
+            patch_b: patch_b.unwrap(),
             blocks,
-            norm,
-            aligner_w1,
-            aligner_b1,
-            aligner_w2,
-            aligner_b2,
-            image_start,
-            image_newline,
-            image_end,
-        })
+            norm: norm.unwrap(),
+            aligner_w1: aligner_w1.unwrap(),
+            aligner_b1: aligner_b1.unwrap(),
+            aligner_w2: aligner_w2.unwrap(),
+            aligner_b2: aligner_b2.unwrap(),
+            image_start: image_start.unwrap(),
+            image_newline: image_newline.unwrap(),
+            image_end: image_end.unwrap(),
+        }))
     }
 
     pub fn encode_image(&self, img_bytes: &[u8]) -> Result<(Vec<u8>, usize)> {

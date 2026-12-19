@@ -31,15 +31,26 @@ extern "C" {
     fn rad_rdma_recv_hptr_slot(handle: *mut c_void, slot: i32) -> *mut c_void;
     fn rad_rdma_drain_slot(handle: *mut c_void, slot: i32) -> i32;
     fn rad_rdma_exchange_mapped_slot(handle: *mut c_void, n_bytes: i32, slot: i32) -> i32;
+    fn rad_rdma_ring_active(handle: *mut c_void) -> i32;
+    fn rad_rdma_ring_enqueue(handle: *mut c_void, slot: i32, n_bytes: i32, stream: crate::CudaStream);
+    fn rad_rdma_ring_exchange_inline(
+        handle: *mut c_void,
+        src_dptr: *const c_void,
+        dst_dptr: *mut c_void,
+        n_bytes: i32,
+        stream: crate::CudaStream,
+    );
     fn rad_rdma_close(handle: *mut c_void);
 }
 
 pub struct Tp2Comm {
     pub rank: usize,
+    pub weights_rank: usize,
     stream: Option<TcpStream>,
     peer_buf: Vec<f32>,
     rdma: *mut c_void,
     arg_seq: usize,
+    rs_slot: usize,
 }
 
 unsafe impl Send for Tp2Comm {}
@@ -57,10 +68,12 @@ impl Tp2Comm {
     pub fn single() -> Self {
         Self {
             rank: 0,
+            weights_rank: 0,
             stream: None,
             peer_buf: Vec::new(),
             rdma: std::ptr::null_mut(),
             arg_seq: 0,
+            rs_slot: 0,
         }
     }
 
@@ -99,7 +112,7 @@ impl Tp2Comm {
             rad_rdma_init_dual(
                 dev0.as_ptr() as *const c_char,
                 dev1.as_ptr() as *const c_char,
-                64 * 1024 * 1024,
+                44 * 1024 * 1024,
                 &mut local_info,
             )
         };
@@ -137,11 +150,12 @@ impl Tp2Comm {
             if ready[0] == 1 && peer_ready[0] == 1 {
                 rdma_handle = h;
                 let n_rails = unsafe { rad_rdma_num_rails(h) };
+                let ring_on = unsafe { rad_rdma_ring_active(h) };
                 if rank == 0 {
                     if n_rails == 2 {
-                        println!("[rdma] ConnectX-7 RoCE v2 connected (dual-rail 200GbE: rocep1s0f1 + roceP2p1s0f1)");
+                        println!("[rdma] ConnectX-7 RoCE v2 connected (dual-rail 200GbE: rocep1s0f1 + roceP2p1s0f1, ring={ring_on})");
                     } else {
-                        println!("[rdma] ConnectX-7 RoCE v2 connected (rocep1s0f1)");
+                        println!("[rdma] ConnectX-7 RoCE v2 connected (rocep1s0f1, ring={ring_on})");
                     }
                 }
             } else {
@@ -153,15 +167,31 @@ impl Tp2Comm {
 
         Ok(Self {
             rank,
+            weights_rank: 0,
             stream: Some(s),
             peer_buf: Vec::with_capacity(65536),
             rdma: rdma_handle,
             arg_seq: 0,
+            rs_slot: 0,
         })
+    }
+
+    pub fn next_rs_slot(&mut self) -> usize {
+        let s = self.rs_slot;
+        self.rs_slot ^= 1;
+        s
     }
 
     pub fn world_size(&self) -> usize {
         if self.stream.is_some() { 2 } else { 1 }
+    }
+
+    pub fn is_weights_owner(&self) -> bool {
+        self.world_size() <= 1 || self.rank == self.weights_rank
+    }
+
+    pub fn set_weights_rank(&mut self, wr: usize) {
+        self.weights_rank = wr.min(self.world_size().saturating_sub(1));
     }
 
     pub fn set_nodelay(&self, nodelay: bool) {
@@ -190,6 +220,115 @@ impl Tp2Comm {
         let mut out = vec![0u8; len];
         s.read_exact(&mut out)?;
         Ok(out)
+    }
+
+    pub fn bcast_small_rdma(&mut self, src_rank: usize, buf: &mut [u8]) -> std::io::Result<()> {
+        if self.world_size() <= 1 || buf.is_empty() {
+            return Ok(());
+        }
+        let n = buf.len();
+        if !self.rdma.is_null() && n <= 262144 {
+            let slot = 2 + (self.arg_seq & 1);
+            self.arg_seq = self.arg_seq.wrapping_add(1);
+            let sh = unsafe { rad_rdma_send_hptr_slot(self.rdma, slot as i32) } as *mut u8;
+            let rh = unsafe { rad_rdma_recv_hptr_slot(self.rdma, slot as i32) } as *const u8;
+            if !sh.is_null() && !rh.is_null() {
+                unsafe {
+                    rad_rdma_drain_slot(self.rdma, slot as i32);
+                    if self.rank == src_rank {
+                        std::ptr::copy_nonoverlapping(buf.as_ptr(), sh, n);
+                    }
+                }
+                self.rdma_exchange_mapped_slot(n, slot)?;
+                if self.rank != src_rank {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(rh, buf.as_mut_ptr(), n);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        if self.rank == src_rank {
+            self.send_bytes(buf)?;
+        } else {
+            let got = self.recv_bytes()?;
+            let cp = got.len().min(n);
+            buf[..cp].copy_from_slice(&got[..cp]);
+        }
+        Ok(())
+    }
+
+    pub fn bcast_bytes_rdma(&mut self, src_rank: usize, send_data: Option<&[u8]>, total_bytes: usize) -> std::io::Result<Vec<u8>> {
+        if self.world_size() <= 1 || total_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        if !self.rdma.is_null() {
+            if total_bytes <= 524288 {
+                let slot = 2 + (self.arg_seq & 1);
+                self.arg_seq = self.arg_seq.wrapping_add(1);
+                let sh = unsafe { rad_rdma_send_hptr_slot(self.rdma, slot as i32) } as *mut u8;
+                let rh = unsafe { rad_rdma_recv_hptr_slot(self.rdma, slot as i32) } as *const u8;
+                if !sh.is_null() && !rh.is_null() {
+                    unsafe {
+                        rad_rdma_drain_slot(self.rdma, slot as i32);
+                        if self.rank == src_rank {
+                            let src = send_data.unwrap();
+                            std::ptr::copy_nonoverlapping(src.as_ptr(), sh, total_bytes);
+                        }
+                    }
+                    self.rdma_exchange_mapped_slot(total_bytes, slot)?;
+                    if self.rank != src_rank {
+                        let mut out = vec![0u8; total_bytes];
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(rh, out.as_mut_ptr(), total_bytes);
+                        }
+                        return Ok(out);
+                    }
+                    return Ok(Vec::new());
+                }
+            } else {
+                crate::sync_stream(std::ptr::null_mut())
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("cuda sync: {e:?}")))?;
+                let mut out = if self.rank != src_rank { vec![0u8; total_bytes] } else { Vec::new() };
+                let chunk_max = 32 * 1024 * 1024usize;
+                let mut off = 0usize;
+                let mut used_rdma = false;
+                while off < total_bytes {
+                    let slot = self.next_rs_slot();
+                    let sh = unsafe { rad_rdma_send_hptr_slot(self.rdma, slot as i32) } as *mut u8;
+                    let rh = unsafe { rad_rdma_recv_hptr_slot(self.rdma, slot as i32) } as *const u8;
+                    if sh.is_null() || rh.is_null() {
+                        used_rdma = false;
+                        break;
+                    }
+                    used_rdma = true;
+                    let ch = (total_bytes - off).min(chunk_max);
+                    unsafe {
+                        rad_rdma_drain_slot(self.rdma, slot as i32);
+                        if self.rank == src_rank {
+                            let src = send_data.unwrap();
+                            std::ptr::copy_nonoverlapping(src.as_ptr().add(off), sh, ch);
+                        }
+                    }
+                    self.rdma_exchange_mapped_slot(ch, slot)?;
+                    if self.rank != src_rank {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(rh, out.as_mut_ptr().add(off), ch);
+                        }
+                    }
+                    off += ch;
+                }
+                if used_rdma {
+                    return Ok(out);
+                }
+            }
+        }
+        if self.rank == src_rank {
+            self.send_bytes(send_data.unwrap())?;
+            Ok(Vec::new())
+        } else {
+            self.recv_bytes()
+        }
     }
 
     pub fn send_u64_slice(&mut self, vals: &[u64]) -> std::io::Result<()> {
@@ -224,6 +363,28 @@ impl Tp2Comm {
         }
     }
 
+    pub fn rdma_ring_active(&self) -> bool {
+        !self.rdma.is_null() && unsafe { rad_rdma_ring_active(self.rdma) != 0 }
+    }
+
+    pub unsafe fn rdma_ring_enqueue(&self, slot: usize, n_bytes: usize, stream: crate::CudaStream) {
+        if !self.rdma.is_null() {
+            rad_rdma_ring_enqueue(self.rdma, slot as i32, n_bytes as i32, stream);
+        }
+    }
+
+    pub unsafe fn rdma_ring_exchange_inline(
+        &self,
+        src_dptr: *const c_void,
+        dst_dptr: *mut c_void,
+        n_bytes: usize,
+        stream: crate::CudaStream,
+    ) {
+        if !self.rdma.is_null() {
+            rad_rdma_ring_exchange_inline(self.rdma, src_dptr, dst_dptr, n_bytes as i32, stream);
+        }
+    }
+
     pub fn rdma_exchange_mapped(&mut self, n_bytes: usize) -> std::io::Result<bool> {
         self.rdma_exchange_mapped_slot(n_bytes, 0)
     }
@@ -238,6 +399,79 @@ impl Tp2Comm {
         } else {
             Err(std::io::Error::new(std::io::ErrorKind::Other, format!("rdma exchange failed: {rc}")))
         }
+    }
+
+    pub fn rdma_exchange_half_f16(
+        &mut self,
+        full_buf: *const c_void,
+        m_loc: usize,
+        cols: usize,
+        slot: usize,
+        stream: crate::CudaStream,
+    ) -> std::io::Result<(*const c_void, *const c_void)> {
+        let (s_ptr, r_ptr) = self.rdma_ptrs_slot(slot).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Other, "rdma_exchange_half_f16 requires active RDMA")
+        })?;
+        let half_bytes = m_loc * cols * 2;
+        let peer_off = if self.rank == 0 { half_bytes } else { 0 };
+        let my_off = if self.rank == 0 { 0 } else { half_bytes };
+        unsafe {
+            let src_peer = (full_buf as *const u8).add(peer_off) as *const c_void;
+            crate::copy_d2d_async(s_ptr, src_peer, half_bytes, stream)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("cuda d2d: {e:?}")))?;
+        }
+        crate::sync_stream(stream)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("cuda sync: {e:?}")))?;
+        self.rdma_exchange_mapped_slot(half_bytes, slot)?;
+        let my_ptr = unsafe { (full_buf as *const u8).add(my_off) as *const c_void };
+        Ok((my_ptr, r_ptr as *const c_void))
+    }
+
+    pub fn rdma_allgather_bytes(
+        &mut self,
+        local_src: *const c_void,
+        full_dst: *mut c_void,
+        local_bytes: usize,
+        slot: usize,
+        stream: crate::CudaStream,
+    ) -> std::io::Result<()> {
+        if local_bytes == 0 || self.world_size() <= 1 {
+            return Ok(());
+        }
+        let _ = slot;
+        let my_off = if self.rank == 0 { 0 } else { local_bytes };
+        let peer_off = if self.rank == 0 { local_bytes } else { 0 };
+        let my_dst_base = unsafe { (full_dst as *mut u8).add(my_off) };
+        let same_my = (local_src as *const u8) == (my_dst_base as *const u8);
+        let max_ch = 32 * 1024 * 1024;
+        let mut off = 0usize;
+        while off < local_bytes {
+            let cur_slot = self.next_rs_slot();
+            let (s_ptr, r_ptr) = self.rdma_ptrs_slot(cur_slot).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::Other, "rdma_allgather_bytes requires active RDMA")
+            })?;
+            let ch = (local_bytes - off).min(max_ch);
+            unsafe {
+                let src_p = (local_src as *const u8).add(off) as *const c_void;
+                crate::copy_d2d_async(s_ptr, src_p, ch, stream)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("cuda d2d: {e:?}")))?;
+                if !same_my {
+                    let md = my_dst_base.add(off) as *mut c_void;
+                    crate::copy_d2d_async(md, src_p, ch, stream)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("cuda d2d: {e:?}")))?;
+                }
+            }
+            crate::sync_stream(stream)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("cuda sync: {e:?}")))?;
+            self.rdma_exchange_mapped_slot(ch, cur_slot)?;
+            unsafe {
+                let pd = (full_dst as *mut u8).add(peer_off + off) as *mut c_void;
+                crate::copy_d2d_async(pd, r_ptr, ch, stream)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("cuda d2d: {e:?}")))?;
+            }
+            off += ch;
+        }
+        Ok(())
     }
 
     pub fn all_reduce_sum_f16(&mut self, data: &mut [u16]) -> std::io::Result<()> {
@@ -475,6 +709,86 @@ impl Tp2Comm {
             *id = peer_i;
         }
         Ok(1.0f32 / gsum.max(1.0f32))
+    }
+
+    pub fn all_reduce_top2_conf(
+        &mut self,
+        v1: &mut f32,
+        i1: &mut i32,
+        v2: &mut f32,
+        i2: &mut i32,
+        sum_exp: f32,
+    ) -> std::io::Result<f32> {
+        if self.world_size() <= 1 {
+            return Ok(1.0f32 / sum_exp.max(1.0f32));
+        }
+        let mut sbuf = [0u8; 20];
+        sbuf[0..4].copy_from_slice(&v1.to_le_bytes());
+        sbuf[4..8].copy_from_slice(&i1.to_le_bytes());
+        sbuf[8..12].copy_from_slice(&sum_exp.to_le_bytes());
+        sbuf[12..16].copy_from_slice(&v2.to_le_bytes());
+        sbuf[16..20].copy_from_slice(&i2.to_le_bytes());
+        let mut rbuf = [0u8; 20];
+        let mut used_rdma = false;
+        if !self.rdma.is_null() {
+            let slot = 2 + (self.arg_seq & 1);
+            self.arg_seq = self.arg_seq.wrapping_add(1);
+            let sh = unsafe { rad_rdma_send_hptr_slot(self.rdma, slot as i32) } as *mut u8;
+            let rh = unsafe { rad_rdma_recv_hptr_slot(self.rdma, slot as i32) } as *const u8;
+            if !sh.is_null() && !rh.is_null() {
+                unsafe {
+                    rad_rdma_drain_slot(self.rdma, slot as i32);
+                    std::ptr::copy_nonoverlapping(sbuf.as_ptr(), sh, 20);
+                }
+                self.rdma_exchange_mapped_slot(20, slot)?;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(rh, rbuf.as_mut_ptr(), 20);
+                }
+                used_rdma = true;
+            }
+        }
+        if !used_rdma {
+            let Some(ref mut s) = self.stream else {
+                return Ok(1.0f32 / sum_exp.max(1.0f32));
+            };
+            if self.rank == 0 {
+                s.write_all(&sbuf)?;
+                s.read_exact(&mut rbuf)?;
+            } else {
+                s.read_exact(&mut rbuf)?;
+                s.write_all(&sbuf)?;
+            }
+        }
+        let pv1 = f32::from_le_bytes(rbuf[0..4].try_into().unwrap());
+        let pi1 = i32::from_le_bytes(rbuf[4..8].try_into().unwrap());
+        let ps = f32::from_le_bytes(rbuf[8..12].try_into().unwrap());
+        let pv2 = f32::from_le_bytes(rbuf[12..16].try_into().unwrap());
+        let pi2 = i32::from_le_bytes(rbuf[16..20].try_into().unwrap());
+        let lv = *v1;
+        let gmax = lv.max(pv1);
+        let (s0, s1) = if self.rank == 0 {
+            (sum_exp * (lv - gmax).exp(), ps * (pv1 - gmax).exp())
+        } else {
+            (ps * (pv1 - gmax).exp(), sum_exp * (lv - gmax).exp())
+        };
+        let mut cands = [(*v1, *i1), (*v2, *i2), (pv1, pi1), (pv2, pi2)];
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        *v1 = cands[0].0;
+        *i1 = cands[0].1;
+        let mut found2 = false;
+        for &(cv, ci) in &cands[1..] {
+            if ci != *i1 {
+                *v2 = cv;
+                *i2 = ci;
+                found2 = true;
+                break;
+            }
+        }
+        if !found2 {
+            *v2 = -1e30f32;
+            *i2 = -1;
+        }
+        Ok(1.0f32 / (s0 + s1).max(1.0f32))
     }
 
     pub fn broadcast_u32(&mut self, val: &mut u32) -> std::io::Result<()> {

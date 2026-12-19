@@ -239,6 +239,11 @@ impl CudaAuxStream {
         cudaEventRecord(self.ev_join, self.stream);
         cudaStreamWaitEvent(main_stream, self.ev_join, 0);
     }
+
+    pub unsafe fn record_join_event(&self) -> *mut core::ffi::c_void {
+        cudaEventRecord(self.ev_join, self.stream);
+        self.ev_join
+    }
 }
 
 impl Drop for CudaAuxStream {

@@ -4543,10 +4543,15 @@
     });
 
     const syncDojoFmtUi = () => {
-      const isExl3 = !$('dojoFormat') || $('dojoFormat').value === 'exl3';
-      ['dojoCbWrap', 'dojoBitsWrap', 'dojoBeamWrap', 'dojoExpBitsWrap', 'dojoDenseBitsWrap', 'dojoHeadBitsWrap'].forEach((id) => {
+      const fmt = $('dojoFormat') ? $('dojoFormat').value : 'exl3';
+      const isExl3 = fmt === 'exl3';
+      const hasBits = isExl3 || fmt === 'jangt' || fmt === 'jangh';
+      const hasBeam = isExl3 || fmt === 'jangt' || fmt === 'janght3.0' || fmt === 'janght1.4';
+      ['dojoCbWrap', 'dojoExpBitsWrap', 'dojoDenseBitsWrap', 'dojoHeadBitsWrap'].forEach((id) => {
         if ($(id)) $(id).classList.toggle('hidden', !isExl3);
       });
+      if ($('dojoBitsWrap')) $('dojoBitsWrap').classList.toggle('hidden', !hasBits);
+      if ($('dojoBeamWrap')) $('dojoBeamWrap').classList.toggle('hidden', !hasBeam);
     };
     if ($('dojoFormat')) {
       $('dojoFormat').addEventListener('change', syncDojoFmtUi);

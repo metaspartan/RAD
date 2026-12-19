@@ -9,6 +9,12 @@ use std::time::Instant;
 use crate::safetensors::ShardedSafetensors;
 use crate::weights::dequant::{self, FP4_E2M1, KVALUES_IQ4NL};
 use crate::weights::exl3::{decode_exl3_matrix_f32, exl3_meta, has_exl3};
+use crate::weights::janght::{
+    decode_affine_g64_to_f32, decode_jangh_matrix_f32, decode_jangt_matrix_f32,
+    decode_mxfp8_vec32_to_f32, jangt_infer_bits_x2, plan_janght_tensor,
+    quantize_matrix_affine_g64, quantize_matrix_jangh, quantize_matrix_jangt,
+    quantize_matrix_mxfp8_vec32, JanghtProjPlan,
+};
 use crate::weights::weightdojo::{
     choose_tensor_bpw, codebook_name, decode_fp8_ue8m0_to_f32, emit_exl3_tensors_pub,
     is_quantizable_name_pub, parse_layer_idx_pub, quantize_matrix_exl3, ShardedWriterPub,
@@ -36,6 +42,10 @@ pub enum WeightFormat {
     Mlx8,
     StBf16,
     StF16,
+    Janght30,
+    Janght14,
+    Jangt,
+    Jangh,
 }
 
 impl WeightFormat {
@@ -103,6 +113,10 @@ impl WeightFormat {
             Self::Nvfp4 => 4.5,
             Self::Mlx4 => 4.5,
             Self::Mlx8 => 8.5,
+            Self::Janght30 => 2.965,
+            Self::Janght14 => 1.430,
+            Self::Jangt => 2.5,
+            Self::Jangh => 3.0,
         }
     }
 
@@ -127,6 +141,10 @@ impl WeightFormat {
             Self::Mlx8 => "mlx8",
             Self::StBf16 => "st_bf16",
             Self::StF16 => "st_f16",
+            Self::Janght30 => "janght3.0",
+            Self::Janght14 => "janght1.4",
+            Self::Jangt => "jangt",
+            Self::Jangh => "jangh",
         }
     }
 }
@@ -152,8 +170,12 @@ pub fn parse_weight_format(s: &str) -> Result<WeightFormat> {
         "mlx8" | "mlx_q8" | "mlx_8bit" => Ok(WeightFormat::Mlx8),
         "st_bf16" | "safetensors_bf16" | "dequant_bf16" => Ok(WeightFormat::StBf16),
         "st_f16" | "safetensors_f16" | "dequant_f16" => Ok(WeightFormat::StF16),
+        "janght" | "janght3" | "janght30" | "janght3_0" | "janght3.0" => Ok(WeightFormat::Janght30),
+        "janght14" | "janght1_4" | "janght1.4" => Ok(WeightFormat::Janght14),
+        "jangt" | "jt" => Ok(WeightFormat::Jangt),
+        "jangh" | "jh" => Ok(WeightFormat::Jangh),
         other => Err(anyhow!(
-            "unsupported format '{other}' (expected: exl3, q8_0, q4_0, q4_k, q4_k_m, q5_k, q5_k_m, q6_k, q2_k, iq4_nl, f16, bf16, f32, fp8, nvfp4, mlx4, mlx8, st_bf16, st_f16)"
+            "unsupported format '{other}' (expected: exl3, janght3.0, janght1.4, jangt, jangh, q8_0, q4_0, q4_k, q4_k_m, q5_k, q5_k_m, q6_k, q2_k, iq4_nl, f16, bf16, f32, fp8, nvfp4, mlx4, mlx8, st_bf16, st_f16)"
         )),
     }
 }
@@ -1276,10 +1298,131 @@ fn choose_ggml_type_for_tensor(
     chosen
 }
 
+fn infer_jangh_bits_k(words: usize, st: &ShardedSafetensors, prefix: &str) -> (u32, usize) {
+    let bits_name = format!("{prefix}.tq2_bits");
+    if st.has_tensor(&bits_name) {
+        if let Ok((_, b)) = st.tensor_bytes(&bits_name) {
+            if b.len() >= 4 {
+                let bits = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                if (2..=4).contains(&bits) {
+                    return (bits, (words * 32) / (bits as usize));
+                }
+            }
+        }
+    }
+    for k_cand in [2304usize, 1152, 5120, 4096, 2048, 1024, 512, 256] {
+        for bits in [4u32, 3, 2] {
+            if (k_cand * (bits as usize)) == words * 32 {
+                return (bits, k_cand);
+            }
+        }
+    }
+    if (words * 32) % 4 == 0 {
+        (4, (words * 32) / 4)
+    } else if (words * 32) % 3 == 0 {
+        (3, (words * 32) / 3)
+    } else {
+        (2, (words * 32) / 2)
+    }
+}
+
 pub fn decode_any_st_tensor_f32(
     st: &ShardedSafetensors,
     name: &str,
 ) -> Result<(Vec<usize>, Vec<f32>, Vec<String>)> {
+    if let Some(prefix) = name.strip_suffix(".jt_packed") {
+        let (tp, pb) = st.tensor_bytes(name)?;
+        let sc_name = format!("{prefix}.jt_scale");
+        let su_name = format!("{prefix}.jt_su");
+        let cs_name = format!("{prefix}.jt_cs");
+        let oc_name = format!("{prefix}.jt_ocol");
+        let wo_name = format!("{prefix}.jt_wout");
+        if st.has_tensor(&sc_name) && st.has_tensor(&su_name) {
+            let (_, scb) = st.tensor_bytes(&sc_name)?;
+            let (ts_su, sub) = st.tensor_bytes(&su_name)?;
+            let k = ts_su.shape[0];
+            let csb = if st.has_tensor(&cs_name) {
+                Some(st.tensor_bytes(&cs_name)?.1)
+            } else {
+                None
+            };
+            let ocb = if st.has_tensor(&oc_name) {
+                Some(st.tensor_bytes(&oc_name)?.1)
+            } else {
+                None
+            };
+            let wob = if st.has_tensor(&wo_name) {
+                Some(st.tensor_bytes(&wo_name)?.1)
+            } else {
+                None
+            };
+            let mut consumed = vec![name.to_string(), sc_name, su_name];
+            if csb.is_some() {
+                consumed.push(cs_name);
+            }
+            if ocb.is_some() {
+                consumed.push(oc_name);
+            }
+            if wob.is_some() {
+                consumed.push(wo_name);
+            }
+            if tp.shape.len() == 2 {
+                let n = tp.shape[0];
+                let words = tp.shape[1];
+                let bits_x2 = jangt_infer_bits_x2(k, words)
+                    .ok_or_else(|| anyhow!("cannot infer JANGT bits_x2 for {name} k={k} words={words}"))?;
+                let n_out = ocb.map(|b| b.len() / 4).unwrap_or(0);
+                let w = decode_jangt_matrix_f32(pb, scb, sub, csb, ocb, wob, n, k, words, bits_x2, n_out)?;
+                return Ok((vec![n, k], w, consumed));
+            } else if tp.shape.len() == 3 {
+                let e_cnt = tp.shape[0];
+                let n = tp.shape[1];
+                let words = tp.shape[2];
+                let bits_x2 = jangt_infer_bits_x2(k, words)
+                    .ok_or_else(|| anyhow!("cannot infer JANGT bits_x2 for {name} k={k} words={words}"))?;
+                let n_out = ocb.map(|b| b.len() / (4 * e_cnt.max(1))).unwrap_or(0);
+                let mut all = Vec::with_capacity(e_cnt * n * k);
+                for e in 0..e_cnt {
+                    let p_sl = &pb[e * n * words * 4..(e + 1) * n * words * 4];
+                    let s_sl = &scb[e * n * 4..(e + 1) * n * 4];
+                    let c_sl = csb.map(|b| &b[e * k * 4..(e + 1) * k * 4]);
+                    let o_sl = ocb.map(|b| &b[e * n_out * 4..(e + 1) * n_out * 4]);
+                    let w_sl = wob.map(|b| &b[e * n * n_out * 2..(e + 1) * n * n_out * 2]);
+                    let mut m = decode_jangt_matrix_f32(p_sl, s_sl, sub, c_sl, o_sl, w_sl, n, k, words, bits_x2, n_out)?;
+                    all.append(&mut m);
+                }
+                return Ok((vec![e_cnt, n, k], all, consumed));
+            }
+        }
+    }
+    if let Some(prefix) = name.strip_suffix(".tq2_packed") {
+        let (tp, pb) = st.tensor_bytes(name)?;
+        let sc_name = format!("{prefix}.tq2_scales");
+        if st.has_tensor(&sc_name) {
+            let (_, scb) = st.tensor_bytes(&sc_name)?;
+            let consumed = vec![name.to_string(), sc_name];
+            if tp.shape.len() == 2 {
+                let n = tp.shape[0];
+                let words = tp.shape[1];
+                let (bits, k) = infer_jangh_bits_k(words, st, prefix);
+                let w = decode_jangh_matrix_f32(pb, scb, n, k, bits)?;
+                return Ok((vec![n, k], w, consumed));
+            } else if tp.shape.len() == 3 {
+                let e_cnt = tp.shape[0];
+                let n = tp.shape[1];
+                let words = tp.shape[2];
+                let (bits, k) = infer_jangh_bits_k(words, st, prefix);
+                let mut all = Vec::with_capacity(e_cnt * n * k);
+                for e in 0..e_cnt {
+                    let p_sl = &pb[e * n * words * 4..(e + 1) * n * words * 4];
+                    let s_sl = &scb[e * n * 2..(e + 1) * n * 2];
+                    let mut m = decode_jangh_matrix_f32(p_sl, s_sl, n, k, bits)?;
+                    all.append(&mut m);
+                }
+                return Ok((vec![e_cnt, n, k], all, consumed));
+            }
+        }
+    }
     if let Some(prefix) = name.strip_suffix(".trellis") {
         if has_exl3(st, prefix) {
             let m = exl3_meta(st, prefix)?;
@@ -1296,6 +1439,19 @@ pub fn decode_any_st_tensor_f32(
     }
     let (t, bytes) = st.tensor_bytes(name)?;
     if let Some(prefix) = name.strip_suffix(".weight") {
+        if (t.dtype == "F8_E4M3" || t.dtype == "U8" || t.dtype == "U32") && t.shape.len() == 2 {
+            let sns = format!("{prefix}.scales");
+            let bns = format!("{prefix}.biases");
+            if st.has_tensor(&sns) && !st.has_tensor(&bns) {
+                let (sm, sb) = st.tensor_bytes(&sns)?;
+                let k = sm.shape[1] * 32;
+                let w_match = if t.dtype == "U32" { t.shape[1] * 4 == k } else { t.shape[1] == k };
+                if sm.shape.len() == 2 && sm.shape[0] == t.shape[0] && w_match {
+                    let w = decode_mxfp8_vec32_to_f32(bytes, sb, t.shape[0], k);
+                    return Ok((vec![t.shape[0], k], w, vec![name.to_string(), sns]));
+                }
+            }
+        }
         if t.dtype == "F8_E4M3" && t.shape.len() == 2 {
             let sn = format!("{prefix}.scale");
             let sni = format!("{prefix}.weight_scale_inv");
@@ -1340,6 +1496,16 @@ pub fn decode_any_st_tensor_f32(
                 let n_out = t.shape[0];
                 let n_groups = st_sc.shape[1];
                 let u32_cols = t.shape[1];
+                if st_sc.dtype == "BF16" && (u32_cols * 32) == n_groups * 64 * 6 {
+                    let n_in = n_groups * 64;
+                    let w = decode_affine_g64_to_f32(bytes, sb, bb, n_out, n_in, 6);
+                    return Ok((vec![n_out, n_in], w, vec![name.to_string(), sn, bn]));
+                }
+                if st_sc.dtype == "BF16" && (u32_cols * 32) == n_groups * 64 * 8 {
+                    let n_in = n_groups * 64;
+                    let w = decode_affine_g64_to_f32(bytes, sb, bb, n_out, n_in, 8);
+                    return Ok((vec![n_out, n_in], w, vec![name.to_string(), sn, bn]));
+                }
                 let (bits, gs) = if (u32_cols * 8) == n_groups * 64 {
                     (4usize, 64usize)
                 } else if (u32_cols * 4) == n_groups * 64 {
@@ -1431,6 +1597,13 @@ fn load_source_tensors(
             || n.ends_with(".weight_scale_2")
             || n.ends_with(".scales")
             || n.ends_with(".biases")
+            || n.ends_with(".jt_scale")
+            || n.ends_with(".jt_su")
+            || n.ends_with(".jt_cs")
+            || n.ends_with(".jt_ocol")
+            || n.ends_with(".jt_wout")
+            || n.ends_with(".tq2_scales")
+            || n.ends_with(".tq2_bits")
         {
             continue;
         }
@@ -1450,6 +1623,10 @@ fn load_source_tensors(
             consumed.insert(u);
         }
         let logical_name = if let Some(p) = n.strip_suffix(".trellis") {
+            format!("{p}.weight")
+        } else if let Some(p) = n.strip_suffix(".jt_packed") {
+            format!("{p}.weight")
+        } else if let Some(p) = n.strip_suffix(".tq2_packed") {
             format!("{p}.weight")
         } else {
             n.clone()
@@ -1737,6 +1914,127 @@ pub fn convert_model(
                     c_cnt += 1;
                 }
             }
+            WeightFormat::Janght30 | WeightFormat::Janght14 | WeightFormat::Jangt | WeightFormat::Jangh => {
+                let is_3d = t.shape.len() == 3;
+                let can_q = (is_2d || is_3d) && out_name.ends_with(".weight") && (
+                    is_quantizable_name_pub(&out_name)
+                        || out_name == "embed.weight"
+                        || out_name.contains("embed_tokens")
+                        || out_name == "head.weight"
+                        || out_name.ends_with("lm_head.weight")
+                );
+                if can_q {
+                    let prefix = out_name.strip_suffix(".weight").unwrap();
+                    let layer_idx = parse_layer_idx_pub(&out_name);
+                    let plan = match cfg.format {
+                        WeightFormat::Janght30 => plan_janght_tensor(&out_name, layer_idx, false, cfg.default_bits),
+                        WeightFormat::Janght14 => plan_janght_tensor(&out_name, layer_idx, true, cfg.default_bits),
+                        WeightFormat::Jangt => {
+                            let b2 = ((cfg.default_bits * 2.0).round() as u32).clamp(2, 6);
+                            JanghtProjPlan::Jangt(b2)
+                        }
+                        WeightFormat::Jangh => {
+                            let b = (cfg.default_bits.round() as u32).clamp(2, 4);
+                            JanghtProjPlan::Jangh(b)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let (n_rows, k_cols) = if is_2d {
+                        (t.shape[0], t.shape[1])
+                    } else {
+                        (t.shape[0] * t.shape[1], t.shape[2])
+                    };
+                    match plan {
+                        JanghtProjPlan::Jangt(b2) if (k_cols % 128) == 0 && is_2d => {
+                            let seed = prefix.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                                (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+                            });
+                            let n_out = if k_cols >= 256 { 4 } else { 0 };
+                            let enc = quantize_matrix_jangt(
+                                &t.data_f32,
+                                n_rows,
+                                k_cols,
+                                b2,
+                                n_out,
+                                cfg.beam_width.min(64),
+                                seed,
+                                cfg.threads,
+                            )?;
+                            cos_sum += enc.cosine;
+                            if enc.cosine < cos_min {
+                                cos_min = enc.cosine;
+                            }
+                            elems_q += (n_rows * k_cols) as u64;
+                            let bytes_tot = enc.jt_packed.len()
+                                + enc.jt_scale.len()
+                                + enc.jt_su.len()
+                                + enc.jt_ocol.len()
+                                + enc.jt_wout.len();
+                            bits_q += (bytes_tot as f64) * 8.0;
+                            q_cnt += 1;
+                            writer.push(format!("{prefix}.jt_packed"), "U32".to_string(), vec![n_rows, enc.words], enc.jt_packed)?;
+                            writer.push(format!("{prefix}.jt_scale"), "F32".to_string(), vec![n_rows], enc.jt_scale)?;
+                            writer.push(format!("{prefix}.jt_su"), "F32".to_string(), vec![k_cols], enc.jt_su)?;
+                            if enc.n_out > 0 {
+                                writer.push(format!("{prefix}.jt_ocol"), "I32".to_string(), vec![enc.n_out], enc.jt_ocol)?;
+                                writer.push(format!("{prefix}.jt_wout"), "F16".to_string(), vec![n_rows, enc.n_out], enc.jt_wout)?;
+                            }
+                        }
+                        JanghtProjPlan::Jangh(bits) if (k_cols % 32) == 0 && is_2d => {
+                            let enc = quantize_matrix_jangh(&t.data_f32, n_rows, k_cols, bits, cfg.threads)?;
+                            cos_sum += enc.cosine;
+                            if enc.cosine < cos_min {
+                                cos_min = enc.cosine;
+                            }
+                            elems_q += (n_rows * k_cols) as u64;
+                            bits_q += ((enc.tq2_packed.len() + enc.tq2_scales.len()) as f64) * 8.0;
+                            q_cnt += 1;
+                            writer.push(format!("{prefix}.tq2_packed"), "U32".to_string(), vec![n_rows, enc.words], enc.tq2_packed)?;
+                            writer.push(format!("{prefix}.tq2_scales"), "F16".to_string(), vec![n_rows], enc.tq2_scales)?;
+                            writer.push(format!("{prefix}.tq2_bits"), "U32".to_string(), vec![1], bits.to_le_bytes().to_vec())?;
+                        }
+                        JanghtProjPlan::Affine(bits) if (k_cols % 64) == 0 && is_2d => {
+                            let (wq, sc, bi) = quantize_matrix_affine_g64(&t.data_f32, n_rows, k_cols, bits)?;
+                            let dq = decode_affine_g64_to_f32(&wq, &sc, &bi, n_rows, k_cols, bits);
+                            let (cos, _) = cosine_f32(&t.data_f32, &dq);
+                            cos_sum += cos;
+                            if cos < cos_min {
+                                cos_min = cos;
+                            }
+                            elems_q += (n_rows * k_cols) as u64;
+                            bits_q += ((wq.len() + sc.len() + bi.len()) as f64) * 8.0;
+                            q_cnt += 1;
+                            let row_words = (k_cols * (bits as usize)) / 32;
+                            writer.push(out_name.clone(), "U32".to_string(), vec![n_rows, row_words], wq)?;
+                            writer.push(format!("{prefix}.scales"), "BF16".to_string(), vec![n_rows, k_cols / 64], sc)?;
+                            writer.push(format!("{prefix}.biases"), "BF16".to_string(), vec![n_rows, k_cols / 64], bi)?;
+                        }
+                        JanghtProjPlan::MxFp8 if (k_cols % 32) == 0 && is_2d => {
+                            let (wq, sc) = quantize_matrix_mxfp8_vec32(&t.data_f32, n_rows, k_cols)?;
+                            let dq = decode_mxfp8_vec32_to_f32(&wq, &sc, n_rows, k_cols);
+                            let (cos, _) = cosine_f32(&t.data_f32, &dq);
+                            cos_sum += cos;
+                            if cos < cos_min {
+                                cos_min = cos;
+                            }
+                            elems_q += (n_rows * k_cols) as u64;
+                            bits_q += ((wq.len() + sc.len()) as f64) * 8.0;
+                            q_cnt += 1;
+                            writer.push(out_name.clone(), "F8_E4M3".to_string(), vec![n_rows, k_cols], wq)?;
+                            writer.push(format!("{prefix}.scales"), "U8".to_string(), vec![n_rows, k_cols / 32], sc)?;
+                        }
+                        _ => {
+                            let b = quantize_slice_ggml(&t.data_f32, 30, cfg.threads)?;
+                            writer.push(out_name, "BF16".to_string(), t.shape.clone(), b)?;
+                            c_cnt += 1;
+                        }
+                    }
+                } else {
+                    let b = quantize_slice_ggml(&t.data_f32, 30, cfg.threads)?;
+                    writer.push(out_name, "BF16".to_string(), t.shape.clone(), b)?;
+                    c_cnt += 1;
+                }
+            }
             WeightFormat::StBf16 | WeightFormat::StF16 => {
                 let (gt, dt) = if cfg.format == WeightFormat::StBf16 {
                     (30u32, "BF16")
@@ -1780,9 +2078,63 @@ pub fn convert_model(
         )),
         WeightFormat::Mlx4 => Some(("quantization", json!({ "group_size": 64, "bits": 4 }))),
         WeightFormat::Mlx8 => Some(("quantization", json!({ "group_size": 64, "bits": 8 }))),
+        WeightFormat::Janght30 => Some((
+            "quantization_config",
+            json!({
+                "quant_method": "janght",
+                "format": "jangtq2",
+                "format_version": 2,
+                "format_name": "JANGHT",
+                "profile": "janght3.0",
+                "bpw": 2.965
+            }),
+        )),
+        WeightFormat::Janght14 => Some((
+            "quantization_config",
+            json!({
+                "quant_method": "janght",
+                "format": "jangtq2",
+                "format_version": 2,
+                "format_name": "JANGHT",
+                "profile": "janght1.4",
+                "bpw": 1.430
+            }),
+        )),
+        WeightFormat::Jangt => Some((
+            "quantization_config",
+            json!({
+                "quant_method": "jangt",
+                "format": "jangtq2",
+                "format_version": 2,
+                "bits": cfg.default_bits
+            }),
+        )),
+        WeightFormat::Jangh => Some((
+            "quantization_config",
+            json!({
+                "quant_method": "jangh",
+                "format": "jangtq2",
+                "format_version": 2,
+                "bits": cfg.default_bits
+            }),
+        )),
         _ => None,
     };
     copy_aux_non_weight_files(input_path, output_path, extra_cfg)?;
+    if matches!(
+        cfg.format,
+        WeightFormat::Janght30 | WeightFormat::Janght14 | WeightFormat::Jangt | WeightFormat::Jangh
+    ) {
+        let jang_cfg = json!({
+            "format": "jangtq2",
+            "format_version": 2,
+            "format_name": "JANGHT",
+            "profile": cfg.format.name(),
+            "bpw": if elems_q > 0 { bits_q / elems_q as f64 } else { cfg.format.avg_bpw_est() },
+            "generator": "rad-weightdojo"
+        });
+        fs::write(output_path.join("jang_config.json"), serde_json::to_vec_pretty(&jang_cfg)?)?;
+    }
 
     Ok(WeightDojoStats {
         tensors_quantized: q_cnt,
@@ -1884,6 +2236,20 @@ pub fn inspect_any(path: &Path) -> Result<UniversalInspectReport> {
                 let bpw = (m.tile_u16 as f32) / 16.0;
                 *bpw_hist.entry(format!("{bpw:.2}bpw")).or_insert(0) += 1;
             }
+        } else if let Some(p) = n.strip_suffix(".jt_packed") {
+            exl3_matrices += 1;
+            *codebooks.entry("jangt".to_string()).or_insert(0) += 1;
+            if let Ok((su_t, _)) = st.tensor_bytes(&format!("{p}.jt_su")) {
+                let k = su_t.shape[0];
+                let words = *t.shape.last().unwrap_or(&0);
+                if let Some(b2) = jangt_infer_bits_x2(k, words) {
+                    *bpw_hist.entry(format!("jt{:.1}", b2 as f32 * 0.5)).or_insert(0) += 1;
+                }
+            }
+        } else if n.ends_with(".tq2_packed") {
+            exl3_matrices += 1;
+            *codebooks.entry("jangh".to_string()).or_insert(0) += 1;
+            *bpw_hist.entry("jangh".to_string()).or_insert(0) += 1;
         }
     }
     let arch = fs::read_to_string(st.dir.join("config.json"))
@@ -2020,6 +2386,10 @@ mod tests {
             (WeightFormat::Mlx8, 0.9995),
             (WeightFormat::StBf16, 0.9999),
             (WeightFormat::StF16, 0.9999),
+            (WeightFormat::Janght30, 0.9400),
+            (WeightFormat::Janght14, 0.8400),
+            (WeightFormat::Jangt, 0.9400),
+            (WeightFormat::Jangh, 0.9900),
         ];
 
         for (fmt, min_cos) in cases {
@@ -2030,6 +2400,12 @@ mod tests {
             };
             let cfg = WeightDojoConfig {
                 format: fmt,
+                default_bits: match fmt {
+                    WeightFormat::Jangt => 2.5,
+                    WeightFormat::Jangh => 4.0,
+                    _ => 4.0,
+                },
+                beam_width: 16,
                 threads: 2,
                 ..Default::default()
             };

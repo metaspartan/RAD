@@ -6,6 +6,7 @@ pub mod gpu_linear;
 pub mod iq1_grid;
 pub mod iq_grids;
 pub mod jang;
+pub mod janght;
 pub mod mirai;
 pub mod ssd_stream;
 pub mod tfq;
