@@ -106,6 +106,8 @@ int rad_dstreamer_attn_f16(
     if (dh <= 128) {
         uint32_t gy = (uint32_t)((blk_len + 3) / 4);
         rad_mtl_dispatch(s, "mtl_dstreamer_attn_f16_d128", (uint32_t)n_head, gy, 1, 128, 1, 1, bufs, 7, &p, sizeof(p));
+    } else if (dh == 256) {
+        rad_mtl_dispatch(s, "mtl_dstreamer_attn_f16_d256", (uint32_t)n_head, (uint32_t)blk_len, 1, 256, 1, 1, bufs, 7, &p, sizeof(p));
     } else {
         rad_mtl_dispatch(s, "mtl_dstreamer_attn_f16", (uint32_t)n_head, (uint32_t)blk_len, 1, 128, 1, 1, bufs, 7, &p, sizeof(p));
     }
@@ -143,6 +145,8 @@ int rad_dstreamer_attn_f16_dpos(
     if (dh <= 128) {
         uint32_t gy = (uint32_t)((blk_len + 3) / 4);
         rad_mtl_dispatch(s, "mtl_dstreamer_attn_f16_d128", (uint32_t)n_head, gy, 1, 128, 1, 1, bufs, 7, &p, sizeof(p));
+    } else if (dh == 256) {
+        rad_mtl_dispatch(s, "mtl_dstreamer_attn_f16_d256", (uint32_t)n_head, (uint32_t)blk_len, 1, 256, 1, 1, bufs, 7, &p, sizeof(p));
     } else {
         rad_mtl_dispatch(s, "mtl_dstreamer_attn_f16", (uint32_t)n_head, (uint32_t)blk_len, 1, 128, 1, 1, bufs, 7, &p, sizeof(p));
     }
@@ -333,12 +337,12 @@ int rad_dstreamer_shortlist_lm_head(
         mode = 2;
     }
     DStreamerShortlistLmHeadParams p{batch, n_cand, k_dim, mode, softcap};
-    if (batch <= 4 && n_cand >= 256) {
+    if (batch <= 16 && n_cand >= 256) {
         static void* s_part_ids = nullptr;
         static void* s_part_vals = nullptr;
         if (!s_part_ids) {
-            hipMalloc(&s_part_ids, 4 * 64 * sizeof(int));
-            hipMalloc(&s_part_vals, 4 * 64 * sizeof(float));
+            hipMalloc(&s_part_ids, 16 * 64 * sizeof(int));
+            hipMalloc(&s_part_vals, 16 * 64 * sizeof(float));
         }
         if (s_part_ids && s_part_vals) {
             const void* pbufs[6] = {wq_p, wb_p, xf_p, cand_ids, s_part_ids, s_part_vals};

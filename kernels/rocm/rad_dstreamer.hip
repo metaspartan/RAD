@@ -186,6 +186,126 @@ __global__ void rad_dstreamer_attn_f16_d128_k(
     }
 }
 
+__global__ void rad_dstreamer_attn_f16_d256_k(
+    const float* __restrict__ q,
+    const float* __restrict__ k_blk,
+    const float* __restrict__ v_blk,
+    const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache,
+    float* __restrict__ out,
+    int kv_len_imm,
+    const int* __restrict__ d_kv_len,
+    int blk_len,
+    int n_head,
+    int n_head_kv,
+    int dh,
+    int max_ctx,
+    int attn_window
+) {
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    if (h >= n_head || t >= blk_len) return;
+    int kv_len = d_kv_len ? d_kv_len[0] : kv_len_imm;
+    int group = n_head / n_head_kv;
+    int kh = h / group;
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    float scale = rsqrtf((float)dh);
+    int lo = (attn_window > 0 && kv_len > attn_window) ? (kv_len - attn_window) : 0;
+    int n_iters = (dh + 31) >> 5;
+    const float* qh = q + ((size_t)t * n_head + h) * dh;
+    float qreg[8];
+    float o_w[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int d = lane + i * 32;
+        qreg[i] = (d < dh) ? (qh[d] * scale) : 0.0f;
+        o_w[i] = 0.0f;
+    }
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    if (k_cache && v_cache && kv_len > lo) {
+        for (int pos = lo + wid; pos < kv_len; pos += 8) {
+            size_t kv_off = ((size_t)pos * (size_t)n_head_kv + (size_t)kh) * (size_t)dh;
+            const __half* kp = k_cache + kv_off;
+            const __half* vp = v_cache + kv_off;
+            float dot = 0.0f;
+            float vval[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int d = lane + i * 32;
+                float kv = (d < dh) ? __half2float(kp[d]) : 0.0f;
+                vval[i] = (d < dh) ? __half2float(vp[d]) : 0.0f;
+                dot = fmaf(qreg[i], kv, dot);
+            }
+            dot = ds_warp_sum(dot);
+            float nm = fmaxf(m_w, dot);
+            float a = (m_w > -1e29f) ? expf(m_w - nm) : 0.0f;
+            float b = expf(dot - nm);
+            l_w = l_w * a + b;
+            m_w = nm;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o_w[i] = fmaf(o_w[i], a, b * vval[i]);
+        }
+    }
+    for (int j = wid; j < blk_len; j += 8) {
+        const float* kp = k_blk + ((size_t)j * n_head_kv + kh) * dh;
+        const float* vp = v_blk + ((size_t)j * n_head_kv + kh) * dh;
+        float dot = 0.0f;
+        float vval[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int d = lane + i * 32;
+            float kv = (d < dh) ? kp[d] : 0.0f;
+            vval[i] = (d < dh) ? vp[d] : 0.0f;
+            dot = fmaf(qreg[i], kv, dot);
+        }
+        dot = ds_warp_sum(dot);
+        float nm = fmaxf(m_w, dot);
+        float a = (m_w > -1e29f) ? expf(m_w - nm) : 0.0f;
+        float b = expf(dot - nm);
+        l_w = l_w * a + b;
+        m_w = nm;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o_w[i] = fmaf(o_w[i], a, b * vval[i]);
+    }
+    __shared__ float sm_m[8];
+    __shared__ float sm_l[8];
+    __shared__ float sm_o[8][256];
+    if (lane == 0) {
+        sm_m[wid] = m_w;
+        sm_l[wid] = l_w;
+    }
+    for (int i = 0; i < n_iters; ++i) {
+        int d = lane + i * 32;
+        if (d < dh) sm_o[wid][d] = o_w[i];
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float mg = sm_m[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) mg = fmaxf(mg, sm_m[w]);
+        float ww[8];
+        float denom = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            ww[w] = (sm_l[w] > 0.0f) ? expf(sm_m[w] - mg) : 0.0f;
+            denom += sm_l[w] * ww[w];
+        }
+        float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+        float* oh = out + ((size_t)t * n_head + h) * dh;
+        for (int i = 0; i < n_iters; ++i) {
+            int d = lane + i * 32;
+            if (d < dh) {
+                float acc = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) acc = fmaf(sm_o[w][d], ww[w], acc);
+                oh[d] = acc * inv;
+            }
+        }
+    }
+}
+
 __global__ void rad_dstreamer_attn_f16_k(
     const float* __restrict__ q,
     const float* __restrict__ k_blk,
@@ -880,6 +1000,17 @@ int rad_dstreamer_attn_f16(
         );
         return 0;
     }
+    if (dh <= 256) {
+        hipLaunchKernelGGL(
+            rad_dstreamer_attn_f16_d256_k,
+            dim3(n_head, blk_len), dim3(256), 0, s,
+            q, k_blk, v_blk,
+            reinterpret_cast<const __half*>(k_cache),
+            reinterpret_cast<const __half*>(v_cache),
+            out, kv_len, nullptr, blk_len, n_head, n_head_kv, dh, max_ctx, attn_window
+        );
+        return 0;
+    }
     int gy = (blk_len + 3) / 4;
     hipLaunchKernelGGL(
         rad_dstreamer_attn_f16_k,
@@ -912,6 +1043,17 @@ int rad_dstreamer_attn_f16_dpos(
     if (dh <= 128) {
         hipLaunchKernelGGL(
             rad_dstreamer_attn_f16_d128_k,
+            dim3(n_head, blk_len), dim3(256), 0, s,
+            q, k_blk, v_blk,
+            reinterpret_cast<const __half*>(k_cache),
+            reinterpret_cast<const __half*>(v_cache),
+            out, 0, d_kv_len, blk_len, n_head, n_head_kv, dh, max_ctx, attn_window
+        );
+        return 0;
+    }
+    if (dh <= 256) {
+        hipLaunchKernelGGL(
+            rad_dstreamer_attn_f16_d256_k,
             dim3(n_head, blk_len), dim3(256), 0, s,
             q, k_blk, v_blk,
             reinterpret_cast<const __half*>(k_cache),

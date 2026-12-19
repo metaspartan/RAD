@@ -1,15 +1,16 @@
 use anyhow::{anyhow, Result};
-use rad_core::{DStreamerDrafter, InklingEngine, StandardLlm, Tokenizer};
+use rad_core::{DStreamerDrafter, InklingEngine, StandardLlm, Tokenizer, UBTreeDrafter};
 use rad_eval::{
     load_tasks_jsonl, run_eval, save_report_json, tasks_for_suites, LocalInklingGen,
     RemoteEndpointGen,
 };
 use rad_train::{
-    builtin_distill_prompts, distill_from_teacher, generate_completions_dstreamer, load_jsonl,
-    train_dstreamer_adapter, train_lora_inkling, DStreamerTrainConfig, TeacherConfig, TrainConfig,
+    builtin_distill_prompts, distill_from_teacher, export_dstreamer_distill_dataset,
+    generate_completions_dstreamer, load_jsonl, train_dstreamer_adapter, train_lora_inkling,
+    DStreamerTrainConfig, TeacherConfig, TrainConfig,
 };
 use std::path::Path;
-use crate::resolve_sibling;
+use crate::{load_tokenizer_auto, resolve_sibling};
 
 fn read_api_key(key: Option<String>, file: Option<String>) -> Option<String> {
     if let Some(k) = key {
@@ -36,6 +37,12 @@ pub(crate) fn run_distill_cmd(args: &[String]) -> Result<()> {
     let mut local_model: Option<String> = None;
     let mut local_tokenizer: Option<String> = None;
     let mut dstreamer_path: Option<String> = None;
+    let mut dflash2_path: Option<String> = None;
+    let mut dstreamer_export: Option<String> = None;
+    let mut dstreamer_layers: usize = 5;
+    let mut kv_layers_override: Option<Vec<usize>> = None;
+    let mut prefill_corpus: Option<String> = None;
+    let mut mask_id_opt: Option<i32> = None;
     let mut ctx = 4096usize;
     let mut i = 0usize;
     while i < args.len() {
@@ -45,6 +52,20 @@ pub(crate) fn run_distill_cmd(args: &[String]) -> Result<()> {
             "--local-model" => { i += 1; local_model = args.get(i).cloned(); }
             "-t" | "--tokenizer" => { i += 1; local_tokenizer = args.get(i).cloned(); }
             "--dstreamer" => { i += 1; dstreamer_path = args.get(i).cloned(); }
+            "--dflash2" => { i += 1; dflash2_path = args.get(i).cloned(); }
+            "--dstreamer-export" => { i += 1; dstreamer_export = args.get(i).cloned(); }
+            "--dstreamer-layers" => { i += 1; dstreamer_layers = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(5); }
+            "--kv-layers" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    let v: Vec<usize> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    if !v.is_empty() {
+                        kv_layers_override = Some(v);
+                    }
+                }
+            }
+            "--prefill-corpus" => { i += 1; prefill_corpus = args.get(i).cloned(); }
+            "--mask-id" => { i += 1; mask_id_opt = args.get(i).and_then(|s| s.parse().ok()); }
             "--ctx" => { i += 1; ctx = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(4096); }
             "--api-key" => { i += 1; cfg.api_key = args.get(i).cloned(); }
             "--api-key-file" => { i += 1; api_key_file = args.get(i).cloned(); }
@@ -84,6 +105,61 @@ pub(crate) fn run_distill_cmd(args: &[String]) -> Result<()> {
     };
     if let Some(lim) = limit {
         prompts.truncate(lim);
+    }
+    if let Some(ref exp_dir) = dstreamer_export {
+        let lm = local_model.ok_or_else(|| anyhow!("--dstreamer-export requires --local-model <PATH>"))?;
+        let tok_p = local_tokenizer
+            .or_else(|| resolve_sibling(&lm, &["tokenizer.json", "tokenizer-compat/tokenizer.json"]))
+            .unwrap_or_else(|| lm.clone());
+        let tokenizer = load_tokenizer_auto(&tok_p)?;
+        let mut engine = StandardLlm::load(Path::new(&lm), ctx, true)?;
+        let mut ubtree = if let Some(ref dfp) = dflash2_path {
+            Some(UBTreeDrafter::load(Path::new(dfp), ctx.max(4096), true)?)
+        } else {
+            None
+        };
+        let mut prefill_texts = Vec::new();
+        if let Some(ref pc) = prefill_corpus {
+            let raw = std::fs::read_to_string(pc)?;
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t.starts_with('{') {
+                    if let Ok(j) = serde_json::from_str::<serde_json::Value>(t) {
+                        if let Some(s) = j["text"].as_str() {
+                            prefill_texts.push(s.to_string());
+                            continue;
+                        }
+                    }
+                }
+                prefill_texts.push(t.to_string());
+            }
+        }
+        let use_prompts: Vec<String> = if prompts_file.is_none() && !prefill_texts.is_empty() {
+            Vec::new()
+        } else {
+            prompts
+        };
+        let rep = export_dstreamer_distill_dataset(
+            &mut engine,
+            ubtree.as_mut(),
+            &tokenizer,
+            &use_prompts,
+            &prefill_texts,
+            cfg.max_tokens,
+            dstreamer_layers,
+            kv_layers_override.as_deref(),
+            mask_id_opt,
+            cfg.enable_thinking,
+            Path::new(exp_dir),
+        )?;
+        println!(
+            "Exported dStreamer distill dataset -> {} | seqs={} tokens={} active_vocab={} kv_layers={:?} ({:.1}s)",
+            rep.out_dir, rep.sequences, rep.total_tokens, rep.active_vocab, rep.kv_layers, rep.elapsed_secs
+        );
+        return Ok(());
     }
     if let (Some(lm), Some(dp)) = (local_model, dstreamer_path) {
         let tok_p = local_tokenizer

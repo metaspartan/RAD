@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Result};
 use rad_core::dstreamer::{default_depth_map_for_layers, DStreamerConfig, GruFeedbackMode};
 use rad_core::pt_loader::{write_safetensors_bf16, write_safetensors_f32};
-use rad_core::{DStreamerDrafter, StandardLlm, Tokenizer};
+use rad_core::{DStreamerDrafter, StandardLlm, Tokenizer, UBTreeDrafter};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Instant;
@@ -695,5 +695,246 @@ pub fn train_dstreamer_adapter(
         final_loss,
         elapsed_secs: t0.elapsed().as_secs_f64(),
         out_dir: out_dir.to_string_lossy().into_owned(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DStreamerExportReport {
+    pub out_dir: String,
+    pub sequences: usize,
+    pub total_tokens: usize,
+    pub active_vocab: usize,
+    pub kv_layers: Vec<usize>,
+    pub elapsed_secs: f64,
+}
+
+pub fn export_dstreamer_distill_dataset(
+    engine: &mut StandardLlm,
+    mut ubtree: Option<&mut UBTreeDrafter>,
+    tokenizer: &Tokenizer,
+    prompts: &[String],
+    prefill_texts: &[String],
+    max_new_tokens: usize,
+    n_adapter_layers: usize,
+    kv_layers_override: Option<&[usize]>,
+    mask_id_opt: Option<i32>,
+    thinking_mix: bool,
+    out_dir: &Path,
+) -> Result<DStreamerExportReport> {
+    let t0 = Instant::now();
+    std::fs::create_dir_all(out_dir)?;
+    let all_kv_layers = engine.kv_layer_indices();
+    if all_kv_layers.is_empty() {
+        bail!("target model has no GQA KV layers for dStreamer export");
+    }
+    let kv_layers: Vec<usize> = match kv_layers_override {
+        Some(ov) if !ov.is_empty() => ov.to_vec(),
+        _ => default_depth_map_for_layers(n_adapter_layers.max(1), &all_kv_layers),
+    };
+    let mask_id = mask_id_opt.unwrap_or((engine.cfg.vocab_size as i32) - 1);
+
+    let (init_qh, init_rank) = engine.export_pretrained_dstreamer_init(&kv_layers, &out_dir.join("init_adapter.safetensors"))?;
+    eprintln!("[dstreamer-export] exported pretrained GQA+MLP init (q_heads={init_qh} mlp_rank={init_rank} kv_layers={kv_layers:?})");
+
+    let mut sequences: Vec<Vec<i32>> = Vec::with_capacity(prompts.len() + prefill_texts.len());
+    let mut prompt_lens: Vec<i32> = Vec::with_capacity(prompts.len() + prefill_texts.len());
+
+    for text in prefill_texts {
+        let enc = tokenizer.encode(text.as_str(), false).map_err(|e| anyhow!("{e}"))?;
+        let mut ids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
+        if ids.len() > 640 {
+            ids.truncate(640);
+        }
+        if ids.len() >= 48 && ids.len() + 16 <= engine.max_ctx {
+            prompt_lens.push(24);
+            sequences.push(ids);
+        }
+    }
+    let num_prefill_sequences = sequences.len();
+
+    for (pi, prompt) in prompts.iter().enumerate() {
+        let use_think = thinking_mix && (pi % 2 == 1);
+        let formatted = if use_think {
+            format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n")
+        } else {
+            format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        };
+        let enc = tokenizer.encode(formatted, false).map_err(|e| anyhow!("{e}"))?;
+        let pids: Vec<i32> = enc.get_ids().iter().map(|&x| x as i32).collect();
+        if pids.is_empty() || pids.len() + max_new_tokens + 16 > engine.max_ctx {
+            continue;
+        }
+        let mut full = pids.clone();
+        let mut gen_cnt = 0usize;
+        if let Some(ref mut dr) = ubtree {
+            let n_nodes = dr.block_size.min(16);
+            engine.reset();
+            dr.reset();
+            let (mut ct, feats0) = engine.prefill_with_capture(&pids, &dr.target_layer_ids)?;
+            dr.inject_context(&feats0, 0, pids.len())?;
+            while gen_cnt < max_new_tokens {
+                if engine.pos + n_nodes + 4 >= engine.max_ctx {
+                    break;
+                }
+                let prop = dr.draft_tree(ct, engine, n_nodes)?;
+                let pos0 = engine.pos;
+                let preds = engine.verify_ubtree(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &dr.target_layer_ids)?;
+                let mut path: Vec<i32> = Vec::with_capacity(n_nodes);
+                let mut cur = 0usize;
+                path.push(0);
+                let mut hit_eos = false;
+                let last_pred;
+                loop {
+                    let tk = prop.tokens[cur];
+                    full.push(tk);
+                    gen_cnt += 1;
+                    if engine.is_eos(tk) || gen_cnt >= max_new_tokens {
+                        hit_eos = engine.is_eos(tk);
+                        last_pred = preds[cur];
+                        break;
+                    }
+                    let pred = preds[cur];
+                    if let Some(ch) = (1..prop.tokens.len()).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
+                        path.push(ch as i32);
+                        cur = ch;
+                    } else {
+                        last_pred = pred;
+                        break;
+                    }
+                }
+                engine.commit_ubtree_async(&path)?;
+                dr.inject_accepted_path_dev(engine, &path, pos0)?;
+                engine.sync_stream();
+                ct = last_pred;
+                if hit_eos {
+                    break;
+                }
+            }
+        } else {
+            engine.reset();
+            let mut ct = engine.prefill(&pids)?;
+            while gen_cnt < max_new_tokens {
+                full.push(ct);
+                gen_cnt += 1;
+                if engine.is_eos(ct) || gen_cnt >= max_new_tokens {
+                    break;
+                }
+                ct = engine.step(ct)?;
+            }
+        }
+        if full.len() > pids.len() + 16 {
+            prompt_lens.push(pids.len() as i32);
+            sequences.push(full);
+        }
+        if (pi + 1) % 10 == 0 || pi + 1 == prompts.len() {
+            eprintln!("[dstreamer-export] generated {}/{} rollouts ({:.1}s)", pi + 1, prompts.len(), t0.elapsed().as_secs_f64());
+        }
+    }
+
+    if sequences.is_empty() {
+        bail!("no valid sequences generated for dStreamer export");
+    }
+
+    let export_full_vocab = std::env::var("RAD_DSTREAMER_FULL_VOCAB").map(|v| v != "0").unwrap_or(true);
+    let (vocab_ids, emb_f16, lm_f16) = if export_full_vocab {
+        eprintln!("[dstreamer-export] exporting full embed + lm_head for all {} tokens...", engine.cfg.vocab_size);
+        let (e, l) = engine.export_embed_and_lm_head_f16(&[])?;
+        let vids: Vec<i32> = (0..engine.cfg.vocab_size as i32).collect();
+        (vids, e, l)
+    } else {
+        let mut vocab_set: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
+        vocab_set.insert(mask_id);
+        let base_top = 16384i32.min(engine.cfg.vocab_size as i32);
+        for id in 0..base_top {
+            vocab_set.insert(id);
+        }
+        for seq in &sequences {
+            for &tk in seq {
+                if tk >= 0 && (tk as usize) < engine.cfg.vocab_size {
+                    vocab_set.insert(tk);
+                }
+            }
+        }
+        let vids: Vec<i32> = vocab_set.into_iter().collect();
+        eprintln!("[dstreamer-export] exporting embed + lm_head for {} active tokens...", vids.len());
+        let (e, l) = engine.export_embed_and_lm_head_f16(&vids)?;
+        (vids, e, l)
+    };
+
+    let mut all_tokens: Vec<i32> = Vec::new();
+    let mut seq_lens: Vec<i32> = Vec::with_capacity(sequences.len());
+    let mut h_file = std::io::BufWriter::new(std::fs::File::create(out_dir.join("h_tgt.f16"))?);
+    let mut k_files: Vec<std::io::BufWriter<std::fs::File>> = Vec::with_capacity(kv_layers.len());
+    let mut v_files: Vec<std::io::BufWriter<std::fs::File>> = Vec::with_capacity(kv_layers.len());
+    for li in 0..kv_layers.len() {
+        k_files.push(std::io::BufWriter::new(std::fs::File::create(out_dir.join(format!("kv_k_{li}.f16")))?));
+        v_files.push(std::io::BufWriter::new(std::fs::File::create(out_dir.join(format!("kv_v_{li}.f16")))?));
+    }
+
+    use std::io::Write;
+    for (si, seq) in sequences.iter().enumerate() {
+        let (h_f16, ks, vs) = engine.prefill_export_dstreamer_trace(seq, &kv_layers)?;
+        let hb = unsafe { std::slice::from_raw_parts(h_f16.as_ptr() as *const u8, h_f16.len() * 2) };
+        h_file.write_all(hb)?;
+        for li in 0..kv_layers.len() {
+            let kb = unsafe { std::slice::from_raw_parts(ks[li].as_ptr() as *const u8, ks[li].len() * 2) };
+            let vb = unsafe { std::slice::from_raw_parts(vs[li].as_ptr() as *const u8, vs[li].len() * 2) };
+            k_files[li].write_all(kb)?;
+            v_files[li].write_all(vb)?;
+        }
+        seq_lens.push(seq.len() as i32);
+        all_tokens.extend_from_slice(seq);
+        if (si + 1) % 20 == 0 || si + 1 == sequences.len() {
+            eprintln!("[dstreamer-export] traced {}/{} sequences ({} tok)", si + 1, sequences.len(), all_tokens.len());
+        }
+    }
+    h_file.flush()?;
+    for f in &mut k_files { f.flush()?; }
+    for f in &mut v_files { f.flush()?; }
+
+    let write_i32 = |p: &Path, data: &[i32]| -> Result<()> {
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+        std::fs::write(p, bytes)?;
+        Ok(())
+    };
+    let write_u16 = |p: &Path, data: &[u16]| -> Result<()> {
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) };
+        std::fs::write(p, bytes)?;
+        Ok(())
+    };
+    write_i32(&out_dir.join("tokens.i32"), &all_tokens)?;
+    write_i32(&out_dir.join("seq_lens.i32"), &seq_lens)?;
+    write_i32(&out_dir.join("prompt_lens.i32"), &prompt_lens)?;
+    write_i32(&out_dir.join("vocab_ids.i32"), &vocab_ids)?;
+    write_u16(&out_dir.join("embed.f16"), &emb_f16)?;
+    write_u16(&out_dir.join("lm_head.f16"), &lm_f16)?;
+
+    let kv0 = engine.target_kv_view(0, kv_layers[0])?;
+    let meta = serde_json::json!({
+        "arch": engine.cfg.arch_name,
+        "n_embd": engine.cfg.n_embd,
+        "vocab_size": engine.cfg.vocab_size,
+        "active_vocab": vocab_ids.len(),
+        "n_head_kv": engine.cfg.n_head_kv,
+        "head_dim": engine.cfg.head_dim,
+        "rope_dim": kv0.rope_dim,
+        "rope_neox": kv0.rope_neox,
+        "rope_theta": kv0.rope_theta,
+        "rms_eps": engine.cfg.rms_eps,
+        "mask_id": mask_id,
+        "kv_layers": kv_layers,
+        "num_prefill_sequences": num_prefill_sequences,
+        "num_sequences": sequences.len(),
+        "total_tokens": all_tokens.len(),
+    });
+    std::fs::write(out_dir.join("meta.json"), serde_json::to_string_pretty(&meta)?)?;
+
+    Ok(DStreamerExportReport {
+        out_dir: out_dir.to_string_lossy().into_owned(),
+        sequences: sequences.len(),
+        total_tokens: all_tokens.len(),
+        active_vocab: vocab_ids.len(),
+        kv_layers,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
     })
 }

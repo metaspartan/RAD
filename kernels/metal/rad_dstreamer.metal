@@ -189,6 +189,104 @@ kernel void mtl_dstreamer_attn_f16_d128(
     }
 }
 
+kernel void mtl_dstreamer_attn_f16_d256(
+    const device float* q [[buffer(0)]],
+    const device float* k_blk [[buffer(1)]],
+    const device float* v_blk [[buffer(2)]],
+    const device half* k_cache [[buffer(3)]],
+    const device half* v_cache [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    const device int* d_kv_len [[buffer(6)]],
+    constant DStreamerAttnF16Params& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int h = int(tgid.x);
+    int t = int(tgid.y);
+    if (h >= p.n_head || t >= p.blk_len) return;
+    int kv_len = (p.use_dpos != 0) ? d_kv_len[0] : p.kv_len;
+    int group = max(1, p.n_head / p.n_head_kv);
+    int kh = h / group;
+    int lane = int(tid & 31u);
+    int wid = int(tid >> 5u);
+    float scale = rsqrt(256.0f);
+    int lo = (p.attn_window > 0 && kv_len > p.attn_window) ? (kv_len - p.attn_window) : 0;
+    const device float4* qh4 = reinterpret_cast<const device float4*>(q + (ulong(t) * ulong(p.n_head) + ulong(h)) * 256ul);
+    float4 q0 = qh4[lane * 2 + 0] * scale;
+    float4 q1 = qh4[lane * 2 + 1] * scale;
+    float4 o0 = float4(0.0f);
+    float4 o1 = float4(0.0f);
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+
+    if (p.has_kv != 0 && kv_len > lo) {
+        for (int pos = lo + wid; pos < kv_len; pos += 8) {
+            ulong kv_off = (ulong(pos) * ulong(p.n_head_kv) + ulong(kh)) * 256ul;
+            const device half4* kp4 = reinterpret_cast<const device half4*>(k_cache + kv_off);
+            const device half4* vp4 = reinterpret_cast<const device half4*>(v_cache + kv_off);
+            float4 k0 = float4(kp4[lane * 2 + 0]);
+            float4 k1 = float4(kp4[lane * 2 + 1]);
+            float d_val = simd_sum(dot(q0, k0) + dot(q1, k1));
+            float nm = max(m_w, d_val);
+            float a = (m_w > -1e29f) ? exp(m_w - nm) : 0.0f;
+            float b = exp(d_val - nm);
+            l_w = l_w * a + b;
+            m_w = nm;
+            float4 v0 = float4(vp4[lane * 2 + 0]);
+            float4 v1 = float4(vp4[lane * 2 + 1]);
+            o0 = fma(o0, float4(a), float4(b) * v0);
+            o1 = fma(o1, float4(a), float4(b) * v1);
+        }
+    }
+
+    for (int j = wid; j < p.blk_len; j += 8) {
+        ulong bk_off = (ulong(j) * ulong(p.n_head_kv) + ulong(kh)) * 256ul;
+        const device float4* kp4 = reinterpret_cast<const device float4*>(k_blk + bk_off);
+        const device float4* vp4 = reinterpret_cast<const device float4*>(v_blk + bk_off);
+        float4 k0 = kp4[lane * 2 + 0];
+        float4 k1 = kp4[lane * 2 + 1];
+        float d_val = simd_sum(dot(q0, k0) + dot(q1, k1));
+        float nm = max(m_w, d_val);
+        float a = (m_w > -1e29f) ? exp(m_w - nm) : 0.0f;
+        float b = exp(d_val - nm);
+        l_w = l_w * a + b;
+        m_w = nm;
+        o0 = fma(o0, float4(a), float4(b) * vp4[lane * 2 + 0]);
+        o1 = fma(o1, float4(a), float4(b) * vp4[lane * 2 + 1]);
+    }
+
+    threadgroup float sm_m[8];
+    threadgroup float sm_l[8];
+    threadgroup float4 sm_o[8][64];
+    if (lane == 0) {
+        sm_m[wid] = m_w;
+        sm_l[wid] = l_w;
+    }
+    sm_o[wid][lane * 2 + 0] = o0;
+    sm_o[wid][lane * 2 + 1] = o1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wid == 0) {
+        float mg = sm_m[0];
+        for (int w = 1; w < 8; ++w) mg = max(mg, sm_m[w]);
+        float ww[8];
+        float denom = 0.0f;
+        for (int w = 0; w < 8; ++w) {
+            ww[w] = (sm_l[w] > 0.0f) ? exp(sm_m[w] - mg) : 0.0f;
+            denom += sm_l[w] * ww[w];
+        }
+        float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+        float4 a0 = float4(0.0f);
+        float4 a1 = float4(0.0f);
+        for (int w = 0; w < 8; ++w) {
+            a0 = fma(sm_o[w][lane * 2 + 0], float4(ww[w]), a0);
+            a1 = fma(sm_o[w][lane * 2 + 1], float4(ww[w]), a1);
+        }
+        device float4* oh4 = reinterpret_cast<device float4*>(out + (ulong(t) * ulong(p.n_head) + ulong(h)) * 256ul);
+        oh4[lane * 2 + 0] = a0 * inv;
+        oh4[lane * 2 + 1] = a1 * inv;
+    }
+}
+
 kernel void mtl_dstreamer_attn_f16(
     const device float* q [[buffer(0)]],
     const device float* k_blk [[buffer(1)]],

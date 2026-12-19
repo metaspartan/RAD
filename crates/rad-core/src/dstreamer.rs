@@ -318,6 +318,9 @@ pub struct DStreamerDrafter {
     pub rms_eps: f32,
     layers: Vec<DStreamerAdapterLayer>,
     adapter_norm: DevBuf,
+    anchor_norm: Option<DevBuf>,
+    anchor_proj: Option<GpuLinear>,
+    slot_embed: Option<DevBuf>,
     gru: Option<DStreamerGruHead>,
     q4_draft_head: Option<GpuLinear>,
     d_mask_ids: DevBuf,
@@ -355,6 +358,18 @@ pub struct DStreamerDrafter {
     m_gate_up: Option<DevBuf>,
     m_mlp_act: Option<DevBuf>,
     m_h_out: Option<DevBuf>,
+    m_gru_slots: Option<DevBuf>,
+    m_gru_ih_slot: Option<DevBuf>,
+    m_gru_sl_ids: Option<DevBuf>,
+    m_gru_cur_tok: Option<DevBuf>,
+    m_gru_prev_emb: Option<DevBuf>,
+    m_gru_ih: Option<DevBuf>,
+    m_gru_hh: Option<DevBuf>,
+    m_gru_ga: Option<DevBuf>,
+    m_gru_gb: Option<DevBuf>,
+    m_gru_resid: Option<DevBuf>,
+    m_gru_top2_ids: Option<DevBuf>,
+    m_gru_top2_vals: Option<DevBuf>,
 }
 
 unsafe impl Send for DStreamerDrafter {}
@@ -602,6 +617,29 @@ impl DStreamerDrafter {
         ])?;
         let adapter_norm = upload_f32(&an_v)?;
 
+        let anc_n_keys = ["model.anchor_norm.weight", "anchor_norm.weight"];
+        let anc_p_keys = ["model.anchor_proj.weight", "anchor_proj.weight"];
+        let (anchor_norm, anchor_proj) = if adapter_src.find_key(&anc_n_keys).is_some()
+            && adapter_src.find_key(&anc_p_keys).is_some()
+        {
+            let (_, v) = adapter_src.load_f32(&anc_n_keys)?;
+            let lin = load_linear_from_src(&adapter_src, &anc_p_keys, &[], use_q4)?;
+            (Some(upload_f32(&v)?), Some(lin))
+        } else {
+            (None, None)
+        };
+        let slot_keys = ["model.slot_embed.weight", "slot_embed.weight"];
+        let slot_embed = if adapter_src.find_key(&slot_keys).is_some() {
+            let (sh, v) = adapter_src.load_f32(&slot_keys)?;
+            if sh.len() == 2 && sh[0] >= n_mask && sh[1] == n_embd {
+                Some(upload_f32(&v[..n_mask * n_embd])?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut gru_hidden_cfg = get_u64(&["gru_hidden"]).map(|v| v as usize);
         let feedback = match get_str(&["feedback"]).as_deref() {
             Some("feature") => GruFeedbackMode::Feature,
@@ -744,6 +782,9 @@ impl DStreamerDrafter {
             rms_eps,
             layers,
             adapter_norm,
+            anchor_norm,
+            anchor_proj,
+            slot_embed,
             gru,
             q4_draft_head,
             d_mask_ids: dev_alloc(n_mask * 4)?,
@@ -781,6 +822,18 @@ impl DStreamerDrafter {
             m_gate_up: None,
             m_mlp_act: None,
             m_h_out: None,
+            m_gru_slots: None,
+            m_gru_ih_slot: None,
+            m_gru_sl_ids: None,
+            m_gru_cur_tok: None,
+            m_gru_prev_emb: None,
+            m_gru_ih: None,
+            m_gru_hh: None,
+            m_gru_ga: None,
+            m_gru_gb: None,
+            m_gru_resid: None,
+            m_gru_top2_ids: None,
+            m_gru_top2_vals: None,
         })
     }
 
@@ -860,6 +913,25 @@ impl DStreamerDrafter {
         let max_qkv_b = if cfg!(target_os = "macos") { 16 } else { 8 };
 
         target.embed_tokens_into_dev_on(s, self.d_mask_ids.ptr as *const i32, self.x.ptr as *mut f32, n_mask)?;
+        if let Some(ref se) = self.slot_embed {
+            unsafe {
+                ops_ext::rad_llm_res_add_batch(s, self.x.ptr as *mut f32, se.ptr as *const f32, h_i, nm_i);
+            }
+        }
+        if let (Some(ref an), Some(ref ap)) = (&self.anchor_norm, &self.anchor_proj) {
+            let h_anc = target.seq_anchor_hidden_ptr(seq)?;
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(s, h_anc, an.ptr as *const f32, self.x_norm.ptr as *mut f32, h_i, 1, self.rms_eps, 0.0);
+            }
+            ap.matmul(s, self.x_norm.ptr as *const f32, self.xq.ptr, self.proj_out.ptr as *mut f32, 1)?;
+            unsafe {
+                for m in 0..n_mask {
+                    let dst = (self.h_out.ptr as *mut f32).add(m * self.n_embd) as *mut core::ffi::c_void;
+                    rad_hip::hipMemcpyAsync(dst, self.proj_out.ptr, self.n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                }
+                ops_ext::rad_llm_res_add_batch(s, self.x.ptr as *mut f32, self.h_out.ptr as *const f32, h_i, nm_i);
+            }
+        }
         let mut pending_delta = false;
 
         for l in &self.layers {
@@ -1507,7 +1579,11 @@ impl DStreamerDrafter {
             }
         }
         let use_tree = std::env::var("RAD_DSTREAMER_TREE").map(|v| v != "0").unwrap_or(true);
-        let use_par_tree = std::env::var("RAD_DSTREAMER_PAR_TREE").map(|v| v != "0").unwrap_or(true);
+        let use_par_tree = match std::env::var("RAD_DSTREAMER_PAR_TREE").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => self.cfg.window_size <= 4,
+        };
         let has_gru = self.gru.is_some();
         let has_shortlist = target.shortlist_lm_head_params(self.q4_draft_head.as_ref()).is_some();
 
@@ -1646,12 +1722,16 @@ impl DStreamerDrafter {
                     depths.push((i + 1) as i32);
                     anc.push(anc[i] | (1u64 << idx));
                 }
-                let max_par_nodes = (eff_k + 2).min(avail).min(63);
-                for i in 0..n_spec.min(2) {
+                let extra = if eff_k >= 6 { 3 } else { 2 };
+                let max_par_nodes = (eff_k + extra).min(avail).min(63);
+                let mut cand_slots: Vec<(f32, usize)> = (0..n_spec.min(4))
+                    .map(|i| ((top2_vals[i * 2] - top2_vals[i * 2 + 1]).max(0.0), i))
+                    .collect();
+                cand_slots.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                for &(gap, i) in &cand_slots {
                     if tokens.len() >= max_par_nodes {
                         break;
                     }
-                    let gap = top2_vals[i * 2] - top2_vals[i * 2 + 1];
                     let alt = top2_ids[i * 2 + 1];
                     if gap < 3.0 && alt != top2_ids[i * 2] {
                         let idx = tokens.len();
@@ -1681,7 +1761,8 @@ impl DStreamerDrafter {
         let tot = cap * self.cfg.n_mask;
         let q_dim = self.n_q_heads * self.head_dim;
         let kv_dim = self.n_kv_heads * self.head_dim;
-        let max_k = self.n_embd.max(q_dim).max(self.mlp_rank);
+        let gh_max = self.gru.as_ref().map(|g| g.gru_hidden).unwrap_or(0);
+        let max_k = self.n_embd.max(q_dim).max(self.mlp_rank).max(gh_max);
         let xq_row = ((max_k + 31) / 32) * 40;
         self.m_mask_ids = Some(dev_alloc(tot * 4)?);
         self.m_pos_ids = Some(dev_alloc(tot * 4)?);
@@ -1696,6 +1777,23 @@ impl DStreamerDrafter {
         self.m_gate_up = Some(dev_alloc(tot * 2 * self.mlp_rank * 4)?);
         self.m_mlp_act = Some(dev_alloc(tot * self.mlp_rank * 4)?);
         self.m_h_out = Some(dev_alloc(tot * self.n_embd * 4)?);
+        if let Some(ref g) = self.gru {
+            let n_spec = self.cfg.n_mask.saturating_sub(1).max(1);
+            let gh = g.gru_hidden;
+            let sl_m = g.shortlist_m.max(256);
+            self.m_gru_slots = Some(dev_alloc(cap * n_spec * self.n_embd * 4)?);
+            self.m_gru_ih_slot = Some(dev_alloc(cap * n_spec * 3 * gh * 4)?);
+            self.m_gru_sl_ids = Some(dev_alloc(cap * n_spec * sl_m * 4)?);
+            self.m_gru_cur_tok = Some(dev_alloc(cap * 4)?);
+            self.m_gru_prev_emb = Some(dev_alloc(cap * self.n_embd * 4)?);
+            self.m_gru_ih = Some(dev_alloc(cap * 3 * gh * 4)?);
+            self.m_gru_hh = Some(dev_alloc(cap * 3 * gh * 4)?);
+            self.m_gru_ga = Some(dev_alloc(cap * gh * 4)?);
+            self.m_gru_gb = Some(dev_alloc(cap * gh * 4)?);
+            self.m_gru_resid = Some(dev_alloc(cap * self.n_embd * 4)?);
+            self.m_gru_top2_ids = Some(dev_alloc(cap * n_spec * 2 * 4)?);
+            self.m_gru_top2_vals = Some(dev_alloc(cap * n_spec * 2 * 4)?);
+        }
         self.multi_cap = cap;
         Ok(())
     }
@@ -1714,7 +1812,10 @@ impl DStreamerDrafter {
         if n_u == 0 {
             return Ok(Vec::new());
         }
-        if n_u == 1 || self.gru.is_some() {
+        let use_multi_gru_shortlist = n_u >= 2
+            && self.gru.as_ref().map(|g| g.feedback == GruFeedbackMode::Token && g.shortlist_m > 0).unwrap_or(false)
+            && target.shortlist_lm_head_params(self.q4_draft_head.as_ref()).is_some();
+        if n_u == 1 || (self.gru.is_some() && !use_multi_gru_shortlist) {
             let mut chains = Vec::with_capacity(n_u);
             for (&sq, &tok) in seqs.iter().zip(anchor_toks.iter()) {
                 let avail = target.slot_max_ctx(sq).saturating_sub(target.seq_pos(sq) + 2).max(1);
@@ -1761,6 +1862,41 @@ impl DStreamerDrafter {
         let h_i = self.n_embd as i32;
         let tot_i = tot as i32;
         let nm_i = n_mask as i32;
+        if let Some(ref se) = self.slot_embed {
+            unsafe {
+                for u in 0..n_u {
+                    ops_ext::rad_llm_res_add_batch(s, x_p.add(u * n_mask * self.n_embd), se.ptr as *const f32, h_i, nm_i);
+                }
+            }
+        }
+        if let (Some(ref an), Some(ref ap)) = (&self.anchor_norm, &self.anchor_proj) {
+            for (u, &sq) in seqs.iter().enumerate() {
+                let h_anc = target.seq_anchor_hidden_ptr(sq)?;
+                unsafe {
+                    rad_hip::hipMemcpyAsync(
+                        hout_p.add(u * self.n_embd) as *mut core::ffi::c_void,
+                        h_anc as *const core::ffi::c_void,
+                        self.n_embd * 4,
+                        rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        s,
+                    );
+                }
+            }
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(s, hout_p as *const f32, an.ptr as *const f32, x_norm_p, h_i, n_u as i32, self.rms_eps, 0.0);
+            }
+            ap.matmul(s, x_norm_p as *const f32, xq_p, proj_p, n_u)?;
+            unsafe {
+                for u in 0..n_u {
+                    let src = proj_p.add(u * self.n_embd) as *const core::ffi::c_void;
+                    for m in 0..n_mask {
+                        let dst = hout_p.add((u * n_mask + m) * self.n_embd) as *mut core::ffi::c_void;
+                        rad_hip::hipMemcpyAsync(dst, src, self.n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
+                }
+                ops_ext::rad_llm_res_add_batch(s, x_p, hout_p as *const f32, h_i, tot_i);
+            }
+        }
         let nqh_i = self.n_q_heads as i32;
         let nkvh_i = self.n_kv_heads as i32;
         let dh_i = self.head_dim as i32;
@@ -1891,6 +2027,149 @@ impl DStreamerDrafter {
                 s, x_p, final_delta, std::ptr::null(), self.adapter_norm.ptr as *const f32,
                 hout_p, std::ptr::null_mut(), h_i, tot_i, self.rms_eps, 0.0, 0,
             );
+        }
+
+        if use_multi_gru_shortlist {
+            let eff_k = max_k.min(n_mask).max(1);
+            let n_spec = eff_k.saturating_sub(1);
+            if n_spec == 0 {
+                return Ok(anchor_toks.iter().map(|&t| vec![t]).collect());
+            }
+            let h_dim = self.n_embd;
+            let vocab = target.cfg.vocab_size as i32;
+            let (w_q4, w_bf16, is_q4, softcap) = target
+                .shortlist_lm_head_params(self.q4_draft_head.as_ref())
+                .ok_or_else(|| anyhow!("shortlist lm_head unsupported"))?;
+            let slots_p = self.m_gru_slots.as_ref().unwrap().ptr as *mut f32;
+            let ih_slot_p = self.m_gru_ih_slot.as_ref().unwrap().ptr as *mut f32;
+            let sl_ids_p = self.m_gru_sl_ids.as_ref().unwrap().ptr as *mut i32;
+            let cur_tok_p = self.m_gru_cur_tok.as_ref().unwrap().ptr as *mut i32;
+            let prev_emb_p = self.m_gru_prev_emb.as_ref().unwrap().ptr as *mut f32;
+            let gru_ih_p = self.m_gru_ih.as_ref().unwrap().ptr as *mut f32;
+            let gru_hh_p = self.m_gru_hh.as_ref().unwrap().ptr as *mut f32;
+            let ga_p = self.m_gru_ga.as_ref().unwrap().ptr as *mut f32;
+            let gb_p = self.m_gru_gb.as_ref().unwrap().ptr as *mut f32;
+            let resid_p = self.m_gru_resid.as_ref().unwrap().ptr as *mut f32;
+            let top2_ids_p = self.m_gru_top2_ids.as_ref().unwrap().ptr as *mut i32;
+            let top2_vals_p = self.m_gru_top2_vals.as_ref().unwrap().ptr as *mut f32;
+
+            unsafe {
+                for i in 0..n_spec {
+                    for u in 0..n_u {
+                        let src = hout_p.add((u * n_mask + 1 + i) * h_dim) as *const core::ffi::c_void;
+                        let dst = slots_p.add((i * n_u + u) * h_dim) as *mut core::ffi::c_void;
+                        rad_hip::hipMemcpyAsync(dst, src, h_dim * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
+                }
+            }
+            let total_spec = n_spec * n_u;
+            let logits_ptr = target.lm_head_logits_into_tree_buf(self.q4_draft_head.as_ref(), slots_p as *const f32, total_spec)?;
+            let gru = self.gru.as_ref().unwrap();
+            let gh = gru.gru_hidden;
+            let sl_m = gru.shortlist_m;
+            unsafe {
+                ops_ext::rad_dstreamer_shortlist_extract(
+                    s,
+                    logits_ptr,
+                    sl_ids_p,
+                    vocab,
+                    total_spec as i32,
+                    sl_m as i32,
+                );
+            }
+            gru.w_ih_slot.matmul(s, slots_p as *const f32, xq_p, ih_slot_p, total_spec)?;
+            let ab = unsafe { std::slice::from_raw_parts(anchor_toks.as_ptr() as *const u8, n_u * 4) };
+            Self::copy_small_h2d(self.m_gru_cur_tok.as_mut().unwrap(), ab, s)?;
+
+            let gru = self.gru.as_ref().unwrap();
+            let mut cur_a = true;
+            for i in 0..n_spec {
+                if i > 0 {
+                    unsafe {
+                        let prev_top2 = top2_ids_p.add((i - 1) * n_u * 2);
+                        for u in 0..n_u {
+                            rad_hip::hipMemcpyAsync(
+                                cur_tok_p.add(u) as *mut core::ffi::c_void,
+                                prev_top2.add(u * 2) as *const core::ffi::c_void,
+                                4,
+                                rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                s,
+                            );
+                        }
+                    }
+                }
+                target.embed_tokens_into_dev_on(s, cur_tok_p as *const i32, prev_emb_p, n_u)?;
+                gru.w_ih_emb.matmul(s, prev_emb_p as *const f32, xq_p, gru_ih_p, n_u)?;
+                let (g_in_ptr, g_out_ptr) = if i == 0 {
+                    (std::ptr::null(), ga_p)
+                } else if cur_a {
+                    (ga_p as *const f32, gb_p)
+                } else {
+                    (gb_p as *const f32, ga_p)
+                };
+                if i > 0 {
+                    gru.w_hh.matmul(s, g_in_ptr, xq_p, gru_hh_p, n_u)?;
+                    cur_a = !cur_a;
+                }
+                let ih_slot_i = unsafe { ih_slot_p.add(i * n_u * 3 * gh) as *const f32 };
+                unsafe {
+                    ops_ext::rad_dstreamer_gru_step_split(
+                        s,
+                        ih_slot_i,
+                        gru_ih_p as *const f32,
+                        gru_hh_p as *const f32,
+                        gru.b_ih.ptr as *const f32,
+                        gru.b_hh.ptr as *const f32,
+                        g_in_ptr,
+                        g_out_ptr,
+                        n_u as i32,
+                        gh as i32,
+                        if i > 0 { 1 } else { 0 },
+                    );
+                }
+                let slot_i = unsafe { slots_p.add(i * n_u * h_dim) as *const f32 };
+                gru.to_logit.matmul(s, g_out_ptr as *const f32, xq_p, resid_p, n_u)?;
+                unsafe {
+                    ops_ext::rad_llm_res_add_batch(s, resid_p, slot_i, h_dim as i32, n_u as i32);
+                    if !cfg!(target_os = "macos") && is_q4 != 0 {
+                        ops::rad_quantize_q8_1(s, resid_p as *const f32, xq_p, h_dim as i32, n_u as i32);
+                    }
+                    let cids_i = sl_ids_p.add(i * n_u * sl_m) as *const i32;
+                    let out_ids_i = top2_ids_p.add(i * n_u * 2);
+                    let out_vals_i = top2_vals_p.add(i * n_u * 2);
+                    ops_ext::rad_dstreamer_shortlist_lm_head(
+                        s,
+                        w_q4,
+                        w_bf16,
+                        is_q4,
+                        resid_p as *const f32,
+                        xq_p,
+                        cids_i,
+                        out_ids_i,
+                        out_vals_i,
+                        n_u as i32,
+                        sl_m as i32,
+                        h_dim as i32,
+                        softcap,
+                    );
+                }
+            }
+            target.sync_stream();
+            let mut host_top2 = vec![0i32; total_spec * 2];
+            let hraw = unsafe { std::slice::from_raw_parts_mut(host_top2.as_mut_ptr() as *mut u8, host_top2.len() * 4) };
+            dev_copy_to_host(self.m_gru_top2_ids.as_ref().unwrap(), hraw)?;
+            let mut chains = Vec::with_capacity(n_u);
+            for (u, (&sq, &anchor)) in seqs.iter().zip(anchor_toks.iter()).enumerate() {
+                let avail = target.slot_max_ctx(sq).saturating_sub(target.seq_pos(sq) + 2).max(1);
+                let k = eff_k.min(avail).max(1);
+                let mut ch = Vec::with_capacity(k);
+                ch.push(anchor);
+                for i in 0..(k - 1) {
+                    ch.push(host_top2[(i * n_u + u) * 2]);
+                }
+                chains.push(ch);
+            }
+            return Ok(chains);
         }
 
         let all_toks = if let Some(ref q4h) = self.q4_draft_head {
@@ -2517,5 +2796,116 @@ mod tests {
         assert_eq!(bfi, vec![37, 711]);
         assert!((bfv[0] - 64.0).abs() < 1e-2);
         assert!((bfv[1] - 48.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn test_shared_kv_bidirectional_attn_f16_d256() {
+        let kv_len = 12usize;
+        let blk_len = 8usize;
+        let n_head = 8usize;
+        let n_head_kv = 2usize;
+        let dh = 256usize;
+        let max_ctx = 32usize;
+        let group = n_head / n_head_kv;
+        let scale = 1.0f32 / (dh as f32).sqrt();
+
+        let mut q = vec![0.0f32; blk_len * n_head * dh];
+        let mut k_blk = vec![0.0f32; blk_len * n_head_kv * dh];
+        let mut v_blk = vec![0.0f32; blk_len * n_head_kv * dh];
+        let mut k_cache_f16 = vec![0u16; max_ctx * n_head_kv * dh];
+        let mut v_cache_f16 = vec![0u16; max_ctx * n_head_kv * dh];
+
+        for i in 0..q.len() {
+            q[i] = ((i as f32 * 0.07).sin()) * 0.4;
+        }
+        for i in 0..k_blk.len() {
+            k_blk[i] = ((i as f32 * 0.11).cos()) * 0.4;
+            v_blk[i] = ((i as f32 * 0.13).sin()) * 0.6;
+        }
+        for pos in 0..kv_len {
+            for kh in 0..n_head_kv {
+                for d in 0..dh {
+                    let idx = (pos * n_head_kv + kh) * dh + d;
+                    k_cache_f16[idx] = f32_to_f16_bits(((idx as f32 * 0.09).sin()) * 0.5);
+                    v_cache_f16[idx] = f32_to_f16_bits(((idx as f32 * 0.17).cos()) * 0.7);
+                }
+            }
+        }
+
+        let d_q = upload_f32(&q).unwrap();
+        let d_kb = upload_f32(&k_blk).unwrap();
+        let d_vb = upload_f32(&v_blk).unwrap();
+        let kc_bytes = unsafe { std::slice::from_raw_parts(k_cache_f16.as_ptr() as *const u8, k_cache_f16.len() * 2) };
+        let vc_bytes = unsafe { std::slice::from_raw_parts(v_cache_f16.as_ptr() as *const u8, v_cache_f16.len() * 2) };
+        let d_kc = upload_bytes(kc_bytes).unwrap();
+        let d_vc = upload_bytes(vc_bytes).unwrap();
+        let d_out = dev_alloc(q.len() * 4).unwrap();
+        let d_kv_len = upload_bytes(&(kv_len as i32).to_le_bytes()).unwrap();
+
+        unsafe {
+            assert_eq!(
+                ops_ext::rad_dstreamer_attn_f16_dpos(
+                    std::ptr::null_mut(),
+                    d_q.ptr as *const f32,
+                    d_kb.ptr as *const f32,
+                    d_vb.ptr as *const f32,
+                    d_kc.ptr as *const u16,
+                    d_vc.ptr as *const u16,
+                    d_out.ptr as *mut f32,
+                    d_kv_len.ptr as *const i32,
+                    blk_len as i32,
+                    n_head as i32,
+                    n_head_kv as i32,
+                    dh as i32,
+                    max_ctx as i32,
+                    0,
+                ),
+                0
+            );
+            rad_hip::hipStreamSynchronize(std::ptr::null_mut());
+        }
+        let mut got = vec![0.0f32; q.len()];
+        let raw = unsafe { std::slice::from_raw_parts_mut(got.as_mut_ptr() as *mut u8, got.len() * 4) };
+        dev_copy_to_host(&d_out, raw).unwrap();
+
+        for t in 0..blk_len {
+            for h in 0..n_head {
+                let kh = h / group;
+                let qh = &q[((t * n_head + h) * dh)..((t * n_head + h + 1) * dh)];
+                let mut scores = Vec::with_capacity(kv_len + blk_len);
+                let mut vs: Vec<Vec<f32>> = Vec::with_capacity(kv_len + blk_len);
+                for pos in 0..kv_len {
+                    let base = (pos * n_head_kv + kh) * dh;
+                    let mut dot = 0.0f32;
+                    let mut vv = vec![0.0f32; dh];
+                    for d in 0..dh {
+                        dot += qh[d] * crate::pt_loader::f16_to_f32_scalar(k_cache_f16[base + d]);
+                        vv[d] = crate::pt_loader::f16_to_f32_scalar(v_cache_f16[base + d]);
+                    }
+                    scores.push(dot * scale);
+                    vs.push(vv);
+                }
+                for j in 0..blk_len {
+                    let base = (j * n_head_kv + kh) * dh;
+                    let mut dot = 0.0f32;
+                    for d in 0..dh {
+                        dot += qh[d] * k_blk[base + d];
+                    }
+                    scores.push(dot * scale);
+                    vs.push(v_blk[base..base + dh].to_vec());
+                }
+                let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = scores.iter().map(|&s| (s - mx).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                for d in 0..dh {
+                    let mut exp_v = 0.0f32;
+                    for (w, vv) in exps.iter().zip(vs.iter()) {
+                        exp_v += (w / sum) * vv[d];
+                    }
+                    let got_v = got[(t * n_head + h) * dh + d];
+                    assert!((got_v - exp_v).abs() < 2e-3, "d256 t={t} h={h} d={d}: got {got_v} exp {exp_v}");
+                }
+            }
+        }
     }
 }

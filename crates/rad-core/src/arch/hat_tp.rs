@@ -669,6 +669,7 @@ impl StandardLlm {
             logits_screened: false,
             decode_graph_screened: false,
             last_head_idx: 0,
+            d_anchor_h: dev_alloc(full_n_embd * 4)?,
             d_toks: dev_alloc(max_batch * 4)?,
             d_pos: dev_alloc(max_batch * 4)?,
             d_kv_pos: dev_alloc(max_batch * 4)?,
@@ -916,6 +917,15 @@ impl StandardLlm {
             base_norm_ptr
         };
         self.last_head_idx = last_idx;
+        unsafe {
+            rad_hip::hipMemcpyAsync(
+                self.d_anchor_h.ptr,
+                head_x_ptr as *const core::ffi::c_void,
+                self.cfg.n_embd * 4,
+                rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                s,
+            );
+        }
         if self.can_screen_lm_head(1) {
             if let Some(ref head) = self.lm_head {
                 let rc = unsafe {
@@ -1385,6 +1395,18 @@ impl StandardLlm {
             return Ok(());
         }
         let s = self.stream;
+        let last_nid = path[n_acc - 1] as usize;
+        let n_embd = self.cfg.n_embd;
+        unsafe {
+            let src = self.verify_head_x_ptr().add(last_nid * n_embd) as *const core::ffi::c_void;
+            rad_hip::hipMemcpyAsync(
+                self.d_anchor_h.ptr,
+                src,
+                n_embd * 4,
+                rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                s,
+            );
+        }
         let needs_compact = path.iter().enumerate().any(|(d, &n)| n as usize != d);
         let has_shortconv = self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)));
         let lazy_gdn = !needs_compact

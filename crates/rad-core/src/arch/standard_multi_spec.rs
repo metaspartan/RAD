@@ -1187,6 +1187,28 @@ impl StandardLlm {
         let st = self.tree_state.as_ref().ok_or_else(|| anyhow::anyhow!("missing tree state"))?;
         let d_path_ptr = st.d_path.ptr as *const i32;
         let s = self.stream;
+        let n_embd = self.cfg.n_embd;
+        let head_base = self.verify_head_x_ptr();
+        for u in 0..n_users {
+            if acc_lens[u] > 0 {
+                let nid = offsets[u] + acc_lens[u] - 1;
+                let sq = seqs[u];
+                let dst = if sq == 0 {
+                    self.d_anchor_h.ptr
+                } else {
+                    self.multi.as_ref().unwrap().extra[sq - 1].d_anchor_h.ptr
+                };
+                unsafe {
+                    rad_hip::hipMemcpyAsync(
+                        dst,
+                        head_base.add(nid * n_embd) as *const core::ffi::c_void,
+                        n_embd * 4,
+                        rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        s,
+                    );
+                }
+            }
+        }
         if let Some(ref mut ple) = self.ple {
             let offs_i: Vec<i32> = offsets.iter().map(|&o| o as i32).collect();
             let accs_i: Vec<i32> = acc_lens.iter().map(|&a| a as i32).collect();
