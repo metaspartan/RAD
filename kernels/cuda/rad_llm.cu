@@ -1531,9 +1531,60 @@ int rad_llm_lfm_shortconv(void* s_v, const float* bcx, const float* conv_w, floa
         bcx, conv_w, state, out, reinterpret_cast<q8_1_blk_llm*>(out_q8), d_dim, l_cache, b, do_q8);
     return 0;
 }
+extern "C" __global__ void rad_llm_elem_gate_mul_q8_k(
+    const float* __restrict__ attn_out, const float* __restrict__ gate,
+    q8_1_blk_llm* __restrict__ out_q8, int n, int b_cnt)
+{
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int t = blockIdx.y;
+    int i4 = blockIdx.x * 256 + tid;
+    int n4 = n >> 2;
+    if (t >= b_cnt || i4 >= n4) return;
+    size_t off = (size_t)t * (size_t)n4 + (size_t)i4;
+    float4 a = reinterpret_cast<const float4*>(attn_out)[off];
+    float4 g = reinterpret_cast<const float4*>(gate)[off];
+    float4 o = make_float4(
+        a.x / (1.0f + __expf(-g.x)),
+        a.y / (1.0f + __expf(-g.y)),
+        a.z / (1.0f + __expf(-g.z)),
+        a.w / (1.0f + __expf(-g.w)));
+    int grp_lane = lane & 7;
+    float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    float d = amax * (1.0f / 127.0f);
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q0 = max(-127, min(127, __float2int_rn(o.x * inv)));
+    int q1 = max(-127, min(127, __float2int_rn(o.y * inv)));
+    int q2 = max(-127, min(127, __float2int_rn(o.z * inv)));
+    int q3 = max(-127, min(127, __float2int_rn(o.w * inv)));
+    int qsum = q0 + q1 + q2 + q3;
+    qsum += __shfl_xor_sync(0xffffffffu, qsum, 1);
+    qsum += __shfl_xor_sync(0xffffffffu, qsum, 2);
+    qsum += __shfl_xor_sync(0xffffffffu, qsum, 4);
+    int32_t pk = (int32_t)(((uint32_t)(uint8_t)(int8_t)q0) | (((uint32_t)(uint8_t)(int8_t)q1) << 8) | (((uint32_t)(uint8_t)(int8_t)q2) << 16) | (((uint32_t)(uint8_t)(int8_t)q3) << 24));
+    size_t blk_idx = (size_t)t * (size_t)(n >> 5) + (size_t)(i4 >> 3);
+    int32_t* dst = reinterpret_cast<int32_t*>(out_q8 + blk_idx);
+    if (grp_lane == 0) {
+        dst[0] = __float_as_int(d);
+        dst[1] = qsum;
+    }
+    dst[2 + grp_lane] = pk;
+}
+
 int rad_llm_head_gate_mul(void* s_v, float* attn_out, const float* gate_logits, void* out_q8, int n_head, int dh, int b, int write_q8) {
+    if (write_q8 == 2 && out_q8 != nullptr && ((n_head * dh) & 31) == 0) {
+        int n = n_head * dh;
+        rad_cu_invalidate_xi8(out_q8);
+        rad_llm_elem_gate_mul_q8_k<<<dim3(((n >> 2) + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(
+            attn_out, gate_logits, reinterpret_cast<q8_1_blk_llm*>(out_q8), n, b);
+        return 0;
+    }
     size_t total = (size_t)b * (size_t)n_head * (size_t)dh;
     int do_q8 = (write_q8 != 0 && b == 1 && out_q8 != nullptr && ((n_head * dh) & 31) == 0) ? 1 : 0;
+    if (do_q8) rad_cu_invalidate_xi8(out_q8);
     rad_llm_head_gate_mul_k<<<dim3((unsigned int)((total + 255u) / 256u)), dim3(256), 0, (cudaStream_t)s_v>>>(
         attn_out, gate_logits, reinterpret_cast<q8_1_blk_llm*>(out_q8), n_head, dh, b, do_q8);
     return 0;

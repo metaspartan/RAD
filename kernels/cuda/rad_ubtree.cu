@@ -1035,6 +1035,7 @@ int rad_llm_gdn_recur_tree(
     const float* ssm_state, float* tree_ssm, const int* d_tree_parent,
     float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps
 ) {
+    if (head_dim < 0) return 1;
     if (head_dim == 128) {
         return rad_cuda_gdn_recur_norm_gate_tree_128(s_v, qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_state, tree_ssm, d_tree_parent, out, n_k_heads, n_v_heads, b, eps);
     }

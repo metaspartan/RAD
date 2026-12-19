@@ -1867,6 +1867,12 @@ RAD_API int rad_ls_res_add_f32(void*, float* x, const float* delta, const float*
 }
 
 RAD_API int rad_llm_head_gate_mul(void* s, float* attn_out, const float* gate_logits, void* out_q8, int n_head, int dh, int b, int write_q8) {
+    if (write_q8 == 2 && out_q8) {
+        size_t tot = (size_t)b * (size_t)n_head * (size_t)dh;
+        for (size_t i = 0; i < tot; ++i) attn_out[i] *= rad_cpu::sigmoid_f(gate_logits[i]);
+        rad_quantize_q8_1(s, attn_out, out_q8, n_head * dh, b);
+        return 0;
+    }
     for (int t = 0; t < b; ++t) {
         for (int h = 0; h < n_head; ++h) {
             float g = rad_cpu::sigmoid_f(gate_logits[(size_t)t * n_head + h]);
