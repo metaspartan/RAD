@@ -375,6 +375,8 @@ RAD_API int rad_llm_gdn_conv_silu(void*, const float* qkv, const float* conv_w, 
 }
 
 RAD_API int rad_llm_gdn_recur_norm_gate(void*, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
+    if (n_k_heads < 0) n_k_heads = -n_k_heads;
+    if (n_v_heads < 0) n_v_heads = -n_v_heads;
     int k_dim = n_k_heads * head_dim;
     int v_dim = n_v_heads * head_dim;
     int qkv_dim = k_dim * 2 + v_dim;
@@ -1881,13 +1883,14 @@ RAD_API int rad_llm_q_gate_split(void*, const float* q_full, float* q_out, float
         for (int h = 0; h < n_head; ++h) {
             const float* src = q_full + ((size_t)t * n_head + h) * (size_t)(2 * dh);
             std::memcpy(q_out + ((size_t)t * n_head + h) * dh, src, (size_t)dh * sizeof(float));
-            std::memcpy(gate_out + ((size_t)t * n_head + h) * dh, src + dh, (size_t)dh * sizeof(float));
+            if (gate_out) std::memcpy(gate_out + ((size_t)t * n_head + h) * dh, src + dh, (size_t)dh * sizeof(float));
         }
     }
     return 0;
 }
 
 RAD_API int rad_llm_elem_gate_mul(void*, float* attn_out, const float* gate, int n, int b) {
+    if (n < 0) return 1;
     size_t tot = (size_t)n * (size_t)b;
     for (size_t i = 0; i < tot; ++i) attn_out[i] *= rad_cpu::sigmoid_f(gate[i]);
     return 0;

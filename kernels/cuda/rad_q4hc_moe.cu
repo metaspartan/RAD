@@ -1660,6 +1660,7 @@ int rad_llm_moe_dn_grouped_q4_0(void* s_v, const uint8_t* w_down_exps, const voi
 
 int rad_llm_ple_dequant_iq4nl_q8(void* s_v, const uint8_t* raw, void* q8_out, int dim, int b) {
     if (!raw || !q8_out || dim <= 0 || (dim & 31) != 0 || b <= 0) return 1;
+    rad_cu_invalidate_xi8(q8_out);
     int nblk = dim >> 5;
     rad_llm_ple_dequant_iq4nl_q8_k<<<dim3(nblk, b), dim3(32), 0, (cudaStream_t)s_v>>>(
         raw, reinterpret_cast<q8_1_blk_qm*>(q8_out), nblk, b);

@@ -3198,8 +3198,11 @@ extern "C" int rad_dflash2_conv_packed(void* s_v, const float* hidden, const flo
     return 0;
 }
 
+extern "C" void rad_cu_invalidate_xi8(const void* xq);
+
 extern "C" int rad_dflash2_conv_packed_q8(void* s_v, const float* hidden, const float* dynamic, const float* base_kernel, const int* d_is_anchor, void* out_q8, int n_embd, int group_size, int side, int b) {
     if ((n_embd & 31) != 0 || b <= 0) return 1;
+    rad_cu_invalidate_xi8(out_q8);
     int nblk = n_embd >> 5;
     cu_dflash2_conv_packed_q8_k<<<dim3((nblk + 3) / 4, b), dim3(128), 0, (cudaStream_t)s_v>>>(hidden, dynamic, base_kernel, d_is_anchor, reinterpret_cast<cu_df2_q8_1_blk*>(out_q8), n_embd, group_size, side);
     return 0;
