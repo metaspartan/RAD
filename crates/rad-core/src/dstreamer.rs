@@ -44,6 +44,18 @@ pub struct DStreamerConfig {
     pub step: Option<u64>,
     #[serde(default)]
     pub tap_layers: Vec<usize>,
+    #[serde(default)]
+    pub tap_ring_window: usize,
+    #[serde(default)]
+    pub head_dim: usize,
+    #[serde(default)]
+    pub kv_heads: usize,
+    #[serde(default)]
+    pub rope_theta: f32,
+    #[serde(default)]
+    pub conv_group_size: usize,
+    #[serde(default)]
+    pub causal_block: bool,
 }
 
 pub fn default_depth_map_for_layers(n_adapter_layers: usize, kv_layers: &[usize]) -> Vec<usize> {
@@ -279,6 +291,29 @@ struct DStreamerAdapterLayer {
     o_proj: GpuLinear,
     gate_up_proj: GpuLinear,
     down_proj: GpuLinear,
+    attn_conv_proj: Option<GpuLinear>,
+    attn_conv_base: Option<DevBuf>,
+    mlp_conv_proj: Option<GpuLinear>,
+    mlp_conv_base: Option<DevBuf>,
+}
+
+struct TapRingSlot {
+    k_ring: Vec<DevBuf>,
+    v_ring: Vec<DevBuf>,
+    ring_len: usize,
+}
+
+struct TapRingScratch {
+    cap_toks: usize,
+    feats: DevBuf,
+    proj: DevBuf,
+    norm: DevBuf,
+    xq: DevBuf,
+    k: DevBuf,
+    v: DevBuf,
+    q_dummy: DevBuf,
+    d_pos: DevBuf,
+    d_kv_pos: DevBuf,
 }
 
 struct DStreamerGruHead {
@@ -318,6 +353,7 @@ pub struct DStreamerDrafter {
     pub head_dim: usize,
     pub mlp_rank: usize,
     pub rms_eps: f32,
+    pub rope_theta: f32,
     layers: Vec<DStreamerAdapterLayer>,
     adapter_norm: DevBuf,
     anchor_norm: Option<DevBuf>,
@@ -327,6 +363,12 @@ pub struct DStreamerDrafter {
     slot_embed: Option<DevBuf>,
     gru: Option<DStreamerGruHead>,
     q4_draft_head: Option<GpuLinear>,
+    ring_slots: Vec<TapRingSlot>,
+    ring_inj: Option<TapRingScratch>,
+    dyn_buf: Option<DevBuf>,
+    x_conv: Option<DevBuf>,
+    m_dyn_buf: Option<DevBuf>,
+    m_x_conv: Option<DevBuf>,
     d_mask_ids: DevBuf,
     d_pos_ids: DevBuf,
     d_kv_len: DevBuf,
@@ -343,6 +385,8 @@ pub struct DStreamerDrafter {
     h_out: DevBuf,
     d_par_top2_ids: DevBuf,
     d_par_top2_vals: DevBuf,
+    d_scr_ids: DevBuf,
+    d_scr_vals: DevBuf,
     suffix: SuffixIndex,
     use_suffix: bool,
     copy_mode_active: bool,
@@ -491,9 +535,31 @@ impl DStreamerDrafter {
             .or_else(|| infer_n_adapter_layers(&names))
             .ok_or_else(|| anyhow!("cannot determine n_adapter_layers from {}", adapter_path.display()))?;
 
+        let tap_ring_window = get_u64(&["tap_ring_window"]).map(|v| v as usize).unwrap_or(0);
         let n_embd = target.cfg.n_embd;
-        let n_kv_heads = target.cfg.n_head_kv;
-        let head_dim = target.cfg.head_dim;
+        let n_kv_heads = if tap_ring_window > 0 {
+            get_u64(&["kv_heads", "num_key_value_heads"]).map(|v| v as usize).unwrap_or(target.cfg.n_head_kv)
+        } else {
+            target.cfg.n_head_kv
+        };
+        let head_dim = if tap_ring_window > 0 {
+            get_u64(&["head_dim"]).map(|v| v as usize).unwrap_or(target.cfg.head_dim)
+        } else {
+            target.cfg.head_dim
+        };
+        let rope_theta = file_cfg
+            .get("rope_theta")
+            .or_else(|| pt_cfg.get("rope_theta"))
+            .and_then(|x| x.as_f64())
+            .map(|v| v as f32)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(target.cfg.rope_theta);
+        let conv_group_size = get_u64(&["conv_group_size"]).map(|v| v as usize).unwrap_or(0);
+        let causal_block = file_cfg
+            .get("causal_block")
+            .or_else(|| pt_cfg.get("causal_block"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         let rms_eps = target.cfg.rms_eps;
 
         let (q0_shape, _) = adapter_src.load_bf16(&[
@@ -521,7 +587,7 @@ impl DStreamerDrafter {
             .unwrap_or(dn0_shape[1]);
 
         let kv_layers = target.kv_layer_indices();
-        if kv_layers.is_empty() {
+        if tap_ring_window == 0 && kv_layers.is_empty() {
             bail!("target model has no GQA KV layers for dStreamer shared-KV drafting");
         }
         let raw_depth_map: Option<Vec<usize>> = file_cfg
@@ -533,14 +599,22 @@ impl DStreamerDrafter {
             .map(|arr| arr.iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect());
         let adapter_depth_map = match raw_depth_map {
             Some(dm) if dm.len() == n_adapter_layers => {
-                for &li in &dm {
-                    if !kv_layers.contains(&li) {
-                        bail!("dStreamer depth_map references target layer {li}, which has no GQA KV cache");
+                if tap_ring_window == 0 {
+                    for &li in &dm {
+                        if !kv_layers.contains(&li) {
+                            bail!("dStreamer depth_map references target layer {li}, which has no GQA KV cache");
+                        }
                     }
                 }
                 dm
             }
-            _ => default_depth_map_for_layers(n_adapter_layers, &kv_layers),
+            _ => {
+                if kv_layers.is_empty() {
+                    (0..n_adapter_layers).collect()
+                } else {
+                    default_depth_map_for_layers(n_adapter_layers, &kv_layers)
+                }
+            }
         };
 
         let env_k = std::env::var("RAD_DSTREAMER_K").ok().and_then(|s| s.parse::<usize>().ok());
@@ -599,6 +673,24 @@ impl DStreamerDrafter {
                 let br: Vec<&str> = bc.iter().map(|s| s.as_str()).collect();
                 load_linear_from_src(&adapter_src, &wr, &br, use_q4)
             };
+            let load_opt_l = |name: &str| -> Result<Option<GpuLinear>> {
+                let wc = cands(&format!("{name}.weight"));
+                let wr: Vec<&str> = wc.iter().map(|s| s.as_str()).collect();
+                if adapter_src.find_key(&wr).is_some() {
+                    Ok(Some(load_linear_from_src(&adapter_src, &wr, &[], use_q4)?))
+                } else {
+                    Ok(None)
+                }
+            };
+            let load_opt_f32 = |name: &str| -> Result<Option<DevBuf>> {
+                let c = cands(name);
+                let r: Vec<&str> = c.iter().map(|s| s.as_str()).collect();
+                if adapter_src.find_key(&r).is_some() {
+                    Ok(Some(upload_f32(&adapter_src.load_f32(&r)?.1)?))
+                } else {
+                    Ok(None)
+                }
+            };
 
             layers.push(DStreamerAdapterLayer {
                 target_layer_idx: target_li,
@@ -612,6 +704,10 @@ impl DStreamerDrafter {
                 o_proj: load_l("o_proj")?,
                 gate_up_proj: load_l("gate_up_proj")?,
                 down_proj: load_l("down_proj")?,
+                attn_conv_proj: load_opt_l("attention_conv.kernel_projection")?,
+                attn_conv_base: load_opt_f32("attention_conv.base_kernel")?,
+                mlp_conv_proj: load_opt_l("mlp_conv.kernel_projection")?,
+                mlp_conv_base: load_opt_f32("mlp_conv.base_kernel")?,
             });
         }
 
@@ -781,24 +877,68 @@ impl DStreamerDrafter {
             feedback,
             step: get_u64(&["step"]),
             tap_layers,
+            tap_ring_window,
+            head_dim,
+            kv_heads: n_kv_heads,
+            rope_theta,
+            conv_group_size,
+            causal_block,
         };
 
+        let fixed_ring_bytes = if tap_ring_window > 0 {
+            n_adapter_layers * 2 * tap_ring_window * n_kv_heads * head_dim * 2
+        } else {
+            0
+        };
         eprintln!(
-            "rad dStreamer loaded: layers={} q_heads={} kv_heads={} mlp_rank={} K={} n_mask={} gru={:?} depth_map={:?} q4_head={} draft_kv_bytes=0",
+            "rad dStreamer loaded: layers={} q_heads={} kv_heads={} dh={} mlp_rank={} K={} n_mask={} gru={:?} tap_ring={} depth_map={:?} q4_head={} draft_kv_bytes={}",
             cfg.n_adapter_layers,
             cfg.adapter_q_heads,
             n_kv_heads,
+            head_dim,
             cfg.adapter_mlp_rank,
             cfg.window_size,
             cfg.n_mask,
             cfg.gru_hidden,
+            cfg.tap_ring_window,
             cfg.adapter_depth_map,
             q4_draft_head.is_some(),
+            fixed_ring_bytes,
         );
+
+        let has_any_conv = layers.iter().any(|l| l.attn_conv_proj.is_some() || l.mlp_conv_proj.is_some());
+        let dyn_dim = if has_any_conv && conv_group_size > 0 {
+            (n_embd / conv_group_size) * 4
+        } else {
+            0
+        };
+        let dyn_buf = if dyn_dim > 0 { Some(dev_alloc(n_mask * dyn_dim * 4)?) } else { None };
+        let x_conv = if dyn_dim > 0 { Some(dev_alloc(n_mask * n_embd * 4)?) } else { None };
+
+        let ring_inj = if tap_ring_window > 0 {
+            let cap_toks = tap_ring_window.clamp(64, 256);
+            let n_taps = cfg.tap_layers.len().max(1);
+            let inj_xq_k = (n_taps * n_embd).max(n_embd);
+            let inj_xq_row = ((inj_xq_k + 31) / 32) * 40;
+            Some(TapRingScratch {
+                cap_toks,
+                feats: dev_alloc(cap_toks * n_taps * n_embd * 4)?,
+                proj: dev_alloc(cap_toks * n_embd * 4)?,
+                norm: dev_alloc(cap_toks * n_embd * 4)?,
+                xq: dev_alloc(cap_toks * inj_xq_row.max(64))?,
+                k: dev_alloc(cap_toks * kv_dim * 4)?,
+                v: dev_alloc(cap_toks * kv_dim * 4)?,
+                q_dummy: dev_alloc(cap_toks * q_dim * 4)?,
+                d_pos: dev_alloc(cap_toks * 4)?,
+                d_kv_pos: dev_alloc(cap_toks * 4)?,
+            })
+        } else {
+            None
+        };
 
         let use_suffix = std::env::var("RAD_SUFFIX_SPEC").map(|v| v != "0").unwrap_or(true);
 
-        Ok(Self {
+        let mut drafter = Self {
             cfg,
             n_embd,
             n_q_heads: adapter_q_heads,
@@ -806,6 +946,7 @@ impl DStreamerDrafter {
             head_dim,
             mlp_rank: adapter_mlp_rank,
             rms_eps,
+            rope_theta,
             layers,
             adapter_norm,
             anchor_norm,
@@ -815,6 +956,12 @@ impl DStreamerDrafter {
             slot_embed,
             gru,
             q4_draft_head,
+            ring_slots: Vec::new(),
+            ring_inj,
+            dyn_buf,
+            x_conv,
+            m_dyn_buf: None,
+            m_x_conv: None,
             d_mask_ids: dev_alloc(n_mask * 4)?,
             d_pos_ids: dev_alloc(n_mask * 4)?,
             d_kv_len: dev_alloc(4)?,
@@ -831,6 +978,8 @@ impl DStreamerDrafter {
             h_out: dev_alloc(n_mask * n_embd * 4)?,
             d_par_top2_ids: dev_alloc(n_mask * 2 * 4)?,
             d_par_top2_vals: dev_alloc(n_mask * 2 * 4)?,
+            d_scr_ids: dev_alloc(n_mask * 16 * 4)?,
+            d_scr_vals: dev_alloc(n_mask * 16 * 4)?,
             suffix: SuffixIndex::new(),
             use_suffix,
             copy_mode_active: false,
@@ -863,7 +1012,11 @@ impl DStreamerDrafter {
             m_gru_resid: None,
             m_gru_top2_ids: None,
             m_gru_top2_vals: None,
-        })
+        };
+        if tap_ring_window > 0 {
+            drafter.ensure_ring_slot(0)?;
+        }
+        Ok(drafter)
     }
 
     pub fn has_gru_head(&self) -> bool {
@@ -882,13 +1035,397 @@ impl DStreamerDrafter {
         self.cfg.window_size
     }
 
+    pub fn has_tap_ring(&self) -> bool {
+        self.cfg.tap_ring_window > 0
+    }
+
+    pub fn tap_ring_window(&self) -> usize {
+        self.cfg.tap_ring_window
+    }
+
     pub fn extra_kv_bytes(&self) -> usize {
-        0
+        if self.cfg.tap_ring_window == 0 {
+            0
+        } else {
+            self.layers.len() * 2 * self.cfg.tap_ring_window * self.n_kv_heads * self.head_dim * 2
+        }
+    }
+
+    fn ensure_ring_slot(&mut self, seq: usize) -> Result<()> {
+        let w = self.cfg.tap_ring_window;
+        if w == 0 {
+            return Ok(());
+        }
+        while self.ring_slots.len() <= seq {
+            let bytes = w * self.n_kv_heads * self.head_dim * 2;
+            let mut k_ring = Vec::with_capacity(self.layers.len());
+            let mut v_ring = Vec::with_capacity(self.layers.len());
+            for _ in 0..self.layers.len() {
+                k_ring.push(dev_alloc(bytes)?);
+                v_ring.push(dev_alloc(bytes)?);
+            }
+            self.ring_slots.push(TapRingSlot {
+                k_ring,
+                v_ring,
+                ring_len: 0,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn reset_ring_seq(&mut self, seq: usize) {
+        if let Some(slot) = self.ring_slots.get_mut(seq) {
+            slot.ring_len = 0;
+        }
     }
 
     pub fn reset_suffix(&mut self) {
         self.suffix.reset();
         self.copy_mode_active = false;
+        self.reset_ring_seq(0);
+    }
+
+    pub fn inject_ring_taps_seq(
+        &mut self,
+        seq: usize,
+        target: &StandardLlm,
+        concat_feats: &[f32],
+        pos0: usize,
+        n_tok: usize,
+    ) -> Result<()> {
+        let w = self.cfg.tap_ring_window;
+        if w == 0 || n_tok == 0 {
+            return Ok(());
+        }
+        self.ensure_ring_slot(seq)?;
+        let n_taps = self.cfg.tap_layers.len();
+        let feat_dim = n_taps * self.n_embd;
+        if concat_feats.len() < n_tok * feat_dim {
+            bail!("ring tap features too short: {} < {}", concat_feats.len(), n_tok * feat_dim);
+        }
+        let s = target.stream_handle();
+        let skip = n_tok.saturating_sub(w);
+        let start_p = pos0 + skip;
+        let use_n = n_tok - skip;
+        let n_embd_i = self.n_embd as i32;
+        let tfc = self.tap_fc.as_ref().ok_or_else(|| anyhow!("missing tap_fc for tap ring"))?;
+        let tn = self.tap_norm.as_ref().ok_or_else(|| anyhow!("missing tap_norm for tap ring"))?;
+        let cap_toks = self.ring_inj.as_ref().unwrap().cap_toks;
+        let mut off = 0usize;
+        while off < use_n {
+            let chunk = (use_n - off).min(cap_toks);
+            let slice = &concat_feats[(skip + off) * feat_dim..(skip + off + chunk) * feat_dim];
+            let raw = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4) };
+            let pos_ids: Vec<i32> = (0..chunk).map(|i| (start_p + off + i) as i32).collect();
+            let kv_ids: Vec<i32> = (0..chunk).map(|i| ((start_p + off + i) % w) as i32).collect();
+            let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, chunk * 4) };
+            let kb = unsafe { std::slice::from_raw_parts(kv_ids.as_ptr() as *const u8, chunk * 4) };
+            {
+                let inj = self.ring_inj.as_mut().unwrap();
+                dev_copy_from(&mut inj.feats, raw, Some(s))?;
+                dev_copy_from(&mut inj.d_pos, pb, Some(s))?;
+                dev_copy_from(&mut inj.d_kv_pos, kb, Some(s))?;
+            }
+            let inj = self.ring_inj.as_ref().unwrap();
+            tfc.matmul(s, inj.feats.ptr as *const f32, inj.xq.ptr, inj.proj.ptr as *mut f32, chunk)?;
+            let kv_q8 = matches!(self.layers[0].k_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+            let kv_fuse = if kv_q8 && (!cfg!(target_os = "macos") || chunk == 1) && self.n_embd <= 8192 && (self.n_embd & 31) == 0 { 1 } else { 0 };
+            unsafe {
+                ops_ext::rad_llm_post_res_rmsnorm_q8(
+                    s,
+                    inj.proj.ptr as *mut f32,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    tn.ptr as *const f32,
+                    inj.norm.ptr as *mut f32,
+                    inj.xq.ptr,
+                    n_embd_i,
+                    chunk as i32,
+                    self.rms_eps,
+                    0.0,
+                    kv_fuse,
+                );
+                if kv_q8 && kv_fuse == 0 {
+                    ops::rad_quantize_q8_1(s, inj.norm.ptr as *const f32, inj.xq.ptr, n_embd_i, chunk as i32);
+                }
+            }
+            let slot = &self.ring_slots[seq];
+            for (li, l) in self.layers.iter().enumerate() {
+                l.k_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.k.ptr as *mut f32, chunk)?;
+                l.v_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.v.ptr as *mut f32, chunk)?;
+                let qn_ptr = l.q_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
+                let kn_ptr = l.k_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
+                unsafe {
+                    ops_ext::rad_llm_qk_norm_rope_kv(
+                        s,
+                        inj.q_dummy.ptr as *mut f32,
+                        inj.k.ptr as *mut f32,
+                        inj.v.ptr as *const f32,
+                        qn_ptr,
+                        kn_ptr,
+                        slot.k_ring[li].ptr as *mut u16,
+                        slot.v_ring[li].ptr as *mut u16,
+                        inj.d_pos.ptr as *const i32,
+                        inj.d_kv_pos.ptr as *const i32,
+                        chunk as i32,
+                        self.n_q_heads as i32,
+                        self.n_kv_heads as i32,
+                        self.head_dim as i32,
+                        self.head_dim as i32,
+                        w as i32,
+                        self.rope_theta,
+                        self.rms_eps,
+                        1,
+                        0.0,
+                        1,
+                    );
+                }
+            }
+            off += chunk;
+        }
+        self.ring_slots[seq].ring_len = pos0 + n_tok;
+        Ok(())
+    }
+
+    pub fn inject_ring_accepted_dev(
+        &mut self,
+        seq: usize,
+        target: &StandardLlm,
+        path: &[i32],
+        pos0: usize,
+    ) -> Result<()> {
+        let w = self.cfg.tap_ring_window;
+        if w == 0 || path.is_empty() {
+            return Ok(());
+        }
+        self.ensure_ring_slot(seq)?;
+        let s = target.stream_handle();
+        let n_taps = self.cfg.tap_layers.len();
+        let n_tok = path.len();
+        let cap_toks = self.ring_inj.as_ref().unwrap().cap_toks;
+        if n_tok > cap_toks {
+            bail!("ring accepted path {} exceeds scratch cap {}", n_tok, cap_toks);
+        }
+        let n_embd_i = self.n_embd as i32;
+        let tfc = self.tap_fc.as_ref().ok_or_else(|| anyhow!("missing tap_fc for tap ring"))?;
+        let tn = self.tap_norm.as_ref().ok_or_else(|| anyhow!("missing tap_norm for tap ring"))?;
+        let pos_ids: Vec<i32> = (0..n_tok).map(|i| (pos0 + i) as i32).collect();
+        let kv_ids: Vec<i32> = (0..n_tok).map(|i| ((pos0 + i) % w) as i32).collect();
+        let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, n_tok * 4) };
+        let kb = unsafe { std::slice::from_raw_parts(kv_ids.as_ptr() as *const u8, n_tok * 4) };
+        {
+            let inj = self.ring_inj.as_mut().unwrap();
+            target.gather_tree_cap_feats_to_dev(path, inj.feats.ptr as *mut f32, n_taps, s)?;
+            Self::copy_small_h2d(&mut inj.d_pos, pb, s)?;
+            Self::copy_small_h2d(&mut inj.d_kv_pos, kb, s)?;
+        }
+        let inj = self.ring_inj.as_ref().unwrap();
+        tfc.matmul(s, inj.feats.ptr as *const f32, inj.xq.ptr, inj.proj.ptr as *mut f32, n_tok)?;
+        let kv_q8 = matches!(self.layers[0].k_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+        let kv_fuse = if kv_q8 && (!cfg!(target_os = "macos") || n_tok == 1) && self.n_embd <= 8192 && (self.n_embd & 31) == 0 { 1 } else { 0 };
+        unsafe {
+            ops_ext::rad_llm_post_res_rmsnorm_q8(
+                s,
+                inj.proj.ptr as *mut f32,
+                std::ptr::null(),
+                std::ptr::null(),
+                tn.ptr as *const f32,
+                inj.norm.ptr as *mut f32,
+                inj.xq.ptr,
+                n_embd_i,
+                n_tok as i32,
+                self.rms_eps,
+                0.0,
+                kv_fuse,
+            );
+            if kv_q8 && kv_fuse == 0 {
+                ops::rad_quantize_q8_1(s, inj.norm.ptr as *const f32, inj.xq.ptr, n_embd_i, n_tok as i32);
+            }
+        }
+        let slot = &self.ring_slots[seq];
+        let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 8 };
+        for (li, l) in self.layers.iter().enumerate() {
+            let mut kv_pair_done = false;
+            if n_tok >= 1
+                && n_tok <= max_pair_b
+                && matches!(l.k_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                && l.k_proj.fmt == l.v_proj.fmt
+                && l.k_proj.bias.is_none()
+                && l.v_proj.bias.is_none()
+            {
+                let k_arg = if l.k_proj.fmt == LinearFormat::Q8_0 { -(l.k_proj.n_in as i32) } else { l.k_proj.n_in as i32 };
+                kv_pair_done = unsafe {
+                    ops_ext::rad_llm_pair_q4_b14(
+                        s,
+                        l.k_proj.w.ptr as *const u8,
+                        l.v_proj.w.ptr as *const u8,
+                        inj.xq.ptr,
+                        inj.k.ptr as *mut f32,
+                        inj.v.ptr as *mut f32,
+                        l.k_proj.n_out as i32,
+                        l.v_proj.n_out as i32,
+                        k_arg,
+                        n_tok as i32,
+                    ) == 0
+                };
+            }
+            if !kv_pair_done {
+                l.k_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.k.ptr as *mut f32, n_tok)?;
+                l.v_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.v.ptr as *mut f32, n_tok)?;
+            }
+            let qn_ptr = l.q_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
+            let kn_ptr = l.k_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
+            unsafe {
+                ops_ext::rad_llm_qk_norm_rope_kv(
+                    s,
+                    inj.q_dummy.ptr as *mut f32,
+                    inj.k.ptr as *mut f32,
+                    inj.v.ptr as *const f32,
+                    qn_ptr,
+                    kn_ptr,
+                    slot.k_ring[li].ptr as *mut u16,
+                    slot.v_ring[li].ptr as *mut u16,
+                    inj.d_pos.ptr as *const i32,
+                    inj.d_kv_pos.ptr as *const i32,
+                    n_tok as i32,
+                    self.n_q_heads as i32,
+                    self.n_kv_heads as i32,
+                    self.head_dim as i32,
+                    self.head_dim as i32,
+                    w as i32,
+                    self.rope_theta,
+                    self.rms_eps,
+                    1,
+                    0.0,
+                    1,
+                );
+            }
+        }
+        self.ring_slots[seq].ring_len = pos0 + n_tok;
+        Ok(())
+    }
+
+    pub fn inject_ring_accepted_multi_dev(
+        &mut self,
+        target: &StandardLlm,
+        seqs: &[usize],
+        offsets: &[usize],
+        acc_lens: &[usize],
+        pos0s: &[usize],
+    ) -> Result<()> {
+        let w = self.cfg.tap_ring_window;
+        if w == 0 || seqs.is_empty() {
+            return Ok(());
+        }
+        for &sq in seqs {
+            self.ensure_ring_slot(sq)?;
+        }
+        let s = target.stream_handle();
+        let n_taps = self.cfg.tap_layers.len();
+        let mut flat_ids: Vec<i32> = Vec::new();
+        let mut pos_ids: Vec<i32> = Vec::new();
+        let mut kv_ids: Vec<i32> = Vec::new();
+        let mut user_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(seqs.len());
+        for u in 0..seqs.len() {
+            let start = flat_ids.len();
+            let a = acc_lens[u];
+            for j in 0..a {
+                flat_ids.push((offsets[u] + j) as i32);
+                pos_ids.push((pos0s[u] + j) as i32);
+                kv_ids.push(((pos0s[u] + j) % w) as i32);
+            }
+            user_spans.push((seqs[u], start, a));
+        }
+        let tot = flat_ids.len();
+        if tot == 0 {
+            return Ok(());
+        }
+        let cap_toks = self.ring_inj.as_ref().unwrap().cap_toks;
+        if tot > cap_toks {
+            for u in 0..seqs.len() {
+                if acc_lens[u] > 0 {
+                    let path: Vec<i32> = (0..acc_lens[u]).map(|j| (offsets[u] + j) as i32).collect();
+                    self.inject_ring_accepted_dev(seqs[u], target, &path, pos0s[u])?;
+                }
+            }
+            return Ok(());
+        }
+        let n_embd_i = self.n_embd as i32;
+        let kv_dim = self.n_kv_heads * self.head_dim;
+        let tfc = self.tap_fc.as_ref().ok_or_else(|| anyhow!("missing tap_fc for tap ring"))?;
+        let tn = self.tap_norm.as_ref().ok_or_else(|| anyhow!("missing tap_norm for tap ring"))?;
+        let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, tot * 4) };
+        let kb = unsafe { std::slice::from_raw_parts(kv_ids.as_ptr() as *const u8, tot * 4) };
+        {
+            let inj = self.ring_inj.as_mut().unwrap();
+            target.gather_tree_cap_feats_to_dev(&flat_ids, inj.feats.ptr as *mut f32, n_taps, s)?;
+            Self::copy_small_h2d(&mut inj.d_pos, pb, s)?;
+            Self::copy_small_h2d(&mut inj.d_kv_pos, kb, s)?;
+        }
+        let inj = self.ring_inj.as_ref().unwrap();
+        tfc.matmul(s, inj.feats.ptr as *const f32, inj.xq.ptr, inj.proj.ptr as *mut f32, tot)?;
+        let kv_q8 = matches!(self.layers[0].k_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+        let kv_fuse = if kv_q8 && !cfg!(target_os = "macos") && self.n_embd <= 8192 && (self.n_embd & 31) == 0 { 1 } else { 0 };
+        unsafe {
+            ops_ext::rad_llm_post_res_rmsnorm_q8(
+                s,
+                inj.proj.ptr as *mut f32,
+                std::ptr::null(),
+                std::ptr::null(),
+                tn.ptr as *const f32,
+                inj.norm.ptr as *mut f32,
+                inj.xq.ptr,
+                n_embd_i,
+                tot as i32,
+                self.rms_eps,
+                0.0,
+                kv_fuse,
+            );
+            if kv_q8 && kv_fuse == 0 {
+                ops::rad_quantize_q8_1(s, inj.norm.ptr as *const f32, inj.xq.ptr, n_embd_i, tot as i32);
+            }
+        }
+        for (li, l) in self.layers.iter().enumerate() {
+            l.k_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.k.ptr as *mut f32, tot)?;
+            l.v_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.v.ptr as *mut f32, tot)?;
+            let qn_ptr = l.q_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
+            let kn_ptr = l.k_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
+            for &(sq, start, len) in &user_spans {
+                if len == 0 {
+                    continue;
+                }
+                let slot = &self.ring_slots[sq];
+                unsafe {
+                    ops_ext::rad_llm_qk_norm_rope_kv(
+                        s,
+                        inj.q_dummy.ptr as *mut f32,
+                        (inj.k.ptr as *mut f32).add(start * kv_dim),
+                        (inj.v.ptr as *const f32).add(start * kv_dim),
+                        qn_ptr,
+                        kn_ptr,
+                        slot.k_ring[li].ptr as *mut u16,
+                        slot.v_ring[li].ptr as *mut u16,
+                        (inj.d_pos.ptr as *const i32).add(start),
+                        (inj.d_kv_pos.ptr as *const i32).add(start),
+                        len as i32,
+                        self.n_q_heads as i32,
+                        self.n_kv_heads as i32,
+                        self.head_dim as i32,
+                        self.head_dim as i32,
+                        w as i32,
+                        self.rope_theta,
+                        self.rms_eps,
+                        1,
+                        0.0,
+                        1,
+                    );
+                }
+            }
+        }
+        for u in 0..seqs.len() {
+            self.ring_slots[seqs[u]].ring_len = pos0s[u] + acc_lens[u];
+        }
+        Ok(())
     }
 
     pub fn configure_target(&self, target: &mut StandardLlm) -> Result<()> {
@@ -906,26 +1443,60 @@ impl DStreamerDrafter {
     }
 
     pub fn observe_tokens(&mut self, toks: &[i32]) {
-        if toks.len() >= 8 {
-            self.copy_mode_active = true;
-        }
         self.suffix.extend(toks);
     }
 
-    pub fn propose_suffix(&self, anchor_tok: i32, max_len: usize, min_suf: usize) -> Option<UBTreeProposal> {
+    pub fn propose_suffix(&mut self, anchor_tok: i32, max_len: usize, min_suf: usize) -> Option<UBTreeProposal> {
         if !self.use_suffix {
             return None;
         }
-        let cap = max_len.clamp(1, 159);
+        let cap = max_len.clamp(1, 63);
+        if self.copy_mode_active {
+            if let Some((mlen, is_fwd, mut suf)) = self.suffix.match_local_prompt(cap, true, 12) {
+                if suf.len() >= min_suf.max(2) && mlen >= 2 {
+                    let lim = if !is_fwd && mlen <= 3 {
+                        3.min(cap)
+                    } else if mlen == 2 {
+                        47.min(cap)
+                    } else {
+                        cap
+                    };
+                    if suf.len() > lim {
+                        suf.truncate(lim);
+                    }
+                    let n = 1 + suf.len();
+                    let mut tokens = Vec::with_capacity(n);
+                    tokens.push(anchor_tok);
+                    tokens.extend_from_slice(&suf);
+                    let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
+                    let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
+                    let anc: Vec<u64> = (0..n).map(|i| if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 }).collect();
+                    return Some(UBTreeProposal { tokens, parents, depths, anc });
+                }
+            }
+        }
         let (mlen, mut suf) = self.suffix.match_local(cap)?;
+        let strong_neural = self.cfg.tap_ring_window > 0 || self.cfg.window_size >= 8;
         let min_m = if self.copy_mode_active { 2 } else { 4 };
         if mlen < min_m || suf.len() < min_suf.max(2) {
             return None;
         }
-        let lim = if mlen == 2 {
-            24
-        } else if mlen == 3 {
-            31
+        let lim = if self.copy_mode_active {
+            if mlen == 2 {
+                24.min(cap)
+            } else if mlen == 3 {
+                31.min(cap)
+            } else {
+                cap
+            }
+        } else if strong_neural {
+            if mlen <= 5 {
+                15.min(cap)
+            } else if mlen <= 8 {
+                31.min(cap)
+            } else {
+                cap
+            }
         } else {
             cap
         };
@@ -953,6 +1524,33 @@ impl DStreamerDrafter {
             return None;
         }
         let cap = max_len.clamp(1, 159);
+        let strong_neural = self.cfg.tap_ring_window > 0 || self.cfg.window_size >= 8;
+        if strong_neural {
+            if let Some(sp) = self.propose_suffix(anchor_tok, cap.min(63), 2) {
+                return Some(sp);
+            }
+            let mut draft = self.suffix.propose_adaptive(corpus, stats, cap, 4, 0.20, 2.2)?;
+            let lim = if draft.match_len <= 5 {
+                15.min(cap)
+            } else if draft.match_len <= 8 {
+                31.min(cap)
+            } else if draft.match_len <= 14 {
+                63.min(cap)
+            } else {
+                cap
+            };
+            if draft.tokens.len() > lim {
+                draft.tokens.truncate(lim);
+            }
+            let n = 1 + draft.tokens.len();
+            let mut tokens = Vec::with_capacity(n);
+            tokens.push(anchor_tok);
+            tokens.extend_from_slice(&draft.tokens);
+            let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
+            let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
+            let anc: Vec<u64> = (0..n).map(|i| if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 }).collect();
+            return Some(UBTreeProposal { tokens, parents, depths, anc });
+        }
         let prompt_long = self.suffix.prompt_len() >= 64;
         if prompt_long || self.copy_mode_active {
             let allow_p2 = self.copy_mode_active || (prompt_long && self.suffix.prompt_len() <= 1024);
@@ -1036,6 +1634,7 @@ impl DStreamerDrafter {
         if prompt_long || self.copy_mode_active {
             let mut best_graft: Option<(usize, usize, Vec<i32>)> = None;
             let draft_n = cur_n - 1;
+            let min_graft_m = if self.copy_mode_active { 4 } else { 5 };
             for j in 1..=draft_n {
                 let keep_n = 1 + j;
                 let max_add_j = max_total.saturating_sub(keep_n).min(avail_ctx.saturating_sub(keep_n + 1));
@@ -1043,7 +1642,7 @@ impl DStreamerDrafter {
                     continue;
                 }
                 if let Some((mlen, ext)) = self.suffix.match_after_tail_prompt(&prop.tokens[1..=j], max_add_j, false, 2) {
-                    if mlen >= 4 && ext.len() >= 2 {
+                    if mlen >= min_graft_m && ext.len() >= 2 {
                         let better = match &best_graft {
                             None => true,
                             Some((_, prev_m, _)) => mlen > *prev_m,
@@ -1073,6 +1672,9 @@ impl DStreamerDrafter {
                 return;
             }
         }
+        if self.cfg.tap_ring_window > 0 && !self.copy_mode_active {
+            return;
+        }
         if let Some(ext) = self.suffix.propose_graft(&prop.tokens[1..], corpus, stats, max_add, 4, 0.25, 2.2) {
             for tok in ext {
                 let idx = prop.tokens.len();
@@ -1085,7 +1687,7 @@ impl DStreamerDrafter {
     }
 
     pub fn observe_suffix_verdict(&mut self, stats: &mut AdaptiveSuffixStats, num_accepted: usize) {
-        if num_accepted >= 3 {
+        if num_accepted >= 6 {
             self.copy_mode_active = true;
         }
         self.suffix.observe_prompt_verdict(num_accepted);
@@ -1103,8 +1705,8 @@ impl DStreamerDrafter {
         dev_copy_from(buf, bytes, Some(s))
     }
 
-    fn enqueue_adapter_body(&self, s: HipStream, seq: usize, target: &StandardLlm, use_dpos: bool) -> Result<()> {
-        let n_mask = self.cfg.n_mask;
+    fn enqueue_adapter_body(&self, s: HipStream, seq: usize, target: &StandardLlm, use_dpos: bool, run_k: usize) -> Result<()> {
+        let n_mask = run_k.clamp(1, self.cfg.n_mask);
         let h_i = self.n_embd as i32;
         let nm_i = n_mask as i32;
         let nqh_i = self.n_q_heads as i32;
@@ -1113,6 +1715,8 @@ impl DStreamerDrafter {
         let rank_i = self.mlp_rank as i32;
         let can_fuse_q8 = (!cfg!(target_os = "macos") || n_mask == 1) && self.n_embd <= 8192 && (self.n_embd & 31) == 0;
         let max_qkv_b = if cfg!(target_os = "macos") { 16 } else { 8 };
+        let ring_w = self.cfg.tap_ring_window;
+        let conv_gs = self.cfg.conv_group_size as i32;
 
         target.embed_tokens_into_dev_on(s, self.d_mask_ids.ptr as *const i32, self.x.ptr as *mut f32, n_mask)?;
         if let Some(ref se) = self.slot_embed {
@@ -1134,30 +1738,27 @@ impl DStreamerDrafter {
                 ops_ext::rad_llm_res_add_batch(s, self.x.ptr as *mut f32, self.h_out.ptr as *const f32, h_i, nm_i);
             }
         }
-        if let (Some(ref tfc), Some(ref tn)) = (&self.tap_fc, &self.tap_norm) {
-            let h_taps = target.seq_anchor_taps_ptr(seq)?;
-            tfc.matmul(s, h_taps, self.xq.ptr, self.x_norm.ptr as *mut f32, 1)?;
-            unsafe {
-                ops_ext::rad_llm_rmsnorm(s, self.x_norm.ptr as *const f32, tn.ptr as *const f32, self.proj_out.ptr as *mut f32, h_i, 1, self.rms_eps, 0.0);
-                for m in 0..n_mask {
-                    let dst = (self.h_out.ptr as *mut f32).add(m * self.n_embd) as *mut core::ffi::c_void;
-                    rad_hip::hipMemcpyAsync(dst, self.proj_out.ptr, self.n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+        if ring_w == 0 {
+            if let (Some(ref tfc), Some(ref tn)) = (&self.tap_fc, &self.tap_norm) {
+                let h_taps = target.seq_anchor_taps_ptr(seq)?;
+                tfc.matmul(s, h_taps, self.xq.ptr, self.x_norm.ptr as *mut f32, 1)?;
+                unsafe {
+                    ops_ext::rad_llm_rmsnorm(s, self.x_norm.ptr as *const f32, tn.ptr as *const f32, self.proj_out.ptr as *mut f32, h_i, 1, self.rms_eps, 0.0);
+                    for m in 0..n_mask {
+                        let dst = (self.h_out.ptr as *mut f32).add(m * self.n_embd) as *mut core::ffi::c_void;
+                        rad_hip::hipMemcpyAsync(dst, self.proj_out.ptr, self.n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
+                    ops_ext::rad_llm_res_add_batch(s, self.x.ptr as *mut f32, self.h_out.ptr as *const f32, h_i, nm_i);
                 }
-                ops_ext::rad_llm_res_add_batch(s, self.x.ptr as *mut f32, self.h_out.ptr as *const f32, h_i, nm_i);
             }
         }
         let mut pending_delta = false;
 
-        for l in &self.layers {
-            let kv = target.target_kv_view(seq, l.target_layer_idx)?;
-            let eff_win = match (self.cfg.attn_window, kv.swa_window) {
-                (aw, sw) if aw > 0 && sw > 0 => (aw as i32).min(sw),
-                (aw, _) if aw > 0 => aw as i32,
-                (_, sw) => sw,
-            };
-
+        for (li, l) in self.layers.iter().enumerate() {
+            let has_aconv = conv_gs > 0 && l.attn_conv_proj.is_some() && l.attn_conv_base.is_some() && self.dyn_buf.is_some() && self.x_conv.is_some();
             let attn_q8 = matches!(l.q_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
-            let attn_fuse = if attn_q8 && can_fuse_q8 { 1 } else { 0 };
+            let aconv_q8 = l.attn_conv_proj.as_ref().map(|cp| matches!(cp.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)).unwrap_or(false);
+            let attn_fuse = if ((has_aconv && aconv_q8) || (!has_aconv && attn_q8)) && can_fuse_q8 { 1 } else { 0 };
             let delta_in = if pending_delta { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
             unsafe {
                 ops_ext::rad_llm_post_res_rmsnorm_q8(
@@ -1174,10 +1775,37 @@ impl DStreamerDrafter {
                     0.0,
                     attn_fuse,
                 );
-                if attn_q8 && attn_fuse == 0 {
-                    ops::rad_quantize_q8_1(s, self.x_norm.ptr as *const f32, self.xq.ptr, h_i, nm_i);
-                }
             }
+            let attn_in_ptr = if has_aconv {
+                let cp = l.attn_conv_proj.as_ref().unwrap();
+                let cb = l.attn_conv_base.as_ref().unwrap();
+                let db = self.dyn_buf.as_ref().unwrap();
+                let xc = self.x_conv.as_ref().unwrap();
+                if attn_fuse != 0 {
+                    cp.matmul_prequant(s, self.xq.ptr, self.x_norm.ptr as *const f32, db.ptr as *mut f32, n_mask)?;
+                } else {
+                    cp.matmul(s, self.x_norm.ptr as *const f32, self.xq.ptr, db.ptr as *mut f32, n_mask)?;
+                }
+                let conv_q8_ok = attn_q8 && (self.n_embd & 31) == 0 && unsafe {
+                    ops::rad_dflash2_conv_q8(s, self.x_norm.ptr as *const f32, db.ptr as *const f32, cb.ptr as *const f32, self.xq.ptr, h_i, nm_i, conv_gs, 0, nm_i) == 0
+                };
+                if !conv_q8_ok {
+                    unsafe {
+                        ops::rad_dflash2_conv(s, self.x_norm.ptr as *const f32, db.ptr as *const f32, cb.ptr as *const f32, xc.ptr as *mut f32, h_i, nm_i, conv_gs, 0, nm_i);
+                        if attn_q8 {
+                            ops::rad_quantize_q8_1(s, xc.ptr as *const f32, self.xq.ptr, h_i, nm_i);
+                        }
+                    }
+                }
+                xc.ptr as *const f32
+            } else {
+                if attn_q8 && attn_fuse == 0 {
+                    unsafe {
+                        ops::rad_quantize_q8_1(s, self.x_norm.ptr as *const f32, self.xq.ptr, h_i, nm_i);
+                    }
+                }
+                self.x_norm.ptr as *const f32
+            };
             let mut qkv_done = false;
             if n_mask >= 2
                 && n_mask <= max_qkv_b
@@ -1207,103 +1835,190 @@ impl DStreamerDrafter {
                 };
             }
             if !qkv_done {
-                l.q_proj.matmul_prequant(s, self.xq.ptr, self.x_norm.ptr as *const f32, self.q.ptr as *mut f32, n_mask)?;
-                l.k_proj.matmul_prequant(s, self.xq.ptr, self.x_norm.ptr as *const f32, self.k.ptr as *mut f32, n_mask)?;
-                l.v_proj.matmul_prequant(s, self.xq.ptr, self.x_norm.ptr as *const f32, self.v.ptr as *mut f32, n_mask)?;
+                l.q_proj.matmul_prequant(s, self.xq.ptr, attn_in_ptr, self.q.ptr as *mut f32, n_mask)?;
+                l.k_proj.matmul_prequant(s, self.xq.ptr, attn_in_ptr, self.k.ptr as *mut f32, n_mask)?;
+                l.v_proj.matmul_prequant(s, self.xq.ptr, attn_in_ptr, self.v.ptr as *mut f32, n_mask)?;
             }
 
             let qn_ptr = l.q_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
             let kn_ptr = l.k_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
-            unsafe {
-                ops_ext::rad_llm_qk_norm_rope_kv(
-                    s,
-                    self.q.ptr as *mut f32,
-                    self.k.ptr as *mut f32,
-                    self.v.ptr as *const f32,
-                    qn_ptr,
-                    kn_ptr,
-                    self.k.ptr as *mut u16,
-                    self.v.ptr as *mut u16,
-                    self.d_pos_ids.ptr as *const i32,
-                    self.d_pos_ids.ptr as *const i32,
-                    nm_i,
-                    nqh_i,
-                    nkvh_i,
-                    dh_i,
-                    kv.rope_dim,
-                    kv.max_ctx as i32,
-                    kv.rope_theta,
-                    self.rms_eps,
-                    kv.rope_neox,
-                    0.0,
-                    0,
-                );
-                let attn_rc = if kv.kv_tq_bits > 0 {
-                    ops_ext::rad_dstreamer_attn_tq(
+            if ring_w > 0 {
+                let slot = self.ring_slots.get(seq).ok_or_else(|| anyhow!("missing tap ring slot {seq}"))?;
+                let ring_kv_len = slot.ring_len.min(ring_w) as i32;
+                let ring_win = if self.cfg.causal_block { -1 } else { 0 };
+                unsafe {
+                    ops_ext::rad_llm_qk_norm_rope_kv(
                         s,
-                        self.q.ptr as *const f32,
-                        self.k.ptr as *const f32,
+                        self.q.ptr as *mut f32,
+                        self.k.ptr as *mut f32,
                         self.v.ptr as *const f32,
-                        kv.k_ptr as *const u32,
-                        kv.v_ptr as *const u32,
-                        self.attn_out.ptr as *mut f32,
-                        kv.kv_len as i32,
+                        qn_ptr,
+                        kn_ptr,
+                        self.k.ptr as *mut u16,
+                        self.v.ptr as *mut u16,
+                        self.d_pos_ids.ptr as *const i32,
+                        self.d_pos_ids.ptr as *const i32,
                         nm_i,
                         nqh_i,
                         nkvh_i,
                         dh_i,
-                        kv.max_ctx as i32,
-                        eff_win,
-                        kv.kv_tq_bits,
-                    )
-                } else if use_dpos {
-                    ops_ext::rad_dstreamer_attn_f16_dpos(
-                        s,
-                        self.q.ptr as *const f32,
-                        self.k.ptr as *const f32,
-                        self.v.ptr as *const f32,
-                        kv.k_ptr as *const u16,
-                        kv.v_ptr as *const u16,
-                        self.attn_out.ptr as *mut f32,
-                        self.d_kv_len.ptr as *const i32,
-                        nm_i,
-                        nqh_i,
-                        nkvh_i,
                         dh_i,
-                        kv.max_ctx as i32,
-                        eff_win,
-                    )
-                } else {
-                    ops_ext::rad_dstreamer_attn_f16(
-                        s,
-                        self.q.ptr as *const f32,
-                        self.k.ptr as *const f32,
-                        self.v.ptr as *const f32,
-                        kv.k_ptr as *const u16,
-                        kv.v_ptr as *const u16,
-                        self.attn_out.ptr as *mut f32,
-                        kv.kv_len as i32,
-                        nm_i,
-                        nqh_i,
-                        nkvh_i,
-                        dh_i,
-                        kv.max_ctx as i32,
-                        eff_win,
-                    )
+                        ring_w as i32,
+                        self.rope_theta,
+                        self.rms_eps,
+                        1,
+                        0.0,
+                        0,
+                    );
+                    let attn_rc = if use_dpos {
+                        ops_ext::rad_dstreamer_attn_f16_dpos(
+                            s,
+                            self.q.ptr as *const f32,
+                            self.k.ptr as *const f32,
+                            self.v.ptr as *const f32,
+                            slot.k_ring[li].ptr as *const u16,
+                            slot.v_ring[li].ptr as *const u16,
+                            self.attn_out.ptr as *mut f32,
+                            self.d_kv_len.ptr as *const i32,
+                            nm_i,
+                            nqh_i,
+                            nkvh_i,
+                            dh_i,
+                            ring_w as i32,
+                            ring_win,
+                        )
+                    } else {
+                        ops_ext::rad_dstreamer_attn_f16(
+                            s,
+                            self.q.ptr as *const f32,
+                            self.k.ptr as *const f32,
+                            self.v.ptr as *const f32,
+                            slot.k_ring[li].ptr as *const u16,
+                            slot.v_ring[li].ptr as *const u16,
+                            self.attn_out.ptr as *mut f32,
+                            ring_kv_len,
+                            nm_i,
+                            nqh_i,
+                            nkvh_i,
+                            dh_i,
+                            ring_w as i32,
+                            ring_win,
+                        )
+                    };
+                    if attn_rc != 0 {
+                        bail!("dStreamer ring-KV attention kernel failed rc={attn_rc}");
+                    }
+                }
+            } else {
+                let kv = target.target_kv_view(seq, l.target_layer_idx)?;
+                let eff_win = match (self.cfg.attn_window, kv.swa_window) {
+                    (aw, sw) if aw > 0 && sw > 0 => (aw as i32).min(sw),
+                    (aw, _) if aw > 0 => aw as i32,
+                    (_, sw) => sw,
                 };
-                if attn_rc != 0 {
-                    bail!("dStreamer shared-KV attention kernel failed rc={attn_rc}");
+                unsafe {
+                    ops_ext::rad_llm_qk_norm_rope_kv(
+                        s,
+                        self.q.ptr as *mut f32,
+                        self.k.ptr as *mut f32,
+                        self.v.ptr as *const f32,
+                        qn_ptr,
+                        kn_ptr,
+                        self.k.ptr as *mut u16,
+                        self.v.ptr as *mut u16,
+                        self.d_pos_ids.ptr as *const i32,
+                        self.d_pos_ids.ptr as *const i32,
+                        nm_i,
+                        nqh_i,
+                        nkvh_i,
+                        dh_i,
+                        kv.rope_dim,
+                        kv.max_ctx as i32,
+                        kv.rope_theta,
+                        self.rms_eps,
+                        kv.rope_neox,
+                        0.0,
+                        0,
+                    );
+                    let attn_rc = if kv.kv_tq_bits > 0 {
+                        ops_ext::rad_dstreamer_attn_tq(
+                            s,
+                            self.q.ptr as *const f32,
+                            self.k.ptr as *const f32,
+                            self.v.ptr as *const f32,
+                            kv.k_ptr as *const u32,
+                            kv.v_ptr as *const u32,
+                            self.attn_out.ptr as *mut f32,
+                            kv.kv_len as i32,
+                            nm_i,
+                            nqh_i,
+                            nkvh_i,
+                            dh_i,
+                            kv.max_ctx as i32,
+                            eff_win,
+                            kv.kv_tq_bits,
+                        )
+                    } else if use_dpos {
+                        ops_ext::rad_dstreamer_attn_f16_dpos(
+                            s,
+                            self.q.ptr as *const f32,
+                            self.k.ptr as *const f32,
+                            self.v.ptr as *const f32,
+                            kv.k_ptr as *const u16,
+                            kv.v_ptr as *const u16,
+                            self.attn_out.ptr as *mut f32,
+                            self.d_kv_len.ptr as *const i32,
+                            nm_i,
+                            nqh_i,
+                            nkvh_i,
+                            dh_i,
+                            kv.max_ctx as i32,
+                            eff_win,
+                        )
+                    } else {
+                        ops_ext::rad_dstreamer_attn_f16(
+                            s,
+                            self.q.ptr as *const f32,
+                            self.k.ptr as *const f32,
+                            self.v.ptr as *const f32,
+                            kv.k_ptr as *const u16,
+                            kv.v_ptr as *const u16,
+                            self.attn_out.ptr as *mut f32,
+                            kv.kv_len as i32,
+                            nm_i,
+                            nqh_i,
+                            nkvh_i,
+                            dh_i,
+                            kv.max_ctx as i32,
+                            eff_win,
+                        )
+                    };
+                    if attn_rc != 0 {
+                        bail!("dStreamer shared-KV attention kernel failed rc={attn_rc}");
+                    }
                 }
             }
 
             l.o_proj.matmul(s, self.attn_out.ptr as *const f32, self.xq.ptr, self.proj_out.ptr as *mut f32, n_mask)?;
+            let attn_delta = if has_aconv {
+                let cb = l.attn_conv_base.as_ref().unwrap();
+                let db = self.dyn_buf.as_ref().unwrap();
+                unsafe {
+                    ops::rad_dflash2_conv_add(s, self.proj_out.ptr as *const f32, db.ptr as *const f32, cb.ptr as *const f32, self.x.ptr as *mut f32, h_i, nm_i, conv_gs, 1, nm_i);
+                }
+                std::ptr::null()
+            } else {
+                self.proj_out.ptr as *const f32
+            };
+            let has_mconv = conv_gs > 0 && l.mlp_conv_proj.is_some() && l.mlp_conv_base.is_some() && self.dyn_buf.is_some() && self.x_conv.is_some();
             let mlp_q8 = matches!(l.gate_up_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
-            let mlp_fuse = if mlp_q8 && can_fuse_q8 { 1 } else { 0 };
+            let mconv_q8 = l.mlp_conv_proj.as_ref().map(|cp| matches!(cp.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)).unwrap_or(false);
+            let mlp_fuse = if ((has_mconv && mconv_q8) || (!has_mconv && mlp_q8)) && can_fuse_q8 { 1 } else { 0 };
             unsafe {
                 ops_ext::rad_llm_post_res_rmsnorm_q8(
                     s,
                     self.x.ptr as *mut f32,
-                    self.proj_out.ptr as *const f32,
+                    attn_delta,
                     std::ptr::null(),
                     l.post_attn_layernorm.ptr as *const f32,
                     self.x_norm.ptr as *mut f32,
@@ -1314,11 +2029,38 @@ impl DStreamerDrafter {
                     0.0,
                     mlp_fuse,
                 );
-                if mlp_q8 && mlp_fuse == 0 {
-                    ops::rad_quantize_q8_1(s, self.x_norm.ptr as *const f32, self.xq.ptr, h_i, nm_i);
-                }
             }
-            l.gate_up_proj.matmul_prequant(s, self.xq.ptr, self.x_norm.ptr as *const f32, self.gate_up.ptr as *mut f32, n_mask)?;
+            let mlp_in_ptr = if has_mconv {
+                let cp = l.mlp_conv_proj.as_ref().unwrap();
+                let cb = l.mlp_conv_base.as_ref().unwrap();
+                let db = self.dyn_buf.as_ref().unwrap();
+                let xc = self.x_conv.as_ref().unwrap();
+                if mlp_fuse != 0 {
+                    cp.matmul_prequant(s, self.xq.ptr, self.x_norm.ptr as *const f32, db.ptr as *mut f32, n_mask)?;
+                } else {
+                    cp.matmul(s, self.x_norm.ptr as *const f32, self.xq.ptr, db.ptr as *mut f32, n_mask)?;
+                }
+                let conv_q8_ok = mlp_q8 && (self.n_embd & 31) == 0 && unsafe {
+                    ops::rad_dflash2_conv_q8(s, self.x_norm.ptr as *const f32, db.ptr as *const f32, cb.ptr as *const f32, self.xq.ptr, h_i, nm_i, conv_gs, 0, nm_i) == 0
+                };
+                if !conv_q8_ok {
+                    unsafe {
+                        ops::rad_dflash2_conv(s, self.x_norm.ptr as *const f32, db.ptr as *const f32, cb.ptr as *const f32, xc.ptr as *mut f32, h_i, nm_i, conv_gs, 0, nm_i);
+                        if mlp_q8 {
+                            ops::rad_quantize_q8_1(s, xc.ptr as *const f32, self.xq.ptr, h_i, nm_i);
+                        }
+                    }
+                }
+                xc.ptr as *const f32
+            } else {
+                if mlp_q8 && mlp_fuse == 0 {
+                    unsafe {
+                        ops::rad_quantize_q8_1(s, self.x_norm.ptr as *const f32, self.xq.ptr, h_i, nm_i);
+                    }
+                }
+                self.x_norm.ptr as *const f32
+            };
+            l.gate_up_proj.matmul_prequant(s, self.xq.ptr, mlp_in_ptr, self.gate_up.ptr as *mut f32, n_mask)?;
             let down_q8 = !cfg!(target_os = "macos") && matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
             if down_q8 && (self.mlp_rank & 31) == 0 {
                 unsafe {
@@ -1338,7 +2080,16 @@ impl DStreamerDrafter {
                 }
                 l.down_proj.matmul(s, self.mlp_act.ptr as *const f32, self.xq.ptr, self.proj_out.ptr as *mut f32, n_mask)?;
             }
-            pending_delta = true;
+            if has_mconv {
+                let cb = l.mlp_conv_base.as_ref().unwrap();
+                let db = self.dyn_buf.as_ref().unwrap();
+                unsafe {
+                    ops::rad_dflash2_conv_add(s, self.proj_out.ptr as *const f32, db.ptr as *const f32, cb.ptr as *const f32, self.x.ptr as *mut f32, h_i, nm_i, conv_gs, 1, nm_i);
+                }
+                pending_delta = false;
+            } else {
+                pending_delta = true;
+            }
         }
 
         let final_delta = if pending_delta { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
@@ -1361,14 +2112,23 @@ impl DStreamerDrafter {
         Ok(())
     }
 
-    fn run_adapter_on_seq(&mut self, seq: usize, pending_tok: i32, target: &StandardLlm) -> Result<()> {
+    fn run_adapter_on_seq(&mut self, seq: usize, pending_tok: i32, target: &StandardLlm, run_k: usize) -> Result<()> {
         let s = target.stream_handle();
-        let n_mask = self.cfg.n_mask;
-        let kv_len = target.seq_pos(seq);
+        let n_mask = run_k.clamp(1, self.cfg.n_mask);
+        let ring_w = self.cfg.tap_ring_window;
+        if ring_w > 0 {
+            self.ensure_ring_slot(seq)?;
+        }
+        let kv_len = if ring_w > 0 {
+            self.ring_slots[seq].ring_len.min(ring_w)
+        } else {
+            target.seq_pos(seq)
+        };
+        let abs_pos = target.seq_pos(seq);
 
         let mut mask_ids = vec![self.cfg.mask_id; n_mask];
         mask_ids[0] = pending_tok;
-        let pos_ids: Vec<i32> = (0..n_mask).map(|i| (kv_len + i) as i32).collect();
+        let pos_ids: Vec<i32> = (0..n_mask).map(|i| (abs_pos + i) as i32).collect();
         let kv_len_i32 = kv_len as i32;
 
         let mb = unsafe { std::slice::from_raw_parts(mask_ids.as_ptr() as *const u8, n_mask * 4) };
@@ -1377,7 +2137,7 @@ impl DStreamerDrafter {
         Self::copy_small_h2d(&mut self.d_pos_ids, pb, s)?;
         Self::copy_small_h2d(&mut self.d_kv_len, &kv_len_i32.to_le_bytes(), s)?;
 
-        let all_f16 = self.layers.iter().all(|l| {
+        let all_f16 = ring_w > 0 || self.layers.iter().all(|l| {
             target.target_kv_view(seq, l.target_layer_idx).map(|kv| kv.kv_tq_bits == 0).unwrap_or(false)
         });
         let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
@@ -1394,7 +2154,7 @@ impl DStreamerDrafter {
                     let mut cap_err = false;
                     match unsafe {
                         CapturedGraph::capture(|gs| {
-                            if self.enqueue_adapter_body(gs, seq, target, true).is_err() {
+                            if self.enqueue_adapter_body(gs, seq, target, true, n_mask).is_err() {
                                 cap_err = true;
                             }
                         })
@@ -1416,7 +2176,7 @@ impl DStreamerDrafter {
             }
         }
 
-        self.enqueue_adapter_body(s, seq, target, all_f16)
+        self.enqueue_adapter_body(s, seq, target, all_f16, n_mask)
     }
 
     pub fn run_adapter_features_host(
@@ -1425,7 +2185,8 @@ impl DStreamerDrafter {
         pending_tok: i32,
         target: &StandardLlm,
     ) -> Result<Vec<f32>> {
-        self.run_adapter_on_seq(seq, pending_tok, target)?;
+        let nm = self.cfg.n_mask;
+        self.run_adapter_on_seq(seq, pending_tok, target, nm)?;
         target.sync_stream();
         let mut out = vec![0.0f32; self.cfg.n_mask * self.n_embd];
         let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
@@ -1636,13 +2397,104 @@ impl DStreamerDrafter {
             return Ok(vec![pending_tok]);
         }
         let n_spec = eff_k - 1;
-        self.run_adapter_on_seq(seq, pending_tok, target)?;
+        let run_k = if self.cfg.tap_ring_window > 0 { eff_k } else { self.cfg.n_mask };
+        self.run_adapter_on_seq(seq, pending_tok, target, run_k)?;
         let s = target.stream_handle();
         let h_dim = self.n_embd;
 
         if self.gru.is_none() {
             let slot_ptr = unsafe { (self.h_out.ptr as *const f32).add(h_dim) };
-            let tail = if let Some(ref q4h) = self.q4_draft_head {
+            let evict_alpha = std::env::var("RAD_DSTREAMER_EVICT_ALPHA")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or_else(|| {
+                    if self.cfg.tap_ring_window > 0 && eff_k >= 6 && target.cfg.n_expert >= 128 {
+                        1.30f32
+                    } else {
+                        0.0f32
+                    }
+                });
+            if evict_alpha > 0.0 && n_spec >= 2 && target.try_lm_head_screen_topk16_on(
+                s,
+                slot_ptr,
+                self.xq.ptr,
+                n_spec,
+                self.d_scr_ids.ptr as *mut i32,
+                self.d_scr_vals.ptr as *mut f32,
+            ) {
+                target.sync_stream();
+                let mut ids_host = Vec::new();
+                let mut vals_host = Vec::new();
+                let (ids, vals): (&[i32], &[f32]) = if cfg!(target_os = "macos") {
+                    unsafe {
+                        (
+                            std::slice::from_raw_parts(self.d_scr_ids.ptr as *const i32, n_spec * 16),
+                            std::slice::from_raw_parts(self.d_scr_vals.ptr as *const f32, n_spec * 16),
+                        )
+                    }
+                } else {
+                    ids_host.resize(n_spec * 16, 0);
+                    vals_host.resize(n_spec * 16, 0.0);
+                    let iraw = unsafe { std::slice::from_raw_parts_mut(ids_host.as_mut_ptr() as *mut u8, ids_host.len() * 4) };
+                    let vraw = unsafe { std::slice::from_raw_parts_mut(vals_host.as_mut_ptr() as *mut u8, vals_host.len() * 4) };
+                    dev_copy_to_host(&self.d_scr_ids, iraw)?;
+                    dev_copy_to_host(&self.d_scr_vals, vraw)?;
+                    (&ids_host, &vals_host)
+                };
+                let moe_c = target.cfg.n_expert >= 128;
+                let cost_base = std::env::var("RAD_DSTREAMER_COST_BASE")
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(if moe_c { 6.0f32 } else { 13.0f32 });
+                let cost_slope = std::env::var("RAD_DSTREAMER_COST_SLOPE")
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(6.0f32);
+                let mut chain = Vec::with_capacity(eff_k);
+                chain.push(pending_tok);
+                let mut p_cum = 1.0f32;
+                let mut e_emit = 1.0f32;
+                let mut best_b = 2usize;
+                let mut best_rate = -1.0f32;
+                for i in 0..n_spec {
+                    let row_ids = &ids[i * 16..(i + 1) * 16];
+                    let row_vals = &vals[i * 16..(i + 1) * 16];
+                    let mut best_k = 0usize;
+                    let mut mx = row_vals[0];
+                    for k in 1..16 {
+                        if row_vals[k] > mx {
+                            mx = row_vals[k];
+                            best_k = k;
+                        }
+                    }
+                    let mut sum_e = 0.0f32;
+                    for &v in row_vals {
+                        sum_e += (v - mx).exp();
+                    }
+                    chain.push(row_ids[best_k]);
+                    let p_slot = ((1.0f32 / sum_e.max(1.0)) * evict_alpha).min(1.0);
+                    p_cum *= p_slot;
+                    e_emit += p_cum;
+                    let cur_b = i + 2;
+                    let allowed = if cfg!(target_os = "macos") {
+                        true
+                    } else {
+                        matches!(cur_b, 2 | 3 | 4 | 6 | 8) || cur_b == eff_k
+                    };
+                    if allowed {
+                        let rate = e_emit / (cost_base + cost_slope * cur_b as f32);
+                        if rate > best_rate {
+                            best_rate = rate;
+                            best_b = cur_b;
+                        }
+                    }
+                }
+                chain.truncate(best_b.clamp(2, eff_k));
+                return Ok(chain);
+            }
+            let tail = if let Some(toks) = target.try_lm_head_screen_sample_rows(slot_ptr, n_spec, None)? {
+                toks
+            } else if let Some(ref q4h) = self.q4_draft_head {
                 target.lm_head_sample_with_q4(q4h, slot_ptr, n_spec, None)?
             } else {
                 target.lm_head_sample_dev(slot_ptr, n_spec, None)?
@@ -1787,7 +2639,7 @@ impl DStreamerDrafter {
         let avail = target.slot_max_ctx(seq).saturating_sub(target.seq_pos(seq) + 1).max(1);
         let max_nodes = tree_budget.min(avail).min(63);
         if seq == 0 {
-            let max_lin = if target.has_gdn() && cfg!(target_os = "macos") { 64 } else { 160 };
+            let max_lin = if target.has_gdn() && cfg!(target_os = "macos") { 48 } else { 160 };
             let suf_cap = max_lin.min(avail).saturating_sub(1);
             if suf_cap >= 2 {
                 if let Some(sp) = self.propose_suffix(pending_tok, suf_cap, 2) {
@@ -1814,7 +2666,8 @@ impl DStreamerDrafter {
             };
             let n_spec = primary_k.saturating_sub(1);
             if n_spec >= 1 {
-                self.run_adapter_on_seq(seq, pending_tok, target)?;
+                let nm = self.cfg.n_mask;
+                self.run_adapter_on_seq(seq, pending_tok, target, nm)?;
                 let (top2_ids, top2_vals) = self.run_gru_token_shortlist(pending_tok, target, n_spec)?;
                 let mut tokens = Vec::with_capacity(max_nodes);
                 let mut parents = Vec::with_capacity(max_nodes);
@@ -1894,7 +2747,8 @@ impl DStreamerDrafter {
             let eff_k = self.cfg.window_size.min(self.cfg.n_mask).min(max_nodes);
             let n_spec = eff_k.saturating_sub(1);
             if n_spec >= 2 {
-                self.run_adapter_on_seq(seq, pending_tok, target)?;
+                let run_k = if self.cfg.tap_ring_window > 0 { eff_k } else { self.cfg.n_mask };
+                self.run_adapter_on_seq(seq, pending_tok, target, run_k)?;
                 let s = target.stream_handle();
                 let h_dim = self.n_embd;
                 let vocab = target.cfg.vocab_size as i32;
@@ -1995,6 +2849,11 @@ impl DStreamerDrafter {
         self.m_gate_up = Some(dev_alloc(tot * 2 * self.mlp_rank * 4)?);
         self.m_mlp_act = Some(dev_alloc(tot * self.mlp_rank * 4)?);
         self.m_h_out = Some(dev_alloc(tot * self.n_embd * 4)?);
+        if self.dyn_buf.is_some() && self.cfg.conv_group_size > 0 {
+            let dyn_dim = (self.n_embd / self.cfg.conv_group_size) * 4;
+            self.m_dyn_buf = Some(dev_alloc(tot * dyn_dim * 4)?);
+            self.m_x_conv = Some(dev_alloc(tot * self.n_embd * 4)?);
+        }
         if let Some(ref g) = self.gru {
             let n_spec = self.cfg.n_mask.saturating_sub(1).max(1);
             let gh = g.gru_hidden;
@@ -2044,8 +2903,18 @@ impl DStreamerDrafter {
         }
 
         self.ensure_multi_bufs(n_u)?;
+        let ring_w = self.cfg.tap_ring_window;
+        if ring_w > 0 {
+            for &sq in seqs {
+                self.ensure_ring_slot(sq)?;
+            }
+        }
         let s = target.stream_handle();
-        let n_mask = self.cfg.n_mask;
+        let n_mask = if ring_w > 0 {
+            max_k.clamp(2, self.cfg.n_mask)
+        } else {
+            self.cfg.n_mask
+        };
         let tot = n_u * n_mask;
         let mut mask_ids = vec![self.cfg.mask_id; tot];
         let mut pos_ids = vec![0i32; tot];
@@ -2115,21 +2984,23 @@ impl DStreamerDrafter {
                 ops_ext::rad_llm_res_add_batch(s, x_p, hout_p as *const f32, h_i, tot_i);
             }
         }
-        if let (Some(ref tfc), Some(ref tn)) = (&self.tap_fc, &self.tap_norm) {
-            for (u, &sq) in seqs.iter().enumerate() {
-                let h_taps = target.seq_anchor_taps_ptr(sq)?;
-                tfc.matmul(s, h_taps, xq_p, unsafe { x_norm_p.add(u * self.n_embd) }, 1)?;
-            }
-            unsafe {
-                ops_ext::rad_llm_rmsnorm(s, x_norm_p as *const f32, tn.ptr as *const f32, proj_p, h_i, n_u as i32, self.rms_eps, 0.0);
-                for u in 0..n_u {
-                    let src = proj_p.add(u * self.n_embd) as *const core::ffi::c_void;
-                    for m in 0..n_mask {
-                        let dst = hout_p.add((u * n_mask + m) * self.n_embd) as *mut core::ffi::c_void;
-                        rad_hip::hipMemcpyAsync(dst, src, self.n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
-                    }
+        if ring_w == 0 {
+            if let (Some(ref tfc), Some(ref tn)) = (&self.tap_fc, &self.tap_norm) {
+                for (u, &sq) in seqs.iter().enumerate() {
+                    let h_taps = target.seq_anchor_taps_ptr(sq)?;
+                    tfc.matmul(s, h_taps, xq_p, unsafe { x_norm_p.add(u * self.n_embd) }, 1)?;
                 }
-                ops_ext::rad_llm_res_add_batch(s, x_p, hout_p as *const f32, h_i, tot_i);
+                unsafe {
+                    ops_ext::rad_llm_rmsnorm(s, x_norm_p as *const f32, tn.ptr as *const f32, proj_p, h_i, n_u as i32, self.rms_eps, 0.0);
+                    for u in 0..n_u {
+                        let src = proj_p.add(u * self.n_embd) as *const core::ffi::c_void;
+                        for m in 0..n_mask {
+                            let dst = hout_p.add((u * n_mask + m) * self.n_embd) as *mut core::ffi::c_void;
+                            rad_hip::hipMemcpyAsync(dst, src, self.n_embd * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                        }
+                    }
+                    ops_ext::rad_llm_res_add_batch(s, x_p, hout_p as *const f32, h_i, tot_i);
+                }
             }
         }
         let nqh_i = self.n_q_heads as i32;
@@ -2140,21 +3011,51 @@ impl DStreamerDrafter {
         let kv_dim = self.n_kv_heads * self.head_dim;
         let can_fuse_q8 = !cfg!(target_os = "macos") && self.n_embd <= 8192 && (self.n_embd & 31) == 0;
         let max_qkv_b = if cfg!(target_os = "macos") { 256 } else { 8 };
+        let conv_gs = self.cfg.conv_group_size as i32;
         let mut pending_delta = false;
 
-        for l in &self.layers {
+        for (li, l) in self.layers.iter().enumerate() {
+            let has_aconv = conv_gs > 0 && l.attn_conv_proj.is_some() && l.attn_conv_base.is_some() && self.m_dyn_buf.is_some() && self.m_x_conv.is_some();
             let attn_q8 = matches!(l.q_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
-            let attn_fuse = if attn_q8 && can_fuse_q8 { 1 } else { 0 };
+            let aconv_q8 = l.attn_conv_proj.as_ref().map(|cp| matches!(cp.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)).unwrap_or(false);
+            let attn_fuse = if ((has_aconv && aconv_q8) || (!has_aconv && attn_q8)) && can_fuse_q8 { 1 } else { 0 };
             let delta_in = if pending_delta { proj_p as *const f32 } else { std::ptr::null() };
             unsafe {
                 ops_ext::rad_llm_post_res_rmsnorm_q8(
                     s, x_p, delta_in, std::ptr::null(), l.input_layernorm.ptr as *const f32,
                     x_norm_p, xq_p, h_i, tot_i, self.rms_eps, 0.0, attn_fuse,
                 );
-                if attn_q8 && attn_fuse == 0 {
-                    ops::rad_quantize_q8_1(s, x_norm_p as *const f32, xq_p, h_i, tot_i);
-                }
             }
+            let attn_in_ptr = if has_aconv {
+                let cp = l.attn_conv_proj.as_ref().unwrap();
+                let cb = l.attn_conv_base.as_ref().unwrap();
+                let db = self.m_dyn_buf.as_ref().unwrap();
+                let xc = self.m_x_conv.as_ref().unwrap();
+                if attn_fuse != 0 {
+                    cp.matmul_prequant(s, xq_p, x_norm_p as *const f32, db.ptr as *mut f32, tot)?;
+                } else {
+                    cp.matmul(s, x_norm_p as *const f32, xq_p, db.ptr as *mut f32, tot)?;
+                }
+                let conv_q8_ok = attn_q8 && (self.n_embd & 31) == 0 && unsafe {
+                    ops::rad_dflash2_conv_q8(s, x_norm_p as *const f32, db.ptr as *const f32, cb.ptr as *const f32, xq_p, h_i, nm_i, conv_gs, 0, tot_i) == 0
+                };
+                if !conv_q8_ok {
+                    unsafe {
+                        ops::rad_dflash2_conv(s, x_norm_p as *const f32, db.ptr as *const f32, cb.ptr as *const f32, xc.ptr as *mut f32, h_i, nm_i, conv_gs, 0, tot_i);
+                        if attn_q8 {
+                            ops::rad_quantize_q8_1(s, xc.ptr as *const f32, xq_p, h_i, tot_i);
+                        }
+                    }
+                }
+                xc.ptr as *const f32
+            } else {
+                if attn_q8 && attn_fuse == 0 {
+                    unsafe {
+                        ops::rad_quantize_q8_1(s, x_norm_p as *const f32, xq_p, h_i, tot_i);
+                    }
+                }
+                x_norm_p as *const f32
+            };
             let mut qkv_done = false;
             if tot >= 2
                 && tot <= max_qkv_b
@@ -2184,63 +3085,130 @@ impl DStreamerDrafter {
                 };
             }
             if !qkv_done {
-                l.q_proj.matmul_prequant(s, xq_p, x_norm_p as *const f32, q_p, tot)?;
-                l.k_proj.matmul_prequant(s, xq_p, x_norm_p as *const f32, k_p, tot)?;
-                l.v_proj.matmul_prequant(s, xq_p, x_norm_p as *const f32, v_p, tot)?;
+                l.q_proj.matmul_prequant(s, xq_p, attn_in_ptr, q_p, tot)?;
+                l.k_proj.matmul_prequant(s, xq_p, attn_in_ptr, k_p, tot)?;
+                l.v_proj.matmul_prequant(s, xq_p, attn_in_ptr, v_p, tot)?;
             }
 
-            let kv0 = target.target_kv_view(seqs[0], l.target_layer_idx)?;
             let qn_ptr = l.q_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
             let kn_ptr = l.k_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
-            unsafe {
-                ops_ext::rad_llm_qk_norm_rope_kv(
-                    s, q_p, k_p, v_p as *const f32, qn_ptr, kn_ptr, k_p as *mut u16, v_p as *mut u16,
-                    d_pos_p, d_pos_p, tot_i, nqh_i, nkvh_i, dh_i, kv0.rope_dim, kv0.max_ctx as i32,
-                    kv0.rope_theta, self.rms_eps, kv0.rope_neox, 0.0, 0,
-                );
-            }
-            for (u, &sq) in seqs.iter().enumerate() {
-                let kv = target.target_kv_view(sq, l.target_layer_idx)?;
-                let eff_win = match (self.cfg.attn_window, kv.swa_window) {
-                    (aw, sw) if aw > 0 && sw > 0 => (aw as i32).min(sw),
-                    (aw, _) if aw > 0 => aw as i32,
-                    (_, sw) => sw,
-                };
+            if ring_w > 0 {
                 unsafe {
-                    let qu = q_p.add(u * n_mask * q_dim) as *const f32;
-                    let ku = k_p.add(u * n_mask * kv_dim) as *const f32;
-                    let vu = v_p.add(u * n_mask * kv_dim) as *const f32;
-                    let ou = attn_p.add(u * n_mask * q_dim);
-                    let rc = if kv.kv_tq_bits > 0 {
-                        ops_ext::rad_dstreamer_attn_tq(
-                            s, qu, ku, vu, kv.k_ptr as *const u32, kv.v_ptr as *const u32,
-                            ou, kv.kv_len as i32, nm_i, nqh_i, nkvh_i, dh_i, kv.max_ctx as i32, eff_win, kv.kv_tq_bits,
-                        )
-                    } else {
-                        ops_ext::rad_dstreamer_attn_f16(
-                            s, qu, ku, vu, kv.k_ptr as *const u16, kv.v_ptr as *const u16,
-                            ou, kv.kv_len as i32, nm_i, nqh_i, nkvh_i, dh_i, kv.max_ctx as i32, eff_win,
-                        )
+                    ops_ext::rad_llm_qk_norm_rope_kv(
+                        s, q_p, k_p, v_p as *const f32, qn_ptr, kn_ptr, k_p as *mut u16, v_p as *mut u16,
+                        d_pos_p, d_pos_p, tot_i, nqh_i, nkvh_i, dh_i, dh_i, ring_w as i32,
+                        self.rope_theta, self.rms_eps, 1, 0.0, 0,
+                    );
+                }
+                let ring_win = if self.cfg.causal_block { -1 } else { 0 };
+                for (u, &sq) in seqs.iter().enumerate() {
+                    let slot = &self.ring_slots[sq];
+                    let r_len = slot.ring_len.min(ring_w) as i32;
+                    unsafe {
+                        let qu = q_p.add(u * n_mask * q_dim) as *const f32;
+                        let ku = k_p.add(u * n_mask * kv_dim) as *const f32;
+                        let vu = v_p.add(u * n_mask * kv_dim) as *const f32;
+                        let ou = attn_p.add(u * n_mask * q_dim);
+                        let rc = ops_ext::rad_dstreamer_attn_f16(
+                            s, qu, ku, vu, slot.k_ring[li].ptr as *const u16, slot.v_ring[li].ptr as *const u16,
+                            ou, r_len, nm_i, nqh_i, nkvh_i, dh_i, ring_w as i32, ring_win,
+                        );
+                        if rc != 0 {
+                            bail!("dStreamer multi ring-KV attention kernel failed rc={rc}");
+                        }
+                    }
+                }
+            } else {
+                let kv0 = target.target_kv_view(seqs[0], l.target_layer_idx)?;
+                unsafe {
+                    ops_ext::rad_llm_qk_norm_rope_kv(
+                        s, q_p, k_p, v_p as *const f32, qn_ptr, kn_ptr, k_p as *mut u16, v_p as *mut u16,
+                        d_pos_p, d_pos_p, tot_i, nqh_i, nkvh_i, dh_i, kv0.rope_dim, kv0.max_ctx as i32,
+                        kv0.rope_theta, self.rms_eps, kv0.rope_neox, 0.0, 0,
+                    );
+                }
+                for (u, &sq) in seqs.iter().enumerate() {
+                    let kv = target.target_kv_view(sq, l.target_layer_idx)?;
+                    let eff_win = match (self.cfg.attn_window, kv.swa_window) {
+                        (aw, sw) if aw > 0 && sw > 0 => (aw as i32).min(sw),
+                        (aw, _) if aw > 0 => aw as i32,
+                        (_, sw) => sw,
                     };
-                    if rc != 0 {
-                        bail!("dStreamer multi shared-KV attention kernel failed rc={rc}");
+                    unsafe {
+                        let qu = q_p.add(u * n_mask * q_dim) as *const f32;
+                        let ku = k_p.add(u * n_mask * kv_dim) as *const f32;
+                        let vu = v_p.add(u * n_mask * kv_dim) as *const f32;
+                        let ou = attn_p.add(u * n_mask * q_dim);
+                        let rc = if kv.kv_tq_bits > 0 {
+                            ops_ext::rad_dstreamer_attn_tq(
+                                s, qu, ku, vu, kv.k_ptr as *const u32, kv.v_ptr as *const u32,
+                                ou, kv.kv_len as i32, nm_i, nqh_i, nkvh_i, dh_i, kv.max_ctx as i32, eff_win, kv.kv_tq_bits,
+                            )
+                        } else {
+                            ops_ext::rad_dstreamer_attn_f16(
+                                s, qu, ku, vu, kv.k_ptr as *const u16, kv.v_ptr as *const u16,
+                                ou, kv.kv_len as i32, nm_i, nqh_i, nkvh_i, dh_i, kv.max_ctx as i32, eff_win,
+                            )
+                        };
+                        if rc != 0 {
+                            bail!("dStreamer multi shared-KV attention kernel failed rc={rc}");
+                        }
                     }
                 }
             }
 
             l.o_proj.matmul(s, attn_p as *const f32, xq_p, proj_p, tot)?;
+            let attn_delta = if has_aconv {
+                let cb = l.attn_conv_base.as_ref().unwrap();
+                let db = self.m_dyn_buf.as_ref().unwrap();
+                unsafe {
+                    ops::rad_dflash2_conv_add(s, proj_p as *const f32, db.ptr as *const f32, cb.ptr as *const f32, x_p, h_i, nm_i, conv_gs, 1, tot_i);
+                }
+                std::ptr::null()
+            } else {
+                proj_p as *const f32
+            };
+            let has_mconv = conv_gs > 0 && l.mlp_conv_proj.is_some() && l.mlp_conv_base.is_some() && self.m_dyn_buf.is_some() && self.m_x_conv.is_some();
             let mlp_q8 = matches!(l.gate_up_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
-            let mlp_fuse = if mlp_q8 && can_fuse_q8 { 1 } else { 0 };
+            let mconv_q8 = l.mlp_conv_proj.as_ref().map(|cp| matches!(cp.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)).unwrap_or(false);
+            let mlp_fuse = if ((has_mconv && mconv_q8) || (!has_mconv && mlp_q8)) && can_fuse_q8 { 1 } else { 0 };
             unsafe {
                 ops_ext::rad_llm_post_res_rmsnorm_q8(
-                    s, x_p, proj_p as *const f32, std::ptr::null(), l.post_attn_layernorm.ptr as *const f32,
+                    s, x_p, attn_delta, std::ptr::null(), l.post_attn_layernorm.ptr as *const f32,
                     x_norm_p, xq_p, h_i, tot_i, self.rms_eps, 0.0, mlp_fuse,
                 );
-                if mlp_q8 && mlp_fuse == 0 {
-                    ops::rad_quantize_q8_1(s, x_norm_p as *const f32, xq_p, h_i, tot_i);
-                }
             }
-            l.gate_up_proj.matmul_prequant(s, xq_p, x_norm_p as *const f32, gu_p, tot)?;
+            let mlp_in_ptr = if has_mconv {
+                let cp = l.mlp_conv_proj.as_ref().unwrap();
+                let cb = l.mlp_conv_base.as_ref().unwrap();
+                let db = self.m_dyn_buf.as_ref().unwrap();
+                let xc = self.m_x_conv.as_ref().unwrap();
+                if mlp_fuse != 0 {
+                    cp.matmul_prequant(s, xq_p, x_norm_p as *const f32, db.ptr as *mut f32, tot)?;
+                } else {
+                    cp.matmul(s, x_norm_p as *const f32, xq_p, db.ptr as *mut f32, tot)?;
+                }
+                let conv_q8_ok = mlp_q8 && (self.n_embd & 31) == 0 && unsafe {
+                    ops::rad_dflash2_conv_q8(s, x_norm_p as *const f32, db.ptr as *const f32, cb.ptr as *const f32, xq_p, h_i, nm_i, conv_gs, 0, tot_i) == 0
+                };
+                if !conv_q8_ok {
+                    unsafe {
+                        ops::rad_dflash2_conv(s, x_norm_p as *const f32, db.ptr as *const f32, cb.ptr as *const f32, xc.ptr as *mut f32, h_i, nm_i, conv_gs, 0, tot_i);
+                        if mlp_q8 {
+                            ops::rad_quantize_q8_1(s, xc.ptr as *const f32, xq_p, h_i, tot_i);
+                        }
+                    }
+                }
+                xc.ptr as *const f32
+            } else {
+                if mlp_q8 && mlp_fuse == 0 {
+                    unsafe {
+                        ops::rad_quantize_q8_1(s, x_norm_p as *const f32, xq_p, h_i, tot_i);
+                    }
+                }
+                x_norm_p as *const f32
+            };
+            l.gate_up_proj.matmul_prequant(s, xq_p, mlp_in_ptr, gu_p, tot)?;
             let down_q8 = !cfg!(target_os = "macos") && matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
             if down_q8 && (self.mlp_rank & 31) == 0 {
                 unsafe {
@@ -2253,7 +3221,16 @@ impl DStreamerDrafter {
                 }
                 l.down_proj.matmul(s, act_p as *const f32, xq_p, proj_p, tot)?;
             }
-            pending_delta = true;
+            if has_mconv {
+                let cb = l.mlp_conv_base.as_ref().unwrap();
+                let db = self.m_dyn_buf.as_ref().unwrap();
+                unsafe {
+                    ops::rad_dflash2_conv_add(s, proj_p as *const f32, db.ptr as *const f32, cb.ptr as *const f32, x_p, h_i, nm_i, conv_gs, 1, tot_i);
+                }
+                pending_delta = false;
+            } else {
+                pending_delta = true;
+            }
         }
 
         let final_delta = if pending_delta { proj_p as *const f32 } else { std::ptr::null() };
@@ -2407,7 +3384,9 @@ impl DStreamerDrafter {
             return Ok(chains);
         }
 
-        let all_toks = if let Some(ref q4h) = self.q4_draft_head {
+        let all_toks = if let Some(toks) = target.try_lm_head_screen_sample_rows(hout_p as *const f32, tot, None)? {
+            toks
+        } else if let Some(ref q4h) = self.q4_draft_head {
             target.lm_head_sample_with_q4(q4h, hout_p as *const f32, tot, None)?
         } else {
             target.lm_head_sample_dev(hout_p as *const f32, tot, None)?
@@ -2433,7 +3412,8 @@ impl DStreamerDrafter {
         sample_cfg: Option<(f32, i32, f32, f32, u64)>,
         max_k: Option<usize>,
     ) -> Result<DStreamerVerifyResult> {
-        let avail = target.max_ctx.saturating_sub(target.pos + 1);
+        let pos0 = target.pos;
+        let avail = target.max_ctx.saturating_sub(pos0 + 1);
         let eff_k = max_k.unwrap_or(self.cfg.window_size).min(self.cfg.n_mask).min(avail).max(1);
         let prop = self.draft_tree_seq(0, pending_tok, target, Some(eff_k))?;
         let preds = target.verify_ubtree_sampled(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &[], sample_cfg)?;
@@ -2454,6 +3434,7 @@ impl DStreamerDrafter {
             }
         }
         target.commit_ubtree_async(&path)?;
+        self.inject_ring_accepted_dev(0, target, &path, pos0)?;
         self.observe_tokens(&accepted[1..]);
         self.observe_tokens(&[next_pending]);
         Ok(DStreamerVerifyResult {
@@ -3139,6 +4120,206 @@ mod tests {
                     }
                     let got_v = got[(t * n_head + h) * dh + d];
                     assert!((got_v - exp_v).abs() < 2e-3, "d256 t={t} h={h} d={d}: got {got_v} exp {exp_v}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_tap_ring_circular_order_invariance() {
+        let w = 16usize;
+        let total_toks = 23usize;
+        let blk_len = 8usize;
+        let n_head = 16usize;
+        let n_head_kv = 2usize;
+        let dh = 128usize;
+
+        let mut q = vec![0.0f32; blk_len * n_head * dh];
+        let mut k_blk = vec![0.0f32; blk_len * n_head_kv * dh];
+        let mut v_blk = vec![0.0f32; blk_len * n_head_kv * dh];
+        for i in 0..q.len() { q[i] = ((i as f32 * 0.05).sin()) * 0.35; }
+        for i in 0..k_blk.len() {
+            k_blk[i] = ((i as f32 * 0.09).cos()) * 0.35;
+            v_blk[i] = ((i as f32 * 0.11).sin()) * 0.5;
+        }
+        let mut lin_k = vec![0u16; w * n_head_kv * dh];
+        let mut lin_v = vec![0u16; w * n_head_kv * dh];
+        let mut ring_k = vec![0u16; w * n_head_kv * dh];
+        let mut ring_v = vec![0u16; w * n_head_kv * dh];
+        let start = total_toks - w;
+        for (li, p) in (start..total_toks).enumerate() {
+            let ri = p % w;
+            for kh in 0..n_head_kv {
+                for d in 0..dh {
+                    let kv = f32_to_f16_bits((((p * 17 + kh * 31 + d) as f32) * 0.07).sin() * 0.5);
+                    let vv = f32_to_f16_bits((((p * 19 + kh * 29 + d) as f32) * 0.13).cos() * 0.6);
+                    lin_k[(li * n_head_kv + kh) * dh + d] = kv;
+                    lin_v[(li * n_head_kv + kh) * dh + d] = vv;
+                    ring_k[(ri * n_head_kv + kh) * dh + d] = kv;
+                    ring_v[(ri * n_head_kv + kh) * dh + d] = vv;
+                }
+            }
+        }
+
+        let d_q = upload_f32(&q).unwrap();
+        let d_kb = upload_f32(&k_blk).unwrap();
+        let d_vb = upload_f32(&v_blk).unwrap();
+        let to_bytes = |v: &[u16]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
+        let d_lk = upload_bytes(to_bytes(&lin_k)).unwrap();
+        let d_lv = upload_bytes(to_bytes(&lin_v)).unwrap();
+        let d_rk = upload_bytes(to_bytes(&ring_k)).unwrap();
+        let d_rv = upload_bytes(to_bytes(&ring_v)).unwrap();
+        let d_out_lin = dev_alloc(q.len() * 4).unwrap();
+        let d_out_ring = dev_alloc(q.len() * 4).unwrap();
+
+        unsafe {
+            assert_eq!(
+                ops_ext::rad_dstreamer_attn_f16(
+                    std::ptr::null_mut(),
+                    d_q.ptr as *const f32,
+                    d_kb.ptr as *const f32,
+                    d_vb.ptr as *const f32,
+                    d_lk.ptr as *const u16,
+                    d_lv.ptr as *const u16,
+                    d_out_lin.ptr as *mut f32,
+                    w as i32,
+                    blk_len as i32,
+                    n_head as i32,
+                    n_head_kv as i32,
+                    dh as i32,
+                    w as i32,
+                    0,
+                ),
+                0
+            );
+            assert_eq!(
+                ops_ext::rad_dstreamer_attn_f16(
+                    std::ptr::null_mut(),
+                    d_q.ptr as *const f32,
+                    d_kb.ptr as *const f32,
+                    d_vb.ptr as *const f32,
+                    d_rk.ptr as *const u16,
+                    d_rv.ptr as *const u16,
+                    d_out_ring.ptr as *mut f32,
+                    w as i32,
+                    blk_len as i32,
+                    n_head as i32,
+                    n_head_kv as i32,
+                    dh as i32,
+                    w as i32,
+                    0,
+                ),
+                0
+            );
+            rad_hip::hipStreamSynchronize(std::ptr::null_mut());
+        }
+        let mut out_l = vec![0.0f32; q.len()];
+        let mut out_r = vec![0.0f32; q.len()];
+        let lr = unsafe { std::slice::from_raw_parts_mut(out_l.as_mut_ptr() as *mut u8, out_l.len() * 4) };
+        let rr = unsafe { std::slice::from_raw_parts_mut(out_r.as_mut_ptr() as *mut u8, out_r.len() * 4) };
+        dev_copy_to_host(&d_out_lin, lr).unwrap();
+        dev_copy_to_host(&d_out_ring, rr).unwrap();
+        for i in 0..out_l.len() {
+            assert!((out_l[i] - out_r[i]).abs() < 1e-4, "ring invariance mismatch at {i}: {} vs {}", out_l[i], out_r[i]);
+        }
+    }
+
+    #[test]
+    fn test_dstreamer_causal_block_attention() {
+        let kv_len = 12usize;
+        let max_ctx = 16usize;
+        let blk_len = 8usize;
+        let n_head = 16usize;
+        let n_head_kv = 2usize;
+        let dh = 128usize;
+        let group = n_head / n_head_kv;
+        let scale = 1.0f32 / (dh as f32).sqrt();
+
+        let mut q = vec![0.0f32; blk_len * n_head * dh];
+        let mut k_blk = vec![0.0f32; blk_len * n_head_kv * dh];
+        let mut v_blk = vec![0.0f32; blk_len * n_head_kv * dh];
+        let mut k_cache = vec![0u16; max_ctx * n_head_kv * dh];
+        let mut v_cache = vec![0u16; max_ctx * n_head_kv * dh];
+        for i in 0..q.len() { q[i] = ((i as f32 * 0.041).sin()) * 0.35; }
+        for i in 0..k_blk.len() {
+            k_blk[i] = ((i as f32 * 0.073).cos()) * 0.35;
+            v_blk[i] = ((i as f32 * 0.089).sin()) * 0.5;
+        }
+        for i in 0..(kv_len * n_head_kv * dh) {
+            k_cache[i] = f32_to_f16_bits(((i as f32 * 0.061).cos()) * 0.35);
+            v_cache[i] = f32_to_f16_bits(((i as f32 * 0.053).sin()) * 0.5);
+        }
+
+        let d_q = upload_f32(&q).unwrap();
+        let d_kb = upload_f32(&k_blk).unwrap();
+        let d_vb = upload_f32(&v_blk).unwrap();
+        let to_bytes = |v: &[u16]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
+        let d_kc = upload_bytes(to_bytes(&k_cache)).unwrap();
+        let d_vc = upload_bytes(to_bytes(&v_cache)).unwrap();
+        let d_out = dev_alloc(q.len() * 4).unwrap();
+
+        unsafe {
+            assert_eq!(
+                ops_ext::rad_dstreamer_attn_f16(
+                    std::ptr::null_mut(),
+                    d_q.ptr as *const f32,
+                    d_kb.ptr as *const f32,
+                    d_vb.ptr as *const f32,
+                    d_kc.ptr as *const u16,
+                    d_vc.ptr as *const u16,
+                    d_out.ptr as *mut f32,
+                    kv_len as i32,
+                    blk_len as i32,
+                    n_head as i32,
+                    n_head_kv as i32,
+                    dh as i32,
+                    max_ctx as i32,
+                    -1,
+                ),
+                0
+            );
+            rad_hip::hipStreamSynchronize(std::ptr::null_mut());
+        }
+        let mut got = vec![0.0f32; q.len()];
+        let raw = unsafe { std::slice::from_raw_parts_mut(got.as_mut_ptr() as *mut u8, got.len() * 4) };
+        dev_copy_to_host(&d_out, raw).unwrap();
+
+        for t in 0..blk_len {
+            for h in 0..n_head {
+                let kh = h / group;
+                let qh = &q[((t * n_head + h) * dh)..((t * n_head + h + 1) * dh)];
+                let mut scores = Vec::with_capacity(kv_len + t + 1);
+                let mut vs: Vec<Vec<f32>> = Vec::with_capacity(kv_len + t + 1);
+                for pos in 0..kv_len {
+                    let base = (pos * n_head_kv + kh) * dh;
+                    let mut dot = 0.0f32;
+                    let mut vv = vec![0.0f32; dh];
+                    for d in 0..dh {
+                        dot += qh[d] * crate::pt_loader::f16_to_f32_scalar(k_cache[base + d]);
+                        vv[d] = crate::pt_loader::f16_to_f32_scalar(v_cache[base + d]);
+                    }
+                    scores.push(dot * scale);
+                    vs.push(vv);
+                }
+                for j in 0..=t {
+                    let base = (j * n_head_kv + kh) * dh;
+                    let mut dot = 0.0f32;
+                    for d in 0..dh {
+                        dot += qh[d] * k_blk[base + d];
+                    }
+                    scores.push(dot * scale);
+                    vs.push(v_blk[base..base + dh].to_vec());
+                }
+                let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = scores.iter().map(|&s| (s - mx).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                for d in 0..dh {
+                    let mut exp_v = 0.0f32;
+                    for (w, vv) in exps.iter().zip(vs.iter()) {
+                        exp_v += (w / sum) * vv[d];
+                    }
+                    let got_v = got[(t * n_head + h) * dh + d];
+                    assert!((got_v - exp_v).abs() < 2e-3, "causal blk t={t} h={h} d={d}: got {got_v} exp {exp_v}");
                 }
             }
         }

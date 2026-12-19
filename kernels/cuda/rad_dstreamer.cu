@@ -91,7 +91,9 @@ __global__ void rad_dstreamer_attn_f16_d128_k(
     int lane = threadIdx.x & 31;
     int wid = threadIdx.x >> 5;
     float scale = rsqrtf((float)dh);
-    int lo = (attn_window > 0 && kv_len > attn_window) ? (kv_len - attn_window) : 0;
+    bool causal_blk = (attn_window < 0);
+    int eff_win = causal_blk ? -(attn_window + 1) : attn_window;
+    int lo = (eff_win > 0 && kv_len > eff_win) ? (kv_len - eff_win) : 0;
     int n_iters = (dh + 31) >> 5;
     const float* qh = q + ((size_t)t * n_head + h) * dh;
     float qreg[4];
@@ -128,7 +130,8 @@ __global__ void rad_dstreamer_attn_f16_d128_k(
             for (int i = 0; i < 4; ++i) o_w[i] = fmaf(o_w[i], a, b * vval[i]);
         }
     }
-    for (int j = wid; j < blk_len; j += 8) {
+    int j_end = causal_blk ? (t + 1) : blk_len;
+    for (int j = wid; j < j_end; j += 8) {
         const float* kp = k_blk + ((size_t)j * n_head_kv + kh) * dh;
         const float* vp = v_blk + ((size_t)j * n_head_kv + kh) * dh;
         float dot = 0.0f;
@@ -211,7 +214,9 @@ __global__ void rad_dstreamer_attn_f16_d256_k(
     int lane = threadIdx.x & 31;
     int wid = threadIdx.x >> 5;
     float scale = rsqrtf((float)dh);
-    int lo = (attn_window > 0 && kv_len > attn_window) ? (kv_len - attn_window) : 0;
+    bool causal_blk = (attn_window < 0);
+    int eff_win = causal_blk ? -(attn_window + 1) : attn_window;
+    int lo = (eff_win > 0 && kv_len > eff_win) ? (kv_len - eff_win) : 0;
     int n_iters = (dh + 31) >> 5;
     const float* qh = q + ((size_t)t * n_head + h) * dh;
     float qreg[8];
@@ -248,7 +253,8 @@ __global__ void rad_dstreamer_attn_f16_d256_k(
             for (int i = 0; i < 8; ++i) o_w[i] = fmaf(o_w[i], a, b * vval[i]);
         }
     }
-    for (int j = wid; j < blk_len; j += 8) {
+    int j_end = causal_blk ? (t + 1) : blk_len;
+    for (int j = wid; j < j_end; j += 8) {
         const float* kp = k_blk + ((size_t)j * n_head_kv + kh) * dh;
         const float* vp = v_blk + ((size_t)j * n_head_kv + kh) * dh;
         float dot = 0.0f;
@@ -332,7 +338,9 @@ __global__ void rad_dstreamer_attn_f16_k(
     int lane = threadIdx.x & 31;
     int wid = threadIdx.x >> 5;
     float scale = rsqrtf((float)dh);
-    int lo = (attn_window > 0 && kv_len > attn_window) ? (kv_len - attn_window) : 0;
+    bool causal_blk = (attn_window < 0);
+    int eff_win = causal_blk ? -(attn_window + 1) : attn_window;
+    int lo = (eff_win > 0 && kv_len > eff_win) ? (kv_len - eff_win) : 0;
     int n_iters = (dh + 31) >> 5;
 
     float qreg[4][8];
@@ -387,6 +395,7 @@ __global__ void rad_dstreamer_attn_f16_k(
             vval[i] = (d < dh) ? vp[d] : 0.0f;
         }
         for (int qt = 0; qt < nt; ++qt) {
+            if (causal_blk && j > t0 + qt) continue;
             float dot = 0.0f;
             for (int i = 0; i < n_iters; ++i) dot = fmaf(qreg[qt][i], kval[i], dot);
             dot = ds_warp_sum(dot);

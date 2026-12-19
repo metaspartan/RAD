@@ -2378,7 +2378,9 @@ RAD_API int rad_dstreamer_attn_f16(
     if (blk_len <= 0 || n_head <= 0 || n_head_kv <= 0 || dh <= 0) return 0;
     int group = std::max(1, n_head / n_head_kv);
     float scale = 1.0f / std::sqrt((float)dh);
-    int lo = (attn_window > 0 && kv_len > attn_window) ? (kv_len - attn_window) : 0;
+    bool causal_blk = (attn_window < 0);
+    int eff_win = causal_blk ? -(attn_window + 1) : attn_window;
+    int lo = (eff_win > 0 && kv_len > eff_win) ? (kv_len - eff_win) : 0;
     int total_work = blk_len * n_head;
     rad_cpu::parallel_for(total_work, [&](int w0, int w1) {
         std::vector<float> acc((size_t)dh);
@@ -2405,7 +2407,8 @@ RAD_API int rad_dstreamer_attn_f16(
                     for (int d = 0; d < dh; ++d) acc[d] = acc[d] * a + b * rad_cpu::f16_to_f32(vp[d]);
                 }
             }
-            for (int j = 0; j < blk_len; ++j) {
+            int j_end = causal_blk ? (t + 1) : blk_len;
+            for (int j = 0; j < j_end; ++j) {
                 const float* kp = k_blk + ((size_t)j * n_head_kv + kh) * dh;
                 const float* vp = v_blk + ((size_t)j * n_head_kv + kh) * dh;
                 float dot = 0.0f;
@@ -2456,7 +2459,9 @@ RAD_API int rad_dstreamer_attn_tq(
     };
     int group = std::max(1, n_head / n_head_kv);
     float scale = 1.0f / std::sqrt((float)dh);
-    int lo = (attn_window > 0 && kv_len > attn_window) ? (kv_len - attn_window) : 0;
+    bool causal_blk = (attn_window < 0);
+    int eff_win = causal_blk ? -(attn_window + 1) : attn_window;
+    int lo = (eff_win > 0 && kv_len > eff_win) ? (kv_len - eff_win) : 0;
     int dl = dh >> 5;
     int kw = 1 + dl * (tq_bits + 1);
     int vw = 1 + dl * tq_bits;
@@ -2530,7 +2535,8 @@ RAD_API int rad_dstreamer_attn_tq(
             std::fill(o_blk.begin(), o_blk.end(), 0.0f);
             float m_blk = -1e30f;
             float l_blk = 0.0f;
-            for (int j = 0; j < blk_len; ++j) {
+            int j_end = causal_blk ? (t + 1) : blk_len;
+            for (int j = 0; j < j_end; ++j) {
                 const float* kp = k_blk + ((size_t)j * n_head_kv + kh) * dh;
                 const float* vp = v_blk + ((size_t)j * n_head_kv + kh) * dh;
                 float dot = 0.0f;

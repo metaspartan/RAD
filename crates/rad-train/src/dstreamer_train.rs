@@ -683,6 +683,12 @@ pub fn train_dstreamer_adapter(
         feedback: cfg.feedback,
         step: Some(step_num as u64),
         tap_layers: Vec::new(),
+        tap_ring_window: 0,
+        head_dim: 0,
+        kv_heads: 0,
+        rope_theta: 0.0,
+        conv_group_size: 0,
+        causal_block: false,
     };
     std::fs::write(out_dir.join("config.json"), serde_json::to_string_pretty(&ds_cfg)?)?;
 

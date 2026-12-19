@@ -78,7 +78,9 @@ kernel void mtl_dstreamer_attn_f16_d128(
     int lane = int(tid & 31u);
     int wid = int(tid >> 5u);
     float scale = rsqrt(float(p.dh));
-    int lo = (p.attn_window > 0 && kv_len > p.attn_window) ? (kv_len - p.attn_window) : 0;
+    bool causal_blk = (p.attn_window < 0);
+    int eff_win = causal_blk ? -(p.attn_window + 1) : p.attn_window;
+    int lo = (eff_win > 0 && kv_len > eff_win) ? (kv_len - eff_win) : 0;
     int n_iters = (p.dh + 31) >> 5;
 
     float qreg[4][4];
@@ -130,7 +132,8 @@ kernel void mtl_dstreamer_attn_f16_d128(
         }
     }
 
-    for (int j = wid; j < p.blk_len; j += 4) {
+    int j_end = causal_blk ? min(p.blk_len, t0 + nt) : p.blk_len;
+    for (int j = wid; j < j_end; j += 4) {
         const device float* kp = k_blk + (ulong(j) * ulong(p.n_head_kv) + ulong(kh)) * ulong(p.dh);
         const device float* vp = v_blk + (ulong(j) * ulong(p.n_head_kv) + ulong(kh)) * ulong(p.dh);
         float k0 = (lane < p.dh) ? kp[lane] : 0.0f;
@@ -142,6 +145,7 @@ kernel void mtl_dstreamer_attn_f16_d128(
         float v2 = (lane + 64 < p.dh) ? vp[lane + 64] : 0.0f;
         float v3 = (lane + 96 < p.dh) ? vp[lane + 96] : 0.0f;
         for (int qt = 0; qt < nt; ++qt) {
+            if (causal_blk && j > t0 + qt) continue;
             float dot = fma(qreg[qt][0], k0, fma(qreg[qt][1], k1, fma(qreg[qt][2], k2, qreg[qt][3] * k3)));
             dot = simd_sum(dot);
             float nm = max(m_w[qt], dot);
@@ -210,7 +214,9 @@ kernel void mtl_dstreamer_attn_f16_d256(
     int lane = int(tid & 31u);
     int wid = int(tid >> 5u);
     float scale = rsqrt(256.0f);
-    int lo = (p.attn_window > 0 && kv_len > p.attn_window) ? (kv_len - p.attn_window) : 0;
+    bool causal_blk = (p.attn_window < 0);
+    int eff_win = causal_blk ? -(p.attn_window + 1) : p.attn_window;
+    int lo = (eff_win > 0 && kv_len > eff_win) ? (kv_len - eff_win) : 0;
     const device float4* qh4 = reinterpret_cast<const device float4*>(q + (ulong(t) * ulong(p.n_head) + ulong(h)) * 256ul);
     float4 q0 = qh4[lane * 2 + 0] * scale;
     float4 q1 = qh4[lane * 2 + 1] * scale;
@@ -239,7 +245,8 @@ kernel void mtl_dstreamer_attn_f16_d256(
         }
     }
 
-    for (int j = wid; j < p.blk_len; j += 8) {
+    int j_end = causal_blk ? (t + 1) : p.blk_len;
+    for (int j = wid; j < j_end; j += 8) {
         ulong bk_off = (ulong(j) * ulong(p.n_head_kv) + ulong(kh)) * 256ul;
         const device float4* kp4 = reinterpret_cast<const device float4*>(k_blk + bk_off);
         const device float4* vp4 = reinterpret_cast<const device float4*>(v_blk + bk_off);
@@ -308,7 +315,9 @@ kernel void mtl_dstreamer_attn_f16(
     int lane = int(tid & 31u);
     int wid = int(tid >> 5u);
     float scale = rsqrt(float(p.dh));
-    int lo = (p.attn_window > 0 && kv_len > p.attn_window) ? (kv_len - p.attn_window) : 0;
+    bool causal_blk = (p.attn_window < 0);
+    int eff_win = causal_blk ? -(p.attn_window + 1) : p.attn_window;
+    int lo = (eff_win > 0 && kv_len > eff_win) ? (kv_len - eff_win) : 0;
     const device float* qh = q + (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(p.dh);
 
     float qreg[8];
@@ -346,7 +355,8 @@ kernel void mtl_dstreamer_attn_f16(
         }
     }
 
-    for (int j = wid; j < p.blk_len; j += 4) {
+    int j_end = causal_blk ? (t + 1) : p.blk_len;
+    for (int j = wid; j < j_end; j += 4) {
         const device float* kp = k_blk + (ulong(j) * ulong(p.n_head_kv) + ulong(kh)) * ulong(p.dh);
         const device float* vp = v_blk + (ulong(j) * ulong(p.n_head_kv) + ulong(kh)) * ulong(p.dh);
         float dot = 0.0f;

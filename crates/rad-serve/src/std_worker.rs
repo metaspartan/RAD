@@ -1581,6 +1581,32 @@ pub(crate) fn run_standard_worker(
                         continue;
                     }
                 }
+            } else if dstreamer.as_ref().map(|d| d.has_tap_ring()).unwrap_or(false) && tp_ref.is_none() {
+                let ds = dstreamer.as_mut().unwrap();
+                ds.reset_ring_seq(seq);
+                match engine.prefill_tail_capture_seq(seq, &job.prompt_ids, ds.tap_ring_window()) {
+                    Ok((t, t_feats, t_start)) => {
+                        if let Err(e) = ds.inject_ring_taps_seq(seq, engine, &t_feats, t_start, prompt_n - t_start) {
+                            let msg = format!("dstreamer ring prefill error: {e}");
+                            metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                            ui.on_slot_error(seq, &msg);
+                            let _ = job.tx.send(GenEvent::Error(msg));
+                            engine.reset_seq(seq);
+                            free_seqs.push(seq);
+                            continue;
+                        }
+                        t
+                    }
+                    Err(e) => {
+                        let msg = format!("prefill error: {e}");
+                        metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                        ui.on_slot_error(seq, &msg);
+                        let _ = job.tx.send(GenEvent::Error(msg));
+                        engine.reset_seq(seq);
+                        free_seqs.push(seq);
+                        continue;
+                    }
+                }
             } else if seq == 0 && active.is_empty() && prefix_cache_enabled {
                 let mut start_pos = 0usize;
                 let mut _mf_guard: Option<Arc<rad_core::SnapBundle>> = None;
@@ -2256,6 +2282,7 @@ pub(crate) fn run_standard_worker(
                         }
                     }
                     tp_exec(tp_ref, || TpCmd::CommitUbtree { path: path.clone() }, || engine.commit_ubtree_async(&path))?;
+                    ds.inject_ring_accepted_dev(0, &engine, &path, pos0)?;
                     if used_suffix {
                         ds.observe_suffix_verdict(&mut suffix_stats, extra.len());
                     }
@@ -2818,7 +2845,9 @@ pub(crate) fn run_standard_worker(
                 ds.window_size()
             };
             let env_mk = std::env::var("RAD_DSTREAMER_MULTI_K").ok().and_then(|s| s.parse::<usize>().ok());
-            let default_mk = if engine.cfg.n_expert > 0 && n_u >= 4 {
+            let default_mk = if ds.has_tap_ring() {
+                if n_u >= 8 { base_k.min(4) } else { base_k.min(6) }
+            } else if engine.cfg.n_expert > 0 && n_u >= 4 {
                 base_k.min(2)
             } else {
                 base_k
@@ -2899,6 +2928,7 @@ pub(crate) fn run_standard_worker(
                     },
                     || engine.commit_multi_chains_async(&seqs, &offsets, &acc_lens, &acc_tokens),
                 )?;
+                ds.inject_ring_accepted_multi_dev(&engine, &seqs, &offsets, &acc_lens, &pos0s)?;
                 Ok((extras, last_preds))
             })();
             match mres {

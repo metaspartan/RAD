@@ -165,7 +165,10 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
         engine.reset();
         ds.reset_suffix();
         let mut ds_toks = Vec::with_capacity(parity_n);
-        let mut ct = engine.prefill(&pids)?;
+        let (mut ct, p_feats, p_start) = engine.prefill_tail_capture_seq(0, &pids, ds.tap_ring_window())?;
+        if ds.has_tap_ring() {
+            ds.inject_ring_taps_seq(0, &engine, &p_feats, p_start, pids.len() - p_start)?;
+        }
         ds.index_prompt(&pids, ct);
         while ds_toks.len() < ar_toks.len() {
             let remain = ar_toks.len() - ds_toks.len();
@@ -219,7 +222,10 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             let ids: Vec<i32> = tokenizer.encode(p, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().iter().map(|&x| x as i32).collect();
             engine.reset();
             ds.reset_suffix();
-            let mut ct = engine.prefill(&ids)?;
+            let (mut ct, t_feats, t_start) = engine.prefill_tail_capture_seq(0, &ids, ds.tap_ring_window())?;
+            if ds.has_tap_ring() {
+                ds.inject_ring_taps_seq(0, &engine, &t_feats, t_start, ids.len() - t_start)?;
+            }
             ds.index_prompt(&ids, ct);
             let mut gen = 0usize;
             let mut rounds = 0usize;
@@ -240,7 +246,20 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                 let avail_c = engine.max_ctx.saturating_sub(engine.pos + 1);
                 let suf_cap = max_lin.min(avail_c).saturating_sub(1);
                 let mut used_suf = false;
-                let prop = if let Some(sp) = ds.propose_suffix_adaptive(ct, None, &suf_stats, suf_cap) {
+                let prop = if ds.has_tap_ring() {
+                    if let Some(sp) = ds.propose_suffix(ct, suf_cap, 2) {
+                        used_suf = true;
+                        sp
+                    } else {
+                        let mut dp = ds.draft_tree_seq(0, ct, &mut engine, Some(win_k))?;
+                        let before_n = dp.tokens.len();
+                        ds.try_graft_suffix(&mut dp, None, &suf_stats, avail_c, max_lin.min(avail_c));
+                        if dp.tokens.len() > before_n {
+                            used_suf = true;
+                        }
+                        dp
+                    }
+                } else if let Some(sp) = ds.propose_suffix_adaptive(ct, None, &suf_stats, suf_cap) {
                     used_suf = true;
                     sp
                 } else {
@@ -249,6 +268,7 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                     dp
                 };
                 d_ms += td0.elapsed().as_secs_f64() * 1000.0;
+                let pos0 = engine.pos;
                 let tv0 = Instant::now();
                 let preds = engine.verify_ubtree(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &[])?;
                 v_ms += tv0.elapsed().as_secs_f64() * 1000.0;
@@ -274,6 +294,7 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                 }
                 let tc0 = Instant::now();
                 engine.commit_ubtree_async(&path)?;
+                ds.inject_ring_accepted_dev(0, &engine, &path, pos0)?;
                 if used_suf {
                     ds.observe_suffix_verdict(&mut suf_stats, path.len().saturating_sub(1));
                 }
@@ -761,7 +782,9 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             if let Some(ref mut ds) = ds_drafter {
                 let win_k = if opts.dstreamer_window >= 2 { opts.dstreamer_window } else { ds.window_size() };
                 let env_mk = std::env::var("RAD_DSTREAMER_MULTI_K").ok().and_then(|s| s.parse::<usize>().ok());
-                let default_mk = if engine.cfg.n_expert > 0 && b >= 4 {
+                let default_mk = if ds.has_tap_ring() {
+                    if b >= 8 { win_k.min(4) } else { win_k.min(6) }
+                } else if engine.cfg.n_expert > 0 && b >= 4 {
                     win_k.min(2)
                 } else {
                     win_k.min(8)
@@ -770,13 +793,19 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                 let mut cur_s = vec![0i32; b];
                 for u in 0..b {
                     engine.reset_seq(u);
-                    cur_s[u] = engine.prefill_seq(u, &mids)?;
+                    ds.reset_ring_seq(u);
+                    let (t0, m_feats, m_start) = engine.prefill_tail_capture_seq(u, &mids, ds.tap_ring_window())?;
+                    if ds.has_tap_ring() {
+                        ds.inject_ring_taps_seq(u, &engine, &m_feats, m_start, mids.len() - m_start)?;
+                    }
+                    cur_s[u] = t0;
                 }
                 let mut tot_s = 0usize;
                 let mut rds_s = 0usize;
                 let t2 = Instant::now();
                 let target_toks = b * 96;
                 while tot_s < target_toks {
+                    let pos0s: Vec<usize> = seqs.iter().map(|&sq| engine.seq_pos(sq)).collect();
                     let chains = ds.draft_multi(&seqs, &cur_s, &mut engine, mk)?;
                     let mut offsets = Vec::with_capacity(b);
                     let mut off = 0usize;
@@ -796,14 +825,20 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                         tot_s += n_e;
                     }
                     engine.commit_multi_chains_async(&seqs, &offsets, &acc_lens, &acc_tokens)?;
+                    ds.inject_ring_accepted_multi_dev(&engine, &seqs, &offsets, &acc_lens, &pos0s)?;
                     rds_s += 1;
                 }
                 engine.sync_stream();
                 let agg_s = tot_s as f64 / t2.elapsed().as_secs_f64();
                 let per_us = agg_s / b as f64;
                 let avg_u = tot_s as f64 / (rds_s.max(1) * b) as f64;
+                let kv_tag = if ds.has_tap_ring() {
+                    format!("{}KB fixed ring", ds.extra_kv_bytes() / 1024)
+                } else {
+                    "0B draft KV".to_string()
+                };
                 println!(
-                    "| Multi-User B={b} ({} Spec, 0B draft KV) | {:.1} agg tok/s ({:.2}x vs AR) | {:.1} tok/s/user, avg_acc={:.2}/K={mk} |",
+                    "| Multi-User B={b} ({} Spec, {kv_tag}) | {:.1} agg tok/s ({:.2}x vs AR) | {:.1} tok/s/user, avg_acc={:.2}/K={mk} |",
                     ds.mode_label(),
                     agg_s,
                     agg_s / agg.max(1e-6),
