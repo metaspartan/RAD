@@ -568,6 +568,9 @@ pub struct DStreamerDrafter {
     df2_graphs: HashMap<(usize, usize, usize), (usize, CapturedGraph)>,
     df2_graph_warmed: HashMap<(usize, usize, usize), bool>,
     df2_graph_failed: HashMap<(usize, usize, usize), bool>,
+    inj_graphs: Vec<Option<CapturedGraph>>,
+    inj_graph_warmed: Vec<bool>,
+    inj_graph_failed: Vec<bool>,
     q4_draft_head: Option<GpuLinear>,
     ring_slots: Vec<TapRingSlot>,
     ring_inj: Option<TapRingScratch>,
@@ -889,11 +892,12 @@ impl DStreamerDrafter {
             );
         }
 
+        let default_ring_w = if n_kv_heads <= 4 { 1024usize } else { 512usize };
         let tap_ring_window = std::env::var("RAD_DSTREAMER_RING_W")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(128)
-            .clamp(32, 2048);
+            .unwrap_or(default_ring_w)
+            .clamp(32, 4096);
         let env_k = std::env::var("RAD_DSTREAMER_K").ok().and_then(|s| s.parse::<usize>().ok());
         let n_mask = cfg_window.max(2);
         let window_size = env_k.unwrap_or(cfg_window).clamp(2, n_mask);
@@ -908,7 +912,7 @@ impl DStreamerDrafter {
             Some("q4") => LinearFormat::Q4_0,
             Some("q8") => LinearFormat::Q8_0,
             Some("bf16") => LinearFormat::Bf16,
-            _ => if use_q4 && n_embd >= 4096 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 },
+            _ => LinearFormat::Q8_0,
         };
 
         let tap_fc = Some(src.load_linear_gpu("fc.weight", None, fc_fmt)?);
@@ -1162,6 +1166,9 @@ impl DStreamerDrafter {
             df2_graphs: HashMap::new(),
             df2_graph_warmed: HashMap::new(),
             df2_graph_failed: HashMap::new(),
+            inj_graphs: (0..16).map(|_| None).collect(),
+            inj_graph_warmed: vec![false; 16],
+            inj_graph_failed: vec![false; 16],
             q4_draft_head,
             ring_slots: Vec::new(),
             ring_inj,
@@ -1723,6 +1730,9 @@ impl DStreamerDrafter {
             df2_graphs: HashMap::new(),
             df2_graph_warmed: HashMap::new(),
             df2_graph_failed: HashMap::new(),
+            inj_graphs: (0..16).map(|_| None).collect(),
+            inj_graph_warmed: vec![false; 16],
+            inj_graph_failed: vec![false; 16],
             q4_draft_head,
             ring_slots: Vec::new(),
             ring_inj,
@@ -1964,6 +1974,17 @@ impl DStreamerDrafter {
         self.cfg.window_size
     }
 
+    pub const RING_SINK_N: usize = 4;
+
+    #[inline]
+    pub fn ring_slot_for_pos(pos: usize, w: usize) -> usize {
+        if w <= Self::RING_SINK_N || pos < Self::RING_SINK_N {
+            pos % w.max(1)
+        } else {
+            Self::RING_SINK_N + ((pos - Self::RING_SINK_N) % (w - Self::RING_SINK_N))
+        }
+    }
+
     pub fn has_tap_ring(&self) -> bool {
         self.cfg.tap_ring_window > 0
     }
@@ -2100,7 +2121,7 @@ impl DStreamerDrafter {
             let slice = &concat_feats[(skip + off) * feat_dim..(skip + off + chunk) * feat_dim];
             let raw = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4) };
             let pos_ids: Vec<i32> = (0..chunk).map(|i| (start_p + off + i) as i32).collect();
-            let kv_ids: Vec<i32> = (0..chunk).map(|i| ((start_p + off + i) % w) as i32).collect();
+            let kv_ids: Vec<i32> = (0..chunk).map(|i| Self::ring_slot_for_pos(start_p + off + i, w) as i32).collect();
             let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, chunk * 4) };
             let kb = unsafe { std::slice::from_raw_parts(kv_ids.as_ptr() as *const u8, chunk * 4) };
             {
@@ -2193,99 +2214,165 @@ impl DStreamerDrafter {
             bail!("ring accepted path {} exceeds scratch cap {}", n_tok, cap_toks);
         }
         let n_embd_i = self.n_embd as i32;
-        let tfc = self.tap_fc.as_ref().ok_or_else(|| anyhow!("missing tap_fc for tap ring"))?;
-        let tn = self.tap_norm.as_ref().ok_or_else(|| anyhow!("missing tap_norm for tap ring"))?;
         let pos_ids: Vec<i32> = (0..n_tok).map(|i| (pos0 + i) as i32).collect();
-        let kv_ids: Vec<i32> = (0..n_tok).map(|i| ((pos0 + i) % w) as i32).collect();
+        let kv_ids: Vec<i32> = (0..n_tok).map(|i| Self::ring_slot_for_pos(pos0 + i, w) as i32).collect();
         let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, n_tok * 4) };
         let kb = unsafe { std::slice::from_raw_parts(kv_ids.as_ptr() as *const u8, n_tok * 4) };
+        let pin_ptr = self.h_pin.as_ref().map(|p| (p.ptr, p.len));
+        let copy_inj_pin = |dst: &mut DevBuf, bytes: &[u8], off: usize| -> Result<()> {
+            if !cfg!(target_os = "macos") {
+                if let Some((hp, hlen)) = pin_ptr {
+                    if off + bytes.len() <= hlen {
+                        unsafe {
+                            let hdst = (hp as *mut u8).add(off);
+                            std::ptr::copy_nonoverlapping(bytes.as_ptr(), hdst, bytes.len());
+                            if rad_hip::hipMemcpyAsync(
+                                dst.ptr,
+                                hdst as *const core::ffi::c_void,
+                                bytes.len(),
+                                rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                                s,
+                            ) == rad_hip::HIP_SUCCESS
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            Self::copy_small_h2d(dst, bytes, s)
+        };
         {
             let inj = self.ring_inj.as_mut().unwrap();
             target.gather_tree_cap_feats_to_dev(path, inj.feats.ptr as *mut f32, n_taps, s)?;
-            Self::copy_small_h2d(&mut inj.d_pos, pb, s)?;
-            Self::copy_small_h2d(&mut inj.d_kv_pos, kb, s)?;
+            copy_inj_pin(&mut inj.d_pos, pb, 1280)?;
+            copy_inj_pin(&mut inj.d_kv_pos, kb, 1536)?;
         }
-        let inj = self.ring_inj.as_ref().unwrap();
-        tfc.matmul(s, inj.feats.ptr as *const f32, inj.xq.ptr, inj.proj.ptr as *mut f32, n_tok)?;
-        let kv_q8 = matches!(self.layers[0].k_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
-        let kv_fuse = if kv_q8 && (!cfg!(target_os = "macos") || n_tok == 1) && self.n_embd <= 8192 && (self.n_embd & 31) == 0 { 1 } else { 0 };
-        unsafe {
-            ops_ext::rad_llm_post_res_rmsnorm_q8(
-                s,
-                inj.proj.ptr as *mut f32,
-                std::ptr::null(),
-                std::ptr::null(),
-                tn.ptr as *const f32,
-                inj.norm.ptr as *mut f32,
-                inj.xq.ptr,
-                n_embd_i,
-                n_tok as i32,
-                self.rms_eps,
-                0.0,
-                kv_fuse,
-            );
-            if kv_q8 && kv_fuse == 0 {
-                ops::rad_quantize_q8_1(s, inj.norm.ptr as *const f32, inj.xq.ptr, n_embd_i, n_tok as i32);
-            }
-        }
-        let slot = &self.ring_slots[seq];
-        let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 8 };
-        for (li, l) in self.layers.iter().enumerate() {
-            let mut kv_pair_done = false;
-            if n_tok >= 1
-                && n_tok <= max_pair_b
-                && matches!(l.k_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
-                && l.k_proj.fmt == l.v_proj.fmt
-                && l.k_proj.bias.is_none()
-                && l.v_proj.bias.is_none()
-            {
-                let k_arg = if l.k_proj.fmt == LinearFormat::Q8_0 { -(l.k_proj.n_in as i32) } else { l.k_proj.n_in as i32 };
-                kv_pair_done = unsafe {
-                    ops_ext::rad_llm_pair_q4_b14(
-                        s,
-                        l.k_proj.w.ptr as *const u8,
-                        l.v_proj.w.ptr as *const u8,
-                        inj.xq.ptr,
-                        inj.k.ptr as *mut f32,
-                        inj.v.ptr as *mut f32,
-                        l.k_proj.n_out as i32,
-                        l.v_proj.n_out as i32,
-                        k_arg,
-                        n_tok as i32,
-                    ) == 0
-                };
-            }
-            if !kv_pair_done {
-                l.k_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.k.ptr as *mut f32, n_tok)?;
-                l.v_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.v.ptr as *mut f32, n_tok)?;
-            }
-            let qn_ptr = l.q_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
-            let kn_ptr = l.k_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
+        let run_inj_body = |this: &Self, gs: HipStream| -> Result<()> {
+            let tfc = this.tap_fc.as_ref().ok_or_else(|| anyhow!("missing tap_fc for tap ring"))?;
+            let tn = this.tap_norm.as_ref().ok_or_else(|| anyhow!("missing tap_norm for tap ring"))?;
+            let inj = this.ring_inj.as_ref().unwrap();
+            tfc.matmul(gs, inj.feats.ptr as *const f32, inj.xq.ptr, inj.proj.ptr as *mut f32, n_tok)?;
+            let kv_q8 = matches!(this.layers[0].k_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+            let kv_fuse = if kv_q8 && (!cfg!(target_os = "macos") || n_tok == 1) && this.n_embd <= 8192 && (this.n_embd & 31) == 0 { 1 } else { 0 };
             unsafe {
-                ops_ext::rad_llm_qk_norm_rope_kv(
-                    s,
-                    inj.q_dummy.ptr as *mut f32,
-                    inj.k.ptr as *mut f32,
-                    inj.v.ptr as *const f32,
-                    qn_ptr,
-                    kn_ptr,
-                    slot.k_ring[li].ptr as *mut u16,
-                    slot.v_ring[li].ptr as *mut u16,
-                    inj.d_pos.ptr as *const i32,
-                    inj.d_kv_pos.ptr as *const i32,
+                ops_ext::rad_llm_post_res_rmsnorm_q8(
+                    gs,
+                    inj.proj.ptr as *mut f32,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    tn.ptr as *const f32,
+                    inj.norm.ptr as *mut f32,
+                    inj.xq.ptr,
+                    n_embd_i,
                     n_tok as i32,
-                    0,
-                    self.n_kv_heads as i32,
-                    self.head_dim as i32,
-                    self.head_dim as i32,
-                    (w + self.cfg.n_mask) as i32,
-                    self.rope_theta,
-                    self.rms_eps,
-                    1,
+                    this.rms_eps,
                     0.0,
-                    1,
+                    kv_fuse,
                 );
+                if kv_q8 && kv_fuse == 0 {
+                    ops::rad_quantize_q8_1(gs, inj.norm.ptr as *const f32, inj.xq.ptr, n_embd_i, n_tok as i32);
+                }
             }
+            let slot = &this.ring_slots[seq];
+            let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 8 };
+            for (li, l) in this.layers.iter().enumerate() {
+                let mut kv_pair_done = false;
+                if n_tok >= 1
+                    && n_tok <= max_pair_b
+                    && matches!(l.k_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                    && l.k_proj.fmt == l.v_proj.fmt
+                    && l.k_proj.bias.is_none()
+                    && l.v_proj.bias.is_none()
+                {
+                    let k_arg = if l.k_proj.fmt == LinearFormat::Q8_0 { -(l.k_proj.n_in as i32) } else { l.k_proj.n_in as i32 };
+                    kv_pair_done = unsafe {
+                        ops_ext::rad_llm_pair_q4_b14(
+                            gs,
+                            l.k_proj.w.ptr as *const u8,
+                            l.v_proj.w.ptr as *const u8,
+                            inj.xq.ptr,
+                            inj.k.ptr as *mut f32,
+                            inj.v.ptr as *mut f32,
+                            l.k_proj.n_out as i32,
+                            l.v_proj.n_out as i32,
+                            k_arg,
+                            n_tok as i32,
+                        ) == 0
+                    };
+                }
+                if !kv_pair_done {
+                    l.k_proj.matmul_prequant(gs, inj.xq.ptr, inj.norm.ptr as *const f32, inj.k.ptr as *mut f32, n_tok)?;
+                    l.v_proj.matmul_prequant(gs, inj.xq.ptr, inj.norm.ptr as *const f32, inj.v.ptr as *mut f32, n_tok)?;
+                }
+                let qn_ptr = l.q_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
+                let kn_ptr = l.k_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
+                unsafe {
+                    ops_ext::rad_llm_qk_norm_rope_kv(
+                        gs,
+                        inj.q_dummy.ptr as *mut f32,
+                        inj.k.ptr as *mut f32,
+                        inj.v.ptr as *const f32,
+                        qn_ptr,
+                        kn_ptr,
+                        slot.k_ring[li].ptr as *mut u16,
+                        slot.v_ring[li].ptr as *mut u16,
+                        inj.d_pos.ptr as *const i32,
+                        inj.d_kv_pos.ptr as *const i32,
+                        n_tok as i32,
+                        0,
+                        this.n_kv_heads as i32,
+                        this.head_dim as i32,
+                        this.head_dim as i32,
+                        (w + this.cfg.n_mask) as i32,
+                        this.rope_theta,
+                        this.rms_eps,
+                        1,
+                        0.0,
+                        1,
+                    );
+                }
+            }
+            Ok(())
+        };
+        let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        let mut ran_inj_graph = false;
+        if !cfg!(target_os = "macos") && !no_graph && seq == 0 && n_tok >= 1 && n_tok <= 16 {
+            let gslot = n_tok - 1;
+            if let Some(ref g) = self.inj_graphs[gslot] {
+                if g.launch_on(s).is_ok() {
+                    ran_inj_graph = true;
+                }
+            } else if !self.inj_graph_failed[gslot] {
+                if self.inj_graph_warmed[gslot] {
+                    unsafe { rad_hip::hipStreamSynchronize(s); }
+                    let mut cap_err = false;
+                    match unsafe {
+                        CapturedGraph::capture(|gs| {
+                            if run_inj_body(self, gs).is_err() {
+                                cap_err = true;
+                            }
+                        })
+                    } {
+                        Ok(g) if !cap_err => {
+                            if g.launch_on(s).is_ok() {
+                                self.inj_graphs[gslot] = Some(g);
+                                ran_inj_graph = true;
+                            } else {
+                                self.inj_graph_failed[gslot] = true;
+                            }
+                        }
+                        _ => {
+                            self.inj_graph_failed[gslot] = true;
+                        }
+                    }
+                } else {
+                    self.inj_graph_warmed[gslot] = true;
+                }
+            }
+        }
+        if !ran_inj_graph {
+            run_inj_body(self, s)?;
         }
         self.ring_slots[seq].ring_len = pos0 + n_tok;
         if seq == 0 {
@@ -2321,7 +2408,7 @@ impl DStreamerDrafter {
             for j in 0..a {
                 flat_ids.push((offsets[u] + j) as i32);
                 pos_ids.push((pos0s[u] + j) as i32);
-                kv_ids.push(((pos0s[u] + j) % w) as i32);
+                kv_ids.push(Self::ring_slot_for_pos(pos0s[u] + j, w) as i32);
             }
             user_spans.push((seqs[u], start, a));
         }
@@ -2717,7 +2804,6 @@ impl DStreamerDrafter {
         let dh_i = self.head_dim as i32;
         let rank_i = self.mlp_rank as i32;
         let can_fuse_q8 = (!cfg!(target_os = "macos") || n_mask == 1) && self.n_embd <= 8192 && (self.n_embd & 31) == 0;
-        let max_qkv_b = if cfg!(target_os = "macos") { 16 } else { 8 };
         let ring_w = self.cfg.tap_ring_window;
         let conv_gs = self.cfg.conv_group_size as i32;
 
@@ -2813,8 +2899,10 @@ impl DStreamerDrafter {
                 }
                 self.x_norm.ptr as *const f32
             };
+            let max_qkv_b = if cfg!(target_os = "macos") || l.q_proj.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+            let min_qkv_b = if l.q_proj.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
             let mut qkv_done = false;
-            if n_mask >= 2
+            if n_mask >= min_qkv_b
                 && n_mask <= max_qkv_b
                 && matches!(l.q_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
                 && l.q_proj.fmt == l.k_proj.fmt
@@ -5822,6 +5910,29 @@ mod tests {
                     assert!((got_v - exp_v).abs() < 2e-3, "causal blk t={t} h={h} d={d}: got {got_v} exp {exp_v}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ring_slot_preserves_sinks_and_bijects_tail() {
+        for &w in &[32usize, 128, 512, 1024] {
+            for pos in 0..w {
+                assert_eq!(DStreamerDrafter::ring_slot_for_pos(pos, w), pos);
+            }
+            for pos in w..w + 20_000 {
+                let s = DStreamerDrafter::ring_slot_for_pos(pos, w);
+                assert!(s >= DStreamerDrafter::RING_SINK_N && s < w, "pos={pos} w={w} s={s}");
+            }
+            let tail_n = w - DStreamerDrafter::RING_SINK_N;
+            let tail_start = 12_345usize;
+            let mut seen = vec![false; w];
+            for pos in 0..DStreamerDrafter::RING_SINK_N {
+                seen[DStreamerDrafter::ring_slot_for_pos(pos, w)] = true;
+            }
+            for pos in tail_start..tail_start + tail_n {
+                seen[DStreamerDrafter::ring_slot_for_pos(pos, w)] = true;
+            }
+            assert!(seen.iter().all(|&b| b), "ring not fully covered for w={w}");
         }
     }
 }

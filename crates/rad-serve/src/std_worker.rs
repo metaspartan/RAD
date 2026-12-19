@@ -1970,9 +1970,28 @@ pub(crate) fn run_standard_worker(
                         last_ds_ring_snap = None;
                     }
                     ds.reset_ring_seq(seq);
-                    match engine.prefill_tail_capture_seq(seq, &job.prompt_ids, ds.tap_ring_window()) {
-                        Ok((t, t_feats, t_start)) => {
-                            if let Err(e) = ds.inject_ring_taps_seq(seq, engine, &t_feats, t_start, prompt_n - t_start) {
+                    match engine.prefill_sink_tail_capture_seq(
+                        seq,
+                        &job.prompt_ids,
+                        rad_core::DStreamerDrafter::RING_SINK_N,
+                        ds.tap_ring_window(),
+                    ) {
+                        Ok((t, sink_feats, t_feats, t_start)) => {
+                            let sink_res = if !sink_feats.is_empty() {
+                                ds.inject_ring_taps_seq(
+                                    seq,
+                                    engine,
+                                    &sink_feats,
+                                    0,
+                                    rad_core::DStreamerDrafter::RING_SINK_N,
+                                )
+                            } else {
+                                Ok(())
+                            };
+                            let tail_res = sink_res.and_then(|_| {
+                                ds.inject_ring_taps_seq(seq, engine, &t_feats, t_start, prompt_n - t_start)
+                            });
+                            if let Err(e) = tail_res {
                                 let msg = format!("dstreamer ring prefill error: {e}");
                                 metrics.requests_prefilling.store(0, Ordering::Relaxed);
                                 ui.on_slot_error(seq, &msg);

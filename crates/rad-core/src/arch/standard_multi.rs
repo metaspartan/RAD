@@ -330,9 +330,20 @@ impl StandardLlm {
         tokens: &[i32],
         tail_window: usize,
     ) -> Result<(i32, Vec<f32>, usize)> {
+        let (tok, _, tail_feats, tail_start) = self.prefill_sink_tail_capture_seq(seq, tokens, 0, tail_window)?;
+        Ok((tok, tail_feats, tail_start))
+    }
+
+    pub fn prefill_sink_tail_capture_seq(
+        &mut self,
+        seq: usize,
+        tokens: &[i32],
+        sink_n: usize,
+        tail_window: usize,
+    ) -> Result<(i32, Vec<f32>, Vec<f32>, usize)> {
         if tail_window == 0 || self.anchor_tap_layers.is_empty() {
             let tok = self.prefill_seq(seq, tokens)?;
-            return Ok((tok, Vec::new(), tokens.len()));
+            return Ok((tok, Vec::new(), Vec::new(), tokens.len()));
         }
         if tokens.is_empty() {
             anyhow::bail!("empty prompt");
@@ -340,13 +351,24 @@ impl StandardLlm {
         if seq != 0 {
             self.swap_slot_with_zero(seq);
         }
-        let res = (|| -> Result<(i32, Vec<f32>, usize)> {
+        let res = (|| -> Result<(i32, Vec<f32>, Vec<f32>, usize)> {
             self.reset();
             let total = tokens.len();
-            let tail_start = total.saturating_sub(tail_window);
+            let keep_sinks = if total > tail_window && sink_n > 0 && tail_window > sink_n {
+                sink_n
+            } else {
+                0
+            };
+            let tail_cap = tail_window.saturating_sub(keep_sinks);
+            let tail_start = total.saturating_sub(tail_cap);
             let tail_n = total - tail_start;
             let n_cap = self.anchor_tap_layers.len();
             let n_embd = self.cfg.n_embd;
+            let mut sink_feats = if keep_sinks > 0 {
+                vec![0.0f32; keep_sinks * n_cap * n_embd]
+            } else {
+                Vec::new()
+            };
             let mut tail_feats = vec![0.0f32; tail_n * n_cap * n_embd];
             let mut off = 0usize;
             while off < total {
@@ -354,30 +376,47 @@ impl StandardLlm {
                 let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
                 let is_last = off + chunk == total;
                 self.skip_last_layer_tail = if !is_last { 2 } else { 1 };
-                if off + chunk > tail_start {
+                let need_sink = keep_sinks > 0 && off < keep_sinks;
+                let need_tail = off + chunk > tail_start;
+                if need_sink || need_tail {
                     let mut cap: Vec<(usize, Vec<f32>)> = self
                         .anchor_tap_layers
                         .iter()
                         .map(|&lid| (lid + 1, Vec::new()))
                         .collect();
                     self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
-                    let r0 = tail_start.saturating_sub(off);
-                    for r in r0..chunk {
-                        let dst_tok = (off + r) - tail_start;
-                        let dst_base = dst_tok * n_cap * n_embd;
-                        for (ci, (_, buf)) in cap.iter().enumerate() {
-                            if buf.len() >= (r + 1) * n_embd {
-                                tail_feats[dst_base + ci * n_embd..dst_base + (ci + 1) * n_embd]
-                                    .copy_from_slice(&buf[r * n_embd..(r + 1) * n_embd]);
+                    if need_sink {
+                        let s_end = keep_sinks.min(off + chunk);
+                        for p in off..s_end {
+                            let r = p - off;
+                            let dst_base = p * n_cap * n_embd;
+                            for (ci, (_, buf)) in cap.iter().enumerate() {
+                                if buf.len() >= (r + 1) * n_embd {
+                                    sink_feats[dst_base + ci * n_embd..dst_base + (ci + 1) * n_embd]
+                                        .copy_from_slice(&buf[r * n_embd..(r + 1) * n_embd]);
+                                }
                             }
                         }
                     }
-                    if is_last {
-                        if let Some(ref mut dst) = self.d_anchor_taps {
-                            let last_base = (tail_n - 1) * n_cap * n_embd;
-                            let slice = &tail_feats[last_base..last_base + n_cap * n_embd];
-                            let fb = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4) };
-                            dev_copy_from(dst, fb, Some(self.stream))?;
+                    if need_tail {
+                        let r0 = tail_start.saturating_sub(off);
+                        for r in r0..chunk {
+                            let dst_tok = (off + r) - tail_start;
+                            let dst_base = dst_tok * n_cap * n_embd;
+                            for (ci, (_, buf)) in cap.iter().enumerate() {
+                                if buf.len() >= (r + 1) * n_embd {
+                                    tail_feats[dst_base + ci * n_embd..dst_base + (ci + 1) * n_embd]
+                                        .copy_from_slice(&buf[r * n_embd..(r + 1) * n_embd]);
+                                }
+                            }
+                        }
+                        if is_last {
+                            if let Some(ref mut dst) = self.d_anchor_taps {
+                                let last_base = (tail_n - 1) * n_cap * n_embd;
+                                let slice = &tail_feats[last_base..last_base + n_cap * n_embd];
+                                let fb = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4) };
+                                dev_copy_from(dst, fb, Some(self.stream))?;
+                            }
                         }
                     }
                 } else {
@@ -388,7 +427,7 @@ impl StandardLlm {
             }
             let last_chunk_len = ((total - 1) % self.max_batch) + 1;
             let tok = self.compute_last_logits_and_argmax(last_chunk_len - 1)?;
-            Ok((tok, tail_feats, tail_start))
+            Ok((tok, sink_feats, tail_feats, tail_start))
         })();
         if seq != 0 {
             self.swap_slot_with_zero(seq);
