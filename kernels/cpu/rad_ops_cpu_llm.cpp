@@ -2335,4 +2335,209 @@ RAD_API int rad_llm_dsv41_mqa_attn(
 }
 
 extern "C" void rad_llm_precompute_shared_gate(void*, const float*, const float*, int, int) {}
+
+static void cpu_janght_fwht_inplace(float* v, int k, int blk) {
+    float inv = 1.0f / std::sqrt((float)blk);
+    for (int base = 0; base + blk <= k; base += blk) {
+        for (int len = 1; len < blk; len <<= 1) {
+            for (int i = 0; i < blk; i += (len << 1)) {
+                for (int j = 0; j < len; ++j) {
+                    float a = v[base + i + j];
+                    float b = v[base + i + j + len];
+                    v[base + i + j] = a + b;
+                    v[base + i + j + len] = a - b;
+                }
+            }
+        }
+        for (int i = 0; i < blk; ++i) v[base + i] *= inv;
+    }
+}
+
+static inline uint32_t cpu_jangt_words_for_k(int k, int bits_x2) {
+    uint32_t t_last = (uint32_t)(k / 2) - 1u;
+    uint32_t b2 = (uint32_t)bits_x2;
+    uint32_t off = t_last * b2 - ((b2 & 1u) ? (t_last & 1u) : 0u);
+    return ((off + 12u + 31u) / 32u) + 1u;
+}
+
+int rad_jangt_gemm_f32(
+    void*,
+    const uint32_t* jt_packed,
+    const float* jt_scale,
+    const float* jt_su,
+    const float* jt_cs,
+    const int32_t* jt_ocol,
+    const uint16_t* jt_wout,
+    const float* x,
+    float* y,
+    int n,
+    int k,
+    int b,
+    int bits_x2,
+    int n_out
+) {
+    if (n <= 0 || k <= 0 || b <= 0 || bits_x2 < 2 || bits_x2 > 6) return -1;
+    static const uint32_t kMult[5] = {590428815u, 2124823417u, 636231159u, 636231159u, 668265263u};
+    static const uint32_t kMu0[5] = {975997952u, 3104522240u, 3137594880u, 3137594880u, 3089367040u};
+    static const uint32_t kMu1[5] = {973625856u, 972209152u, 3158043328u, 3158043328u, 983143936u};
+    static const uint32_t kIsd0[5] = {1066498029u, 1066498020u, 1066498050u, 1066498050u, 1066498020u};
+    static const uint32_t kIsd1[5] = {1066470590u, 1066437080u, 1066506414u, 1066506414u, 1066489146u};
+    int ridx = bits_x2 - 2;
+    uint32_t mult = kMult[ridx];
+    float mu0, mu1, isd0, isd1;
+    std::memcpy(&mu0, &kMu0[ridx], 4);
+    std::memcpy(&mu1, &kMu1[ridx], 4);
+    std::memcpy(&isd0, &kIsd0[ridx], 4);
+    std::memcpy(&isd1, &kIsd1[ridx], 4);
+    uint32_t words = cpu_jangt_words_for_k(k, bits_x2);
+    std::vector<float> x_rot((size_t)b * (size_t)k);
+    for (int m = 0; m < b; ++m) {
+        const float* xm = x + (size_t)m * k;
+        float* xr = x_rot.data() + (size_t)m * k;
+        for (int c = 0; c < k; ++c) {
+            float mult_c = (jt_su ? jt_su[c] : 1.0f) * (jt_cs ? jt_cs[c] : 1.0f);
+            xr[c] = xm[c] * mult_c;
+        }
+        if (jt_ocol && n_out > 0) {
+            for (int oj = 0; oj < n_out; ++oj) {
+                int col = jt_ocol[oj];
+                if (col >= 0 && col < k) xr[col] = 0.0f;
+            }
+        }
+        cpu_janght_fwht_inplace(xr, k, 128);
+    }
+    int n_steps = k / 2;
+    uint32_t b2 = (uint32_t)bits_x2;
+    rad_cpu::parallel_for(n, [&](int r0, int r1) {
+        for (int row = r0; row < r1; ++row) {
+            const uint32_t* wp = jt_packed + (size_t)row * words;
+            float sc = jt_scale[row];
+            for (int m = 0; m < b; ++m) {
+                const float* xr = x_rot.data() + (size_t)m * k;
+                const float* xm = x + (size_t)m * k;
+                float acc = 0.0f;
+                for (int t = 0; t < n_steps; ++t) {
+                    uint32_t bit = (uint32_t)t * b2 - ((b2 & 1u) ? ((uint32_t)t & 1u) : 0u);
+                    uint32_t wi = bit >> 5;
+                    uint32_t sh = bit & 31u;
+                    uint32_t st = wp[wi] >> sh;
+                    if (sh + 12u > 32u && wi + 1u < words) st |= wp[wi + 1u] << (32u - sh);
+                    st &= 4095u;
+                    uint32_t pat = ((st * mult) & 0x8fff8fffu) | 0x30003000u;
+                    float w0 = (rad_cpu::f16_to_f32((uint16_t)(pat & 0xffffu)) - mu0) * isd0;
+                    float w1 = (rad_cpu::f16_to_f32((uint16_t)(pat >> 16)) - mu1) * isd1;
+                    acc += xr[2 * t] * w0 + xr[2 * t + 1] * w1;
+                }
+                float val = acc * sc;
+                if (jt_ocol && jt_wout && n_out > 0) {
+                    const uint16_t* wo = jt_wout + (size_t)row * n_out;
+                    for (int oj = 0; oj < n_out; ++oj) {
+                        int col = jt_ocol[oj];
+                        if (col >= 0 && col < k) val += xm[col] * rad_cpu::f16_to_f32(wo[oj]);
+                    }
+                }
+                y[(size_t)m * n + row] = val;
+            }
+        }
+    });
+    return 0;
+}
+
+int rad_jangh_gemm_f32(
+    void*,
+    const uint32_t* tq2_packed,
+    const uint16_t* tq2_scales,
+    const float* x,
+    float* y,
+    int n,
+    int k,
+    int b,
+    int bits
+) {
+    if (n <= 0 || k <= 0 || b <= 0 || bits < 2 || bits > 4) return -1;
+    static const double kAlpha[5] = {0.0, 0.0, 0.8929999999999999, 0.47124999999999995, 0.2405};
+    static const double kBeta[5] = {0.0, 0.0, 0.05065, 0.011599999999999997, 0.002100000000000002};
+    float levels[16];
+    int nl = 1 << bits;
+    double half = 0.5 * (double)(nl - 1);
+    for (int q = 0; q < nl; ++q) {
+        double u = (double)q - half;
+        levels[q] = (float)(u * (kAlpha[bits] + kBeta[bits] * u * u));
+    }
+    int words = (k * bits) / 32;
+    uint32_t mask = (1u << bits) - 1u;
+    std::vector<float> x_rot((size_t)b * (size_t)k);
+    for (int m = 0; m < b; ++m) {
+        std::memcpy(x_rot.data() + (size_t)m * k, x + (size_t)m * k, (size_t)k * sizeof(float));
+        cpu_janght_fwht_inplace(x_rot.data() + (size_t)m * k, k, 32);
+    }
+    rad_cpu::parallel_for(n, [&](int r0, int r1) {
+        for (int row = r0; row < r1; ++row) {
+            const uint32_t* wp = tq2_packed + (size_t)row * words;
+            float sc = rad_cpu::f16_to_f32(tq2_scales[row]);
+            for (int m = 0; m < b; ++m) {
+                const float* xr = x_rot.data() + (size_t)m * k;
+                float acc = 0.0f;
+                for (int c = 0; c < k; ++c) {
+                    uint32_t bit = (uint32_t)(c * bits);
+                    uint32_t wi = bit >> 5;
+                    uint32_t sh = bit & 31u;
+                    uint32_t q = wp[wi] >> sh;
+                    if (sh + (uint32_t)bits > 32u && (int)wi + 1 < words) q |= wp[wi + 1u] << (32u - sh);
+                    acc += xr[c] * levels[q & mask];
+                }
+                y[(size_t)m * n + row] = acc * sc;
+            }
+        }
+    });
+    return 0;
+}
+
+int rad_affine_g64_gemm_f32(
+    void*,
+    const uint32_t* weight,
+    const uint16_t* scales_bf16,
+    const uint16_t* biases_bf16,
+    const float* x,
+    float* y,
+    int n,
+    int k,
+    int b,
+    int bits
+) {
+    if (n <= 0 || k <= 0 || b <= 0 || (bits != 6 && bits != 8)) return -1;
+    int groups = k / 64;
+    int row_words = (k * bits) / 32;
+    uint32_t mask = (1u << bits) - 1u;
+    rad_cpu::parallel_for(n, [&](int r0, int r1) {
+        for (int row = r0; row < r1; ++row) {
+            const uint32_t* wr = weight + (size_t)row * row_words;
+            const uint16_t* scr = scales_bf16 + (size_t)row * groups;
+            const uint16_t* bir = biases_bf16 + (size_t)row * groups;
+            for (int m = 0; m < b; ++m) {
+                const float* xm = x + (size_t)m * k;
+                float acc = 0.0f;
+                for (int g = 0; g < groups; ++g) {
+                    uint32_t su = ((uint32_t)scr[g]) << 16;
+                    uint32_t bu = ((uint32_t)bir[g]) << 16;
+                    float s, bi;
+                    std::memcpy(&s, &su, 4);
+                    std::memcpy(&bi, &bu, 4);
+                    for (int i = 0; i < 64; ++i) {
+                        int c = g * 64 + i;
+                        uint32_t bit = (uint32_t)(c * bits);
+                        uint32_t wi = bit >> 5;
+                        uint32_t sh = bit & 31u;
+                        uint32_t q = wr[wi] >> sh;
+                        if (sh + (uint32_t)bits > 32u && (int)wi + 1 < row_words) q |= wr[wi + 1u] << (32u - sh);
+                        float wv = (float)(q & mask) * s + bi;
+                        acc += xm[c] * wv;
+                    }
+                }
+                y[(size_t)m * n + row] = acc;
+            }
+        }
+    });
+    return 0;
+}
 }

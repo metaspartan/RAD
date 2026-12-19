@@ -26,6 +26,7 @@ files = [
     "rad_sg_gdn_chunk.metal",
     "rad_qsa.metal",
     "rad_3d.metal",
+    "rad_janght.metal",
 ]
 parts = []
 for f in files:
@@ -61,6 +62,7 @@ SRCS=(
     rad_ops_flux_nax.mm
     rad_ops_qsa.mm
     rad_ops_3d.mm
+    rad_ops_janght.mm
 )
 
 PIDS=()

@@ -81,6 +81,8 @@ struct Cli {
     expert_top_p: Option<f32>,
     #[arg(long)]
     engram_host_rank: Option<usize>,
+    #[arg(long, default_value_t = 0)]
+    weights_rank: usize,
 }
 
 fn run_bench_exl3(model_dir: &PathBuf, comm: &mut Tp2Comm) -> Result<()> {
@@ -307,6 +309,66 @@ fn worker_loop(eng: &mut Dsv41Engine, comm: &mut Tp2Comm) -> Result<()> {
                 comm.broadcast_i32_vec(&mut flat)?;
                 let m = flat[0] as usize;
                 let _ = eng.score_prompt_logprobs_chunk(&flat[1..1 + m], &flat[1 + m..1 + 2 * m], comm)?;
+            }
+            21 => {
+                let mut flat = Vec::new();
+                comm.broadcast_i32_vec(&mut flat)?;
+                let main_len = flat[0] as usize;
+                let fork_depth = flat[1] as usize;
+                let _ = eng.step_batch_tree(&flat[2..], main_len, fork_depth, comm)?;
+            }
+            22 => {
+                let mut cargs = [0u32; 3];
+                comm.broadcast_u32_array(&mut cargs)?;
+                eng.copy_kv_rows_all_layers(cargs[0] as i32, cargs[1] as i32, cargs[2] as i32)?;
+            }
+            23 => {
+                let mut hargs = [0u32; 1];
+                comm.broadcast_u32_array(&mut hargs)?;
+                eng.hfd_reset_slot(hargs[0] as usize);
+            }
+            24 => {
+                let mut hargs = [0u32; 4];
+                comm.broadcast_u32_array(&mut hargs)?;
+                eng.hfd_update_miss(hargs[0] as usize, hargs[1] as i32, hargs[2] as i32, hargs[3] as i32);
+            }
+            25 => {
+                let mut flat = Vec::new();
+                comm.broadcast_i32_vec(&mut flat)?;
+                let n_blk = flat[0] as usize;
+                let anchor = flat[1];
+                let pref = &flat[2..];
+                let _ = eng.draft_dspark_prefix(anchor, pref, &[], n_blk, comm)?;
+            }
+            26 => {
+                comm.broadcast_i32_vec(&mut toks)?;
+                eng.step_batch_no_head_shrink(&toks, comm)?;
+            }
+            27 => {
+                let mut flat = Vec::new();
+                comm.broadcast_i32_vec(&mut flat)?;
+                eng.warm_engram_flat(&flat);
+            }
+            28 => {
+                let mut pargs = [0u32; 6];
+                comm.broadcast_u32_array(&mut pargs)?;
+                eng.pos = pargs[0] as usize;
+                if let Some(ref mut mtp) = eng.mtp {
+                    mtp.last_ctx_row = pargs[1] as usize;
+                }
+                eng.warm_engram_one([pargs[2] as i32, pargs[3] as i32, pargs[4] as i32, pargs[5] as i32]);
+            }
+            29 => {
+                let mut flat = Vec::new();
+                comm.broadcast_i32_vec(&mut flat)?;
+                let m = flat[0] as usize;
+                let main_len = flat[1] as usize;
+                let tokens = &flat[2..2 + m];
+                let pos_off = &flat[2 + m..2 + 2 * m];
+                let anc_mask: Vec<u32> = flat[2 + 2 * m..2 + 3 * m].iter().map(|&v| v as u32).collect();
+                let comp_lim_off = &flat[2 + 3 * m..2 + 4 * m];
+                let parent_row = &flat[2 + 4 * m..2 + 5 * m];
+                let _ = eng.step_batch_tree_multi(tokens, main_len, pos_off, &anc_mask, comp_lim_off, parent_row, comm)?;
             }
             99 => break,
             _ => {}
@@ -781,6 +843,7 @@ fn main() -> Result<()> {
         Some(ref addr) => Tp2Comm::connect(cli.rank, addr)?,
         None => Tp2Comm::single(),
     };
+    comm.set_weights_rank(cli.weights_rank);
     if cli.bench_exl3 {
         run_bench_exl3(&cli.model, &mut comm)?;
     }

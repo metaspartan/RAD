@@ -959,7 +959,7 @@ void rad_cuda_mqa_attn_sink_causal_multi_f16(
         );
         return;
     }
-    if ((n_heads % 16) == 0 && M >= 4) {
+    if ((n_heads % 16) == 0 && M >= 1) {
         mqa_flash_mma_causal_multi_f16_k<1><<<dim3(n_heads / 16, M), 256, 0, stream>>>(
             q, k_cache, comp_kv, attn_sink, out, n_heads, d_slot_base, d_pos,
             slot_ctx, raw_ring, sliding_window, comp_ratio, scale, rope_dim, rope_theta, rope_orig

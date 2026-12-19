@@ -1,5 +1,5 @@
 use crate::engine::{build_sampling_dist, sample_from_dist, verify_coupled_gumbel_token, Dsv41Engine, SamplingParams, SW_SLOT_RING};
-use crate::mtp::{ngram_draft_cfg, prediction_draft};
+use crate::mtp::prediction_draft;
 use crate::server::{RadMetrics, ServeEvent, ServeJob};
 use crate::vision;
 use rad_cuda::comm::Tp2Comm;
@@ -464,7 +464,7 @@ pub fn run_scheduler_loop(
     } else {
         eng.max_ctx
     };
-    let max_slots = (eng.max_ctx / slot_ctx).clamp(1, 8);
+    let max_slots = (eng.max_ctx / slot_ctx).clamp(1, crate::engine::MAX_KV_SLOTS);
     let env_multi_k: Option<usize> = std::env::var("RAD_MULTI_MTP_K").ok().and_then(|s| s.parse().ok());
     let disable_multi_mtp = std::env::var("RAD_NO_MULTI_MTP").map(|v| v == "1").unwrap_or(false);
     let interleave_chunk = std::env::var("RAD_PREFILL_INTERLEAVE")
@@ -586,7 +586,7 @@ pub fn run_scheduler_loop(
                         }
                     }
                 } else {
-                    let sw = eng.cfg.text_config.sliding_window.max(256);
+                    let sw = 2560usize;
                     let need_mtp = n.saturating_sub(chunk_end) < sw;
                     let cmd = if need_mtp { 1u32 } else { 7u32 };
                     let step_res = comm
@@ -1095,12 +1095,12 @@ pub fn run_scheduler_loop(
             && active.iter().all(|r| r.mtp_synced && r.pos + 8 < r.ctx_limit);
         if can_multi_mtp {
             let blk = eng.cfg.text_config.dspark_block_size.max(2).min(8);
-            let default_k = if m <= 2 {
+            let default_k = if eng.mtp.as_ref().and_then(|mt| mt.conf_head.as_ref()).is_some() {
                 (blk + 1).min(6)
             } else if m <= 4 {
-                (blk + 1).min(4)
+                (blk + 1).min(6)
             } else {
-                (blk + 1).min(3)
+                (blk + 1).min(4)
             };
             let k_ver = env_multi_k.unwrap_or(default_k).clamp(2, blk + 1);
             let bases: Vec<i32> = active.iter().map(|r| r.base as i32).collect();
@@ -1108,18 +1108,24 @@ pub fn run_scheduler_loop(
             let mut pre_ngrams: Vec<Option<Vec<i32>>> = Vec::with_capacity(m);
             let mut all_ng = true;
             for r in active.iter() {
-                let ng = prediction_draft(&r.pred_ids, &r.history, r.next_tok, k_ver)
-                    .filter(|v| v.len() >= k_ver)
-                    .or_else(|| ngram_draft_cfg(&r.history, r.next_tok, k_ver, false).filter(|v| v.len() >= k_ver));
+                let ng = prediction_draft(&r.pred_ids, &r.history, r.next_tok, 12)
+                    .filter(|v| v.len() >= 4)
+                    .or_else(|| {
+                        crate::mtp::sam_probe_with_dv(&r.history, r.next_tok, 12, false)
+                            .filter(|(v, dv)| *dv && v.len() >= 4)
+                            .map(|(v, _)| v)
+                    });
                 if ng.is_none() {
                     all_ng = false;
                 }
                 pre_ngrams.push(ng);
             }
             let any_sampled = active.iter().any(|r| r.job.sampling.needs_sampling());
-            let (drafts, _q_dists): (Vec<Vec<i32>>, Vec<Vec<Vec<(i32, f32)>>>) = if all_ng {
+            let t_mdraft = Instant::now();
+            let has_ng: Vec<bool> = pre_ngrams.iter().map(|ng| ng.is_some()).collect();
+            let (mut drafts, mut _q_dists): (Vec<Vec<i32>>, Vec<Vec<Vec<(i32, f32)>>>) = if all_ng {
                 (
-                    pre_ngrams.into_iter().map(|ng| ng.unwrap()[..k_ver].to_vec()).collect(),
+                    pre_ngrams.into_iter().map(|ng| ng.unwrap()).collect(),
                     vec![Vec::new(); m],
                 )
             } else if any_sampled {
@@ -1149,16 +1155,14 @@ pub fn run_scheduler_loop(
                 };
                 for (u, ng) in pre_ngrams.into_iter().enumerate() {
                     if let Some(v) = ng {
-                        d[u] = v[..k_ver].to_vec();
+                        d[u] = v;
                         q[u].clear();
-                    } else {
-                        d[u].truncate(k_ver);
-                        q[u].truncate(k_ver - 1);
                     }
                 }
                 (d, q)
             } else {
                 let anchors: Vec<i32> = active.iter().map(|r| r.next_tok).collect();
+                eng.multi_histories = active.iter().map(|r| r.history.clone()).collect();
                 let draft_res = eng.draft_dspark_multi_synced(&anchors, &bases, &poss, step_ctx, k_ver - 1, &mut comm);
                 let mut d = match draft_res {
                     Ok(d) => d,
@@ -1173,21 +1177,39 @@ pub fn run_scheduler_loop(
                 };
                 for (u, ng) in pre_ngrams.into_iter().enumerate() {
                     if let Some(v) = ng {
-                        d[u] = v[..k_ver].to_vec();
-                    } else {
-                        d[u].truncate(k_ver);
+                        d[u] = v;
                     }
                 }
                 (d, vec![Vec::new(); m])
             };
-            let mut ver_toks = Vec::with_capacity(m * k_ver);
-            let mut ver_bases = Vec::with_capacity(m * k_ver);
-            let mut ver_pos = Vec::with_capacity(m * k_ver);
-            let mut ver_ctx: Vec<[i32; 4]> = Vec::with_capacity(m * k_ver);
+            let mdraft_ms = t_mdraft.elapsed().as_secs_f32() * 1000.0;
+            if !all_ng && env_multi_k.is_none() {
+                let hists: Vec<&[i32]> = active.iter().map(|r| r.history.as_slice()).collect();
+                eng.plan_multi_knapsack(&mut drafts, &mut _q_dists, &hists, &has_ng, k_ver, mdraft_ms);
+            } else {
+                for u in 0..m {
+                    drafts[u].truncate(k_ver);
+                    _q_dists[u].truncate(drafts[u].len().saturating_sub(1));
+                }
+            }
+            let mut ver_offs = Vec::with_capacity(m);
+            let mut ver_lens = Vec::with_capacity(m);
+            let mut tot_ver = 0usize;
+            for u in 0..m {
+                ver_offs.push(tot_ver);
+                let ku = drafts[u].len().max(1);
+                ver_lens.push(ku);
+                tot_ver += ku;
+            }
+            let mut ver_toks = Vec::with_capacity(tot_ver);
+            let mut ver_bases = Vec::with_capacity(tot_ver);
+            let mut ver_pos = Vec::with_capacity(tot_ver);
+            let mut ver_ctx: Vec<[i32; 4]> = Vec::with_capacity(tot_ver);
             for u in 0..m {
                 let h = &active[u].history;
                 let hl = h.len();
-                for j in 0..k_ver {
+                let ku = ver_lens[u];
+                for j in 0..ku {
                     let mut c = [-1i32; 4];
                     for back in 0..4usize {
                         c[back] = if back <= j {
@@ -1204,27 +1226,31 @@ pub fn run_scheduler_loop(
                 }
             }
             eng.multi_engram_ctx = ver_ctx;
+            let mg_before = eng.total_graph_count();
+            let t_mver = Instant::now();
             let preds: Vec<i32> = if any_sampled {
                 match eng.step_multi_topk_synced(&ver_toks, &ver_bases, &ver_pos, step_ctx, &mut comm) {
                     Ok(rows) => {
-                        let mut sampled = vec![eos; m * k_ver];
+                        let mut sampled = vec![eos; tot_ver];
                         for (u, r) in active.iter().enumerate() {
                             let tail = if r.cycle_start <= r.gen_ids.len() { &r.gen_ids[r.cycle_start..] } else { &r.gen_ids };
                             let mut rolling: Vec<u32> = tail.iter().copied().collect();
-                            for j in 0..k_ver {
+                            let off = ver_offs[u];
+                            let ku = ver_lens[u];
+                            for j in 0..ku {
                                 let step_ban = rad_http::detect_loop_next_token(&rolling).map(|t| t as i32);
                                 let step_seed = r.seed.wrapping_add((r.pos + j) as u64);
-                                let p_dist = build_sampling_dist(&rows[u * k_ver + j], &rolling, step_ban, &r.job.sampling);
-                                if j + 1 < k_ver {
+                                let p_dist = build_sampling_dist(&rows[off + j], &rolling, step_ban, &r.job.sampling);
+                                if j + 1 < ku {
                                     let (ok, picked) = verify_coupled_gumbel_token(&p_dist, drafts[u][j + 1], step_seed);
-                                    sampled[u * k_ver + j] = picked;
+                                    sampled[off + j] = picked;
                                     rolling.push(picked as u32);
                                     if !ok {
                                         break;
                                     }
                                 } else {
                                     let bonus = sample_from_dist(&p_dist, step_seed);
-                                    sampled[u * k_ver + j] = bonus;
+                                    sampled[off + j] = bonus;
                                     rolling.push(bonus as u32);
                                 }
                             }
@@ -1253,14 +1279,19 @@ pub fn run_scheduler_loop(
                     }
                 }
             };
+            if eng.total_graph_count() == mg_before {
+                eng.observe_verify_ms_batch(tot_ver, m, t_mver.elapsed().as_secs_f32() * 1000.0);
+            }
             let mut max_pos = 0usize;
             let mut done_list: Vec<(usize, &'static str)> = Vec::new();
             let mut tot_drafted = 0u64;
             let mut tot_accepted = 0u64;
             for (u, r) in active.iter_mut().enumerate() {
                 r.dsa_valid = false;
+                let off = ver_offs[u];
+                let ku = ver_lens[u];
                 let rem_emit = r.job.max_tokens.saturating_sub(r.gen_ids.len()).max(1);
-                let acc_lim = k_ver.min(rem_emit);
+                let acc_lim = ku.min(rem_emit);
                 let mut n_acc = 1usize;
                 let ign_eos = r.job.ignore_eos;
                 let think_budget = if r.job.enable_thinking && !ign_eos && r.job.max_tokens >= 256 {
@@ -1269,7 +1300,7 @@ pub fn run_scheduler_loop(
                     usize::MAX
                 };
                 for j in 0..(acc_lim - 1) {
-                    let p = preds[u * k_ver + j];
+                    let p = preds[off + j];
                     if !ign_eos && p == eos {
                         break;
                     }
@@ -1279,8 +1310,23 @@ pub fn run_scheduler_loop(
                         break;
                     }
                 }
-                let last_pred = preds[u * k_ver + n_acc - 1];
-                tot_drafted += (k_ver - 1) as u64;
+                let last_pred = preds[off + n_acc - 1];
+                if !any_sampled && !has_ng[u] {
+                    if let Some(logits) = eng.last_multi_logits.get(u).cloned() {
+                        if !logits.is_empty() && ku > 1 {
+                            eng.observe_platt_conf(&logits, ku - 1, n_acc);
+                        }
+                    }
+                }
+                if !any_sampled && !has_ng[u] && n_acc < ku {
+                    let mi_m = n_acc - 1;
+                    let pt = drafts[u][mi_m];
+                    let dt = drafts[u][mi_m + 1];
+                    let hfd_s = (r.base / step_ctx.max(1)).min(3);
+                    let _ = comm.broadcast_cmd_u32s(24u32, &[hfd_s as u32, pt as u32, last_pred as u32, dt as u32]);
+                    eng.hfd_update_miss(hfd_s, pt, last_pred, dt);
+                }
+                tot_drafted += (ku - 1) as u64;
                 tot_accepted += (n_acc - 1) as u64;
                 for j in 0..n_acc {
                     r.history.push(drafts[u][j]);
@@ -1374,6 +1420,21 @@ pub fn run_scheduler_loop(
             for &(idx, reason) in done_list.iter().rev() {
                 let req = active.remove(idx);
                 finish_req(req, reason, &mut slot_caches, slot_ctx, &mut tick, &metrics);
+            }
+            if !eng.engram_layers.is_empty() && !active.is_empty() {
+                let mut wflat = Vec::with_capacity(active.len() * 4);
+                for r in &active {
+                    let hl = r.history.len();
+                    wflat.push(r.next_tok);
+                    wflat.push(if hl >= 1 { r.history[hl - 1] } else { -1 });
+                    wflat.push(if hl >= 2 { r.history[hl - 2] } else { -1 });
+                    wflat.push(if hl >= 3 { r.history[hl - 3] } else { -1 });
+                }
+                if eng.engram_host_rank == 0 {
+                    eng.warm_engram_flat(&wflat);
+                } else {
+                    let _ = comm.broadcast_cmd_i32_vec(27u32, &wflat);
+                }
             }
             continue;
         }
