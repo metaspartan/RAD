@@ -1822,12 +1822,17 @@ textarea:focus, input:focus, select:focus {
 .inp-sel-sm {
   padding: 4px 8px;
   font-size: 11.5px;
-  max-width: 170px;
+  max-width: 215px;
+  height: 27px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .inp-sel-xs {
   padding: 4px 7px;
   font-size: 11.5px;
   max-width: 110px;
+  height: 27px;
 }
 .drafter-info-banner {
   margin-bottom: 10px;
