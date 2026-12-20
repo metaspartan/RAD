@@ -2446,7 +2446,7 @@ int rad_llm_gdn_recur_tree_roll(
     static int split_y = -1;
     if (split_y < 0) {
         const char* ev = getenv("RAD_GDN_SPLIT_Y");
-        split_y = (ev && ev[0]) ? atoi(ev) : 2;
+        split_y = (ev && ev[0]) ? atoi(ev) : 1;
     }
     if (split_y == 2 || split_y == 4) {
         size_t need = (size_t)b * (size_t)n_v_heads * 128u;

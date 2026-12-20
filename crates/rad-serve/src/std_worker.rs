@@ -2989,11 +2989,7 @@ pub(crate) fn run_standard_worker(
             let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
             let very_narrow_n = std::env::var("RAD_VERY_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3);
             let (adapt_k, max_k_cap) = if use_gdn_hybrid {
-                if engine.pos >= 16384 {
-                    (12usize, 12usize)
-                } else {
-                    (base_k, ds.cfg.n_mask)
-                }
+                (12usize, 12usize)
             } else if reload_spec.dstreamer_window < 2 && ds.has_tap_ring() {
                 let ak = if allow_wide && !cfg!(target_os = "macos") && wide_n > base_k && slot.spec_wide {
                     wide_n
@@ -3045,7 +3041,7 @@ pub(crate) fn run_standard_worker(
                         sp
                     } else {
                         let mut dp = ds.draft_tree_seq(0, slot.cur_tok, &mut engine, Some(eff_k))?;
-                        let g_def = if is_gdn { 16 } else { 20 };
+                        let g_def = if is_gdn { 14 } else { 24 };
                         let graft_max = std::env::var("RAD_SINGLE_GRAFT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(g_def);
                         ds.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
                         dp
@@ -3269,7 +3265,7 @@ pub(crate) fn run_standard_worker(
                         sp
                     } else {
                         let mut dp = dr.draft_tree(slot.cur_tok, &mut engine, eff_nodes)?;
-                        let g_def = if is_gdn { 16 } else { 20 };
+                        let g_def = if is_gdn { 14 } else { 24 };
                         let graft_max = std::env::var("RAD_SINGLE_GRAFT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(g_def);
                         dr.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
                         dp

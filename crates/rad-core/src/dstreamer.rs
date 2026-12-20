@@ -2898,7 +2898,7 @@ impl DStreamerDrafter {
             if cap_add < 2 {
                 return;
             }
-            if let Some(ext) = self.suffix.propose_graft(&path_rev, corpus, stats, cap_add, 4, 0.25, 2.0) {
+            if let Some(ext) = self.suffix.propose_graft(&path_rev, corpus, stats, cap_add, 6, 0.35, 3.0) {
                 let mut parent = leaf as i32;
                 let mut depth = prop.depths[leaf];
                 let mut anc = prop.anc[leaf];
@@ -3513,7 +3513,7 @@ impl DStreamerDrafter {
             let def_pref = if target.cfg.vocab_size == 248_320 {
                 49152
             } else if target.cfg.vocab_size == 202_048 {
-                65536
+                32768
             } else {
                 0
             };
