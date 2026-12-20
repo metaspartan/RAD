@@ -940,14 +940,14 @@ impl DStreamerDrafter {
             } else {
                 0.0
             };
-            let evict_alpha = std::env::var("RAD_DSTREAMER_EVICT_ALPHA")
-                .ok()
-                .and_then(|v| v.parse::<f32>().ok())
-                .unwrap_or_else(|| if n_mask == 8 { 1.20f32 } else { 0.0f32 });
             let tree_b = std::env::var("RAD_DSTREAMER_TREE_B")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(0);
+            let evict_alpha = std::env::var("RAD_DSTREAMER_EVICT_ALPHA")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or_else(|| if n_mask == 8 { 1.20f32 } else if tree_b > 0 { 0.85f32 } else { 0.0f32 });
             Some(DStreamerDf2Selector {
                 hidden_proj,
                 pred_cb,
@@ -1163,7 +1163,7 @@ impl DStreamerDrafter {
             draft_vocab: None,
             draft_vocab_init: false,
             ds_gamma: DsGammaDownshift::new(),
-            h_pin: rad_hip::PinnedBuf::new(4096).ok(),
+            h_pin: rad_hip::PinnedBuf::new(8192).ok(),
             df2_graphs: HashMap::new(),
             df2_graph_warmed: HashMap::new(),
             df2_graph_failed: HashMap::new(),
@@ -1727,7 +1727,7 @@ impl DStreamerDrafter {
             draft_vocab: None,
             draft_vocab_init: false,
             ds_gamma: DsGammaDownshift::new(),
-            h_pin: rad_hip::PinnedBuf::new(4096).ok(),
+            h_pin: rad_hip::PinnedBuf::new(8192).ok(),
             df2_graphs: HashMap::new(),
             df2_graph_warmed: HashMap::new(),
             df2_graph_failed: HashMap::new(),
@@ -3421,7 +3421,13 @@ impl DStreamerDrafter {
     fn ensure_draft_vocab(&mut self, target: &StandardLlm) -> (i32, usize) {
         if !self.draft_vocab_init {
             self.draft_vocab_init = true;
-            let def_pref = if target.cfg.vocab_size == 248_320 { 49152 } else { 0 };
+            let def_pref = if target.cfg.vocab_size == 248_320 {
+                49152
+            } else if target.cfg.vocab_size == 202_048 {
+                65536
+            } else {
+                0
+            };
             let pref = std::env::var("RAD_DFLASH_HOT_VOCAB")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
@@ -3681,6 +3687,41 @@ impl DStreamerDrafter {
                                 let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
                                 let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
                                 let anc: Vec<u64> = (0..n).map(|i| (1u64 << (i + 1)) - 1).collect();
+                                return Ok(UBTreeProposal { tokens, parents, depths, anc });
+                            }
+                        }
+                    }
+                }
+            }
+            if use_tree {
+                let tb_n = (if df2.tree_b > 0 { df2.tree_b } else { tree_nodes }).clamp(b, 32);
+                if let Some(ref pin) = self.h_pin {
+                    let stride = tb_n * 4;
+                    if pin.len >= 2048 + 16 + stride * 4 {
+                        unsafe {
+                            let h_bb = (pin.ptr as *mut u8).add(2048);
+                            let h_tk = (pin.ptr as *mut u8).add(2064);
+                            let h_pr = h_tk.add(stride);
+                            let h_dp = h_pr.add(stride);
+                            let h_an = h_dp.add(stride);
+                            let r0 = rad_hip::hipMemcpyAsync(h_bb as *mut core::ffi::c_void, df2.d_best_b.ptr as *const core::ffi::c_void, 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, s);
+                            let r1 = rad_hip::hipMemcpyAsync(h_tk as *mut core::ffi::c_void, df2.d_draft_toks.ptr as *const core::ffi::c_void, stride, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, s);
+                            let r2 = rad_hip::hipMemcpyAsync(h_pr as *mut core::ffi::c_void, df2.d_tree_parent.ptr as *const core::ffi::c_void, stride, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, s);
+                            let r3 = rad_hip::hipMemcpyAsync(h_dp as *mut core::ffi::c_void, df2.d_tree_depth.ptr as *const core::ffi::c_void, stride, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, s);
+                            let r4 = rad_hip::hipMemcpyAsync(h_an as *mut core::ffi::c_void, df2.d_tree_anc32.ptr as *const core::ffi::c_void, stride, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, s);
+                            rad_hip::hipStreamSynchronize(s);
+                            if r0 == rad_hip::HIP_SUCCESS
+                                && r1 == rad_hip::HIP_SUCCESS
+                                && r2 == rad_hip::HIP_SUCCESS
+                                && r3 == rad_hip::HIP_SUCCESS
+                                && r4 == rad_hip::HIP_SUCCESS
+                            {
+                                let best_b_i = *(h_bb as *const i32);
+                                let n = (best_b_i as usize).clamp(2, tb_n);
+                                let tokens = std::slice::from_raw_parts(h_tk as *const i32, n).to_vec();
+                                let parents = std::slice::from_raw_parts(h_pr as *const i32, n).to_vec();
+                                let depths = std::slice::from_raw_parts(h_dp as *const i32, n).to_vec();
+                                let anc: Vec<u64> = std::slice::from_raw_parts(h_an as *const u32, n).iter().map(|&m| m as u64).collect();
                                 return Ok(UBTreeProposal { tokens, parents, depths, anc });
                             }
                         }

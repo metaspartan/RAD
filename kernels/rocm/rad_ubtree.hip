@@ -1528,6 +1528,12 @@ extern "C" int rad_rocm_gqa_tree_splitk_dh256_fast(
     const int* d_pos0, int pos0_imm, int b_cnt, int n_head, int n_head_kv,
     int swa_window, float softcap, int n_splits
 );
+extern "C" int rad_rocm_gqa_tree_splitk_dh128_fast(
+    hipStream_t s, const float* q, const __half* kc, const __half* vc,
+    const uint64_t* d_tree_anc, float* sk_m, float* sk_l, float* sk_o, float* out,
+    const int* d_pos0, int pos0_imm, int b_cnt, int n_head, int n_head_kv,
+    int swa_window, float softcap, int n_splits
+);
 
 extern "C" int rad_llm_gqa_prefill_dh256(
     hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc,
@@ -1668,8 +1674,29 @@ int rad_llm_gqa_tree_dpos(
             return 0;
         }
     }
-    if (max_span >= 256 && n_head_kv * ny < 96 && dh <= 256) {
-        int n_splits = (max_span >= 16384 && n_head_kv * ny <= 32) ? 64 : ((max_span >= 4096 && n_head_kv * ny <= 32) ? 32 : ((n_head_kv * ny <= 32) ? 16 : 8));
+    if (dh == 128 && b >= 2 && max_span >= 256 && (n_head % n_head_kv) == 0) {
+        int n_qblk = (gqa * b + 63) / 64;
+        int n_splits = (max_span >= 16384 && n_head_kv * n_qblk <= 32) ? 128
+            : ((max_span >= 4096 && n_head_kv * n_qblk <= 32) ? 64
+            : ((max_span >= 1024 && n_head_kv * n_qblk <= 32) ? 32 : 16));
+        size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
+        size_t need_o = need_ml * 128u;
+        hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+        bool capturing = (hipStreamIsCapturing(s, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone);
+        if (!capturing) {
+            ensure_ubt_splitk(need_ml, need_o);
+        }
+        if (g_ubt_sk_cap_ml >= need_ml && g_ubt_sk_cap_o >= need_o && g_ubt_sk_m && g_ubt_sk_l && g_ubt_sk_o) {
+            rad_rocm_gqa_tree_splitk_dh128_fast(
+                s, q, (const __half*)kc, (const __half*)vc, d_tree_anc,
+                g_ubt_sk_m, g_ubt_sk_l, g_ubt_sk_o, out, d_pos0, 0, b, n_head, n_head_kv,
+                swa_window, softcap, n_splits
+            );
+            return 0;
+        }
+    }
+    if (max_span >= 256 && n_head_kv * ny <= 256 && dh <= 256) {
+        int n_splits = (max_span >= 16384 && n_head_kv * ny <= 32) ? 64 : ((max_span >= 4096 && n_head_kv * ny <= 64) ? 32 : ((n_head_kv * ny <= 64) ? 16 : 8));
         size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
         size_t need_o = need_ml * (size_t)dh;
         hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
