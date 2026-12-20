@@ -912,7 +912,7 @@ impl DStreamerDrafter {
             Some("q4") => LinearFormat::Q4_0,
             Some("q8") => LinearFormat::Q8_0,
             Some("bf16") => LinearFormat::Bf16,
-            _ => if use_q4 && n_embd >= 4096 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 },
+            _ => LinearFormat::Q8_0,
         };
 
         let tap_fc = Some(src.load_linear_gpu("fc.weight", None, fc_fmt)?);
