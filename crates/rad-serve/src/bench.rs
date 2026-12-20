@@ -23,9 +23,17 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
     let mut engine = load_standard_with_adapters(&opts.model, opts.ctx.max(4096), opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?;
     let mut ds_drafter = if opts.use_spec && loop_opts.is_none() {
         if let Some(ref dp) = opts.dstreamer {
-            let ds = DStreamerDrafter::load(Path::new(dp), &engine, opts.prefer_q4)?;
-            ds.configure_target(&mut engine)?;
-            Some(ds)
+            match DStreamerDrafter::load(Path::new(dp), &engine, opts.prefer_q4) {
+                Ok(ds) => {
+                    ds.configure_target(&mut engine)?;
+                    Some(ds)
+                }
+                Err(e) if opts.dflash2.is_some() => {
+                    eprintln!("rad bench: dStreamer unavailable for {} ({e}), falling back to DFlash-2", dp);
+                    None
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             None
         }

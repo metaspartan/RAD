@@ -802,9 +802,17 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
     let dstreamer = if spec.use_spec {
         if let Some(ref dp) = spec.dstreamer_path {
             if std::path::Path::new(dp).exists() {
-                let ds = DStreamerDrafter::load(std::path::Path::new(dp), &engine, spec.prefer_q4)?;
-                ds.configure_target(&mut engine)?;
-                Some(ds)
+                match DStreamerDrafter::load(std::path::Path::new(dp), &engine, spec.prefer_q4) {
+                    Ok(ds) => {
+                        ds.configure_target(&mut engine)?;
+                        Some(ds)
+                    }
+                    Err(e) if spec.ubt_path.is_some() => {
+                        eprintln!("rad serve: dStreamer unavailable for {} ({e}), falling back to DFlash-2", dp);
+                        None
+                    }
+                    Err(e) => return Err(e),
+                }
             } else {
                 None
             }

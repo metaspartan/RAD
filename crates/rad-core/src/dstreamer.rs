@@ -518,15 +518,34 @@ struct DStreamerDf2Selector {
     h_proj: DevBuf,
     d_cand_ids: DevBuf,
     d_cand_vals: DevBuf,
-    d_draft_toks: DevBuf,
-    d_tree_parent: DevBuf,
-    d_tree_depth: DevBuf,
-    d_tree_anc32: DevBuf,
-    d_best_b: DevBuf,
+    d_tree_pack: DevBuf,
     rank: usize,
     softcap: f32,
     evict_alpha: f32,
     tree_b: usize,
+}
+
+impl DStreamerDf2Selector {
+    #[inline]
+    fn best_b_ptr(&self) -> *mut i32 {
+        self.d_tree_pack.ptr as *mut i32
+    }
+    #[inline]
+    fn draft_toks_ptr(&self) -> *mut i32 {
+        unsafe { (self.d_tree_pack.ptr as *mut u8).add(16) as *mut i32 }
+    }
+    #[inline]
+    fn tree_parent_ptr(&self) -> *mut i32 {
+        unsafe { (self.d_tree_pack.ptr as *mut u8).add(144) as *mut i32 }
+    }
+    #[inline]
+    fn tree_depth_ptr(&self) -> *mut i32 {
+        unsafe { (self.d_tree_pack.ptr as *mut u8).add(272) as *mut i32 }
+    }
+    #[inline]
+    fn tree_anc32_ptr(&self) -> *mut u32 {
+        unsafe { (self.d_tree_pack.ptr as *mut u8).add(400) as *mut u32 }
+    }
 }
 
 fn load_bf16_dev_ds(src: &WeightSource, name: &str) -> Result<DevBuf> {
@@ -631,6 +650,12 @@ pub struct DStreamerDrafter {
     m_gru_resid: Option<DevBuf>,
     m_gru_top2_ids: Option<DevBuf>,
     m_gru_top2_vals: Option<DevBuf>,
+    m_df2_h_pred: Option<DevBuf>,
+    m_df2_xq_pred: Option<DevBuf>,
+    m_df2_h_proj: Option<DevBuf>,
+    m_df2_cand_ids: Option<DevBuf>,
+    m_df2_cand_vals: Option<DevBuf>,
+    m_df2_draft_toks: Option<DevBuf>,
 }
 
 unsafe impl Send for DStreamerDrafter {}
@@ -968,11 +993,7 @@ impl DStreamerDrafter {
                 h_proj: dev_alloc(n_mask * rank * 4)?,
                 d_cand_ids: dev_alloc(n_mask * 16 * 4)?,
                 d_cand_vals: dev_alloc(n_mask * 16 * 4)?,
-                d_draft_toks: dev_alloc(64 * 4)?,
-                d_tree_parent: dev_alloc(64 * 4)?,
-                d_tree_depth: dev_alloc(64 * 4)?,
-                d_tree_anc32: dev_alloc(64 * 4)?,
-                d_best_b: dev_alloc(16)?,
+                d_tree_pack: dev_alloc(528)?,
                 rank,
                 softcap,
                 evict_alpha,
@@ -1243,6 +1264,12 @@ impl DStreamerDrafter {
             m_gru_resid: None,
             m_gru_top2_ids: None,
             m_gru_top2_vals: None,
+            m_df2_h_pred: None,
+            m_df2_xq_pred: None,
+            m_df2_h_proj: None,
+            m_df2_cand_ids: None,
+            m_df2_cand_vals: None,
+            m_df2_draft_toks: None,
         };
         drafter.ensure_ring_slot(0)?;
         Ok(drafter)
@@ -1807,6 +1834,12 @@ impl DStreamerDrafter {
             m_gru_resid: None,
             m_gru_top2_ids: None,
             m_gru_top2_vals: None,
+            m_df2_h_pred: None,
+            m_df2_xq_pred: None,
+            m_df2_h_proj: None,
+            m_df2_cand_ids: None,
+            m_df2_cand_vals: None,
+            m_df2_draft_toks: None,
         };
         if tap_ring_window > 0 {
             drafter.ensure_ring_slot(0)?;
@@ -3599,7 +3632,59 @@ impl DStreamerDrafter {
         }
         let (df2_graph_mode, sel_k): (usize, usize) = {
             let df2 = self.df2_selector.as_mut().unwrap();
-            copy_pin(&mut df2.d_draft_toks, ab, 1024)?;
+            let dst_tok_ptr = df2.draft_toks_ptr() as *mut core::ffi::c_void;
+            if !cfg!(target_os = "macos") {
+                if let Some((hp, hlen)) = pin_ptr {
+                    if 1024 + 4 <= hlen {
+                        unsafe {
+                            let hdst = (hp as *mut u8).add(1024);
+                            std::ptr::copy_nonoverlapping(ab.as_ptr(), hdst, 4);
+                            let rc = rad_hip::hipMemcpyAsync(
+                                dst_tok_ptr,
+                                hdst as *const core::ffi::c_void,
+                                4,
+                                rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                                s,
+                            );
+                            if rc != rad_hip::HIP_SUCCESS {
+                                rad_hip::hipMemcpy(
+                                    dst_tok_ptr,
+                                    ab.as_ptr() as *const core::ffi::c_void,
+                                    4,
+                                    rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                                );
+                            }
+                        }
+                    } else {
+                        unsafe {
+                            rad_hip::hipMemcpy(
+                                dst_tok_ptr,
+                                ab.as_ptr() as *const core::ffi::c_void,
+                                4,
+                                rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                            );
+                        }
+                    }
+                } else {
+                    unsafe {
+                        rad_hip::hipMemcpy(
+                            dst_tok_ptr,
+                            ab.as_ptr() as *const core::ffi::c_void,
+                            4,
+                            rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                        );
+                    }
+                }
+            } else {
+                unsafe {
+                    rad_hip::hipMemcpy(
+                        dst_tok_ptr,
+                        ab.as_ptr() as *const core::ffi::c_void,
+                        4,
+                        rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                    );
+                }
+            }
             let use_tree = df2.tree_b > 0 || tree_nodes > b;
             let sk = if use_tree || df2.evict_alpha > 0.0 {
                 b
@@ -3675,11 +3760,11 @@ impl DStreamerDrafter {
                                 df2.h_proj.ptr as *const f32,
                                 df2.pred_cb.ptr as *const u16,
                                 df2.succ_cb.ptr as *const u16,
-                                df2.d_draft_toks.ptr as *mut i32,
-                                df2.d_tree_parent.ptr as *mut i32,
-                                df2.d_tree_depth.ptr as *mut i32,
-                                df2.d_tree_anc32.ptr as *mut u32,
-                                df2.d_best_b.ptr as *mut i32,
+                                df2.draft_toks_ptr(),
+                                df2.tree_parent_ptr(),
+                                df2.tree_depth_ptr(),
+                                df2.tree_anc32_ptr(),
+                                df2.best_b_ptr(),
                                 b as i32,
                                 df2_graph_mode as i32,
                                 df2.rank as i32,
@@ -3701,8 +3786,8 @@ impl DStreamerDrafter {
                                 df2.h_proj.ptr as *const f32,
                                 df2.pred_cb.ptr as *const u16,
                                 df2.succ_cb.ptr as *const u16,
-                                df2.d_draft_toks.ptr as *mut i32,
-                                df2.d_best_b.ptr as *mut i32,
+                                df2.draft_toks_ptr(),
+                                df2.best_b_ptr(),
                                 1,
                                 sel_k as i32,
                                 df2.rank as i32,
@@ -3755,30 +3840,23 @@ impl DStreamerDrafter {
         if ran_full_df2_graph {
             if !use_tree {
                 if let Some(ref pin) = self.h_pin {
-                    if pin.len >= 2048 + 4 + b * 4 {
+                    let bytes = 16 + sel_k * 4;
+                    if pin.len >= 2048 + bytes {
                         unsafe {
-                            let h_bb = (pin.ptr as *mut u8).add(2048);
-                            let h_tk = (pin.ptr as *mut u8).add(2064);
-                            let rc1 = rad_hip::hipMemcpyAsync(
-                                h_bb as *mut core::ffi::c_void,
-                                df2.d_best_b.ptr as *const core::ffi::c_void,
-                                4,
-                                rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
-                                s,
-                            );
-                            let rc2 = rad_hip::hipMemcpyAsync(
-                                h_tk as *mut core::ffi::c_void,
-                                df2.d_draft_toks.ptr as *const core::ffi::c_void,
-                                sel_k * 4,
+                            let h_base = (pin.ptr as *mut u8).add(2048);
+                            let rc = rad_hip::hipMemcpyAsync(
+                                h_base as *mut core::ffi::c_void,
+                                df2.d_tree_pack.ptr as *const core::ffi::c_void,
+                                bytes,
                                 rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
                                 s,
                             );
                             rad_hip::hipStreamSynchronize(s);
-                            if rc1 == rad_hip::HIP_SUCCESS && rc2 == rad_hip::HIP_SUCCESS {
-                                let best_b_i = *(h_bb as *const i32);
+                            if rc == rad_hip::HIP_SUCCESS {
+                                let best_b_i = *(h_base as *const i32);
                                 let n_prop = (best_b_i as usize).clamp(2, sel_k);
                                 let n = (1 + self.ds_gamma.apply_flat(n_prop - 1, sel_k)).min(tree_nodes.max(2));
-                                let tk_slice = std::slice::from_raw_parts(h_tk as *const i32, n);
+                                let tk_slice = std::slice::from_raw_parts(h_base.add(16) as *const i32, n);
                                 let tokens = tk_slice.to_vec();
                                 let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
                                 let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
@@ -3792,32 +3870,24 @@ impl DStreamerDrafter {
             if use_tree {
                 let tb_n = (if df2.tree_b > 0 { df2.tree_b.max(tree_nodes) } else { tree_nodes }).clamp(4, 32);
                 if let Some(ref pin) = self.h_pin {
-                    let stride = tb_n * 4;
-                    if pin.len >= 2048 + 16 + stride * 4 {
+                    if pin.len >= 2048 + 528 {
                         unsafe {
-                            let h_bb = (pin.ptr as *mut u8).add(2048);
-                            let h_tk = (pin.ptr as *mut u8).add(2064);
-                            let h_pr = h_tk.add(stride);
-                            let h_dp = h_pr.add(stride);
-                            let h_an = h_dp.add(stride);
-                            let r0 = rad_hip::hipMemcpyAsync(h_bb as *mut core::ffi::c_void, df2.d_best_b.ptr as *const core::ffi::c_void, 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, s);
-                            let r1 = rad_hip::hipMemcpyAsync(h_tk as *mut core::ffi::c_void, df2.d_draft_toks.ptr as *const core::ffi::c_void, stride, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, s);
-                            let r2 = rad_hip::hipMemcpyAsync(h_pr as *mut core::ffi::c_void, df2.d_tree_parent.ptr as *const core::ffi::c_void, stride, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, s);
-                            let r3 = rad_hip::hipMemcpyAsync(h_dp as *mut core::ffi::c_void, df2.d_tree_depth.ptr as *const core::ffi::c_void, stride, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, s);
-                            let r4 = rad_hip::hipMemcpyAsync(h_an as *mut core::ffi::c_void, df2.d_tree_anc32.ptr as *const core::ffi::c_void, stride, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST, s);
+                            let h_base = (pin.ptr as *mut u8).add(2048);
+                            let rc = rad_hip::hipMemcpyAsync(
+                                h_base as *mut core::ffi::c_void,
+                                df2.d_tree_pack.ptr as *const core::ffi::c_void,
+                                528,
+                                rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                                s,
+                            );
                             rad_hip::hipStreamSynchronize(s);
-                            if r0 == rad_hip::HIP_SUCCESS
-                                && r1 == rad_hip::HIP_SUCCESS
-                                && r2 == rad_hip::HIP_SUCCESS
-                                && r3 == rad_hip::HIP_SUCCESS
-                                && r4 == rad_hip::HIP_SUCCESS
-                            {
-                                let best_b_i = *(h_bb as *const i32);
+                            if rc == rad_hip::HIP_SUCCESS {
+                                let best_b_i = *(h_base as *const i32);
                                 let n = (best_b_i as usize).clamp(2, tb_n);
-                                let tokens = std::slice::from_raw_parts(h_tk as *const i32, n).to_vec();
-                                let parents = std::slice::from_raw_parts(h_pr as *const i32, n).to_vec();
-                                let depths = std::slice::from_raw_parts(h_dp as *const i32, n).to_vec();
-                                let anc: Vec<u64> = std::slice::from_raw_parts(h_an as *const u32, n).iter().map(|&m| m as u64).collect();
+                                let tokens = std::slice::from_raw_parts(h_base.add(16) as *const i32, n).to_vec();
+                                let parents = std::slice::from_raw_parts(h_base.add(144) as *const i32, n).to_vec();
+                                let depths = std::slice::from_raw_parts(h_base.add(272) as *const i32, n).to_vec();
+                                let anc: Vec<u64> = std::slice::from_raw_parts(h_base.add(400) as *const u32, n).iter().map(|&m| m as u64).collect();
                                 return Ok(UBTreeProposal { tokens, parents, depths, anc });
                             }
                         }
@@ -3825,28 +3895,22 @@ impl DStreamerDrafter {
                 }
             }
             unsafe { rad_hip::hipStreamSynchronize(s); }
+            let mut pack = [0u8; 528];
+            dev_copy_to_host(&df2.d_tree_pack, &mut pack)?;
             if use_tree {
                 let tb_n = (if df2.tree_b > 0 { df2.tree_b.max(tree_nodes) } else { tree_nodes }).clamp(4, 32);
-                let mut best_b_i = tb_n as i32;
-                dev_copy_to_host(&df2.d_best_b, unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) })?;
+                let best_b_i = unsafe { *(pack.as_ptr() as *const i32) };
                 let n = (best_b_i as usize).clamp(2, tb_n);
-                let mut tokens = vec![0i32; n];
-                let mut parents = vec![0i32; n];
-                let mut depths = vec![0i32; n];
-                let mut anc32 = vec![0u32; n];
-                dev_copy_to_host(&df2.d_draft_toks, unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n * 4) })?;
-                dev_copy_to_host(&df2.d_tree_parent, unsafe { std::slice::from_raw_parts_mut(parents.as_mut_ptr() as *mut u8, n * 4) })?;
-                dev_copy_to_host(&df2.d_tree_depth, unsafe { std::slice::from_raw_parts_mut(depths.as_mut_ptr() as *mut u8, n * 4) })?;
-                dev_copy_to_host(&df2.d_tree_anc32, unsafe { std::slice::from_raw_parts_mut(anc32.as_mut_ptr() as *mut u8, n * 4) })?;
-                let anc: Vec<u64> = anc32.into_iter().map(|m| m as u64).collect();
+                let tokens = unsafe { std::slice::from_raw_parts(pack.as_ptr().add(16) as *const i32, n).to_vec() };
+                let parents = unsafe { std::slice::from_raw_parts(pack.as_ptr().add(144) as *const i32, n).to_vec() };
+                let depths = unsafe { std::slice::from_raw_parts(pack.as_ptr().add(272) as *const i32, n).to_vec() };
+                let anc: Vec<u64> = unsafe { std::slice::from_raw_parts(pack.as_ptr().add(400) as *const u32, n).iter().map(|&m| m as u64).collect() };
                 return Ok(UBTreeProposal { tokens, parents, depths, anc });
             } else {
-                let mut best_b_i = sel_k as i32;
-                dev_copy_to_host(&df2.d_best_b, unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) })?;
+                let best_b_i = unsafe { *(pack.as_ptr() as *const i32) };
                 let n_prop = (best_b_i as usize).clamp(2, sel_k);
                 let n = (1 + self.ds_gamma.apply_flat(n_prop - 1, sel_k)).min(tree_nodes.max(2));
-                let mut tokens = vec![0i32; n];
-                dev_copy_to_host(&df2.d_draft_toks, unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n * 4) })?;
+                let tokens = unsafe { std::slice::from_raw_parts(pack.as_ptr().add(16) as *const i32, n).to_vec() };
                 let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
                 let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
                 let anc: Vec<u64> = (0..n).map(|i| (1u64 << (i + 1)) - 1).collect();
@@ -3888,8 +3952,8 @@ impl DStreamerDrafter {
                 df2.h_proj.ptr as *const f32,
                 df2.pred_cb.ptr as *const u16,
                 df2.succ_cb.ptr as *const u16,
-                df2.d_draft_toks.ptr as *mut i32,
-                df2.d_best_b.ptr as *mut i32,
+                df2.draft_toks_ptr(),
+                df2.best_b_ptr(),
                 1,
                 sel_k as i32,
                 df2.rank as i32,
@@ -3898,12 +3962,12 @@ impl DStreamerDrafter {
             );
             rad_hip::hipStreamSynchronize(s);
         }
-        let mut best_b_i = sel_k as i32;
-        dev_copy_to_host(&df2.d_best_b, unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) })?;
+        let mut pack = [0u8; 528];
+        dev_copy_to_host(&df2.d_tree_pack, &mut pack)?;
+        let best_b_i = unsafe { *(pack.as_ptr() as *const i32) };
         let n_prop = (best_b_i as usize).clamp(2, sel_k);
         let n = (1 + self.ds_gamma.apply_flat(n_prop - 1, sel_k)).min(tree_nodes.max(2));
-        let mut tokens = vec![0i32; n];
-        dev_copy_to_host(&df2.d_draft_toks, unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n * 4) })?;
+        let tokens = unsafe { std::slice::from_raw_parts(pack.as_ptr().add(16) as *const i32, n).to_vec() };
         let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
         let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
         let anc: Vec<u64> = (0..n).map(|i| (1u64 << (i + 1)) - 1).collect();
@@ -4682,6 +4746,16 @@ impl DStreamerDrafter {
             self.m_gru_top2_ids = Some(dev_alloc(cap * n_spec * 2 * 4)?);
             self.m_gru_top2_vals = Some(dev_alloc(cap * n_spec * 2 * 4)?);
         }
+        if let Some(ref df2) = self.df2_selector {
+            let n_pred_cap = cap * self.cfg.n_mask.saturating_sub(1).max(1);
+            let xq_embd_row = ((self.n_embd + 31) / 32) * 40;
+            self.m_df2_h_pred = Some(dev_alloc(n_pred_cap * self.n_embd * 4)?);
+            self.m_df2_xq_pred = Some(dev_alloc(n_pred_cap * xq_embd_row.max(64))?);
+            self.m_df2_h_proj = Some(dev_alloc(n_pred_cap * df2.rank * 4)?);
+            self.m_df2_cand_ids = Some(dev_alloc(n_pred_cap * 16 * 4)?);
+            self.m_df2_cand_vals = Some(dev_alloc(n_pred_cap * 16 * 4)?);
+            self.m_df2_draft_toks = Some(dev_alloc(tot * 4)?);
+        }
         self.multi_cap = cap;
         Ok(())
     }
@@ -5124,12 +5198,139 @@ impl DStreamerDrafter {
             }
         }
 
-        let final_delta = if pending_delta { proj_p as *const f32 } else { std::ptr::null() };
-        unsafe {
-            ops_ext::rad_llm_post_res_rmsnorm_q8(
-                s, x_p, final_delta, std::ptr::null(), self.adapter_norm.ptr as *const f32,
-                hout_p, std::ptr::null_mut(), h_i, tot_i, self.rms_eps, 0.0, 0,
-            );
+        let use_multi_df2 = self.df2_selector.is_some() && n_mask >= 2;
+        if use_multi_df2 {
+            let (df2_sub_mode, df2_sub_n) = self.ensure_draft_vocab(target);
+            let n_pred = n_u * (n_mask - 1);
+            let h_dim = self.n_embd;
+            let h_pred_p = self.m_df2_h_pred.as_ref().unwrap().ptr as *mut f32;
+            let xq_pred_p = self.m_df2_xq_pred.as_ref().unwrap().ptr;
+            let h_proj_p = self.m_df2_h_proj.as_ref().unwrap().ptr as *mut f32;
+            let cand_ids_p = self.m_df2_cand_ids.as_ref().unwrap().ptr as *mut i32;
+            let cand_vals_p = self.m_df2_cand_vals.as_ref().unwrap().ptr as *mut f32;
+            let draft_toks_p = self.m_df2_draft_toks.as_ref().unwrap().ptr as *mut i32;
+            let mut init_toks = vec![0i32; tot];
+            for (u, &anchor) in anchor_toks.iter().enumerate() {
+                init_toks[u * n_mask] = anchor;
+            }
+            let itb = unsafe { std::slice::from_raw_parts(init_toks.as_ptr() as *const u8, tot * 4) };
+            Self::copy_small_h2d(self.m_df2_draft_toks.as_mut().unwrap(), itb, s)?;
+            let mut fused_pred = false;
+            if !cfg!(target_os = "macos") && h_dim <= 8192 && (h_dim & 31) == 0 {
+                if pending_delta {
+                    unsafe {
+                        ops_ext::rad_llm_res_add_batch(s, x_p, proj_p as *const f32, h_i, tot_i);
+                    }
+                    pending_delta = false;
+                }
+                fused_pred = unsafe {
+                    ops::rad_dflash2_rmsnorm_q8_pred_multi(
+                        s,
+                        x_p as *const f32,
+                        self.adapter_norm.ptr as *const f32,
+                        h_pred_p,
+                        xq_pred_p,
+                        h_i,
+                        n_u as i32,
+                        n_mask as i32,
+                        self.rms_eps,
+                    ) == 0
+                };
+            }
+            if !fused_pred {
+                let final_delta = if pending_delta { proj_p as *const f32 } else { std::ptr::null() };
+                unsafe {
+                    ops_ext::rad_llm_post_res_rmsnorm_q8(
+                        s, x_p, final_delta, std::ptr::null(), self.adapter_norm.ptr as *const f32,
+                        hout_p, std::ptr::null_mut(), h_i, tot_i, self.rms_eps, 0.0, 0,
+                    );
+                    let row_bytes = h_dim * 4;
+                    let pred_per_u = n_mask - 1;
+                    for u in 0..n_u {
+                        let src = hout_p.add((u * n_mask + 1) * h_dim) as *const core::ffi::c_void;
+                        let dst = h_pred_p.add(u * pred_per_u * h_dim) as *mut core::ffi::c_void;
+                        rad_hip::hipMemcpyAsync(dst, src, pred_per_u * row_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                    }
+                }
+            }
+            let df2 = self.df2_selector.as_ref().unwrap();
+            let eff_softcap = if df2.softcap > 0.0 { df2.softcap } else { target.cfg.final_logit_softcap };
+            let screened = if fused_pred && matches!(df2.hidden_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                df2.hidden_proj.matmul_prequant(s, xq_pred_p, h_pred_p as *const f32, h_proj_p, n_pred)?;
+                target.try_lm_head_screen_topk16_sub_prequant_on(
+                    s,
+                    h_pred_p as *const f32,
+                    xq_pred_p as *const core::ffi::c_void,
+                    n_pred,
+                    df2_sub_mode,
+                    df2_sub_n,
+                    cand_ids_p,
+                    cand_vals_p,
+                )
+            } else {
+                df2.hidden_proj.matmul(s, h_pred_p as *const f32, xq_pred_p, h_proj_p, n_pred)?;
+                target.try_lm_head_screen_topk16_sub_on(
+                    s,
+                    h_pred_p as *const f32,
+                    xq_pred_p,
+                    n_pred,
+                    df2_sub_mode,
+                    df2_sub_n,
+                    cand_ids_p,
+                    cand_vals_p,
+                )
+            };
+            if screened {
+                unsafe {
+                    ops::rad_dflash2_select_path(
+                        s,
+                        cand_ids_p as *const i32,
+                        cand_vals_p as *const f32,
+                        h_proj_p as *const f32,
+                        df2.pred_cb.ptr as *const u16,
+                        df2.succ_cb.ptr as *const u16,
+                        draft_toks_p,
+                        std::ptr::null_mut(),
+                        n_u as i32,
+                        n_mask as i32,
+                        df2.rank as i32,
+                        eff_softcap,
+                        0.0,
+                    );
+                    rad_hip::hipStreamSynchronize(s);
+                }
+                let mut host_toks = vec![0i32; tot];
+                let hraw = unsafe { std::slice::from_raw_parts_mut(host_toks.as_mut_ptr() as *mut u8, tot * 4) };
+                dev_copy_to_host(self.m_df2_draft_toks.as_ref().unwrap(), hraw)?;
+                let mut chains = Vec::with_capacity(n_u);
+                for (u, (&sq, &anchor)) in seqs.iter().zip(anchor_toks.iter()).enumerate() {
+                    let avail = target.slot_max_ctx(sq).saturating_sub(target.seq_pos(sq) + 2).max(1);
+                    let k = max_k.min(n_mask).min(avail).max(1);
+                    let mut ch = Vec::with_capacity(k);
+                    ch.push(anchor);
+                    for j in 1..k {
+                        ch.push(host_toks[u * n_mask + j]);
+                    }
+                    chains.push(ch);
+                }
+                return Ok(chains);
+            }
+            if fused_pred {
+                unsafe {
+                    ops_ext::rad_llm_post_res_rmsnorm_q8(
+                        s, x_p, std::ptr::null(), std::ptr::null(), self.adapter_norm.ptr as *const f32,
+                        hout_p, std::ptr::null_mut(), h_i, tot_i, self.rms_eps, 0.0, 0,
+                    );
+                }
+            }
+        } else {
+            let final_delta = if pending_delta { proj_p as *const f32 } else { std::ptr::null() };
+            unsafe {
+                ops_ext::rad_llm_post_res_rmsnorm_q8(
+                    s, x_p, final_delta, std::ptr::null(), self.adapter_norm.ptr as *const f32,
+                    hout_p, std::ptr::null_mut(), h_i, tot_i, self.rms_eps, 0.0, 0,
+                );
+            }
         }
 
         if use_multi_gru_shortlist {

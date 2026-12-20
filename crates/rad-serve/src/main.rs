@@ -220,11 +220,11 @@ pub(crate) fn print_usage() {
     println!("OPTIONS:");
     println!("  -m, --model <PATH>             LLM model (GGUF, Safetensors dir/file, or MLX 4-bit/8-bit) [env: RAD_MODEL]");
     println!("  -t, --tokenizer <PATH>         HuggingFace tokenizer.json (auto-detected if next to model)");
-    println!("      --dflash2 <PATH>           DFlash 2 safetensors dir/file (auto-detected, preferred over DSpark)");
+    println!("      --dflash2 <PATH>           DFlash 2 safetensors/GGUF dir/file (explicit linear-KV DFlash-2 mode)");
     println!("  -d, --dspark <PATH>            DSpark draft GGUF (auto-detected if next to model)");
     println!("      --ubtree <PATH>            UBTree drafter dir/safetensors (Qwen3.8-27B-UBTree, Ling-3.0-UBTree) [env: RAD_UBTREE]");
     println!("      --ubtree-nodes <N>         UBTree verification node budget (2..64, 0=checkpoint default) [env: RAD_UBTREE_NODES]");
-    println!("      --dstreamer <PATH>         Apple dStreamer adapter dir/file (adapter.pt/safetensors + optional head.pt) [env: RAD_DSTREAMER]");
+    println!("      --dstreamer <PATH>         dStreamer adapter/drafter dir/file (auto-enabled by default for supported models) [env: RAD_DSTREAMER]");
     println!("      --dstreamer-window <K>     dStreamer speculative window size K (2..32, 0=checkpoint default) [env: RAD_DSTREAMER_K]");
     println!("      --mtp <PATH>               Native Qwen3.8/3.5/3.6 MTP weights (model_mtp.safetensors or dir) [env: RAD_MTP]");
     println!("      --mtp-depth <N>            MTP speculative draft depth (1..12, default 4) [env: RAD_MTP_DEPTH]");
@@ -362,6 +362,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut model_name = std::env::var("RAD_MODEL_NAME").ok().filter(|s| !s.trim().is_empty());
     let mut tokenizer = std::env::var("RAD_TOKENIZER").ok();
     let mut dflash2 = std::env::var("RAD_DFLASH2").ok();
+    let mut dflash2_explicit = dflash2.is_some();
     let mut dspark = std::env::var("RAD_DSPARK").ok();
     let mut ubtree = std::env::var("RAD_UBTREE").ok();
     let mut ubtree_nodes: usize = std::env::var("RAD_UBTREE_NODES").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -467,6 +468,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             "--dflash2" => {
                 idx += 1;
                 dflash2 = Some(args.get(idx).cloned().ok_or_else(|| anyhow::anyhow!("missing --dflash2 value"))?);
+                dflash2_explicit = true;
             }
             "-d" | "--dspark" => {
                 idx += 1;
@@ -875,7 +877,12 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         if !quant_explicit && resolved.prefer_q8 {
             prefer_q4 = false;
         }
-        if dflash2.is_none() {
+        if use_spec && !dflash2_explicit && dstreamer.is_none() && dflash2.is_none() && ubtree.is_none() && mtp.is_none() {
+            if let Some(df) = resolved.dflash2 {
+                dstreamer = Some(df.clone());
+                dflash2 = Some(df);
+            }
+        } else if dflash2.is_none() {
             dflash2 = resolved.dflash2;
         }
         match resolved.modality {
@@ -919,7 +926,12 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         if !quant_explicit && resolved.prefer_q8 {
             prefer_q4 = false;
         }
-        if dflash2.is_none() {
+        if use_spec && !dflash2_explicit && dstreamer.is_none() && dflash2.is_none() && ubtree.is_none() && mtp.is_none() {
+            if let Some(df) = resolved.dflash2 {
+                dstreamer = Some(df.clone());
+                dflash2 = Some(df);
+            }
+        } else if dflash2.is_none() {
             dflash2 = resolved.dflash2;
         }
         model = resolved.path;
@@ -993,18 +1005,34 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     if ubtree.is_none() {
         ubtree = resolve_sibling(&model, &["ubtree/model.safetensors", "ubtree"]);
     }
-    if dflash2.is_none() && mtp.is_none() {
+    if use_spec && !dflash2_explicit && dstreamer.is_none() && dflash2.is_none() && ubtree.is_none() && mtp.is_none() {
+        if let Some(auto_spec) = auto_detect_llm_drafter(Path::new(&model), models_dir.as_deref().map(Path::new)) {
+            if let Some(ds_path) = auto_spec.strip_prefix("dstreamer:") {
+                dstreamer = Some(ds_path.to_string());
+                dflash2 = Some(ds_path.to_string());
+            } else {
+                dflash2 = Some(auto_spec);
+            }
+        }
+    }
+    if dflash2.is_none() && dstreamer.is_none() && mtp.is_none() {
         let lo = model.to_ascii_lowercase();
         let is_ink = lo.contains("inkling");
         let is_q4 = lo.contains("qwen4") || lo.contains("luceqwen4");
-        dflash2 = if is_ink {
+        let detected = if is_ink {
             resolve_sibling(&model, &["../inkling2-dflash2/model.safetensors", "dflash2/model.safetensors"])
         } else if is_q4 {
             resolve_sibling(&model, &["dflash2/model.safetensors", "../qwen4-35b-a3b-dflash2/model.safetensors"])
         } else {
             resolve_sibling(&model, &["dflash2/model.safetensors"])
         };
-        if dflash2.is_none() {
+        if let Some(found) = detected {
+            if use_spec && !dflash2_explicit && !is_ink {
+                dstreamer = Some(found.clone());
+            }
+            dflash2 = Some(found);
+        }
+        if dflash2.is_none() && dstreamer.is_none() {
             let p = Path::new(&model);
             let dir = if p.is_dir() { p } else { p.parent().unwrap_or(Path::new(".")) };
             if let Ok(rd) = std::fs::read_dir(dir) {
@@ -1025,6 +1053,9 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
                     .collect();
                 cands.sort();
                 if let Some(found) = cands.into_iter().next() {
+                    if use_spec && !dflash2_explicit {
+                        dstreamer = Some(found.clone());
+                    }
                     dflash2 = Some(found);
                 }
             }
@@ -1435,11 +1466,18 @@ fn auto_detect_llm_drafter(model_path: &Path, models_dir: Option<&Path>) -> Opti
         return Some(format!("dstreamer:{}", gg.to_string_lossy()));
     }
     if base.join("dflash2").is_dir() {
-        return Some(base.join("dflash2").to_string_lossy().into_owned());
+        return Some(format!("dstreamer:{}", base.join("dflash2").to_string_lossy()));
     }
     let root = root?;
-    let mut cands: Vec<std::path::PathBuf> = vec![
+    let ds_cands: Vec<std::path::PathBuf> = vec![
         root.join(format!("{dir_name}-dflash2")),
+    ];
+    for c in ds_cands {
+        if c.exists() {
+            return Some(format!("dstreamer:{}", c.to_string_lossy()));
+        }
+    }
+    let mut cands: Vec<std::path::PathBuf> = vec![
         root.join(format!("{dir_name}-ubtree")),
     ];
     if low.contains("inkling2") || low.contains("inkling-2") {
@@ -1942,9 +1980,17 @@ async fn async_main() -> anyhow::Result<()> {
             let mut engine = load_standard_with_adapters(&opts.model, opts.ctx, opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?;
             let mut ds_drafter = if opts.use_spec && loop_opts.is_none() {
                 if let Some(ref dp) = opts.dstreamer {
-                    let ds = DStreamerDrafter::load(Path::new(dp), &engine, opts.prefer_q4)?;
-                    ds.configure_target(&mut engine)?;
-                    Some(ds)
+                    match DStreamerDrafter::load(Path::new(dp), &engine, opts.prefer_q4) {
+                        Ok(ds) => {
+                            ds.configure_target(&mut engine)?;
+                            Some(ds)
+                        }
+                        Err(e) if opts.dflash2.is_some() => {
+                            eprintln!("rad run: dStreamer unavailable for {} ({e}), falling back to DFlash-2", dp);
+                            None
+                        }
+                        Err(e) => return Err(e),
+                    }
                 } else {
                     None
                 }
