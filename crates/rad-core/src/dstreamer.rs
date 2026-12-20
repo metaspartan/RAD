@@ -940,14 +940,29 @@ impl DStreamerDrafter {
             } else {
                 0.0
             };
+            let default_tree_b = if !cfg!(target_os = "macos") && target.has_gdn() && n_mask == 8 {
+                8usize
+            } else {
+                0usize
+            };
             let tree_b = std::env::var("RAD_DSTREAMER_TREE_B")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0);
+                .unwrap_or(default_tree_b);
             let evict_alpha = std::env::var("RAD_DSTREAMER_EVICT_ALPHA")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
-                .unwrap_or_else(|| if n_mask == 8 { 1.20f32 } else if tree_b > 0 { 0.85f32 } else { 0.0f32 });
+                .unwrap_or_else(|| {
+                    if tree_b > 0 {
+                        1.0f32
+                    } else if n_mask == 8 {
+                        1.20f32
+                    } else if n_mask == 16 && !target.has_gdn() && !cfg!(target_os = "macos") {
+                        1.0f32
+                    } else {
+                        0.0f32
+                    }
+                });
             Some(DStreamerDf2Selector {
                 hidden_proj,
                 pred_cb,

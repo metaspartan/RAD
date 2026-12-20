@@ -249,6 +249,8 @@ extern "C" __global__ void dflash2_select_path_k(const int* __restrict__ cand_id
     __shared__ float e3;
     __shared__ float e4;
     __shared__ float e6;
+    __shared__ float e8;
+    __shared__ float e12;
 
     if (tid == 0) {
         prev_tok = out_toks[0];
@@ -258,6 +260,8 @@ extern "C" __global__ void dflash2_select_path_k(const int* __restrict__ cand_id
         e3 = 1.0f;
         e4 = 1.0f;
         e6 = 1.0f;
+        e8 = 1.0f;
+        e12 = 1.0f;
     }
     __syncthreads();
 
@@ -335,6 +339,8 @@ extern "C" __global__ void dflash2_select_path_k(const int* __restrict__ cand_id
                     if (slot == 2) e3 = e_emit;
                     if (slot == 3) e4 = e_emit;
                     if (slot == 5) e6 = e_emit;
+                    if (slot == 7) e8 = e_emit;
+                    if (slot == 11) e12 = e_emit;
                 }
             }
         }
@@ -356,6 +362,22 @@ extern "C" __global__ void dflash2_select_path_k(const int* __restrict__ cand_id
             if (r4 > br) { br = r4; best_b = 4; }
             if (r6 > br) { br = r6; best_b = 6; }
             if (r8 > br) { best_b = 8; }
+        } else if (evict_alpha > 0.0f && K_len == 16) {
+            float r2 = e2 / 33.5f;
+            float r3 = e3 / 35.6f;
+            float r4 = e4 / 38.0f;
+            float r6 = e6 / 41.5f;
+            float r8 = e8 / 46.0f;
+            float r12 = e12 / 56.5f;
+            float r16 = e_emit / 62.5f;
+            float br = r2;
+            best_b = 2;
+            if (r3 > br) { br = r3; best_b = 3; }
+            if (r4 > br) { br = r4; best_b = 4; }
+            if (r6 > br) { br = r6; best_b = 6; }
+            if (r8 > br) { br = r8; best_b = 8; }
+            if (r12 > br) { br = r12; best_b = 12; }
+            if (r16 > br) { best_b = 16; }
         }
         d_best_b[u] = best_b;
     }
