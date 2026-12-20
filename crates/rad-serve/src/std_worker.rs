@@ -3045,7 +3045,7 @@ pub(crate) fn run_standard_worker(
                         sp
                     } else {
                         let mut dp = ds.draft_tree_seq(0, slot.cur_tok, &mut engine, Some(eff_k))?;
-                        let g_def = if is_gdn { 14 } else { 24 };
+                        let g_def = if is_gdn { 6 } else { 24 };
                         let graft_max = std::env::var("RAD_SINGLE_GRAFT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(g_def);
                         ds.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
                         dp
@@ -3269,7 +3269,7 @@ pub(crate) fn run_standard_worker(
                         sp
                     } else {
                         let mut dp = dr.draft_tree(slot.cur_tok, &mut engine, eff_nodes)?;
-                        let g_def = if is_gdn { 14 } else { 24 };
+                        let g_def = if is_gdn { 6 } else { 24 };
                         let graft_max = std::env::var("RAD_SINGLE_GRAFT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(g_def);
                         dr.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
                         dp
