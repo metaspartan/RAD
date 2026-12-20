@@ -3518,7 +3518,7 @@ impl DStreamerDrafter {
             copy_pin(&mut df2.d_draft_toks, ab, 1024)?;
             if target.can_screen_lm_head(depth_count) {
                 let use_tree = df2.tree_b > 0 || tree_nodes > b;
-                if use_tree { (if df2.tree_b > 0 { df2.tree_b } else { tree_nodes }).clamp(b, 32) } else { 1 }
+                if use_tree { (if df2.tree_b > 0 { df2.tree_b } else { tree_nodes }).clamp(4, 32) } else { 1 }
             } else {
                 0
             }
@@ -3698,7 +3698,7 @@ impl DStreamerDrafter {
                 }
             }
             if use_tree {
-                let tb_n = (if df2.tree_b > 0 { df2.tree_b } else { tree_nodes }).clamp(b, 32);
+                let tb_n = (if df2.tree_b > 0 { df2.tree_b } else { tree_nodes }).clamp(4, 32);
                 if let Some(ref pin) = self.h_pin {
                     let stride = tb_n * 4;
                     if pin.len >= 2048 + 16 + stride * 4 {
@@ -3734,7 +3734,7 @@ impl DStreamerDrafter {
             }
             unsafe { rad_hip::hipStreamSynchronize(s); }
             if use_tree {
-                let tb_n = (if df2.tree_b > 0 { df2.tree_b } else { tree_nodes }).clamp(b, 32);
+                let tb_n = (if df2.tree_b > 0 { df2.tree_b } else { tree_nodes }).clamp(4, 32);
                 let mut best_b_i = tb_n as i32;
                 dev_copy_to_host(&df2.d_best_b, unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) })?;
                 let n = (best_b_i as usize).clamp(2, tb_n);

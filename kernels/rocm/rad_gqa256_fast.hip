@@ -1276,7 +1276,7 @@ __global__ void rad_rocm_gqa_tree_splitk_dh128_fast_k(
                     if (((anc >> (uint32_t)j) & 1ULL) == 0ULL) ok = false;
                 }
                 if (ok) {
-                    float sc = s_v[i];
+                    float sc = s_v[i] * q_post;
                     if (softcap > 0.0f) sc = softcap * tanhf(sc / softcap) * GQA256_LOG2E;
                     sc_arr[i] = sc;
                     local_max = fmaxf(local_max, sc);
@@ -1591,7 +1591,7 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_wmma_k(
                 bool ok = vq && (tk < n_kv) && (ks <= q_pos) && (ks >= win_lo_q);
                 if (ok && use_mask && ks >= pos0 && ks < pos0 + b_cnt && d_mask[ks - pos0] == 0) ok = false;
                 if (ok) {
-                    float sc = s_v[i];
+                    float sc = s_v[i] * q_post;
                     if (softcap > 0.0f) sc = softcap * tanhf(sc / softcap) * GQA256_LOG2E;
                     sc_arr[i] = sc;
                     local_max = fmaxf(local_max, sc);
@@ -1709,7 +1709,7 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_fp8_wmma_k(
 
     int stride_q = n_head * 128;
     int stride_kv = n_head_kv * 128;
-    float q_scale = 0.08838834764831845f * (softcap > 0.0f ? 1.0f : GQA256_LOG2E);
+    float q_post = 0.08838834764831845f * (softcap > 0.0f ? 1.0f : GQA256_LOG2E);
 
     wmma_i2_v q_reg[8];
     if (vq) {
@@ -1718,8 +1718,8 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_fp8_wmma_k(
         for (int db = 0; db < 8; ++db) {
             int d4 = (db * 16 + half * 8) >> 2;
             float4 qv0 = qh4[d4], qv1 = qh4[d4 + 1];
-            q_reg[db][0] = rad_pack4_fp8(qv0.x * q_scale, qv0.y * q_scale, qv0.z * q_scale, qv0.w * q_scale);
-            q_reg[db][1] = rad_pack4_fp8(qv1.x * q_scale, qv1.y * q_scale, qv1.z * q_scale, qv1.w * q_scale);
+            q_reg[db][0] = rad_pack4_fp8(qv0.x, qv0.y, qv0.z, qv0.w);
+            q_reg[db][1] = rad_pack4_fp8(qv1.x, qv1.y, qv1.z, qv1.w);
         }
     } else {
 #pragma unroll
@@ -1784,7 +1784,7 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_fp8_wmma_k(
                 bool ok = vq && (tk < n_kv) && (ks <= q_pos) && (ks >= win_lo_q);
                 if (ok && use_mask && ks >= pos0 && ks < pos0 + b_cnt && d_mask[ks - pos0] == 0) ok = false;
                 if (ok) {
-                    float sc = s_v[i];
+                    float sc = s_v[i] * q_post;
                     if (softcap > 0.0f) sc = softcap * tanhf(sc / softcap) * GQA256_LOG2E;
                     sc_arr[i] = sc;
                     local_max = fmaxf(local_max, sc);

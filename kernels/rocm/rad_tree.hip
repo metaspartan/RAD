@@ -204,15 +204,16 @@ extern "C" __global__ void dflash2_select_tree_k(
                 e_emit += fminf(1.0f, expf(node_lp[i] + (float)node_dep[i] * log_a));
                 int b_now = i + 1;
                 float cost = 0.0f;
-                if (b_now == 2) cost = 11.0f;
-                else if (b_now == 4) cost = 11.8f;
-                else if (b_now == 6) cost = 12.6f;
-                else if (b_now == 8) cost = 13.4f;
-                else if (b_now == 12) cost = 14.8f;
-                else if (b_now == 16) cost = 16.2f;
-                else if (b_now == 20) cost = 18.0f;
-                else if (b_now == 24) cost = 19.6f;
-                else if (b_now == 32) cost = 23.0f;
+                if (b_now == 2) cost = 8.4f;
+                else if (b_now == 4) cost = 8.9f;
+                else if (b_now == 6) cost = 9.7f;
+                else if (b_now == 8) cost = 11.1f;
+                else if (b_now == 10) cost = 12.2f;
+                else if (b_now == 12) cost = 13.2f;
+                else if (b_now == 16) cost = 14.6f;
+                else if (b_now == 20) cost = 16.4f;
+                else if (b_now == 24) cost = 18.0f;
+                else if (b_now == 32) cost = 21.5f;
                 if (cost > 0.0f) {
                     float rate = e_emit / cost;
                     if (rate > best_rate) {
