@@ -2967,36 +2967,33 @@ pub(crate) fn run_standard_worker(
                 && ds.cfg.n_mask == 8
                 && adapt_tree;
             let env_ds_k = std::env::var("RAD_DSTREAMER_K").ok().and_then(|v| v.parse::<usize>().ok());
-            let use_dense_evict = reload_spec.dstreamer_window < 2
+            let use_dense_adapt = reload_spec.dstreamer_window < 2
                 && env_ds_k.is_none()
                 && !cfg!(target_os = "macos")
                 && !engine.has_gdn()
                 && ds.has_tap_ring()
-                && ds.has_df2_selector()
                 && ds.cfg.n_mask >= 16;
             let base_k = if reload_spec.dstreamer_window >= 2 {
                 reload_spec.dstreamer_window
             } else if use_gdn_hybrid {
                 ds.window_size().min(8)
-            } else if use_dense_evict {
-                ds.window_size()
+            } else if use_dense_adapt {
+                8usize
             } else if engine.has_gdn() && !cfg!(target_os = "macos") && ds.has_tap_ring() {
                 ds.window_size().min(6)
             } else {
                 ds.window_size()
             };
-            let allow_wide = !engine.has_gdn() && !use_dense_evict;
-            let wide_n = std::env::var("RAD_WIDE_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if ds.cfg.n_mask >= 16 { 12 } else { 8 });
+            let allow_wide = !engine.has_gdn();
+            let wide_n = std::env::var("RAD_WIDE_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if use_dense_adapt { ds.cfg.n_mask } else if ds.cfg.n_mask >= 16 { 12 } else { 8 });
             let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
             let very_narrow_n = std::env::var("RAD_VERY_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3);
             let (adapt_k, max_k_cap) = if use_gdn_hybrid {
                 (base_k, ds.cfg.n_mask)
-            } else if use_dense_evict {
-                (base_k, ds.cfg.n_mask)
             } else if reload_spec.dstreamer_window < 2 && ds.has_tap_ring() {
                 let ak = if allow_wide && !cfg!(target_os = "macos") && wide_n > base_k && slot.spec_wide {
                     wide_n
-                } else if very_narrow_n < narrow_n && slot.spec_rounds >= 8 && slot.spec_acc_ema < 1.85f32 {
+                } else if very_narrow_n < narrow_n && slot.spec_rounds >= (if use_dense_adapt { 2 } else { 8 }) && slot.spec_acc_ema < (if use_dense_adapt { 2.05f32 } else { 1.85f32 }) {
                     very_narrow_n
                 } else if narrow_n < base_k && slot.spec_narrow {
                     narrow_n
@@ -3132,18 +3129,20 @@ pub(crate) fn run_standard_worker(
                         let r_f = round_acc as f32;
                         slot.spec_rounds = slot.spec_rounds.saturating_add(1);
                         slot.spec_acc_ema = if slot.spec_rounds == 1 { r_f } else { slot.spec_acc_ema * 0.65 + r_f * 0.35 };
-                        if slot.spec_rounds >= 2 {
-                            let ema_hi = if ds.cfg.n_mask >= 16 { 4.4f32 } else { 3.8f32 };
-                            let ema_lo = if ds.cfg.n_mask >= 16 { 3.6f32 } else { 3.1f32 };
+                        if slot.spec_rounds >= (if use_dense_adapt { 1 } else { 2 }) {
+                            let ema_hi = if use_dense_adapt { 3.5f32 } else if ds.cfg.n_mask >= 16 { 4.4f32 } else { 3.8f32 };
+                            let ema_lo = if use_dense_adapt { 2.9f32 } else if ds.cfg.n_mask >= 16 { 3.6f32 } else { 3.1f32 };
+                            let nar_hi = if use_dense_adapt { 2.35f32 } else { 2.5f32 };
+                            let nar_lo = if use_dense_adapt { 2.75f32 } else { 3.0f32 };
                             if !slot.spec_wide && slot.spec_acc_ema >= ema_hi {
                                 slot.spec_wide = true;
                                 slot.spec_narrow = false;
                             } else if slot.spec_wide && slot.spec_acc_ema < ema_lo {
                                 slot.spec_wide = false;
                             }
-                            if !slot.spec_wide && slot.spec_acc_ema < 2.5f32 {
+                            if !slot.spec_wide && slot.spec_acc_ema < nar_hi {
                                 slot.spec_narrow = true;
-                            } else if slot.spec_narrow && slot.spec_acc_ema >= 3.0f32 {
+                            } else if slot.spec_narrow && slot.spec_acc_ema >= nar_lo {
                                 slot.spec_narrow = false;
                             }
                         }

@@ -892,7 +892,7 @@ impl DStreamerDrafter {
             );
         }
 
-        let default_ring_w = if n_kv_heads <= 4 { 2048usize } else { 1024usize };
+        let default_ring_w = if n_kv_heads <= 4 { 2048usize } else { 512usize };
         let tap_ring_window = std::env::var("RAD_DSTREAMER_RING_W")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -957,8 +957,6 @@ impl DStreamerDrafter {
                         1.0f32
                     } else if n_mask == 8 {
                         1.20f32
-                    } else if n_mask == 16 && !target.has_gdn() && !cfg!(target_os = "macos") {
-                        1.0f32
                     } else {
                         0.0f32
                     }
