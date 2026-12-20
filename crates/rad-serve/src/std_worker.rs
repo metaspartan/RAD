@@ -2986,7 +2986,7 @@ pub(crate) fn run_standard_worker(
             };
             let allow_wide = !engine.has_gdn();
             let wide_n = std::env::var("RAD_WIDE_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if use_dense_adapt { ds.cfg.n_mask } else if ds.cfg.n_mask >= 16 { 12 } else { 8 });
-            let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
+            let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if use_dense_adapt { 6 } else { 4 });
             let very_narrow_n = std::env::var("RAD_VERY_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3);
             let (adapt_k, max_k_cap) = if use_gdn_hybrid {
                 (12usize, 12usize)
