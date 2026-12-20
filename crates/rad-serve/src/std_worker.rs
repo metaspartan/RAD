@@ -2978,7 +2978,7 @@ pub(crate) fn run_standard_worker(
             } else if use_gdn_hybrid {
                 ds.window_size().min(8)
             } else if use_dense_adapt {
-                8usize
+                ds.cfg.n_mask
             } else if engine.has_gdn() && !cfg!(target_os = "macos") && ds.has_tap_ring() {
                 ds.window_size().min(6)
             } else {

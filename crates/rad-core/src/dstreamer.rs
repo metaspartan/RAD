@@ -892,7 +892,7 @@ impl DStreamerDrafter {
             );
         }
 
-        let default_ring_w = if n_kv_heads <= 4 { 2048usize } else { 512usize };
+        let default_ring_w = if n_kv_heads <= 4 { 2048usize } else { 1024usize };
         let tap_ring_window = std::env::var("RAD_DSTREAMER_RING_W")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
