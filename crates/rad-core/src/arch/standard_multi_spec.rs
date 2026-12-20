@@ -2001,7 +2001,17 @@ impl StandardLlm {
         }
     }
 
-    pub fn prefill_multi_seqs(&mut self, seqs: &[usize], prompts: &[&[i32]], mut dr_opt: Option<&mut UBTreeDrafter>) -> Result<Vec<i32>> {
+    pub fn prefill_multi_seqs(&mut self, seqs: &[usize], prompts: &[&[i32]], dr_opt: Option<&mut UBTreeDrafter>) -> Result<Vec<i32>> {
+        self.prefill_multi_seqs_ext(seqs, prompts, dr_opt, None)
+    }
+
+    pub fn prefill_multi_seqs_ext(
+        &mut self,
+        seqs: &[usize],
+        prompts: &[&[i32]],
+        mut dr_opt: Option<&mut UBTreeDrafter>,
+        mut ds_opt: Option<&mut crate::dstreamer::DStreamerDrafter>,
+    ) -> Result<Vec<i32>> {
         let _bf16_guard = Bf16SuppressGuard::enter();
         self.flush_pending_multi_gdn_commit();
         let n_users = seqs.len();
@@ -2058,6 +2068,9 @@ impl StandardLlm {
             if let Some(ref mut dr) = dr_opt {
                 dr.reset_seq(sq);
             }
+            if let Some(ref mut ds) = ds_opt {
+                ds.reset_ring_seq(sq);
+            }
             offsets.push(toks_flat.len());
             lengths.push(prompts[u].len());
             for (j, &tk) in prompts[u].iter().enumerate() {
@@ -2072,7 +2085,13 @@ impl StandardLlm {
         let s = self.stream;
         let n_embd = self.cfg.n_embd;
         let n_embd_i = n_embd as i32;
-        let target_layer_ids: Vec<usize> = dr_opt.as_ref().map(|dr| dr.target_layer_ids.clone()).unwrap_or_default();
+        let target_layer_ids: Vec<usize> = if let Some(ref dr) = dr_opt {
+            dr.target_layer_ids.clone()
+        } else if let Some(ref ds) = ds_opt {
+            if ds.has_tap_ring() { ds.cfg.tap_layers.clone() } else { Vec::new() }
+        } else {
+            Vec::new()
+        };
         let mut d_cap_ptr: *mut f32 = std::ptr::null_mut();
         if !target_layer_ids.is_empty() {
             self.ensure_tree_state(64)?;
@@ -2746,6 +2765,39 @@ impl StandardLlm {
                 dr.inject_accepted_multi_dev(self, &b_seqs, &b_offs, &b_lens, &b_pos0)?;
             }
             unsafe { rad_hip::hipStreamSynchronize(s); }
+        } else if let Some(ds) = ds_opt {
+            if ds.has_tap_ring() {
+                let inj_lim = ds.ring_inj_cap_toks().max(64);
+                let mut done = vec![0usize; n_users];
+                loop {
+                    let mut b_seqs = Vec::with_capacity(n_users);
+                    let mut b_offs = Vec::with_capacity(n_users);
+                    let mut b_lens = Vec::with_capacity(n_users);
+                    let mut b_pos0 = Vec::with_capacity(n_users);
+                    let mut tot = 0usize;
+                    for u in 0..n_users {
+                        let rem = lengths[u].saturating_sub(done[u]);
+                        if rem == 0 {
+                            continue;
+                        }
+                        let space = inj_lim.saturating_sub(tot);
+                        if space == 0 {
+                            break;
+                        }
+                        let take = rem.min(space);
+                        b_seqs.push(seqs[u]);
+                        b_offs.push(offsets[u] + done[u]);
+                        b_lens.push(take);
+                        b_pos0.push(done[u]);
+                        done[u] += take;
+                        tot += take;
+                    }
+                    if tot == 0 {
+                        break;
+                    }
+                    ds.inject_ring_accepted_multi_dev(self, &b_seqs, &b_offs, &b_lens, &b_pos0)?;
+                }
+            }
         }
         Ok(out_toks)
     }

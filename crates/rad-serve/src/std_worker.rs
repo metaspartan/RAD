@@ -1255,11 +1255,16 @@ pub(crate) fn run_standard_worker(
                 let seqs: Vec<usize> = (0..take_n).map(|_| free_seqs.pop().unwrap()).collect();
                 let total_after = active.len() + take_n;
                 let want_ubt_batch = runtime_spec_enabled && total_after <= max_multi_spec_users && ubtree.as_ref().map(|dr| seqs.iter().all(|&sq| sq < dr.multi_max_seqs())).unwrap_or(false);
+                let want_ds_batch = runtime_spec_enabled && total_after <= max_multi_spec_users && dstreamer.as_ref().map(|ds| ds.has_tap_ring()).unwrap_or(false);
                 let tp = Instant::now();
                 metrics.requests_prefilling.store(take_n as i64, Ordering::Relaxed);
                 for (idx, j) in jobs.iter().enumerate() { ui.on_slot_prefill_start(seqs[idx], j.endpoint, j.prompt_ids.len(), j.max_tokens); }
                 let prompt_slices: Vec<&[i32]> = jobs.iter().map(|j| j.prompt_ids.as_slice()).collect();
-                match tp_exec(tp_ref, || TpCmd::PrefillMulti { seqs: seqs.clone(), prompts: jobs.iter().map(|j| j.prompt_ids.clone()).collect() }, || engine.prefill_multi_seqs(&seqs, &prompt_slices, if want_ubt_batch { ubtree.as_mut() } else { None })) {
+                match tp_exec(
+                    tp_ref,
+                    || TpCmd::PrefillMulti { seqs: seqs.clone(), prompts: jobs.iter().map(|j| j.prompt_ids.clone()).collect() },
+                    || engine.prefill_multi_seqs_ext(&seqs, &prompt_slices, if want_ubt_batch { ubtree.as_mut() } else { None }, if want_ds_batch { dstreamer.as_mut() } else { None }),
+                ) {
                     Ok(first_toks) => {
                         let pp_s = tp.elapsed().as_secs_f64();
                         let pp_ms = pp_s * 1000.0;
@@ -1294,7 +1299,7 @@ pub(crate) fn run_standard_worker(
                             metrics.prompt_tokens_total.fetch_add(prompt_n as u64, Ordering::Relaxed);
                             metrics.prefill_us_total.fetch_add((pp_s * 1e6 / take_n as f64) as u64, Ordering::Relaxed);
                             metrics.observe_ttft(pp_s);
-                            ui.on_slot_prefill_done(seq, prompt_n, 0, pp_ms, "none");
+                            ui.on_slot_prefill_done(seq, prompt_n, 0, pp_ms, if want_ds_batch { "dstreamer" } else if want_ubt_batch { "dflash" } else { "none" });
                             let suffix = if runtime_spec_enabled {
                                 let mut si = SuffixIndex::new();
                                 si.index_prompt(&job.prompt_ids);
@@ -2011,7 +2016,7 @@ pub(crate) fn run_standard_worker(
                         ds_early_t_arg = t_arg;
                         let first = if greedy {
                             t_arg
-                        } else if grammar.is_none() && (job.sampling.repetition_penalty - 1.0).abs() < 1e-4 && seq == 0 {
+                        } else if grammar.is_none() && (job.sampling.repetition_penalty - 1.0).abs() < 1e-4 {
                             let sd = job.sampling.seed;
                             job.sampling.seed = sd.wrapping_add(1);
                             eng.sample_last_logits_gpu(

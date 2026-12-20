@@ -2102,6 +2102,10 @@ impl DStreamerDrafter {
         }
     }
 
+    pub fn ring_inj_cap_toks(&self) -> usize {
+        self.ring_inj.as_ref().map(|r| r.cap_toks).unwrap_or(256)
+    }
+
     pub fn save_ring_snapshot(&self, seq: usize) -> Option<DStreamerRingSnap> {
         let w = self.cfg.tap_ring_window;
         if w == 0 {
