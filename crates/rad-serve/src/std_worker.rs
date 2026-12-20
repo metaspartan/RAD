@@ -2991,7 +2991,7 @@ pub(crate) fn run_standard_worker(
             } else if use_gdn_hybrid {
                 ds.window_size().min(8)
             } else if use_dense_adapt {
-                ds.cfg.n_mask.min(8)
+                ds.cfg.n_mask.min(6)
             } else if engine.has_gdn() && !cfg!(target_os = "macos") && ds.has_tap_ring() {
                 ds.window_size().min(6)
             } else {
@@ -3004,8 +3004,6 @@ pub(crate) fn run_standard_worker(
             let (adapt_k, max_k_cap) = if use_gdn_hybrid {
                 if engine.pos >= 16384 {
                     (12usize, 12usize)
-                } else if slot.spec_narrow {
-                    (narrow_n.min(base_k), ds.cfg.n_mask)
                 } else {
                     (base_k, ds.cfg.n_mask)
                 }
@@ -3148,22 +3146,21 @@ pub(crate) fn run_standard_worker(
                         let r_f = round_acc as f32;
                         slot.spec_rounds = slot.spec_rounds.saturating_add(1);
                         slot.spec_acc_ema = if slot.spec_rounds == 1 { r_f } else { slot.spec_acc_ema * 0.65 + r_f * 0.35 };
-                        if use_dense_adapt && slot.spec_rounds == 1 && r_f >= 5.0 {
+                        if use_dense_adapt && slot.spec_rounds == 1 && r_f >= 4.0 {
                             slot.spec_wide = true;
                             slot.spec_narrow = false;
                         } else if slot.spec_rounds >= 2 {
-                            let ema_hi = if use_dense_adapt { 4.2f32 } else if ds.cfg.n_mask >= 16 { 4.4f32 } else { 3.8f32 };
-                            let ema_lo = if use_dense_adapt { 3.5f32 } else if ds.cfg.n_mask >= 16 { 3.6f32 } else { 3.1f32 };
-                            let nar_hi = if use_gdn_hybrid { 2.30f32 } else { 2.5f32 };
-                            let nar_lo = if use_gdn_hybrid { 2.80f32 } else if use_dense_adapt { 3.2f32 } else { 3.0f32 };
+                            let ema_hi = if use_dense_adapt { 4.0f32 } else if ds.cfg.n_mask >= 16 { 4.4f32 } else { 3.8f32 };
+                            let ema_lo = if use_dense_adapt { 3.4f32 } else if ds.cfg.n_mask >= 16 { 3.6f32 } else { 3.1f32 };
+                            let nar_hi = 2.5f32;
+                            let nar_lo = if use_dense_adapt { 3.2f32 } else { 3.0f32 };
                             if !slot.spec_wide && slot.spec_acc_ema >= ema_hi {
                                 slot.spec_wide = true;
                                 slot.spec_narrow = false;
                             } else if slot.spec_wide && slot.spec_acc_ema < ema_lo {
                                 slot.spec_wide = false;
                             }
-                            let can_nar = !use_gdn_hybrid || slot.spec_rounds >= 3;
-                            if !slot.spec_wide && can_nar && slot.spec_acc_ema < nar_hi {
+                            if !slot.spec_wide && slot.spec_acc_ema < nar_hi {
                                 slot.spec_narrow = true;
                             } else if slot.spec_narrow && slot.spec_acc_ema >= nar_lo {
                                 slot.spec_narrow = false;
