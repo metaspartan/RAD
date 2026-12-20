@@ -1276,7 +1276,7 @@ __global__ void rad_rocm_gqa_tree_splitk_dh128_fast_k(
                     if (((anc >> (uint32_t)j) & 1ULL) == 0ULL) ok = false;
                 }
                 if (ok) {
-                    float sc = s_v[i] * q_post;
+                    float sc = s_v[i];
                     if (softcap > 0.0f) sc = softcap * tanhf(sc / softcap) * GQA256_LOG2E;
                     sc_arr[i] = sc;
                     local_max = fmaxf(local_max, sc);
@@ -1591,7 +1591,7 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_wmma_k(
                 bool ok = vq && (tk < n_kv) && (ks <= q_pos) && (ks >= win_lo_q);
                 if (ok && use_mask && ks >= pos0 && ks < pos0 + b_cnt && d_mask[ks - pos0] == 0) ok = false;
                 if (ok) {
-                    float sc = s_v[i] * q_post;
+                    float sc = s_v[i];
                     if (softcap > 0.0f) sc = softcap * tanhf(sc / softcap) * GQA256_LOG2E;
                     sc_arr[i] = sc;
                     local_max = fmaxf(local_max, sc);
