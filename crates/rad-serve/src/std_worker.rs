@@ -2968,6 +2968,8 @@ pub(crate) fn run_standard_worker(
                 && adapt_tree;
             let base_k = if reload_spec.dstreamer_window >= 2 {
                 reload_spec.dstreamer_window
+            } else if use_gdn_hybrid {
+                ds.window_size().min(8)
             } else if engine.has_gdn() && !cfg!(target_os = "macos") && ds.has_tap_ring() {
                 ds.window_size().min(6)
             } else {
@@ -2978,12 +2980,12 @@ pub(crate) fn run_standard_worker(
             let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
             let very_narrow_n = std::env::var("RAD_VERY_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3);
             let (adapt_k, max_k_cap) = if use_gdn_hybrid {
-                if slot.spec_rounds >= 2 && slot.spec_acc_ema >= 3.65f32 {
+                if slot.spec_rounds >= 2 && slot.spec_acc_ema >= 3.35f32 {
                     (16usize, 16usize)
-                } else if slot.spec_rounds >= 2 && slot.spec_acc_ema < 2.25f32 {
+                } else if very_narrow_n < narrow_n && slot.spec_rounds >= 6 && slot.spec_acc_ema < 1.85f32 {
+                    (very_narrow_n, ds.cfg.n_mask)
+                } else if slot.spec_rounds >= 1 && slot.spec_acc_ema < 2.15f32 {
                     (narrow_n, ds.cfg.n_mask)
-                } else if slot.spec_rounds >= 1 && slot.spec_acc_ema >= 2.35f32 {
-                    (8usize, ds.cfg.n_mask)
                 } else {
                     (base_k, ds.cfg.n_mask)
                 }
