@@ -1026,10 +1026,14 @@ int rad_llm_gqa_decode(hipStream_t s, const float* q, const uint16_t* kc, const 
 }
 extern "C" void rad_rocm_invalidate_xi8(const void* xq);
 extern "C" int rad_llm_gqa_prefill_dh256(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, const int* d_attn_mask, float* out, int pos0, int b, int n_head, int n_head_kv, int swa_window, float softcap, int use_mask);
+extern "C" int rad_rocm_gqa_prefill_dh128_fast(hipStream_t s, const float* q, const __half* kc, const __half* vc, const int* d_mask, float* out, int pos0, int b_cnt, int n_head, int n_head_kv, int swa_window, float softcap, int use_mask);
 
 int rad_llm_gqa_prefill(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, const int* d_attn_mask, float* out, int pos0, int b, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap, int use_mask) {
     (void)max_ctx;
     if (dh == 128 && b >= 16) {
+        if (rad_rocm_gqa_prefill_dh128_fast(s, q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), d_attn_mask, out, pos0, b, n_head, n_head_kv, swa_window, softcap, use_mask) == 0) {
+            return 0;
+        }
         rad_llm_gqa_prefill_wmma_k<<<dim3(n_head, (b + 63) / 64), dim3(128), 0, s>>>(q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), d_attn_mask, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, use_mask);
         return 0;
     }

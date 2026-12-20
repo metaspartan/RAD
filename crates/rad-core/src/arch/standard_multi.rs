@@ -283,6 +283,9 @@ impl StandardLlm {
             for (i, &sq) in p.seqs.iter().enumerate() {
                 if sq == seq {
                     p.acc_lens[i] = 0;
+                    if seq == 0 {
+                        p.path = None;
+                    }
                 }
             }
         }

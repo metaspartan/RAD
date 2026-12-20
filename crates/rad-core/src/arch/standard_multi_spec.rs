@@ -421,7 +421,7 @@ impl StandardLlm {
         }
         let pending_matches = self.tree_state.as_ref()
             .and_then(|st| st.gdn_pending.as_ref())
-            .map(|p| can_lazy_gdn && p.seqs.as_slice() == seqs)
+            .map(|p| can_lazy_gdn && p.path.is_none() && p.seqs.as_slice() == seqs)
             .unwrap_or(false);
         if !pending_matches {
             self.flush_pending_multi_gdn_commit();
@@ -1817,6 +1817,7 @@ impl StandardLlm {
                     seqs: seqs.to_vec(),
                     offsets: offsets.to_vec(),
                     acc_lens: acc_lens.to_vec(),
+                    path: None,
                 });
                 st_m.gdn_cur_bank ^= 1;
             }
@@ -1916,6 +1917,48 @@ impl StandardLlm {
         }
         let s = self.stream;
         let gdn_eps = if self.cfg.arch_name.contains("qwen4") { -self.cfg.rms_eps } else { self.cfg.rms_eps };
+        if let Some(ref p_vec) = pend.path {
+            let n_acc = p_vec.len().min(pend.acc_lens.get(0).copied().unwrap_or(0));
+            if n_acc == 0 {
+                return;
+            }
+            let d_path_ptr = {
+                let st = match self.tree_state.as_mut() {
+                    Some(x) => x,
+                    None => return,
+                };
+                let pb = unsafe { std::slice::from_raw_parts(p_vec.as_ptr() as *const u8, n_acc * 4) };
+                if dev_copy_from(&mut st.d_path, pb, Some(s)).is_err() {
+                    return;
+                }
+                st.d_path.ptr as *const i32
+            };
+            let st = match self.tree_state.as_ref() {
+                Some(x) => x,
+                None => return,
+            };
+            let gs_slice = if pend.bank == 1 && !st.gdn_saved_alt.is_empty() { &st.gdn_saved_alt } else { &st.gdn_saved };
+            let sq = pend.seqs[0];
+            for gs in gs_slice {
+                let li = gs.layer_idx;
+                if let StdAttn::Gdn(ref gdn) = self.layers[li].attn {
+                    let conv_dim = gdn.n_k_heads * gdn.head_dim * 2 + gdn.n_v_heads * gdn.head_dim;
+                    let nk_arg = if gdn.v_grouped { -(gdn.n_k_heads as i32) } else { gdn.n_k_heads as i32 };
+                    if let (Some(cp), Some(sp)) = (self.slot_conv_ptr(sq, li), self.slot_gdn_ssm_ptr(sq, li)) {
+                        unsafe {
+                            ops_ext::rad_llm_gdn_commit_path(
+                                s, gs.qkv_raw.ptr as *const f32, gs.qkv_conv.ptr as *const f32,
+                                gs.alpha.ptr as *const f32, gs.beta.ptr as *const f32,
+                                gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32,
+                                d_path_ptr, cp, sp, conv_dim as i32, gdn.d_conv as i32,
+                                nk_arg, gdn.n_v_heads as i32, gdn.head_dim as i32, n_acc as i32, gdn_eps,
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let st = match self.tree_state.as_ref() {
             Some(x) => x,
             None => return,
@@ -2734,6 +2777,7 @@ impl StandardLlm {
                 !st.gdn_saved_alt.is_empty()
                     && st.gdn_pending.as_ref().map(|p| {
                         p.bank == (st.gdn_cur_bank ^ 1)
+                            && p.path.is_none()
                             && p.seqs.iter().all(|sq| dec_seqs.contains(sq) || pf_seqs.contains(sq))
                     }).unwrap_or(false)
             }).unwrap_or(false);

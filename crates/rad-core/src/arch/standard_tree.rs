@@ -26,6 +26,7 @@ pub struct PendingMultiGdn {
     pub seqs: Vec<usize>,
     pub offsets: Vec<usize>,
     pub acc_lens: Vec<usize>,
+    pub path: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -388,7 +389,7 @@ impl StandardLlm {
             d_prev_accs: dev_alloc(256 * 4)?,
             d_cur_offs: dev_alloc(256 * 4)?,
             d_cur_lens: dev_alloc(256 * 4)?,
-            d_verify_meta: dev_alloc(256 * 4)?,
+            d_verify_meta: dev_alloc(512 * 4)?,
             d_multi_ptrs: dev_alloc((self.layers.len() * 64 + self.ple.as_ref().map(|p| p.layers.len()).unwrap_or(0) * 16 + 16).max(64) * 8)?,
             d_multi_ptrs_seqs: Vec::new(),
             sc_saved,
@@ -607,8 +608,8 @@ impl StandardLlm {
                 _ => true,
             });
         let can_roll_b1 = !cfg!(target_os = "macos")
-            && is_linear_chain
             && all_gdn_roll
+            && (is_linear_chain || b <= 64)
             && std::env::var("RAD_GDN_B1_ROLL").map(|v| v != "0").unwrap_or(true);
         let max_b_allowed = if is_linear_chain && (!has_gdn || can_roll_b1) { 256 } else { 64 };
         if b == 0 || b > max_b_allowed || b > self.max_batch {
@@ -641,8 +642,8 @@ impl StandardLlm {
         } else {
             self.flush_pending_multi_gdn_commit();
         }
-        let use_packed_t = b <= 64 && is_linear_chain && (0..b).all(|i| tree_depths[i] == i as i32);
-        let roll_mode = {
+        let use_packed_t = b <= 64;
+        let (roll_mode, use_tree_roll) = {
             if !use_packed_t {
                 let tb = unsafe { std::slice::from_raw_parts(tree_tokens.as_ptr() as *const u8, b * 4) };
                 let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
@@ -667,39 +668,46 @@ impl StandardLlm {
             st.last_tree_tokens.clear();
             st.last_tree_tokens.extend_from_slice(tree_tokens);
             if use_packed_t {
-                if st.chain_meta_len < b {
-                    let meta_n = b.max(16).min(st.max_nodes);
-                    let chain_parents: Vec<i32> = (0..meta_n).map(|i| i as i32 - 1).collect();
-                    let chain_anc: Vec<u64> = (0..meta_n).map(|i| if i == 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 }).collect();
-                    let parb = unsafe { std::slice::from_raw_parts(chain_parents.as_ptr() as *const u8, meta_n * 4) };
-                    let ancb = unsafe { std::slice::from_raw_parts(chain_anc.as_ptr() as *const u8, meta_n * 8) };
-                    dev_copy_from(&mut st.d_parent, parb, Some(s))?;
-                    dev_copy_from(&mut st.d_anc, ancb, Some(s))?;
-                    st.chain_meta_len = meta_n;
-                }
-                let mut meta = [0i32; 160];
+                let mut meta = [0i32; 450];
                 for i in 0..b {
                     meta[i] = tree_tokens[i];
                     meta[64 + i] = pos_ids[i];
+                    meta[128 + i] = kv_pos[i];
+                    meta[192 + i] = tree_parents[i];
+                    let a = tree_anc[i];
+                    meta[256 + i * 2] = (a & 0xFFFF_FFFF) as u32 as i32;
+                    meta[256 + i * 2 + 1] = ((a >> 32) & 0xFFFF_FFFF) as u32 as i32;
                 }
-                let rm = if st.last_b1_roll {
-                    let (po, pa) = if let Some(p) = st.gdn_pending.take() {
-                        (p.offsets[0] as i32, p.acc_lens[0] as i32)
+                let (rm, tr_roll) = if st.last_b1_roll {
+                    let (po, pa, p_path) = if let Some(p) = st.gdn_pending.take() {
+                        (p.offsets[0] as i32, p.acc_lens[0] as i32, p.path)
                     } else {
-                        (0i32, 0i32)
+                        (0i32, 0i32, None)
                     };
-                    meta[128] = po;
-                    meta[144] = pa;
-                    1 + st.gdn_cur_bank
+                    let prev_has_tree = p_path.is_some();
+                    if let Some(ref pv) = p_path {
+                        let plen = pv.len().min(64);
+                        for k in 0..plen {
+                            meta[384 + k] = pv[k];
+                        }
+                    } else {
+                        let plen = (pa.max(0) as usize).min(64);
+                        for k in 0..plen {
+                            meta[384 + k] = k as i32;
+                        }
+                    }
+                    meta[448] = po;
+                    meta[449] = pa;
+                    (1 + st.gdn_cur_bank, !is_linear_chain || prev_has_tree)
                 } else {
-                    0
+                    (0, false)
                 };
                 let used_pin_vm = if let Some(ref pin) = st.h_pin_multi {
-                    if pin.len >= 2048 + 160 * 4 {
+                    if pin.len >= 2048 + 450 * 4 {
                         unsafe {
                             let dst_h = (pin.ptr as *mut u8).add(2048);
-                            std::ptr::copy_nonoverlapping(meta.as_ptr() as *const u8, dst_h, 160 * 4);
-                            let rc = rad_hip::hipMemcpyAsync(st.d_verify_meta.ptr, dst_h as *const core::ffi::c_void, 160 * 4, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                            std::ptr::copy_nonoverlapping(meta.as_ptr() as *const u8, dst_h, 450 * 4);
+                            let rc = rad_hip::hipMemcpyAsync(st.d_verify_meta.ptr, dst_h as *const core::ffi::c_void, 450 * 4, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
                             rc == rad_hip::HIP_SUCCESS
                         }
                     } else {
@@ -709,10 +717,10 @@ impl StandardLlm {
                     false
                 };
                 if !used_pin_vm {
-                    let mb = unsafe { std::slice::from_raw_parts(meta.as_ptr() as *const u8, 160 * 4) };
+                    let mb = unsafe { std::slice::from_raw_parts(meta.as_ptr() as *const u8, 450 * 4) };
                     dev_copy_from(&mut st.d_verify_meta, mb, Some(s))?;
                 }
-                rm
+                (rm, tr_roll)
             } else {
                 let parb = unsafe { std::slice::from_raw_parts(tree_parents.as_ptr() as *const u8, b * 4) };
                 let ancb = unsafe { std::slice::from_raw_parts(tree_anc.as_ptr() as *const u8, b * 8) };
@@ -731,9 +739,9 @@ impl StandardLlm {
                     let pab = pa.to_le_bytes();
                     dev_copy_from(&mut st.d_prev_offs, &pob, Some(s))?;
                     dev_copy_from(&mut st.d_prev_accs, &pab, Some(s))?;
-                    1 + st.gdn_cur_bank
+                    (1 + st.gdn_cur_bank, false)
                 } else {
-                    0
+                    (0, false)
                 }
             }
         };
@@ -763,7 +771,7 @@ impl StandardLlm {
             && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
         let short_qsa = self.qsa.as_ref().map(|q| pos0 + b <= q.top_k_blocks * q.kpool).unwrap_or(false);
         let dec_tk = crate::arch::standard::DECODE_MOE_TOPK.load(std::sync::atomic::Ordering::Relaxed);
-        let roll_mode = roll_mode | if short_qsa { 4 } else { 0 } | if use_packed_t { 8 } else { 0 } | (dec_tk << 8);
+        let roll_mode = roll_mode | if short_qsa { 4 } else { 0 } | if use_packed_t { 8 } else { 0 } | if use_tree_roll { 16 } else { 0 } | (dec_tk << 8);
         let mut ran_graph = false;
         let mut screened_done = false;
         if can_graph {
@@ -853,6 +861,7 @@ impl StandardLlm {
         screen_greedy: bool,
         roll_mode: usize,
     ) -> Result<bool> {
+        let use_tree_roll = (roll_mode & 16) != 0;
         let use_packed_t = (roll_mode & 8) != 0;
         let short_qsa = (roll_mode & 4) != 0;
         let roll_mode = roll_mode & 3;
@@ -860,17 +869,29 @@ impl StandardLlm {
         let n_embd = self.cfg.n_embd;
         let n_embd_i = n_embd as i32;
         let st_v = self.tree_state.as_ref().unwrap();
-        let d_parent_ptr = st_v.d_parent.ptr as *const i32;
-        let d_anc_ptr = st_v.d_anc.ptr as *const u64;
         let d_cap_ptr = st_v.d_cap_feats.as_ref().unwrap().ptr as *mut f32;
-        let (d_toks_p, d_pos_p, d_kv_pos_p, d_prev_offs_p, d_prev_accs_p) = if use_packed_t {
+        let (d_toks_p, d_pos_p, d_kv_pos_p, d_parent_ptr, d_anc_ptr, d_prev_path_p, d_prev_offs_p, d_prev_accs_p) = if use_packed_t {
             let vm = st_v.d_verify_meta.ptr as *const i32;
-            unsafe { (vm, vm.add(64), vm.add(64), vm.add(128), vm.add(144)) }
+            unsafe {
+                (
+                    vm,
+                    vm.add(64),
+                    vm.add(128),
+                    vm.add(192),
+                    vm.add(256) as *const u64,
+                    vm.add(384),
+                    vm.add(448),
+                    vm.add(449),
+                )
+            }
         } else {
             (
                 self.d_toks.ptr as *const i32,
                 self.d_pos.ptr as *const i32,
                 self.d_kv_pos.ptr as *const i32,
+                st_v.d_parent.ptr as *const i32,
+                st_v.d_anc.ptr as *const u64,
+                std::ptr::null(),
                 st_v.d_prev_offs.ptr as *const i32,
                 st_v.d_prev_accs.ptr as *const i32,
             )
@@ -1157,39 +1178,75 @@ impl StandardLlm {
                         if let Some(st_ref) = self.tree_state.as_ref() {
                             let prev_vec = if cur_bank == 1 { &st_ref.gdn_saved } else { &st_ref.gdn_saved_alt };
                             if let Some(gp) = prev_vec.iter().find(|x| x.layer_idx == li) {
-                                let (c_p, s_p, offs, lens) = ([c_st_m], [s_st_m], [0i32], [b as i32]);
-                                if want_gdn_q8 {
-                                    rolled = unsafe {
-                                        ops_ext::rad_llm_gdn_recur_chain_multi_roll(
-                                            s, gp.qkv_raw.ptr as *const f32, gp.qkv_conv.ptr as *const f32,
-                                            gp.alpha.ptr as *const f32, gp.beta.ptr as *const f32,
-                                            d_prev_offs_p, d_prev_accs_p,
-                                            qkv_raw_ptr as *const f32, gdn.conv_w.ptr as *const f32, qkv_conv_ptr,
-                                            self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32,
-                                            gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32,
-                                            c_p.as_ptr(), s_p.as_ptr(), offs.as_ptr(), lens.as_ptr(),
-                                            self.xq_buf.ptr as *mut f32, conv_dim, gdn.d_conv as i32,
-                                            nk_arg, gdn.n_v_heads as i32, -(gdn.head_dim as i32), 1, gdn_eps,
-                                        ) == 0
-                                    };
-                                    if rolled {
-                                        gdn_wo_q8_ready = true;
+                                if use_tree_roll {
+                                    if want_gdn_q8 {
+                                        rolled = unsafe {
+                                            ops_ext::rad_llm_gdn_recur_tree_roll(
+                                                s, gp.qkv_raw.ptr as *const f32, gp.qkv_conv.ptr as *const f32,
+                                                gp.alpha.ptr as *const f32, gp.beta.ptr as *const f32,
+                                                d_prev_path_p, d_prev_accs_p,
+                                                qkv_raw_ptr as *const f32, gdn.conv_w.ptr as *const f32, qkv_conv_ptr,
+                                                self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32,
+                                                gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32,
+                                                c_st_m, s_st_m, tree_ssm_ptr, d_parent_ptr,
+                                                self.xq_buf.ptr as *mut f32, conv_dim, gdn.d_conv as i32,
+                                                nk_arg, gdn.n_v_heads as i32, -(gdn.head_dim as i32), b as i32, gdn_eps,
+                                            ) == 0
+                                        };
+                                        if rolled {
+                                            gdn_wo_q8_ready = true;
+                                        }
                                     }
-                                }
-                                if !rolled {
-                                    rolled = unsafe {
-                                        ops_ext::rad_llm_gdn_recur_chain_multi_roll(
-                                            s, gp.qkv_raw.ptr as *const f32, gp.qkv_conv.ptr as *const f32,
-                                            gp.alpha.ptr as *const f32, gp.beta.ptr as *const f32,
-                                            d_prev_offs_p, d_prev_accs_p,
-                                            qkv_raw_ptr as *const f32, gdn.conv_w.ptr as *const f32, qkv_conv_ptr,
-                                            self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32,
-                                            gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32,
-                                            c_p.as_ptr(), s_p.as_ptr(), offs.as_ptr(), lens.as_ptr(),
-                                            self.attn_out.ptr as *mut f32, conv_dim, gdn.d_conv as i32,
-                                            nk_arg, gdn.n_v_heads as i32, gdn.head_dim as i32, 1, gdn_eps,
-                                        ) == 0
-                                    };
+                                    if !rolled {
+                                        rolled = unsafe {
+                                            ops_ext::rad_llm_gdn_recur_tree_roll(
+                                                s, gp.qkv_raw.ptr as *const f32, gp.qkv_conv.ptr as *const f32,
+                                                gp.alpha.ptr as *const f32, gp.beta.ptr as *const f32,
+                                                d_prev_path_p, d_prev_accs_p,
+                                                qkv_raw_ptr as *const f32, gdn.conv_w.ptr as *const f32, qkv_conv_ptr,
+                                                self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32,
+                                                gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32,
+                                                c_st_m, s_st_m, tree_ssm_ptr, d_parent_ptr,
+                                                self.attn_out.ptr as *mut f32, conv_dim, gdn.d_conv as i32,
+                                                nk_arg, gdn.n_v_heads as i32, gdn.head_dim as i32, b as i32, gdn_eps,
+                                            ) == 0
+                                        };
+                                    }
+                                } else {
+                                    let (c_p, s_p, offs, lens) = ([c_st_m], [s_st_m], [0i32], [b as i32]);
+                                    if want_gdn_q8 {
+                                        rolled = unsafe {
+                                            ops_ext::rad_llm_gdn_recur_chain_multi_roll(
+                                                s, gp.qkv_raw.ptr as *const f32, gp.qkv_conv.ptr as *const f32,
+                                                gp.alpha.ptr as *const f32, gp.beta.ptr as *const f32,
+                                                d_prev_offs_p, d_prev_accs_p,
+                                                qkv_raw_ptr as *const f32, gdn.conv_w.ptr as *const f32, qkv_conv_ptr,
+                                                self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32,
+                                                gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32,
+                                                c_p.as_ptr(), s_p.as_ptr(), offs.as_ptr(), lens.as_ptr(),
+                                                self.xq_buf.ptr as *mut f32, conv_dim, gdn.d_conv as i32,
+                                                nk_arg, gdn.n_v_heads as i32, -(gdn.head_dim as i32), 1, gdn_eps,
+                                            ) == 0
+                                        };
+                                        if rolled {
+                                            gdn_wo_q8_ready = true;
+                                        }
+                                    }
+                                    if !rolled {
+                                        rolled = unsafe {
+                                            ops_ext::rad_llm_gdn_recur_chain_multi_roll(
+                                                s, gp.qkv_raw.ptr as *const f32, gp.qkv_conv.ptr as *const f32,
+                                                gp.alpha.ptr as *const f32, gp.beta.ptr as *const f32,
+                                                d_prev_offs_p, d_prev_accs_p,
+                                                qkv_raw_ptr as *const f32, gdn.conv_w.ptr as *const f32, qkv_conv_ptr,
+                                                self.gdn_z_buf.ptr as *const f32, alpha_ptr as *const f32, beta_ptr as *const f32,
+                                                gdn.ssm_a.ptr as *const f32, gdn.ssm_dt.ptr as *const f32, gdn.ssm_norm.ptr as *const f32,
+                                                c_p.as_ptr(), s_p.as_ptr(), offs.as_ptr(), lens.as_ptr(),
+                                                self.attn_out.ptr as *mut f32, conv_dim, gdn.d_conv as i32,
+                                                nk_arg, gdn.n_v_heads as i32, gdn.head_dim as i32, 1, gdn_eps,
+                                            ) == 0
+                                        };
+                                    }
                                 }
                             }
                         }

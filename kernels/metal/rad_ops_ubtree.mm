@@ -258,6 +258,14 @@ int rad_llm_gdn_recur_chain_multi(hipStream_t s, const float* qkv_raw, const flo
         conv_ptrs, ssm_ptrs, offsets, lengths, out, conv_dim, d_conv, n_k_heads, n_v_heads, head_dim, n_users, eps);
 }
 
+int rad_llm_gdn_recur_tree_roll(
+    hipStream_t, const float*, const float*, const float*, const float*, const int*, const int*,
+    const float*, const float*, float*, const float*, const float*, const float*,
+    const float*, const float*, const float*, float*, float*, float*, const int*,
+    float*, int, int, int, int, int, int, float) {
+    return 1;
+}
+
 struct UbtGdnAllHost {
     uint64_t ptrs[256];
     uint16_t off[256];

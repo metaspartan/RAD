@@ -1468,18 +1468,72 @@ impl StandardLlm {
         }
         let needs_compact = path.iter().enumerate().any(|(d, &n)| n as usize != d);
         let has_shortconv = self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)));
-        let lazy_gdn = !needs_compact
-            && !has_shortconv
+        let lazy_gdn = !has_shortconv
             && self.tree_state.as_ref().map(|st| st.last_b1_roll && !st.gdn_saved_alt.is_empty()).unwrap_or(false);
         if lazy_gdn {
             let pos0 = self.tree_state.as_ref().ok_or_else(|| anyhow::anyhow!("missing tree state"))?.last_pos0;
-            if let Some(ref mut ple) = self.ple {
-                let d_path_ptr = {
-                    let st = self.tree_state.as_mut().unwrap();
-                    let pb = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_acc * 4) };
-                    dev_copy_from(&mut st.d_path, pb, Some(s))?;
-                    st.d_path.ptr as *const i32
+            let d_path_ptr = if needs_compact || self.ple.is_some() {
+                let st = self.tree_state.as_mut().unwrap();
+                let pb = unsafe { std::slice::from_raw_parts(path.as_ptr() as *const u8, n_acc * 4) };
+                let used_pin = if !cfg!(target_os = "macos") {
+                    if let Some(ref pin) = st.h_pin_multi {
+                        if pin.len >= 4096 + n_acc * 4 {
+                            unsafe {
+                                let dst_h = (pin.ptr as *mut u8).add(4096);
+                                std::ptr::copy_nonoverlapping(pb.as_ptr(), dst_h, n_acc * 4);
+                                rad_hip::hipMemcpyAsync(st.d_path.ptr, dst_h as *const core::ffi::c_void, n_acc * 4, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s) == rad_hip::HIP_SUCCESS
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
                 };
+                if !used_pin {
+                    dev_copy_from(&mut st.d_path, pb, Some(s))?;
+                }
+                st.d_path.ptr as *const i32
+            } else {
+                std::ptr::null()
+            };
+            if needs_compact {
+                for (li, l) in self.layers.iter().enumerate() {
+                    if matches!(l.attn, StdAttn::Gqa(_)) {
+                        let kv_idx = if self.kv.len() == 1 { 0 } else { li };
+                        unsafe {
+                            if self.kv_tq_bits > 0 {
+                                ops_ext::rad_llm_tq_compact_tree(
+                                    s,
+                                    self.kv[kv_idx].k.ptr as *mut u32,
+                                    self.kv[kv_idx].v.ptr as *mut u32,
+                                    d_path_ptr,
+                                    pos0 as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    self.kv_tq_bits,
+                                    n_acc as i32,
+                                );
+                            } else {
+                                ops_ext::rad_llm_kv_compact_tree(
+                                    s,
+                                    self.kv[kv_idx].k.ptr as *mut u16,
+                                    self.kv[kv_idx].v.ptr as *mut u16,
+                                    d_path_ptr,
+                                    pos0 as i32,
+                                    self.max_ctx as i32,
+                                    self.cfg.n_head_kv as i32,
+                                    self.cfg.head_dim as i32,
+                                    n_acc as i32,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ref mut ple) = self.ple {
                 ple.commit_tree_gpu(s, d_path_ptr, n_acc);
                 let acc_toks: Vec<i32> = {
                     let st = self.tree_state.as_ref().unwrap();
@@ -1493,6 +1547,7 @@ impl StandardLlm {
                     seqs: vec![0],
                     offsets: vec![0],
                     acc_lens: vec![n_acc],
+                    path: if needs_compact { Some(path.to_vec()) } else { None },
                 });
                 st.gdn_cur_bank ^= 1;
             }
