@@ -3675,10 +3675,11 @@ pub(crate) fn run_standard_worker(
 
         let long_k = std::env::var("RAD_MULTI_SPEC_LONG_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
         let is_long_multi = active.len() >= 3 && active.iter().any(|slot| engine.seq_pos(slot.seq) >= 4096);
+        let ds_has_ring = dstreamer.as_ref().map(|ds| ds.has_tap_ring()).unwrap_or(false);
         let ds_multi_min_acc = std::env::var("RAD_DSTREAMER_MULTI_MIN_ACC")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or_else(|| if engine.cfg.n_expert > 0 && active.len() >= 4 { 1.35 } else { 0.0 });
+            .unwrap_or_else(|| if !ds_has_ring && engine.cfg.n_expert > 0 && active.len() >= 4 { 1.35 } else { 0.0 });
         let ds_multi_allowed = if ds_multi_min_acc <= 0.0 {
             true
         } else if ds_multi_cooldown > 0 {
@@ -3725,7 +3726,10 @@ pub(crate) fn run_standard_worker(
             let env_mk = std::env::var("RAD_DSTREAMER_MULTI_K").ok().and_then(|s| s.parse::<usize>().ok());
             let default_mk = if ds.has_tap_ring() {
                 match n_u {
-                    1 => base_k,
+                    1 => {
+                        let lo_k = std::env::var("RAD_NU1_LO_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3);
+                        if active[0].spec_rounds >= 2 && active[0].spec_acc_ema < 2.5 { lo_k } else { base_k }
+                    }
                     2..=4 => base_k.min(8),
                     5 => base_k.min(6),
                     6 => base_k.min(5),
@@ -3844,14 +3848,24 @@ pub(crate) fn run_standard_worker(
                     None
                 };
                 let can_chain_dev = tp_ref.is_none()
-                    && n_u >= 2
+                    && n_u >= 1
                     && !engine.has_ple()
                     && ds.has_df2_selector()
                     && std::env::var("RAD_MULTI_CHAIN_DEV").map(|v| v != "0").unwrap_or(true);
                 let (chains, offsets, preds) = if let Some(ref k_vec) = hetero_lens {
                     let draft_k = (*k_vec.iter().max().unwrap_or(&4)).clamp(2, ds.cfg.n_mask);
                     if can_chain_dev {
-                        if let Some((d_toks, bs)) = ds.draft_multi_enqueue(&seqs, &anchor_toks, &mut engine, draft_k)? {
+                        let packed_on = std::env::var("RAD_PACKED_DRAFT").map(|v| v != "0").unwrap_or(true);
+                        let dev_draft = if packed_on {
+                            if let Some(pt) = ds.draft_multi_enqueue_packed(&seqs, &anchor_toks, k_vec, &mut engine)? {
+                                Some((pt, 0usize))
+                            } else {
+                                ds.draft_multi_enqueue(&seqs, &anchor_toks, &mut engine, draft_k)?
+                            }
+                        } else {
+                            ds.draft_multi_enqueue(&seqs, &anchor_toks, &mut engine, draft_k)?
+                        };
+                        if let Some((d_toks, bs)) = dev_draft {
                             let (ch, pr) = engine.verify_multi_chains_dev_toks_hetero(&seqs, bs, k_vec, d_toks, std::ptr::null_mut(), &[], &sample_cfgs)?;
                             let mut offs = Vec::with_capacity(n_u);
                             let mut acc_o = 0usize;

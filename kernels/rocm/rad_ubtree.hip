@@ -1649,10 +1649,13 @@ int rad_llm_gqa_tree_dpos(
     const uint64_t* d_tree_anc, float* out, const int* d_pos0, int b,
     int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap
 ) {
+    bool want_q8 = (dh == -128 || dh == -256);
+    int adh = want_q8 ? -dh : dh;
+    if (adh <= 0) return 1;
     int gqa = n_head / n_head_kv;
     int ny = (gqa * b + 7) / 8;
     int max_span = (swa_window > 0 && max_ctx > swa_window) ? swa_window : max_ctx;
-    if (dh == 256 && b >= 2 && max_span >= 256 && (n_head % n_head_kv) == 0) {
+    if (adh == 256 && b >= 2 && max_span >= 256 && (n_head % n_head_kv) == 0) {
         int n_qblk = (gqa * b + 63) / 64;
         int n_splits = (max_span >= 32768 && b <= 8 && n_head_kv * n_qblk <= 16) ? 256
             : ((max_span >= 8192 && n_head_kv * n_qblk <= 16) ? 128
@@ -1669,12 +1672,12 @@ int rad_llm_gqa_tree_dpos(
             rad_rocm_gqa_tree_splitk_dh256_fast(
                 s, q, (const __half*)kc, (const __half*)vc, d_tree_anc,
                 g_ubt_sk_m, g_ubt_sk_l, g_ubt_sk_o, out, d_pos0, 0, b, n_head, n_head_kv,
-                swa_window, softcap, n_splits
+                swa_window, softcap, want_q8 ? -n_splits : n_splits
             );
             return 0;
         }
     }
-    if (dh == 128 && b >= 2 && max_span >= 256 && (n_head % n_head_kv) == 0) {
+    if (adh == 128 && b >= 2 && max_span >= 256 && (n_head % n_head_kv) == 0) {
         int n_qblk = (gqa * b + 63) / 64;
         int n_splits = (max_span >= 16384 && n_head_kv * n_qblk <= 32) ? 128
             : ((max_span >= 4096 && n_head_kv * n_qblk <= 32) ? 64
@@ -1691,11 +1694,13 @@ int rad_llm_gqa_tree_dpos(
             rad_rocm_gqa_tree_splitk_dh128_fast(
                 s, q, (const __half*)kc, (const __half*)vc, d_tree_anc,
                 g_ubt_sk_m, g_ubt_sk_l, g_ubt_sk_o, out, d_pos0, 0, b, n_head, n_head_kv,
-                swa_window, softcap, n_splits
+                swa_window, softcap, want_q8 ? -n_splits : n_splits
             );
             return 0;
         }
     }
+    if (want_q8) return 1;
+    dh = adh;
     if (max_span >= 256 && n_head_kv * ny <= 256 && dh <= 256) {
         int n_splits = (max_span >= 16384 && n_head_kv * ny <= 32) ? 64 : ((max_span >= 4096 && n_head_kv * ny <= 64) ? 32 : ((n_head_kv * ny <= 64) ? 16 : 8));
         size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;

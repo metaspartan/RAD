@@ -7,6 +7,32 @@
 
 static constexpr float GQA256_LOG2E = 1.4426950408889634f;
 
+extern "C" void rad_rocm_invalidate_xi8(const void* xq);
+
+static __device__ __forceinline__ void gqa_store_q8_1_warp32(void* out_q8, size_t blk_idx, float val, int lane) {
+    float amax = fabsf(val);
+    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    float d = amax * (1.0f / 127.0f);
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int qv = max(-127, min(127, __float2int_rn(val * inv)));
+    int qsum = qv;
+    qsum += __shfl_xor(qsum, 16, 32);
+    qsum += __shfl_xor(qsum, 8, 32);
+    qsum += __shfl_xor(qsum, 4, 32);
+    qsum += __shfl_xor(qsum, 2, 32);
+    qsum += __shfl_xor(qsum, 1, 32);
+    int32_t* dst = reinterpret_cast<int32_t*>(out_q8) + blk_idx * 10u;
+    if (lane == 0) {
+        dst[0] = __float_as_int(d);
+        dst[1] = qsum;
+    }
+    reinterpret_cast<int8_t*>(dst + 2)[lane] = (int8_t)qv;
+}
+
 static __device__ __forceinline__ int gqa256_eff_splits(int span, int n_splits) {
     int es = (span >= 32768) ? n_splits
         : (span >= 8192 ? 128 : (span >= 2048 ? 64 : (span >= 512 ? 16 : 8)));
@@ -1024,12 +1050,13 @@ __global__ void rad_rocm_gqa_tree_splitk_reduce_dh256_k(
     int pos0 = (d_pos0 != nullptr) ? d_pos0[0] : pos0_imm;
     int end_all = pos0 + b_cnt;
     int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
-    int eff_splits = gqa256_eff_splits(end_all - start_all, n_splits);
+    int ns = (n_splits < 0) ? -n_splits : n_splits;
+    int eff_splits = gqa256_eff_splits(end_all - start_all, ns);
 
     __shared__ float sm_m[256];
     __shared__ float sm_w[256];
     __shared__ float sm_inv;
-    size_t base = ((size_t)t * n_head + h) * (size_t)n_splits;
+    size_t base = ((size_t)t * n_head + h) * (size_t)ns;
     float mv = (tid < eff_splits) ? sk_m[base + tid] : -1e30f;
     sm_m[tid] = mv;
     __syncthreads();
@@ -1054,7 +1081,13 @@ __global__ void rad_rocm_gqa_tree_splitk_reduce_dh256_k(
         float ws = sm_w[sp];
         if (ws > 0.0f) acc = fmaf(ws, sk_o[(base + sp) * 256u + tid], acc);
     }
-    out[((size_t)t * n_head + h) * 256u + tid] = acc * sm_inv;
+    float res = acc * sm_inv;
+    if (n_splits < 0) {
+        size_t blk_idx = ((size_t)t * (size_t)n_head + (size_t)h) * 8u + (size_t)(tid >> 5);
+        gqa_store_q8_1_warp32(reinterpret_cast<void*>(out), blk_idx, res, tid & 31);
+    } else {
+        out[((size_t)t * n_head + h) * 256u + tid] = res;
+    }
 }
 
 extern "C" int rad_rocm_gqa_prefill_dh256_fast(
@@ -1103,12 +1136,15 @@ extern "C" int rad_rocm_gqa_tree_splitk_dh256_fast(
     const int* d_pos0, int pos0_imm, int b_cnt, int n_head, int n_head_kv,
     int swa_window, float softcap, int n_splits
 ) {
+    bool want_q8 = (n_splits < 0);
+    int ns = want_q8 ? -n_splits : n_splits;
     int gqa = n_head / n_head_kv;
-    if (gqa < 1 || n_splits < 1 || n_splits > 256) return 1;
+    if (gqa < 1 || ns < 1 || ns > 256) return 1;
+    if (want_q8) rad_rocm_invalidate_xi8(out);
     int n_qblk = (gqa * b_cnt + 63) / 64;
-    rad_rocm_gqa_tree_splitk_dh256_fast_k<<<dim3(n_head_kv, n_qblk, n_splits), dim3(256), 0, s>>>(
+    rad_rocm_gqa_tree_splitk_dh256_fast_k<<<dim3(n_head_kv, n_qblk, ns), dim3(256), 0, s>>>(
         q, kc, vc, d_tree_anc, sk_m, sk_l, sk_o,
-        d_pos0, pos0_imm, b_cnt, n_head, n_head_kv, swa_window, softcap, n_splits);
+        d_pos0, pos0_imm, b_cnt, n_head, n_head_kv, swa_window, softcap, ns);
     rad_rocm_gqa_tree_splitk_reduce_dh256_k<<<dim3(n_head, b_cnt), dim3(256), 0, s>>>(
         sk_m, sk_l, sk_o, out, d_pos0, pos0_imm, b_cnt, swa_window, n_head, n_splits);
     return 0;
@@ -1399,12 +1435,13 @@ __global__ void rad_rocm_gqa_tree_splitk_reduce_dh128_k(
     int pos0 = (d_pos0 != nullptr) ? d_pos0[0] : pos0_imm;
     int end_all = pos0 + b_cnt;
     int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
-    int eff_splits = gqa256_eff_splits(end_all - start_all, n_splits);
+    int ns = (n_splits < 0) ? -n_splits : n_splits;
+    int eff_splits = gqa256_eff_splits(end_all - start_all, ns);
 
     __shared__ float sm_m[128];
     __shared__ float sm_w[128];
     __shared__ float sm_inv;
-    size_t base = ((size_t)t * n_head + h) * (size_t)n_splits;
+    size_t base = ((size_t)t * n_head + h) * (size_t)ns;
     float mv = (tid < eff_splits) ? sk_m[base + tid] : -1e30f;
     sm_m[tid] = mv;
     __syncthreads();
@@ -1429,7 +1466,13 @@ __global__ void rad_rocm_gqa_tree_splitk_reduce_dh128_k(
         float ws = sm_w[sp];
         if (ws > 0.0f) acc = fmaf(ws, sk_o[(base + sp) * 128u + tid], acc);
     }
-    out[((size_t)t * n_head + h) * 128u + tid] = acc * sm_inv;
+    float res = acc * sm_inv;
+    if (n_splits < 0) {
+        size_t blk_idx = ((size_t)t * (size_t)n_head + (size_t)h) * 4u + (size_t)(tid >> 5);
+        gqa_store_q8_1_warp32(reinterpret_cast<void*>(out), blk_idx, res, tid & 31);
+    } else {
+        out[((size_t)t * n_head + h) * 128u + tid] = res;
+    }
 }
 
 extern "C" int rad_rocm_gqa_tree_splitk_dh128_fast(
@@ -1438,12 +1481,15 @@ extern "C" int rad_rocm_gqa_tree_splitk_dh128_fast(
     const int* d_pos0, int pos0_imm, int b_cnt, int n_head, int n_head_kv,
     int swa_window, float softcap, int n_splits
 ) {
+    bool want_q8 = (n_splits < 0);
+    int ns = want_q8 ? -n_splits : n_splits;
     int gqa = n_head / n_head_kv;
-    if (gqa < 1 || n_splits < 1 || n_splits > 128) return 1;
+    if (gqa < 1 || ns < 1 || ns > 128) return 1;
+    if (want_q8) rad_rocm_invalidate_xi8(out);
     int n_qblk = (gqa * b_cnt + 63) / 64;
-    rad_rocm_gqa_tree_splitk_dh128_fast_k<<<dim3(n_head_kv, n_qblk, n_splits), dim3(128), 0, s>>>(
+    rad_rocm_gqa_tree_splitk_dh128_fast_k<<<dim3(n_head_kv, n_qblk, ns), dim3(128), 0, s>>>(
         q, kc, vc, d_tree_anc, sk_m, sk_l, sk_o,
-        d_pos0, pos0_imm, b_cnt, n_head, n_head_kv, swa_window, softcap, n_splits);
+        d_pos0, pos0_imm, b_cnt, n_head, n_head_kv, swa_window, softcap, ns);
     rad_rocm_gqa_tree_splitk_reduce_dh128_k<<<dim3(n_head, b_cnt), dim3(128), 0, s>>>(
         sk_m, sk_l, sk_o, out, d_pos0, pos0_imm, b_cnt, swa_window, n_head, n_splits);
     return 0;
