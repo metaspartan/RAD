@@ -2146,6 +2146,7 @@ static void ensure_gdn_y_tmp(size_t need) {
     }
 }
 
+extern "C++" {
 template <int SPLIT_Y>
 __global__ void rad_llm_gdn_recur_tree_roll_128_sy_k(
     const float* __restrict__ prev_qkv_conv,
@@ -2379,6 +2380,7 @@ __global__ void rad_llm_gdn_recur_tree_roll_128_sy_k(
             }
         }
     }
+}
 }
 
 extern "C" __global__ void rad_llm_gdn_norm_gate_q8_128_k(
