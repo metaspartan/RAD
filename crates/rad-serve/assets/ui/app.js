@@ -1960,6 +1960,32 @@
     }
   }
 
+  function autoMatchDrafterForSelectedModel() {
+    const mSel = $('llmModelSelect');
+    const dSel = $('llmDrafterSelect');
+    if (!mSel || !dSel || dSel.value === 'none') return;
+    const opt = mSel.selectedIndex >= 0 ? mSel.options[mSel.selectedIndex] : null;
+    const low = ((opt && opt.dataset && opt.dataset.name) || mSel.value || '').toLowerCase();
+    const matchers = [];
+    if (low.includes('qwen4') || low.includes('luce')) matchers.push(['qwen4']);
+    else if (low.includes('muse') || low.includes('glimmer')) matchers.push(['muse', 'glimmer']);
+    else if (low.includes('inkling')) matchers.push(['inkling']);
+    else if (low.includes('glm-5.3') || low.includes('glm5.3')) matchers.push(['glm-5.3', 'glm5.3']);
+    else if (low.includes('qwen3-4b') || (low.includes('qwen3') && low.includes('4b'))) matchers.push(['qwen3-4b', 'qwen3_4b']);
+    else if (low.includes('deepseek')) matchers.push(['dspark', 'deepseek']);
+    const opts = Array.from(dSel.options).filter((o) => o.value && o.value !== 'auto' && o.value !== 'none');
+    let picked = null;
+    for (const keys of matchers) {
+      picked = opts.find((o) => {
+        const t = (o.textContent + ' ' + o.value).toLowerCase();
+        return keys.some((k) => t.includes(k));
+      });
+      if (picked) break;
+    }
+    dSel.value = picked ? picked.value : 'auto';
+    syncSpecModeSelect();
+  }
+
   function resolveSelectedDrafterSpec() {
     const dSel = $('llmDrafterSelect');
     const mSel = $('llmSpecModeSelect');
@@ -4486,6 +4512,7 @@
     }
     if ($('llmModelSelect')) {
       $('llmModelSelect').addEventListener('change', () => {
+        autoMatchDrafterForSelectedModel();
         renderDrafterQuickPull();
       });
     }

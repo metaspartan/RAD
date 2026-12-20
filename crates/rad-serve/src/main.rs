@@ -1404,6 +1404,8 @@ fn auto_detect_llm_drafter(model_path: &Path, models_dir: Option<&Path>) -> Opti
             pref_ds.push(ds_root.join("qwen4-35b-a3b-taps-k4"));
             pref_ds.push(ds_root.join("qwen4-35b-a3b-hybrid-k4"));
             pref_ds.push(dr_root.join("dflash2-qwen4-35b-a3b"));
+            pref_ds.push(root.join("drafts").join("dflash2-qwen4-35b-a3b"));
+            pref_ds.push(root.join("drafts").join("qwen4-35b-a3b-dflash2"));
             pref_ds.push(root.join("dflash2-qwen4-35b-a3b"));
             pref_ds.push(root.join("qwen4-35b-a3b-dflash2"));
         }
