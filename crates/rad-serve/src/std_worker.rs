@@ -2958,8 +2958,18 @@ pub(crate) fn run_standard_worker(
         {
             let ds = dstreamer.as_mut().unwrap();
             let slot = &mut active[0];
+            let adapt_tree = std::env::var("RAD_DSTREAMER_ADAPT_TREE").map(|v| v != "0").unwrap_or(true);
+            let use_gdn_hybrid = reload_spec.dstreamer_window < 2
+                && !cfg!(target_os = "macos")
+                && engine.has_gdn()
+                && ds.has_tap_ring()
+                && ds.has_df2_selector()
+                && ds.cfg.n_mask == 8
+                && adapt_tree;
             let base_k = if reload_spec.dstreamer_window >= 2 {
                 reload_spec.dstreamer_window
+            } else if use_gdn_hybrid {
+                ds.window_size().min(8)
             } else if engine.has_gdn() && !cfg!(target_os = "macos") && ds.has_tap_ring() {
                 ds.window_size().min(6)
             } else {
@@ -2969,8 +2979,16 @@ pub(crate) fn run_standard_worker(
             let wide_n = std::env::var("RAD_WIDE_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if ds.cfg.n_mask >= 16 { 12 } else { 8 });
             let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
             let very_narrow_n = std::env::var("RAD_VERY_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3);
-            let adapt_k = if reload_spec.dstreamer_window < 2 && ds.has_tap_ring() {
-                if allow_wide && !cfg!(target_os = "macos") && wide_n > base_k && slot.spec_wide {
+            let (adapt_k, max_k_cap) = if use_gdn_hybrid {
+                if (slot.spec_rounds >= 2 && slot.spec_acc_ema >= 3.35f32) || engine.pos >= 16384 {
+                    (16usize, 16usize)
+                } else if slot.spec_rounds >= 3 && slot.spec_acc_ema < 2.25f32 {
+                    (narrow_n, ds.cfg.n_mask)
+                } else {
+                    (base_k, ds.cfg.n_mask)
+                }
+            } else if reload_spec.dstreamer_window < 2 && ds.has_tap_ring() {
+                let ak = if allow_wide && !cfg!(target_os = "macos") && wide_n > base_k && slot.spec_wide {
                     wide_n
                 } else if very_narrow_n < narrow_n && slot.spec_rounds >= 8 && slot.spec_acc_ema < 1.85f32 {
                     very_narrow_n
@@ -2978,14 +2996,15 @@ pub(crate) fn run_standard_worker(
                     narrow_n
                 } else {
                     base_k
-                }
+                };
+                (ak, ds.cfg.n_mask)
             } else {
-                base_k
+                (base_k, ds.cfg.n_mask)
             };
             let avail_ctx = engine.max_ctx.saturating_sub(engine.pos + 2);
             let rem_tok = slot.job.max_tokens.saturating_sub(slot.emitted);
             if avail_ctx >= 2 && rem_tok >= 2 {
-                let eff_k = adapt_k.min(ds.cfg.n_mask).min(avail_ctx).min(rem_tok).max(2);
+                let eff_k = adapt_k.min(max_k_cap).min(avail_ctx).min(rem_tok).max(2);
                 let sample_cfg = if slot.greedy {
                     None
                 } else {
