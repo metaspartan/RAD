@@ -2989,7 +2989,11 @@ pub(crate) fn run_standard_worker(
             let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if use_dense_adapt { 6 } else { 4 });
             let very_narrow_n = std::env::var("RAD_VERY_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3);
             let (adapt_k, max_k_cap) = if use_gdn_hybrid {
-                (12usize, 12usize)
+                if engine.pos >= 16384 {
+                    (12usize, 12usize)
+                } else {
+                    (base_k, ds.cfg.n_mask)
+                }
             } else if reload_spec.dstreamer_window < 2 && ds.has_tap_ring() {
                 let ak = if allow_wide && !cfg!(target_os = "macos") && wide_n > base_k && slot.spec_wide {
                     wide_n
