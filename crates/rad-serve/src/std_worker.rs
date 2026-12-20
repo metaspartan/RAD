@@ -3724,7 +3724,14 @@ pub(crate) fn run_standard_worker(
             };
             let env_mk = std::env::var("RAD_DSTREAMER_MULTI_K").ok().and_then(|s| s.parse::<usize>().ok());
             let default_mk = if ds.has_tap_ring() {
-                if n_u >= 8 { base_k.min(4) } else { base_k.min(6) }
+                match n_u {
+                    1 => base_k,
+                    2..=4 => base_k.min(8),
+                    5 => base_k.min(6),
+                    6 => base_k.min(5),
+                    7..=8 => base_k.min(3),
+                    _ => base_k.min(4),
+                }
             } else if engine.cfg.n_expert > 0 && n_u >= 4 {
                 base_k.min(2)
             } else {
@@ -3752,22 +3759,171 @@ pub(crate) fn run_standard_worker(
                     }
                 })
                 .collect();
-            let mres = (|| -> anyhow::Result<(Vec<Vec<i32>>, Vec<i32>)> {
-                let mut chains = ds.draft_multi(&seqs, &anchor_toks, &mut engine, max_k)?;
-                let mut offsets = Vec::with_capacity(n_u);
-                let mut cur_off = 0usize;
-                for u in 0..n_u {
-                    let avail = engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2).max(1);
-                    let lim = avail.min(chains[u].len()).max(1);
-                    chains[u].truncate(lim);
-                    offsets.push(cur_off);
-                    cur_off += chains[u].len();
-                }
-                let preds = tp_exec(
-                    tp_ref,
-                    || TpCmd::VerifyMulti { seqs: seqs.clone(), chains: chains.clone() },
-                    || engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs),
-                )?;
+            let mres = (|| -> anyhow::Result<(Vec<Vec<i32>>, Vec<i32>, Vec<usize>)> {
+                let hetero_on = std::env::var("RAD_HETERO_K").map(|v| v != "0").unwrap_or(true);
+                let env_hmk = std::env::var("RAD_HETERO_MAX_K").ok().and_then(|v| v.parse::<usize>().ok());
+                let def_hmk = match n_u { 8 => 5, 7 => 6, _ => 8 };
+                let hetero_max_k = env_hmk.unwrap_or(def_hmk).clamp(4, 16).min(ds.cfg.n_mask);
+                let hetero_b_c8 = std::env::var("RAD_HETERO_B_C8").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).clamp(16, 64);
+                let hetero_b_c7 = std::env::var("RAD_HETERO_B_C7").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).clamp(14, 56);
+                let hetero_init_k = std::env::var("RAD_HETERO_INIT_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 4);
+                let want_hetero = hetero_on
+                    && ds.has_tap_ring()
+                    && ds.has_df2_selector()
+                    && env_mk.is_none()
+                    && tp_ref.is_none()
+                    && n_u >= 2
+                    && n_u <= 8
+                    && active.iter().any(|s| s.spec_rounds >= 1);
+                let hetero_lens: Option<Vec<usize>> = if want_hetero {
+                    let b_target = match n_u {
+                        8 => hetero_b_c8,
+                        7 => hetero_b_c7,
+                        6 => 32usize,
+                        5 => 28usize,
+                        4 => 24usize,
+                        3 => 18usize,
+                        2 => 14usize,
+                        _ => n_u * max_k,
+                    };
+                    let straggler_boost = std::env::var("RAD_STRAGGLER_BOOST").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(if n_u >= 2 && n_u <= 7 && pending.is_empty() && !free_seqs.is_empty() { 2.5 } else { 0.0 });
+                    let mut caps = Vec::with_capacity(n_u);
+                    let mut probs = Vec::with_capacity(n_u);
+                    let mut rem_ts = Vec::with_capacity(n_u);
+                    let mut est_st = Vec::with_capacity(n_u);
+                    let mut k_vec = Vec::with_capacity(n_u);
+                    let mut sum_k = 0usize;
+                    for u in 0..n_u {
+                        let avail_c = engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2);
+                        let rem_t = active[u].job.max_tokens.saturating_sub(active[u].emitted).max(1);
+                        let cu = hetero_max_k.min(avail_c).min(rem_t).max(1);
+                        caps.push(cu);
+                        rem_ts.push(rem_t);
+                        let p = (active[u].spec_ema_m / active[u].spec_ema_t.max(1e-3)).clamp(0.15, 0.96);
+                        probs.push(p);
+                        est_st.push((rem_t as f32) * (1.0 - p).max(0.08));
+                        let init_k = hetero_init_k.min(cu).max(1);
+                        k_vec.push(init_k);
+                        sum_k += init_k;
+                    }
+                    let med_steps = if straggler_boost > 1.0 && n_u >= 3 {
+                        let mut s_st = est_st.clone();
+                        s_st.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        s_st[n_u / 2]
+                    } else {
+                        f32::INFINITY
+                    };
+                    while sum_k < b_target {
+                        let mut best_u: Option<usize> = None;
+                        let mut best_g = -1.0f32;
+                        for u in 0..n_u {
+                            if k_vec[u] < caps[u] {
+                                let sb = if straggler_boost > 1.0 && rem_ts[u] >= 400 && est_st[u] > 1.6 * med_steps && k_vec[u] < 4 { straggler_boost } else { 1.0 };
+                                let g = probs[u].powi(k_vec[u] as i32) * sb;
+                                if g > best_g {
+                                    best_g = g;
+                                    best_u = Some(u);
+                                }
+                            }
+                        }
+                        if let Some(u) = best_u {
+                            k_vec[u] += 1;
+                            sum_k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let max_ku = *k_vec.iter().max().unwrap_or(&2);
+                    let all_ctx_ok = (0..n_u).all(|u| engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2) >= k_vec[u]);
+                    if all_ctx_ok && max_ku >= 2 && sum_k <= 64 {
+                        Some(k_vec)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let can_chain_dev = tp_ref.is_none()
+                    && n_u >= 2
+                    && !engine.has_ple()
+                    && ds.has_df2_selector()
+                    && std::env::var("RAD_MULTI_CHAIN_DEV").map(|v| v != "0").unwrap_or(true);
+                let (chains, offsets, preds) = if let Some(ref k_vec) = hetero_lens {
+                    let draft_k = (*k_vec.iter().max().unwrap_or(&4)).clamp(2, ds.cfg.n_mask);
+                    if can_chain_dev {
+                        if let Some((d_toks, bs)) = ds.draft_multi_enqueue(&seqs, &anchor_toks, &mut engine, draft_k)? {
+                            let (ch, pr) = engine.verify_multi_chains_dev_toks_hetero(&seqs, bs, k_vec, d_toks, std::ptr::null_mut(), &[], &sample_cfgs)?;
+                            let mut offs = Vec::with_capacity(n_u);
+                            let mut acc_o = 0usize;
+                            for &ku in k_vec {
+                                offs.push(acc_o);
+                                acc_o += ku;
+                            }
+                            (ch, offs, pr)
+                        } else {
+                            let mut chains = ds.draft_multi(&seqs, &anchor_toks, &mut engine, draft_k)?;
+                            let mut offsets = Vec::with_capacity(n_u);
+                            let mut cur_off = 0usize;
+                            for u in 0..n_u {
+                                let ku = k_vec[u].min(chains[u].len()).max(1);
+                                chains[u].truncate(ku);
+                                offsets.push(cur_off);
+                                cur_off += chains[u].len();
+                            }
+                            let preds = engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs)?;
+                            (chains, offsets, preds)
+                        }
+                    } else {
+                        let mut chains = ds.draft_multi(&seqs, &anchor_toks, &mut engine, draft_k)?;
+                        let mut offsets = Vec::with_capacity(n_u);
+                        let mut cur_off = 0usize;
+                        for u in 0..n_u {
+                            let ku = k_vec[u].min(chains[u].len()).max(1);
+                            chains[u].truncate(ku);
+                            offsets.push(cur_off);
+                            cur_off += chains[u].len();
+                        }
+                        let preds = tp_exec(tp_ref, || TpCmd::VerifyMulti { seqs: seqs.clone(), chains: chains.clone() }, || engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs))?;
+                        (chains, offsets, preds)
+                    }
+                } else if can_chain_dev && (0..n_u).all(|u| engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2) >= max_k) {
+                    if let Some((d_toks, bs)) = ds.draft_multi_enqueue(&seqs, &anchor_toks, &mut engine, max_k)? {
+                        let (ch, pr) = engine.verify_multi_chains_dev_toks(&seqs, bs, d_toks, std::ptr::null_mut(), &[], &sample_cfgs)?;
+                        let offs: Vec<usize> = (0..n_u).map(|u| u * bs).collect();
+                        (ch, offs, pr)
+                    } else {
+                        let mut chains = ds.draft_multi(&seqs, &anchor_toks, &mut engine, max_k)?;
+                        let mut offsets = Vec::with_capacity(n_u);
+                        let mut cur_off = 0usize;
+                        for u in 0..n_u {
+                            let avail = engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2).max(1);
+                            let lim = avail.min(chains[u].len()).max(1);
+                            chains[u].truncate(lim);
+                            offsets.push(cur_off);
+                            cur_off += chains[u].len();
+                        }
+                        let preds = engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs)?;
+                        (chains, offsets, preds)
+                    }
+                } else {
+                    let mut chains = ds.draft_multi(&seqs, &anchor_toks, &mut engine, max_k)?;
+                    let mut offsets = Vec::with_capacity(n_u);
+                    let mut cur_off = 0usize;
+                    for u in 0..n_u {
+                        let avail = engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2).max(1);
+                        let lim = avail.min(chains[u].len()).max(1);
+                        chains[u].truncate(lim);
+                        offsets.push(cur_off);
+                        cur_off += chains[u].len();
+                    }
+                    let preds = tp_exec(
+                        tp_ref,
+                        || TpCmd::VerifyMulti { seqs: seqs.clone(), chains: chains.clone() },
+                        || engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs),
+                    )?;
+                    (chains, offsets, preds)
+                };
+                let k_used: Vec<usize> = chains.iter().map(|c| c.len()).collect();
                 let mut acc_lens = Vec::with_capacity(n_u);
                 let mut acc_tokens: Vec<Vec<i32>> = Vec::with_capacity(n_u);
                 let mut extras: Vec<Vec<i32>> = Vec::with_capacity(n_u);
@@ -3807,10 +3963,10 @@ pub(crate) fn run_standard_worker(
                     || engine.commit_multi_chains_async(&seqs, &offsets, &acc_lens, &acc_tokens),
                 )?;
                 ds.inject_ring_accepted_multi_dev(&engine, &seqs, &offsets, &acc_lens, &pos0s)?;
-                Ok((extras, last_preds))
+                Ok((extras, last_preds, k_used))
             })();
             match mres {
-                Ok((extras, last_preds)) => {
+                Ok((extras, last_preds, k_used)) => {
                     let mut sum_acc = 0usize;
                     for ex in &extras {
                         sum_acc += ex.len() + 1;
@@ -3826,8 +3982,23 @@ pub(crate) fn run_standard_worker(
                         ds_multi_cooldown = 24;
                     }
                     let mut next_active = Vec::with_capacity(n_u);
-                    for ((mut slot, ex), last_pred) in active.drain(..).zip(extras.into_iter()).zip(last_preds.into_iter()) {
+                    for (((mut slot, ex), last_pred), ku) in active.drain(..).zip(extras.into_iter()).zip(last_preds.into_iter()).zip(k_used.into_iter()) {
                         let round_acc = (ex.len() + 1) as u64;
+                        slot.spec_acc_ema = if slot.spec_rounds == 0 {
+                            round_acc as f32
+                        } else {
+                            0.7 * slot.spec_acc_ema + 0.3 * round_acc as f32
+                        };
+                        if ku >= 2 {
+                            let m = ex.len() as f32;
+                            let t = if round_acc as usize >= ku { (ku - 1) as f32 } else { round_acc as f32 };
+                            slot.spec_ema_m = slot.spec_ema_m * 0.75 + m;
+                            slot.spec_ema_t = slot.spec_ema_t * 0.75 + t;
+                        } else {
+                            slot.spec_ema_m = slot.spec_ema_m * 0.85 + 0.18;
+                            slot.spec_ema_t = slot.spec_ema_t * 0.85 + 0.30;
+                        }
+                        slot.spec_rounds += 1;
                         metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
                         metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
                         let mut cancelled = false;

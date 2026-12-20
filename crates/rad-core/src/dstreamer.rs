@@ -4760,6 +4760,423 @@ impl DStreamerDrafter {
         Ok(())
     }
 
+    pub fn draft_multi_enqueue(
+        &mut self,
+        seqs: &[usize],
+        anchor_toks: &[i32],
+        target: &mut StandardLlm,
+        max_k: usize,
+    ) -> Result<Option<(*const i32, usize)>> {
+        let n_u = seqs.len();
+        if n_u < 2 || seqs.len() != anchor_toks.len() || self.df2_selector.is_none() || max_k < 2 {
+            return Ok(None);
+        }
+        self.ensure_multi_bufs(n_u)?;
+        let ring_w = self.cfg.tap_ring_window;
+        if ring_w > 0 {
+            for &sq in seqs {
+                self.ensure_ring_slot(sq)?;
+            }
+        }
+        let s = target.stream_handle();
+        let n_mask = if ring_w > 0 {
+            max_k.clamp(2, self.cfg.n_mask)
+        } else {
+            self.cfg.n_mask
+        };
+        if n_mask < 2 {
+            return Ok(None);
+        }
+        let tot = n_u * n_mask;
+        let mut mask_ids = vec![self.cfg.mask_id; tot];
+        let mut pos_ids = vec![0i32; tot];
+        let mut ring_kv_pos = vec![0i32; tot];
+        let mut init_toks = vec![0i32; tot];
+        for (u, (&sq, &tok)) in seqs.iter().zip(anchor_toks.iter()).enumerate() {
+            let kv_len = target.seq_pos(sq);
+            let r_len = if ring_w > 0 { self.ring_slots[sq].ring_len.min(ring_w) } else { 0 };
+            mask_ids[u * n_mask] = tok;
+            init_toks[u * n_mask] = tok;
+            for i in 0..n_mask {
+                pos_ids[u * n_mask + i] = (kv_len + i) as i32;
+                ring_kv_pos[u * n_mask + i] = (r_len + i) as i32;
+            }
+        }
+        let mb = unsafe { std::slice::from_raw_parts(mask_ids.as_ptr() as *const u8, tot * 4) };
+        let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, tot * 4) };
+        let itb = unsafe { std::slice::from_raw_parts(init_toks.as_ptr() as *const u8, tot * 4) };
+        Self::copy_small_h2d(self.m_mask_ids.as_mut().unwrap(), mb, s)?;
+        Self::copy_small_h2d(self.m_pos_ids.as_mut().unwrap(), pb, s)?;
+        Self::copy_small_h2d(self.m_df2_draft_toks.as_mut().unwrap(), itb, s)?;
+        if ring_w > 0 {
+            let rb = unsafe { std::slice::from_raw_parts(ring_kv_pos.as_ptr() as *const u8, tot * 4) };
+            Self::copy_small_h2d(self.m_ring_kv_pos.as_mut().unwrap(), rb, s)?;
+        }
+
+        let d_mask_p = self.m_mask_ids.as_ref().unwrap().ptr as *const i32;
+        let d_pos_p = self.m_pos_ids.as_ref().unwrap().ptr as *const i32;
+        let d_rkv_p = self.m_ring_kv_pos.as_ref().unwrap().ptr as *const i32;
+        let x_p = self.m_x.as_ref().unwrap().ptr as *mut f32;
+        let x_norm_p = self.m_x_norm.as_ref().unwrap().ptr as *mut f32;
+        let xq_p = self.m_xq.as_ref().unwrap().ptr;
+        let q_p = self.m_q.as_ref().unwrap().ptr as *mut f32;
+        let k_p = self.m_k.as_ref().unwrap().ptr as *mut f32;
+        let v_p = self.m_v.as_ref().unwrap().ptr as *mut f32;
+        let attn_p = self.m_attn_out.as_ref().unwrap().ptr as *mut f32;
+        let proj_p = self.m_proj_out.as_ref().unwrap().ptr as *mut f32;
+        let gu_p = self.m_gate_up.as_ref().unwrap().ptr as *mut f32;
+        let act_p = self.m_mlp_act.as_ref().unwrap().ptr as *mut f32;
+        let hout_p = self.m_h_out.as_ref().unwrap().ptr as *mut f32;
+
+        if ring_w > 0 {
+            target.embed_tokens_raw_into_dev_on(s, d_mask_p, x_p, tot)?;
+        } else {
+            target.embed_tokens_into_dev_on(s, d_mask_p, x_p, tot)?;
+        }
+        let h_i = self.n_embd as i32;
+        let nm_i = n_mask as i32;
+        let tot_i = tot as i32;
+        let nqh_i = self.n_q_heads as i32;
+        let nkvh_i = self.n_kv_heads as i32;
+        let dh_i = self.head_dim as i32;
+        let rank_i = self.mlp_rank as i32;
+        let q_dim = self.n_q_heads * self.head_dim;
+        let kv_dim = self.n_kv_heads * self.head_dim;
+        let can_fuse_q8 = !cfg!(target_os = "macos") && self.n_embd <= 8192 && (self.n_embd & 31) == 0;
+        let max_qkv_b = if cfg!(target_os = "macos") { 256 } else { 128 };
+        let conv_gs = self.cfg.conv_group_size as i32;
+        let mut pending_delta = false;
+
+        for (li, l) in self.layers.iter().enumerate() {
+            let has_aconv = conv_gs > 0 && l.attn_conv_proj.is_some() && l.attn_conv_base.is_some() && self.m_dyn_buf.is_some() && self.m_x_conv.is_some();
+            let attn_q8 = matches!(l.q_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+            let aconv_q8 = l.attn_conv_proj.as_ref().map(|cp| matches!(cp.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)).unwrap_or(false);
+            let attn_fuse = if ((has_aconv && aconv_q8) || (!has_aconv && attn_q8)) && can_fuse_q8 { 1 } else { 0 };
+            let delta_in = if pending_delta { proj_p as *const f32 } else { std::ptr::null() };
+            unsafe {
+                ops_ext::rad_llm_post_res_rmsnorm_q8(
+                    s, x_p, delta_in, std::ptr::null(), l.input_layernorm.ptr as *const f32,
+                    x_norm_p, xq_p, h_i, tot_i, self.rms_eps, 0.0, attn_fuse,
+                );
+            }
+            let attn_in_ptr = if has_aconv {
+                let cp = l.attn_conv_proj.as_ref().unwrap();
+                let cb = l.attn_conv_base.as_ref().unwrap();
+                let db = self.m_dyn_buf.as_ref().unwrap();
+                let xc = self.m_x_conv.as_ref().unwrap();
+                if attn_fuse != 0 {
+                    cp.matmul_prequant(s, xq_p, x_norm_p as *const f32, db.ptr as *mut f32, tot)?;
+                } else {
+                    cp.matmul(s, x_norm_p as *const f32, xq_p, db.ptr as *mut f32, tot)?;
+                }
+                let conv_q8_ok = attn_q8 && (self.n_embd & 31) == 0 && unsafe {
+                    ops::rad_dflash2_conv_q8(s, x_norm_p as *const f32, db.ptr as *const f32, cb.ptr as *const f32, xq_p, h_i, nm_i, conv_gs, 0, tot_i) == 0
+                };
+                if !conv_q8_ok {
+                    unsafe {
+                        ops::rad_dflash2_conv(s, x_norm_p as *const f32, db.ptr as *const f32, cb.ptr as *const f32, xc.ptr as *mut f32, h_i, nm_i, conv_gs, 0, tot_i);
+                        if attn_q8 {
+                            ops::rad_quantize_q8_1(s, xc.ptr as *const f32, xq_p, h_i, tot_i);
+                        }
+                    }
+                }
+                xc.ptr as *const f32
+            } else {
+                if attn_q8 && attn_fuse == 0 {
+                    unsafe {
+                        ops::rad_quantize_q8_1(s, x_norm_p as *const f32, xq_p, h_i, tot_i);
+                    }
+                }
+                x_norm_p as *const f32
+            };
+            let mut qkv_done = false;
+            if tot >= 2
+                && tot <= max_qkv_b
+                && matches!(l.q_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                && l.q_proj.fmt == l.k_proj.fmt
+                && l.q_proj.fmt == l.v_proj.fmt
+                && l.q_proj.bias.is_none()
+                && l.k_proj.bias.is_none()
+                && l.v_proj.bias.is_none()
+            {
+                let k_arg = if l.q_proj.fmt == LinearFormat::Q8_0 { -(l.q_proj.n_in as i32) } else { l.q_proj.n_in as i32 };
+                qkv_done = unsafe {
+                    ops_ext::rad_llm_qkv_q4_b4(
+                        s,
+                        l.q_proj.w.ptr as *const u8,
+                        l.k_proj.w.ptr as *const u8,
+                        l.v_proj.w.ptr as *const u8,
+                        xq_p,
+                        q_p,
+                        k_p,
+                        v_p,
+                        l.q_proj.n_out as i32,
+                        l.k_proj.n_out as i32,
+                        k_arg,
+                        tot_i,
+                    ) == 0
+                };
+            }
+            if !qkv_done {
+                l.q_proj.matmul_prequant(s, xq_p, attn_in_ptr, q_p, tot)?;
+                l.k_proj.matmul_prequant(s, xq_p, attn_in_ptr, k_p, tot)?;
+                l.v_proj.matmul_prequant(s, xq_p, attn_in_ptr, v_p, tot)?;
+            }
+            let qn_ptr = l.q_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
+            let kn_ptr = l.k_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
+            if ring_w > 0 {
+                let ring_cap = (ring_w + self.cfg.n_mask) as i32;
+                let anc_ptr = if self.cfg.causal_block {
+                    self.d_causal_anc.ptr as *const u64
+                } else {
+                    std::ptr::null()
+                };
+                for (u, &sq) in seqs.iter().enumerate() {
+                    let slot = &self.ring_slots[sq];
+                    let r_len = slot.ring_len.min(ring_w) as i32;
+                    unsafe {
+                        let qu = q_p.add(u * n_mask * q_dim);
+                        let ku = k_p.add(u * n_mask * kv_dim);
+                        let vu = v_p.add(u * n_mask * kv_dim) as *const f32;
+                        let ou = attn_p.add(u * n_mask * q_dim);
+                        ops_ext::rad_llm_qk_norm_rope_kv(
+                            s, qu, ku, vu, qn_ptr, kn_ptr,
+                            slot.k_ring[li].ptr as *mut u16, slot.v_ring[li].ptr as *mut u16,
+                            d_pos_p.add(u * n_mask), d_rkv_p.add(u * n_mask),
+                            nm_i, nqh_i, nkvh_i, dh_i, dh_i, ring_cap,
+                            self.rope_theta, self.rms_eps, 1, 0.0, 1,
+                        );
+                        let rc = ops_ext::rad_llm_gqa_tree(
+                            s, qu as *const f32, slot.k_ring[li].ptr as *const u16, slot.v_ring[li].ptr as *const u16,
+                            anc_ptr, ou, r_len, nm_i, nqh_i, nkvh_i, dh_i, ring_cap, 0, 0.0,
+                        );
+                        if rc != 0 {
+                            bail!("dStreamer multi-enqueue ring-KV attention failed rc={rc}");
+                        }
+                    }
+                }
+            } else {
+                for (u, &sq) in seqs.iter().enumerate() {
+                    let kv = target.target_kv_view(sq, l.target_layer_idx)?;
+                    let eff_win = match (self.cfg.attn_window, kv.swa_window) {
+                        (aw, sw) if aw > 0 && sw > 0 => (aw as i32).min(sw),
+                        (aw, _) if aw > 0 => aw as i32,
+                        (_, sw) => sw,
+                    };
+                    unsafe {
+                        let qu = q_p.add(u * n_mask * q_dim);
+                        let ku = k_p.add(u * n_mask * kv_dim);
+                        let vu = v_p.add(u * n_mask * kv_dim) as *const f32;
+                        let ou = attn_p.add(u * n_mask * q_dim);
+                        ops_ext::rad_llm_qk_norm_rope_kv(
+                            s, qu, ku, vu, qn_ptr, kn_ptr, ku as *mut u16, vu as *mut u16,
+                            d_pos_p.add(u * n_mask), d_pos_p.add(u * n_mask),
+                            nm_i, nqh_i, nkvh_i, dh_i, kv.rope_dim, kv.max_ctx as i32,
+                            kv.rope_theta, self.rms_eps, kv.rope_neox, 0.0, 0,
+                        );
+                        let rc = if kv.kv_tq_bits > 0 {
+                            ops_ext::rad_dstreamer_attn_tq(
+                                s, qu as *const f32, ku as *const f32, vu,
+                                kv.k_ptr as *const u32, kv.v_ptr as *const u32, ou,
+                                kv.kv_len as i32, nm_i, nqh_i, nkvh_i, dh_i, kv.max_ctx as i32, eff_win, kv.kv_tq_bits,
+                            )
+                        } else {
+                            ops_ext::rad_dstreamer_attn_f16(
+                                s, qu as *const f32, ku as *const f32, vu,
+                                kv.k_ptr as *const u16, kv.v_ptr as *const u16, ou,
+                                kv.kv_len as i32, nm_i, nqh_i, nkvh_i, dh_i, kv.max_ctx as i32, eff_win,
+                            )
+                        };
+                        if rc != 0 {
+                            bail!("dStreamer multi-enqueue attention failed rc={rc}");
+                        }
+                    }
+                }
+            }
+            l.o_proj.matmul(s, attn_p as *const f32, xq_p, proj_p, tot)?;
+            let attn_delta = if has_aconv {
+                let cb = l.attn_conv_base.as_ref().unwrap();
+                let db = self.m_dyn_buf.as_ref().unwrap();
+                unsafe {
+                    ops::rad_dflash2_conv_add(s, proj_p as *const f32, db.ptr as *const f32, cb.ptr as *const f32, x_p, h_i, nm_i, conv_gs, 1, tot_i);
+                }
+                std::ptr::null()
+            } else {
+                proj_p as *const f32
+            };
+            let has_mconv = conv_gs > 0 && l.mlp_conv_proj.is_some() && l.mlp_conv_base.is_some() && self.m_dyn_buf.is_some() && self.m_x_conv.is_some();
+            let mlp_fmt = l.gate_up_proj.as_ref().or(l.gate_proj.as_ref()).map(|g| g.fmt).unwrap_or(LinearFormat::Bf16);
+            let mlp_q8 = matches!(mlp_fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+            let mconv_q8 = l.mlp_conv_proj.as_ref().map(|cp| matches!(cp.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)).unwrap_or(false);
+            let mlp_fuse = if ((has_mconv && mconv_q8) || (!has_mconv && mlp_q8)) && can_fuse_q8 { 1 } else { 0 };
+            unsafe {
+                ops_ext::rad_llm_post_res_rmsnorm_q8(
+                    s, x_p, attn_delta, std::ptr::null(), l.post_attn_layernorm.ptr as *const f32,
+                    x_norm_p, xq_p, h_i, tot_i, self.rms_eps, 0.0, mlp_fuse,
+                );
+            }
+            let mlp_in_ptr = if has_mconv {
+                let cp = l.mlp_conv_proj.as_ref().unwrap();
+                let cb = l.mlp_conv_base.as_ref().unwrap();
+                let db = self.m_dyn_buf.as_ref().unwrap();
+                let xc = self.m_x_conv.as_ref().unwrap();
+                if mlp_fuse != 0 {
+                    cp.matmul_prequant(s, xq_p, x_norm_p as *const f32, db.ptr as *mut f32, tot)?;
+                } else {
+                    cp.matmul(s, x_norm_p as *const f32, xq_p, db.ptr as *mut f32, tot)?;
+                }
+                let conv_q8_ok = mlp_q8 && (self.n_embd & 31) == 0 && unsafe {
+                    ops::rad_dflash2_conv_q8(s, x_norm_p as *const f32, db.ptr as *const f32, cb.ptr as *const f32, xq_p, h_i, nm_i, conv_gs, 0, tot_i) == 0
+                };
+                if !conv_q8_ok {
+                    unsafe {
+                        ops::rad_dflash2_conv(s, x_norm_p as *const f32, db.ptr as *const f32, cb.ptr as *const f32, xc.ptr as *mut f32, h_i, nm_i, conv_gs, 0, tot_i);
+                        if mlp_q8 {
+                            ops::rad_quantize_q8_1(s, xc.ptr as *const f32, xq_p, h_i, tot_i);
+                        }
+                    }
+                }
+                xc.ptr as *const f32
+            } else {
+                if mlp_q8 && mlp_fuse == 0 {
+                    unsafe {
+                        ops::rad_quantize_q8_1(s, x_norm_p as *const f32, xq_p, h_i, tot_i);
+                    }
+                }
+                x_norm_p as *const f32
+            };
+            if let Some(ref gu) = l.gate_up_proj {
+                gu.matmul_prequant(s, xq_p, mlp_in_ptr, gu_p, tot)?;
+                let down_q8 = !cfg!(target_os = "macos") && matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+                if down_q8 && (self.mlp_rank & 31) == 0 {
+                    unsafe {
+                        ops_ext::rad_dstreamer_swiglu_q8(s, gu_p as *const f32, std::ptr::null_mut(), xq_p, tot_i, rank_i);
+                    }
+                    l.down_proj.matmul_prequant(s, xq_p, act_p as *const f32, proj_p, tot)?;
+                } else {
+                    unsafe {
+                        ops_ext::rad_dstreamer_swiglu_split(s, gu_p as *const f32, act_p, tot_i, rank_i);
+                    }
+                    l.down_proj.matmul(s, act_p as *const f32, xq_p, proj_p, tot)?;
+                }
+            } else if let (Some(ref wg), Some(ref wu)) = (&l.gate_proj, &l.up_proj) {
+                let max_gu_b = if cfg!(target_os = "macos") { 16 } else { 128 };
+                let min_gu_b = if wg.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
+                let mut gu_fused = false;
+                if tot >= min_gu_b
+                    && tot <= max_gu_b
+                    && matches!(wg.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                    && wg.fmt == wu.fmt
+                    && matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                    && wg.bias.is_none()
+                    && wu.bias.is_none()
+                {
+                    let k_arg = if wg.fmt == LinearFormat::Q8_0 { -(wg.n_in as i32) } else { wg.n_in as i32 };
+                    gu_fused = unsafe {
+                        ops_ext::rad_llm_gu_act_q4_b4(
+                            s, wg.w.ptr as *const u8, wu.w.ptr as *const u8,
+                            xq_p, act_p as *mut core::ffi::c_void, rank_i, k_arg, tot_i, 0,
+                        ) == 0
+                    };
+                }
+                if gu_fused {
+                    l.down_proj.matmul_prequant(s, act_p as *mut core::ffi::c_void, act_p as *const f32, proj_p, tot)?;
+                } else {
+                    let g_ptr = gu_p;
+                    let u_ptr = unsafe { gu_p.add(tot * self.mlp_rank) };
+                    wg.matmul_prequant(s, xq_p, mlp_in_ptr, g_ptr, tot)?;
+                    wu.matmul_prequant(s, xq_p, mlp_in_ptr, u_ptr, tot)?;
+                    let wq_mode = if matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.mlp_rank & 31) == 0 { 1 } else { 0 };
+                    unsafe {
+                        ops_ext::rad_llm_act_mul_q8(s, g_ptr as *const f32, u_ptr as *const f32, act_p, xq_p, rank_i, tot_i, 0, wq_mode);
+                    }
+                    if wq_mode != 0 {
+                        l.down_proj.matmul_prequant(s, xq_p, act_p as *const f32, proj_p, tot)?;
+                    } else {
+                        l.down_proj.matmul(s, act_p as *const f32, xq_p, proj_p, tot)?;
+                    }
+                }
+            }
+            if has_mconv {
+                let cb = l.mlp_conv_base.as_ref().unwrap();
+                let db = self.m_dyn_buf.as_ref().unwrap();
+                unsafe {
+                    ops::rad_dflash2_conv_add(s, proj_p as *const f32, db.ptr as *const f32, cb.ptr as *const f32, x_p, h_i, nm_i, conv_gs, 1, tot_i);
+                }
+                pending_delta = false;
+            } else {
+                pending_delta = true;
+            }
+        }
+
+        let (df2_sub_mode, df2_sub_n) = self.ensure_draft_vocab(target);
+        let n_pred = n_u * (n_mask - 1);
+        let h_dim = self.n_embd;
+        let h_pred_p = self.m_df2_h_pred.as_ref().unwrap().ptr as *mut f32;
+        let xq_pred_p = self.m_df2_xq_pred.as_ref().unwrap().ptr;
+        let h_proj_p = self.m_df2_h_proj.as_ref().unwrap().ptr as *mut f32;
+        let cand_ids_p = self.m_df2_cand_ids.as_ref().unwrap().ptr as *mut i32;
+        let cand_vals_p = self.m_df2_cand_vals.as_ref().unwrap().ptr as *mut f32;
+        let draft_toks_p = self.m_df2_draft_toks.as_ref().unwrap().ptr as *mut i32;
+        let mut fused_pred = false;
+        if !cfg!(target_os = "macos") && h_dim <= 8192 && (h_dim & 31) == 0 {
+            if pending_delta {
+                unsafe {
+                    ops_ext::rad_llm_res_add_batch(s, x_p, proj_p as *const f32, h_i, tot_i);
+                }
+                pending_delta = false;
+            }
+            fused_pred = unsafe {
+                ops::rad_dflash2_rmsnorm_q8_pred_multi(
+                    s, x_p as *const f32, self.adapter_norm.ptr as *const f32,
+                    h_pred_p, xq_pred_p, h_i, n_u as i32, n_mask as i32, self.rms_eps,
+                ) == 0
+            };
+        }
+        if !fused_pred {
+            let final_delta = if pending_delta { proj_p as *const f32 } else { std::ptr::null() };
+            unsafe {
+                ops_ext::rad_llm_post_res_rmsnorm_q8(
+                    s, x_p, final_delta, std::ptr::null(), self.adapter_norm.ptr as *const f32,
+                    hout_p, std::ptr::null_mut(), h_i, tot_i, self.rms_eps, 0.0, 0,
+                );
+                let row_bytes = h_dim * 4;
+                let pred_per_u = n_mask - 1;
+                for u in 0..n_u {
+                    let src = hout_p.add((u * n_mask + 1) * h_dim) as *const core::ffi::c_void;
+                    let dst = h_pred_p.add(u * pred_per_u * h_dim) as *mut core::ffi::c_void;
+                    rad_hip::hipMemcpyAsync(dst, src, pred_per_u * row_bytes, rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE, s);
+                }
+            }
+        }
+        let df2 = self.df2_selector.as_ref().unwrap();
+        let eff_softcap = if df2.softcap > 0.0 { df2.softcap } else { target.cfg.final_logit_softcap };
+        let screened = if fused_pred && matches!(df2.hidden_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+            df2.hidden_proj.matmul_prequant(s, xq_pred_p, h_pred_p as *const f32, h_proj_p, n_pred)?;
+            target.try_lm_head_screen_topk16_sub_prequant_on(
+                s, h_pred_p as *const f32, xq_pred_p as *const core::ffi::c_void,
+                n_pred, df2_sub_mode, df2_sub_n, cand_ids_p, cand_vals_p,
+            )
+        } else {
+            df2.hidden_proj.matmul(s, h_pred_p as *const f32, xq_pred_p, h_proj_p, n_pred)?;
+            target.try_lm_head_screen_topk16_sub_on(
+                s, h_pred_p as *const f32, xq_pred_p,
+                n_pred, df2_sub_mode, df2_sub_n, cand_ids_p, cand_vals_p,
+            )
+        };
+        if !screened {
+            return Ok(None);
+        }
+        unsafe {
+            ops::rad_dflash2_select_path(
+                s, cand_ids_p as *const i32, cand_vals_p as *const f32,
+                h_proj_p as *const f32, df2.pred_cb.ptr as *const u16, df2.succ_cb.ptr as *const u16,
+                draft_toks_p, std::ptr::null_mut(), n_u as i32, n_mask as i32, df2.rank as i32, eff_softcap, 0.0,
+            );
+        }
+        Ok(Some((draft_toks_p as *const i32, n_mask)))
+    }
+
     pub fn draft_multi(
         &mut self,
         seqs: &[usize],
