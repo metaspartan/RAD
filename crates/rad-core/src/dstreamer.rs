@@ -565,9 +565,9 @@ pub struct DStreamerDrafter {
     draft_vocab_init: bool,
     ds_gamma: DsGammaDownshift,
     h_pin: Option<rad_hip::PinnedBuf>,
-    df2_graphs: HashMap<(usize, usize, usize), (usize, CapturedGraph)>,
-    df2_graph_warmed: HashMap<(usize, usize, usize), bool>,
-    df2_graph_failed: HashMap<(usize, usize, usize), bool>,
+    df2_graphs: HashMap<(usize, usize, usize, usize), (usize, CapturedGraph)>,
+    df2_graph_warmed: HashMap<(usize, usize, usize, usize), bool>,
+    df2_graph_failed: HashMap<(usize, usize, usize, usize), bool>,
     inj_graphs: Vec<Option<CapturedGraph>>,
     inj_graph_warmed: Vec<bool>,
     inj_graph_failed: Vec<bool>,
@@ -2389,7 +2389,7 @@ impl DStreamerDrafter {
                 }
             }
             let slot = &this.ring_slots[seq];
-            let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 8 };
+            let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 128 };
             for (li, l) in this.layers.iter().enumerate() {
                 let mut kv_pair_done = false;
                 if n_tok >= 1
@@ -2575,9 +2575,36 @@ impl DStreamerDrafter {
                 ops::rad_quantize_q8_1(s, inj.norm.ptr as *const f32, inj.xq.ptr, n_embd_i, tot as i32);
             }
         }
+        let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 128 };
         for (li, l) in self.layers.iter().enumerate() {
-            l.k_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.k.ptr as *mut f32, tot)?;
-            l.v_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.v.ptr as *mut f32, tot)?;
+            let mut kv_pair_done = false;
+            if tot >= 1
+                && tot <= max_pair_b
+                && matches!(l.k_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                && l.k_proj.fmt == l.v_proj.fmt
+                && l.k_proj.bias.is_none()
+                && l.v_proj.bias.is_none()
+            {
+                let k_arg = if l.k_proj.fmt == LinearFormat::Q8_0 { -(l.k_proj.n_in as i32) } else { l.k_proj.n_in as i32 };
+                kv_pair_done = unsafe {
+                    ops_ext::rad_llm_pair_q4_b14(
+                        s,
+                        l.k_proj.w.ptr as *const u8,
+                        l.v_proj.w.ptr as *const u8,
+                        inj.xq.ptr,
+                        inj.k.ptr as *mut f32,
+                        inj.v.ptr as *mut f32,
+                        l.k_proj.n_out as i32,
+                        l.v_proj.n_out as i32,
+                        k_arg,
+                        tot as i32,
+                    ) == 0
+                };
+            }
+            if !kv_pair_done {
+                l.k_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.k.ptr as *mut f32, tot)?;
+                l.v_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.v.ptr as *mut f32, tot)?;
+            }
             let qn_ptr = l.q_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
             let kn_ptr = l.k_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
             for &(sq, start, len) in &user_spans {
@@ -2839,11 +2866,56 @@ impl DStreamerDrafter {
             return;
         }
         let is_linear = prop.parents.iter().enumerate().all(|(i, &p)| p == i as i32 - 1);
-        if !is_linear {
-            return;
-        }
         let max_add = max_total.saturating_sub(cur_n).min(avail_ctx.saturating_sub(cur_n + 1));
         if max_add < 2 {
+            return;
+        }
+        if !is_linear {
+            if self.df2_selector.is_none() || cur_n < 4 || cur_n >= 63 {
+                return;
+            }
+            let mut leaf = 0usize;
+            for i in 1..cur_n {
+                if prop.depths[i] > prop.depths[leaf] {
+                    leaf = i;
+                }
+            }
+            if prop.depths[leaf] < 3 {
+                return;
+            }
+            let mut path_rev = Vec::with_capacity(prop.depths[leaf] as usize);
+            let mut cur = leaf;
+            while cur > 0 {
+                path_rev.push(prop.tokens[cur]);
+                let p = prop.parents[cur];
+                if p < 0 {
+                    break;
+                }
+                cur = p as usize;
+            }
+            path_rev.reverse();
+            let cap_add = max_add.min(63usize.saturating_sub(cur_n));
+            if cap_add < 2 {
+                return;
+            }
+            if let Some(ext) = self.suffix.propose_graft(&path_rev, corpus, stats, cap_add, 4, 0.25, 2.0) {
+                let mut parent = leaf as i32;
+                let mut depth = prop.depths[leaf];
+                let mut anc = prop.anc[leaf];
+                for tok in ext {
+                    let idx = prop.tokens.len();
+                    if idx >= 63 {
+                        break;
+                    }
+                    depth += 1;
+                    anc |= 1u64 << (idx as u32);
+                    prop.tokens.push(tok);
+                    prop.parents.push(parent);
+                    prop.depths.push(depth);
+                    prop.anc.push(anc);
+                    parent = idx as i32;
+                }
+            }
             return;
         }
         if self.df2_selector.is_some() {
@@ -3051,7 +3123,7 @@ impl DStreamerDrafter {
                 }
                 self.x_norm.ptr as *const f32
             };
-            let max_qkv_b = if cfg!(target_os = "macos") || l.q_proj.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+            let max_qkv_b = if cfg!(target_os = "macos") { 16 } else { 128 };
             let min_qkv_b = if l.q_proj.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
             let mut qkv_done = false;
             if n_mask >= min_qkv_b
@@ -3340,7 +3412,7 @@ impl DStreamerDrafter {
                     l.down_proj.matmul(s, self.mlp_act.ptr as *const f32, self.xq.ptr, self.proj_out.ptr as *mut f32, n_mask)?;
                 }
             } else if let (Some(ref wg), Some(ref wu)) = (&l.gate_proj, &l.up_proj) {
-                let max_gu_b = if cfg!(target_os = "macos") || wg.fmt == LinearFormat::Q8_0 { 16 } else { 8 };
+                let max_gu_b = if cfg!(target_os = "macos") { 16 } else { 128 };
                 let min_gu_b = if wg.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
                 let mut gu_fused = false;
                 if n_mask >= min_gu_b
@@ -3470,7 +3542,6 @@ impl DStreamerDrafter {
         tree_nodes: usize,
     ) -> Result<UBTreeProposal> {
         let b = self.cfg.n_mask;
-        let depth_count = b - 1;
         let n_embd = self.n_embd;
         let s = target.stream_handle();
         let ring_w = self.cfg.tap_ring_window;
@@ -3526,22 +3597,30 @@ impl DStreamerDrafter {
         } else {
             copy_pin(&mut self.d_kv_len, &kv_len_i32.to_le_bytes(), 512)?;
         }
-        let df2_graph_mode: usize = {
+        let (df2_graph_mode, sel_k): (usize, usize) = {
             let df2 = self.df2_selector.as_mut().unwrap();
             copy_pin(&mut df2.d_draft_toks, ab, 1024)?;
-            if target.can_screen_lm_head(depth_count) {
-                let use_tree = df2.tree_b > 0 || tree_nodes > b;
+            let use_tree = df2.tree_b > 0 || tree_nodes > b;
+            let sk = if use_tree || df2.evict_alpha > 0.0 {
+                b
+            } else {
+                tree_nodes.clamp(2, b)
+            };
+            let sd = sk - 1;
+            let mode = if target.can_screen_lm_head(sd) {
                 if use_tree { (if df2.tree_b > 0 { df2.tree_b.max(tree_nodes) } else { tree_nodes }).clamp(4, 32) } else { 1 }
             } else {
                 0
-            }
+            };
+            (mode, sk)
         };
+        let sel_depth = sel_k - 1;
 
         let mut ran_full_df2_graph = false;
         let mut ran_graph = false;
         let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
-        let gkey = (seq, b, df2_graph_mode);
-        let tkey = target.tok_embd_ptr() ^ (df2_graph_mode << 48);
+        let gkey = (seq, b, df2_graph_mode, sel_k);
+        let tkey = target.tok_embd_ptr() ^ (df2_graph_mode << 48) ^ (sel_k << 40);
         if !cfg!(target_os = "macos") && !no_graph && !self.df2_graph_failed.get(&gkey).copied().unwrap_or(false) {
             if self.df2_graphs.get(&gkey).map(|(tk, _)| *tk != tkey).unwrap_or(false) {
                 self.df2_graphs.remove(&gkey);
@@ -3558,12 +3637,12 @@ impl DStreamerDrafter {
                         && matches!(df2.hidden_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
                     {
                         let xq_hp = unsafe { (this.xq.ptr as *mut u8).add((n_embd / 32) * 40) as *mut core::ffi::c_void };
-                        df2.hidden_proj.matmul_prequant(gs, xq_hp, hp, df2.h_proj.ptr as *mut f32, depth_count)?;
+                        df2.hidden_proj.matmul_prequant(gs, xq_hp, hp, df2.h_proj.ptr as *mut f32, sel_depth)?;
                         if !target.try_lm_head_screen_topk16_sub_prequant_on(
                             gs,
                             hp,
                             xq_hp as *const core::ffi::c_void,
-                            depth_count,
+                            sel_depth,
                             df2_sub_mode,
                             df2_sub_n,
                             df2.d_cand_ids.ptr as *mut i32,
@@ -3572,12 +3651,12 @@ impl DStreamerDrafter {
                             bail!("dstreamer df2 screen failed");
                         }
                     } else {
-                        df2.hidden_proj.matmul(gs, hp, this.xq.ptr, df2.h_proj.ptr as *mut f32, depth_count)?;
+                        df2.hidden_proj.matmul(gs, hp, this.xq.ptr, df2.h_proj.ptr as *mut f32, sel_depth)?;
                         if !target.try_lm_head_screen_topk16_sub_on(
                             gs,
                             hp,
                             this.xq.ptr,
-                            depth_count,
+                            sel_depth,
                             df2_sub_mode,
                             df2_sub_n,
                             df2.d_cand_ids.ptr as *mut i32,
@@ -3625,7 +3704,7 @@ impl DStreamerDrafter {
                                 df2.d_draft_toks.ptr as *mut i32,
                                 df2.d_best_b.ptr as *mut i32,
                                 1,
-                                b as i32,
+                                sel_k as i32,
                                 df2.rank as i32,
                                 eff_softcap,
                                 eff_evict_alpha,
@@ -3690,15 +3769,15 @@ impl DStreamerDrafter {
                             let rc2 = rad_hip::hipMemcpyAsync(
                                 h_tk as *mut core::ffi::c_void,
                                 df2.d_draft_toks.ptr as *const core::ffi::c_void,
-                                b * 4,
+                                sel_k * 4,
                                 rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
                                 s,
                             );
                             rad_hip::hipStreamSynchronize(s);
                             if rc1 == rad_hip::HIP_SUCCESS && rc2 == rad_hip::HIP_SUCCESS {
                                 let best_b_i = *(h_bb as *const i32);
-                                let n_prop = (best_b_i as usize).clamp(2, b);
-                                let n = (1 + self.ds_gamma.apply_flat(n_prop - 1, b)).min(tree_nodes.max(2));
+                                let n_prop = (best_b_i as usize).clamp(2, sel_k);
+                                let n = (1 + self.ds_gamma.apply_flat(n_prop - 1, sel_k)).min(tree_nodes.max(2));
                                 let tk_slice = std::slice::from_raw_parts(h_tk as *const i32, n);
                                 let tokens = tk_slice.to_vec();
                                 let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
@@ -3762,10 +3841,10 @@ impl DStreamerDrafter {
                 let anc: Vec<u64> = anc32.into_iter().map(|m| m as u64).collect();
                 return Ok(UBTreeProposal { tokens, parents, depths, anc });
             } else {
-                let mut best_b_i = b as i32;
+                let mut best_b_i = sel_k as i32;
                 dev_copy_to_host(&df2.d_best_b, unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) })?;
-                let n_prop = (best_b_i as usize).clamp(2, b);
-                let n = (1 + self.ds_gamma.apply_flat(n_prop - 1, b)).min(tree_nodes.max(2));
+                let n_prop = (best_b_i as usize).clamp(2, sel_k);
+                let n = (1 + self.ds_gamma.apply_flat(n_prop - 1, sel_k)).min(tree_nodes.max(2));
                 let mut tokens = vec![0i32; n];
                 dev_copy_to_host(&df2.d_draft_toks, unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n * 4) })?;
                 let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
@@ -3774,21 +3853,21 @@ impl DStreamerDrafter {
                 return Ok(UBTreeProposal { tokens, parents, depths, anc });
             }
         }
-        df2.hidden_proj.matmul(s, h_pred_ptr, self.xq.ptr, df2.h_proj.ptr as *mut f32, depth_count)?;
+        df2.hidden_proj.matmul(s, h_pred_ptr, self.xq.ptr, df2.h_proj.ptr as *mut f32, sel_depth)?;
         let screened = target.try_lm_head_screen_topk16_on(
             s,
             h_pred_ptr,
             self.xq.ptr,
-            depth_count,
+            sel_depth,
             df2.d_cand_ids.ptr as *mut i32,
             df2.d_cand_vals.ptr as *mut f32,
         );
         if !screened {
             unsafe { rad_hip::hipStreamSynchronize(s); }
-            let (unary_vals_64, cand_ids_64) = target.lm_head_topk64_dev(h_pred_ptr, depth_count)?;
-            let mut cids16 = vec![0i32; depth_count * 16];
-            let mut cvals16 = vec![0.0f32; depth_count * 16];
-            for d in 0..depth_count {
+            let (unary_vals_64, cand_ids_64) = target.lm_head_topk64_dev(h_pred_ptr, sel_depth)?;
+            let mut cids16 = vec![0i32; sel_depth * 16];
+            let mut cvals16 = vec![0.0f32; sel_depth * 16];
+            for d in 0..sel_depth {
                 cids16[d * 16..(d + 1) * 16].copy_from_slice(&cand_ids_64[d * 64..d * 64 + 16]);
                 cvals16[d * 16..(d + 1) * 16].copy_from_slice(&unary_vals_64[d * 64..d * 64 + 16]);
             }
@@ -3812,17 +3891,17 @@ impl DStreamerDrafter {
                 df2.d_draft_toks.ptr as *mut i32,
                 df2.d_best_b.ptr as *mut i32,
                 1,
-                b as i32,
+                sel_k as i32,
                 df2.rank as i32,
                 eff_softcap,
                 eff_evict_alpha,
             );
             rad_hip::hipStreamSynchronize(s);
         }
-        let mut best_b_i = b as i32;
+        let mut best_b_i = sel_k as i32;
         dev_copy_to_host(&df2.d_best_b, unsafe { std::slice::from_raw_parts_mut(&mut best_b_i as *mut i32 as *mut u8, 4) })?;
-        let n_prop = (best_b_i as usize).clamp(2, b);
-        let n = (1 + self.ds_gamma.apply_flat(n_prop - 1, b)).min(tree_nodes.max(2));
+        let n_prop = (best_b_i as usize).clamp(2, sel_k);
+        let n = (1 + self.ds_gamma.apply_flat(n_prop - 1, sel_k)).min(tree_nodes.max(2));
         let mut tokens = vec![0i32; n];
         dev_copy_to_host(&df2.d_draft_toks, unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n * 4) })?;
         let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
@@ -4754,7 +4833,7 @@ impl DStreamerDrafter {
         let q_dim = self.n_q_heads * self.head_dim;
         let kv_dim = self.n_kv_heads * self.head_dim;
         let can_fuse_q8 = !cfg!(target_os = "macos") && self.n_embd <= 8192 && (self.n_embd & 31) == 0;
-        let max_qkv_b = if cfg!(target_os = "macos") { 256 } else { 8 };
+        let max_qkv_b = if cfg!(target_os = "macos") { 256 } else { 128 };
         let conv_gs = self.cfg.conv_group_size as i32;
         let mut pending_delta = false;
 
@@ -4979,28 +5058,58 @@ impl DStreamerDrafter {
                     l.down_proj.matmul(s, act_p as *const f32, xq_p, proj_p, tot)?;
                 }
             } else if let (Some(ref wg), Some(ref wu)) = (&l.gate_proj, &l.up_proj) {
-                let g_ptr = gu_p;
-                let u_ptr = unsafe { gu_p.add(tot * self.mlp_rank) };
-                wg.matmul_prequant(s, xq_p, mlp_in_ptr, g_ptr, tot)?;
-                wu.matmul_prequant(s, xq_p, mlp_in_ptr, u_ptr, tot)?;
-                let wq_mode = if matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.mlp_rank & 31) == 0 { 1 } else { 0 };
-                unsafe {
-                    ops_ext::rad_llm_act_mul_q8(
-                        s,
-                        g_ptr as *const f32,
-                        u_ptr as *const f32,
-                        act_p,
-                        xq_p,
-                        rank_i,
-                        tot_i,
-                        0,
-                        wq_mode,
-                    );
+                let max_gu_b = if cfg!(target_os = "macos") { 16 } else { 128 };
+                let min_gu_b = if wg.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
+                let mut gu_fused = false;
+                if tot >= min_gu_b
+                    && tot <= max_gu_b
+                    && matches!(wg.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                    && wg.fmt == wu.fmt
+                    && matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                    && wg.bias.is_none()
+                    && wu.bias.is_none()
+                {
+                    let k_arg = if wg.fmt == LinearFormat::Q8_0 { -(wg.n_in as i32) } else { wg.n_in as i32 };
+                    gu_fused = unsafe {
+                        ops_ext::rad_llm_gu_act_q4_b4(
+                            s,
+                            wg.w.ptr as *const u8,
+                            wu.w.ptr as *const u8,
+                            xq_p,
+                            act_p as *mut core::ffi::c_void,
+                            rank_i,
+                            k_arg,
+                            tot_i,
+                            0,
+                        ) == 0
+                    };
                 }
-                if wq_mode != 0 {
-                    l.down_proj.matmul_prequant(s, xq_p, act_p as *const f32, proj_p, tot)?;
+                if gu_fused {
+                    l.down_proj.matmul_prequant(s, act_p as *mut core::ffi::c_void, act_p as *const f32, proj_p, tot)?;
                 } else {
-                    l.down_proj.matmul(s, act_p as *const f32, xq_p, proj_p, tot)?;
+                    let g_ptr = gu_p;
+                    let u_ptr = unsafe { gu_p.add(tot * self.mlp_rank) };
+                    wg.matmul_prequant(s, xq_p, mlp_in_ptr, g_ptr, tot)?;
+                    wu.matmul_prequant(s, xq_p, mlp_in_ptr, u_ptr, tot)?;
+                    let wq_mode = if matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.mlp_rank & 31) == 0 { 1 } else { 0 };
+                    unsafe {
+                        ops_ext::rad_llm_act_mul_q8(
+                            s,
+                            g_ptr as *const f32,
+                            u_ptr as *const f32,
+                            act_p,
+                            xq_p,
+                            rank_i,
+                            tot_i,
+                            0,
+                            wq_mode,
+                        );
+                    }
+                    if wq_mode != 0 {
+                        l.down_proj.matmul_prequant(s, xq_p, act_p as *const f32, proj_p, tot)?;
+                    } else {
+                        l.down_proj.matmul(s, act_p as *const f32, xq_p, proj_p, tot)?;
+                    }
                 }
             }
             if has_mconv {
