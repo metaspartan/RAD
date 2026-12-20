@@ -2989,11 +2989,15 @@ pub(crate) fn run_standard_worker(
             let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
             let very_narrow_n = std::env::var("RAD_VERY_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3);
             let (adapt_k, max_k_cap) = if use_gdn_hybrid {
-                (base_k, ds.cfg.n_mask)
+                if engine.pos >= 16384 {
+                    (12usize, 12usize)
+                } else {
+                    (base_k, ds.cfg.n_mask)
+                }
             } else if reload_spec.dstreamer_window < 2 && ds.has_tap_ring() {
                 let ak = if allow_wide && !cfg!(target_os = "macos") && wide_n > base_k && slot.spec_wide {
                     wide_n
-                } else if very_narrow_n < narrow_n && slot.spec_rounds >= (if use_dense_adapt { 2 } else { 8 }) && slot.spec_acc_ema < (if use_dense_adapt { 2.05f32 } else { 1.85f32 }) {
+                } else if very_narrow_n < narrow_n && slot.spec_rounds >= (if use_dense_adapt { 4 } else { 8 }) && slot.spec_acc_ema < (if use_dense_adapt { 1.95f32 } else { 1.85f32 }) {
                     very_narrow_n
                 } else if narrow_n < base_k && slot.spec_narrow {
                     narrow_n
@@ -3129,7 +3133,7 @@ pub(crate) fn run_standard_worker(
                         let r_f = round_acc as f32;
                         slot.spec_rounds = slot.spec_rounds.saturating_add(1);
                         slot.spec_acc_ema = if slot.spec_rounds == 1 { r_f } else { slot.spec_acc_ema * 0.65 + r_f * 0.35 };
-                        if slot.spec_rounds >= (if use_dense_adapt { 1 } else { 2 }) {
+                        if slot.spec_rounds >= 2 {
                             let ema_hi = if use_dense_adapt { 3.5f32 } else if ds.cfg.n_mask >= 16 { 4.4f32 } else { 3.8f32 };
                             let ema_lo = if use_dense_adapt { 2.9f32 } else if ds.cfg.n_mask >= 16 { 3.6f32 } else { 3.1f32 };
                             let nar_hi = if use_dense_adapt { 2.35f32 } else { 2.5f32 };
