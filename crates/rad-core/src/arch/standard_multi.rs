@@ -447,26 +447,30 @@ impl StandardLlm {
         seq: usize,
         ds: &mut crate::DStreamerDrafter,
         tokens: &[i32],
+        start_pos: usize,
+        checkpoint_pos: Option<usize>,
         mut on_first: F,
-    ) -> Result<i32>
+    ) -> Result<(i32, Option<(crate::StdPrefixSnap, crate::dstreamer::DStreamerRingSnap)>)>
     where
         F: FnMut(&mut Self, i32) -> i32,
     {
         let tail_window = ds.tap_ring_window();
         if tail_window == 0 || self.anchor_tap_layers.is_empty() {
             let tok = self.prefill_seq(seq, tokens)?;
-            return Ok(on_first(self, tok));
+            return Ok((on_first(self, tok), None));
         }
-        if tokens.is_empty() {
-            anyhow::bail!("empty prompt");
+        let total = tokens.len();
+        if tokens.is_empty() || start_pos >= total {
+            anyhow::bail!("invalid prefill range start_pos={start_pos} total={total}");
         }
         if seq != 0 {
             self.swap_slot_with_zero(seq);
         }
-        let res = (|| -> Result<i32> {
-            self.reset();
-            ds.reset_ring_seq(seq);
-            let total = tokens.len();
+        let res = (|| -> Result<(i32, Option<(crate::StdPrefixSnap, crate::dstreamer::DStreamerRingSnap)>)> {
+            if start_pos == 0 {
+                self.reset();
+                ds.reset_ring_seq(seq);
+            }
             let sink_n = crate::DStreamerDrafter::RING_SINK_N;
             let keep_sinks = if total > tail_window && sink_n > 0 && tail_window > sink_n {
                 sink_n
@@ -474,15 +478,27 @@ impl StandardLlm {
                 0
             };
             let tail_cap = tail_window.saturating_sub(keep_sinks);
-            let tail_start = total.saturating_sub(tail_cap);
+            let mut tail_start = total.saturating_sub(tail_cap);
+            if let Some(cp) = checkpoint_pos {
+                if cp > start_pos && cp < total {
+                    tail_start = tail_start.min(cp.saturating_sub(tail_cap));
+                }
+            }
             let cap_layer_ids: Vec<usize> = self.anchor_tap_layers.iter().map(|&lid| lid + 1).collect();
             let taps_need_last = cap_layer_ids.iter().any(|&c| c >= self.layers.len());
             let n_cap = cap_layer_ids.len();
             let n_embd = self.cfg.n_embd;
             let mut early_first: Option<i32> = None;
-            let mut off = 0usize;
+            let mut saved_cp: Option<(crate::StdPrefixSnap, crate::dstreamer::DStreamerRingSnap)> = None;
+            let mut off = start_pos;
+            let mut last_chunk_len = 1usize;
             while off < total {
-                let chunk = (total - off).min(self.max_batch);
+                let mut chunk = (total - off).min(self.max_batch);
+                if let Some(cp) = checkpoint_pos {
+                    if off < cp && off + chunk > cp {
+                        chunk = cp - off;
+                    }
+                }
                 let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
                 let is_last = off + chunk == total;
                 let need_sink = keep_sinks > 0 && off < keep_sinks;
@@ -606,13 +622,20 @@ impl StandardLlm {
                 }
                 off += chunk;
                 self.pos = off;
+                last_chunk_len = chunk;
+                if checkpoint_pos == Some(off) && off < total && seq == 0 {
+                    if let Ok(ts) = self.save_prefix_snapshot(&tokens[..off], std::ptr::null()) {
+                        if let Some(rs) = ds.save_ring_snapshot(seq) {
+                            saved_cp = Some((ts, rs));
+                        }
+                    }
+                }
             }
             if let Some(first) = early_first {
-                Ok(first)
+                Ok((first, saved_cp))
             } else {
-                let last_chunk_len = ((total - 1) % self.max_batch) + 1;
                 let tok = self.compute_last_logits_and_argmax(last_chunk_len - 1)?;
-                Ok(on_first(self, tok))
+                Ok((on_first(self, tok), saved_cp))
             }
         })();
         if seq != 0 {

@@ -964,6 +964,7 @@ pub(crate) fn run_standard_worker(
     let mut sys_snaps: Vec<PrefixEntry> = Vec::new();
     let mut last_snap: Option<PrefixEntry> = None;
     let mut last_ds_ring_snap: Option<(u64, Vec<i32>, rad_core::dstreamer::DStreamerRingSnap)> = None;
+    let mut sys_ds_snaps: Vec<(u64, StdPrefixSnap, rad_core::dstreamer::DStreamerRingSnap)> = Vec::new();
     let mflash = if tp_ref.is_some() {
         None
     } else {
@@ -991,6 +992,7 @@ pub(crate) fn run_standard_worker(
             sys_snaps.clear();
             last_snap = None;
             last_ds_ring_snap = None;
+            sys_ds_snaps.clear();
             if let Some(ref mf) = mflash {
                 mf.clear();
                 crate::mflash_hook::mflash_sync_telemetry(Some(mf), &metrics, &ui);
@@ -1062,6 +1064,7 @@ pub(crate) fn run_standard_worker(
                         sys_snaps.clear();
                         last_snap = None;
             last_ds_ring_snap = None;
+            sys_ds_snaps.clear();
                         if let Some(ref mut b) = loaded {
                             b.engine.clear_gpu_in_place_snap();
                         }
@@ -1969,12 +1972,34 @@ pub(crate) fn run_standard_worker(
                         engine.clear_gpu_in_place_snap();
                         last_ds_ring_snap = None;
                     }
+                    let mut ds_start_pos = 0usize;
+                    if seq == 0 && active.is_empty() && prefix_cache_enabled {
+                        let best_sys = sys_ds_snaps
+                            .iter()
+                            .filter(|(s, ts, _)| *s == job.cache_salt && ts.tokens.len() >= 64 && ts.tokens.len() < prompt_n && job.prompt_ids.starts_with(&ts.tokens))
+                            .max_by_key(|(_, ts, _)| ts.tokens.len());
+                        if let Some((_, ts, rsnap)) = best_sys {
+                            if engine.restore_prefix_snapshot(ts).is_ok() && ds.restore_ring_snapshot(0, rsnap, engine).is_ok() {
+                                ds_start_pos = ts.tokens.len();
+                                cached_n = ds_start_pos;
+                                metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                                metrics.prefix_cache_tokens_saved_total.fetch_add(ds_start_pos as u64, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    let mut ds_stop_cand = engine.cfg.eos_token_ids.clone();
+                    ds_stop_cand.extend_from_slice(&[248046, 151645, 128009, 200008]);
+                    let ds_cp_pos = if seq == 0 && active.is_empty() && prefix_cache_enabled && ds_start_pos == 0 {
+                        find_system_checkpoint(&job.prompt_ids, &ds_stop_cand).filter(|&cp| cp > 0 && cp <= 4096)
+                    } else {
+                        None
+                    };
                     let mut ds_early_t_arg = 0i32;
                     let mut ds_early_pp_s = 0.0f64;
                     let mut ds_early_started = Instant::now();
                     let mut ds_early_emitted = false;
                     let mut ds_early_cancelled = false;
-                    let pf_res = engine.prefill_dstreamer_ring_seq(seq, ds, &job.prompt_ids, |eng, t_arg| {
+                    let pf_res = engine.prefill_dstreamer_ring_seq(seq, ds, &job.prompt_ids, ds_start_pos, ds_cp_pos, |eng, t_arg| {
                         ds_early_t_arg = t_arg;
                         let first = if greedy {
                             t_arg
@@ -2011,7 +2036,17 @@ pub(crate) fn run_standard_worker(
                         first
                     });
                     match pf_res {
-                        Ok(first) => {
+                        Ok((first, saved_ds_cp)) => {
+                            if let Some((ts, rsnap)) = saved_ds_cp {
+                                if let Some(idx) = sys_ds_snaps.iter().position(|(s, e, _)| *s == job.cache_salt && e.tokens == ts.tokens) {
+                                    sys_ds_snaps[idx] = (job.cache_salt, ts, rsnap);
+                                } else {
+                                    if sys_ds_snaps.len() >= 4 {
+                                        sys_ds_snaps.remove(0);
+                                    }
+                                    sys_ds_snaps.push((job.cache_salt, ts, rsnap));
+                                }
+                            }
                             if ds_early_cancelled {
                                 let pp_ms = ds_early_pp_s * 1000.0;
                                 metrics.requests_prefilling.store(0, Ordering::Relaxed);

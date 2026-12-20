@@ -1045,7 +1045,8 @@ impl DStreamerDrafter {
             }
         }
 
-        let want_q4_head = prefer_q4
+        let want_q4_head = df2_selector.is_none()
+            && prefer_q4
             && std::env::var("RAD_DSTREAMER_FP_HEAD").map(|v| v != "1").unwrap_or(true);
         let q4_draft_head = if want_q4_head {
             target.build_q4_draft_lm_head().ok().flatten()
@@ -3497,9 +3498,10 @@ impl DStreamerDrafter {
         };
         copy_pin(&mut self.d_mask_ids, mb, 0)?;
         copy_pin(&mut self.d_pos_ids, pb, 256)?;
-        copy_pin(&mut self.d_kv_len, &kv_len_i32.to_le_bytes(), 512)?;
         if ring_w > 0 {
             copy_pin(&mut self.d_ring_kv_pos, rb, 768)?;
+        } else {
+            copy_pin(&mut self.d_kv_len, &kv_len_i32.to_le_bytes(), 512)?;
         }
         let df2_graph_mode: usize = {
             let df2 = self.df2_selector.as_mut().unwrap();
