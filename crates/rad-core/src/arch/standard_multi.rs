@@ -466,8 +466,9 @@ impl StandardLlm {
         if tokens.is_empty() || start_pos >= total {
             anyhow::bail!("invalid prefill range start_pos={start_pos} total={total}");
         }
+        let saved_pending = self.take_gdn_pending_clearing_seq(seq);
         if seq != 0 {
-            self.swap_slot_with_zero(seq);
+            self.swap_slot_with_zero_raw(seq);
         }
         let res = (|| -> Result<(i32, Option<(crate::StdPrefixSnap, crate::dstreamer::DStreamerRingSnap)>)> {
             if start_pos == 0 {
@@ -642,8 +643,9 @@ impl StandardLlm {
             }
         })();
         if seq != 0 {
-            self.swap_slot_with_zero(seq);
+            self.swap_slot_with_zero_raw(seq);
         }
+        self.restore_gdn_pending(saved_pending);
         res
     }
 

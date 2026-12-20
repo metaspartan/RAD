@@ -927,7 +927,7 @@ impl DStreamerDrafter {
             );
         }
 
-        let default_ring_w = if n_kv_heads <= 4 { 2048usize } else { 1024usize };
+        let default_ring_w = 2048usize;
         let tap_ring_window = std::env::var("RAD_DSTREAMER_RING_W")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -2204,10 +2204,29 @@ impl DStreamerDrafter {
             let kv_ids: Vec<i32> = (0..chunk).map(|i| Self::ring_slot_for_pos(start_p + off + i, w) as i32).collect();
             let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, chunk * 4) };
             let kb = unsafe { std::slice::from_raw_parts(kv_ids.as_ptr() as *const u8, chunk * 4) };
+            let pin_ptr = self.h_pin.as_ref().map(|p| (p.ptr, p.len));
             {
                 let inj = self.ring_inj.as_mut().unwrap();
-                dev_copy_from(&mut inj.d_pos, pb, Some(s))?;
-                dev_copy_from(&mut inj.d_kv_pos, kb, Some(s))?;
+                let mut copied_pin = false;
+                if !cfg!(target_os = "macos") {
+                    if let Some((hp, hlen)) = pin_ptr {
+                        if 6144 + chunk * 8 <= hlen {
+                            unsafe {
+                                let h0 = (hp as *mut u8).add(6144);
+                                let h1 = h0.add(chunk * 4);
+                                std::ptr::copy_nonoverlapping(pb.as_ptr(), h0, pb.len());
+                                std::ptr::copy_nonoverlapping(kb.as_ptr(), h1, kb.len());
+                                let r0 = rad_hip::hipMemcpyAsync(inj.d_pos.ptr, h0 as *const core::ffi::c_void, pb.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                                let r1 = rad_hip::hipMemcpyAsync(inj.d_kv_pos.ptr, h1 as *const core::ffi::c_void, kb.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                                copied_pin = r0 == rad_hip::HIP_SUCCESS && r1 == rad_hip::HIP_SUCCESS;
+                            }
+                        }
+                    }
+                }
+                if !copied_pin {
+                    dev_copy_from(&mut inj.d_pos, pb, Some(s))?;
+                    dev_copy_from(&mut inj.d_kv_pos, kb, Some(s))?;
+                }
             }
             let inj = self.ring_inj.as_ref().unwrap();
             tfc.matmul(s, src_ptr, inj.xq.ptr, inj.proj.ptr as *mut f32, chunk)?;
@@ -2233,9 +2252,36 @@ impl DStreamerDrafter {
                 }
             }
             let slot = &self.ring_slots[seq];
+            let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 128 };
             for (li, l) in self.layers.iter().enumerate() {
-                l.k_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.k.ptr as *mut f32, chunk)?;
-                l.v_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.v.ptr as *mut f32, chunk)?;
+                let mut kv_pair_done = false;
+                if chunk >= 1
+                    && chunk <= max_pair_b
+                    && matches!(l.k_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                    && l.k_proj.fmt == l.v_proj.fmt
+                    && l.k_proj.bias.is_none()
+                    && l.v_proj.bias.is_none()
+                {
+                    let k_arg = if l.k_proj.fmt == LinearFormat::Q8_0 { -(l.k_proj.n_in as i32) } else { l.k_proj.n_in as i32 };
+                    kv_pair_done = unsafe {
+                        ops_ext::rad_llm_pair_q4_b14(
+                            s,
+                            l.k_proj.w.ptr as *const u8,
+                            l.v_proj.w.ptr as *const u8,
+                            inj.xq.ptr,
+                            inj.k.ptr as *mut f32,
+                            inj.v.ptr as *mut f32,
+                            l.k_proj.n_out as i32,
+                            l.v_proj.n_out as i32,
+                            k_arg,
+                            chunk as i32,
+                        ) == 0
+                    };
+                }
+                if !kv_pair_done {
+                    l.k_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.k.ptr as *mut f32, chunk)?;
+                    l.v_proj.matmul_prequant(s, inj.xq.ptr, inj.norm.ptr as *const f32, inj.v.ptr as *mut f32, chunk)?;
+                }
                 let qn_ptr = l.q_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
                 let kn_ptr = l.k_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
                 unsafe {
@@ -4073,8 +4119,8 @@ impl DStreamerDrafter {
                     );
                 }
             }
-            let use_tree = df2.tree_b > 0 || tree_nodes > b;
-            let sk = if use_tree || df2.evict_alpha > 0.0 {
+            let use_tree = (df2.tree_b > 0 && tree_nodes >= 6) || tree_nodes > b;
+            let sk = if use_tree || (df2.evict_alpha > 0.0 && tree_nodes >= b) {
                 b
             } else {
                 tree_nodes.clamp(2, b)
@@ -4224,7 +4270,7 @@ impl DStreamerDrafter {
         }
         let h_pred_ptr = unsafe { (self.h_out.ptr as *const f32).add(n_embd) };
         let df2 = self.df2_selector.as_mut().unwrap();
-        let use_tree = df2.tree_b > 0 || tree_nodes > b;
+        let use_tree = (df2.tree_b > 0 && tree_nodes >= 6) || tree_nodes > b;
         if ran_full_df2_graph {
             if !use_tree {
                 if let Some(ref pin) = self.h_pin {

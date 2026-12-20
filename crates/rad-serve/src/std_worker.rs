@@ -2991,7 +2991,7 @@ pub(crate) fn run_standard_worker(
             } else if use_gdn_hybrid {
                 ds.window_size().min(8)
             } else if use_dense_adapt {
-                ds.cfg.n_mask
+                ds.cfg.n_mask.min(8)
             } else if engine.has_gdn() && !cfg!(target_os = "macos") && ds.has_tap_ring() {
                 ds.window_size().min(6)
             } else {
@@ -2999,18 +2999,20 @@ pub(crate) fn run_standard_worker(
             };
             let allow_wide = !engine.has_gdn();
             let wide_n = std::env::var("RAD_WIDE_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if use_dense_adapt { ds.cfg.n_mask } else if ds.cfg.n_mask >= 16 { 12 } else { 8 });
-            let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if use_dense_adapt { 6 } else { 4 });
+            let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
             let very_narrow_n = std::env::var("RAD_VERY_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3);
             let (adapt_k, max_k_cap) = if use_gdn_hybrid {
                 if engine.pos >= 16384 {
                     (12usize, 12usize)
+                } else if slot.spec_narrow {
+                    (narrow_n.min(base_k), ds.cfg.n_mask)
                 } else {
                     (base_k, ds.cfg.n_mask)
                 }
             } else if reload_spec.dstreamer_window < 2 && ds.has_tap_ring() {
                 let ak = if allow_wide && !cfg!(target_os = "macos") && wide_n > base_k && slot.spec_wide {
                     wide_n
-                } else if very_narrow_n < narrow_n && slot.spec_rounds >= (if use_dense_adapt { 4 } else { 8 }) && slot.spec_acc_ema < (if use_dense_adapt { 1.95f32 } else { 1.85f32 }) {
+                } else if very_narrow_n < narrow_n && slot.spec_rounds >= (if use_dense_adapt { 4 } else { 8 }) && slot.spec_acc_ema < 1.85f32 {
                     very_narrow_n
                 } else if narrow_n < base_k && slot.spec_narrow {
                     narrow_n
@@ -3146,18 +3148,22 @@ pub(crate) fn run_standard_worker(
                         let r_f = round_acc as f32;
                         slot.spec_rounds = slot.spec_rounds.saturating_add(1);
                         slot.spec_acc_ema = if slot.spec_rounds == 1 { r_f } else { slot.spec_acc_ema * 0.65 + r_f * 0.35 };
-                        if slot.spec_rounds >= 2 {
-                            let ema_hi = if use_dense_adapt { 3.5f32 } else if ds.cfg.n_mask >= 16 { 4.4f32 } else { 3.8f32 };
-                            let ema_lo = if use_dense_adapt { 2.9f32 } else if ds.cfg.n_mask >= 16 { 3.6f32 } else { 3.1f32 };
-                            let nar_hi = if use_dense_adapt { 2.35f32 } else { 2.5f32 };
-                            let nar_lo = if use_dense_adapt { 2.75f32 } else { 3.0f32 };
+                        if use_dense_adapt && slot.spec_rounds == 1 && r_f >= 5.0 {
+                            slot.spec_wide = true;
+                            slot.spec_narrow = false;
+                        } else if slot.spec_rounds >= 2 {
+                            let ema_hi = if use_dense_adapt { 4.2f32 } else if ds.cfg.n_mask >= 16 { 4.4f32 } else { 3.8f32 };
+                            let ema_lo = if use_dense_adapt { 3.5f32 } else if ds.cfg.n_mask >= 16 { 3.6f32 } else { 3.1f32 };
+                            let nar_hi = if use_gdn_hybrid { 2.30f32 } else { 2.5f32 };
+                            let nar_lo = if use_gdn_hybrid { 2.80f32 } else if use_dense_adapt { 3.2f32 } else { 3.0f32 };
                             if !slot.spec_wide && slot.spec_acc_ema >= ema_hi {
                                 slot.spec_wide = true;
                                 slot.spec_narrow = false;
                             } else if slot.spec_wide && slot.spec_acc_ema < ema_lo {
                                 slot.spec_wide = false;
                             }
-                            if !slot.spec_wide && slot.spec_acc_ema < nar_hi {
+                            let can_nar = !use_gdn_hybrid || slot.spec_rounds >= 3;
+                            if !slot.spec_wide && can_nar && slot.spec_acc_ema < nar_hi {
                                 slot.spec_narrow = true;
                             } else if slot.spec_narrow && slot.spec_acc_ema >= nar_lo {
                                 slot.spec_narrow = false;
