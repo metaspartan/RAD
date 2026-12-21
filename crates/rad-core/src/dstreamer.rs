@@ -989,7 +989,7 @@ impl DStreamerDrafter {
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or_else(|| {
                     if tree_b > 0 {
-                        1.0f32
+                        0.86f32
                     } else if n_mask == 8 {
                         1.20f32
                     } else {
