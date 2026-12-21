@@ -77,7 +77,8 @@ extern "C" __global__ void dflash2_select_tree_k(
     __shared__ float w_best_v[8];
     __shared__ int w_best_idx[8];
 
-    float log_a = (evict_alpha > 0.0f) ? logf(fminf(evict_alpha, 1.0f)) : 0.0f;
+    float lp_scale = (evict_alpha > 1.0f) ? evict_alpha : 1.0f;
+    float log_a = (evict_alpha > 0.0f && evict_alpha < 1.0f) ? logf(evict_alpha) : 0.0f;
     pool_lp[tid >> 4][tid & 15] = -1e30f;
     pool_tok[tid >> 4][tid & 15] = 0;
     pool_lp[(tid + 256) >> 4][tid & 15] = -1e30f;
@@ -201,7 +202,7 @@ extern "C" __global__ void dflash2_select_tree_k(
             float e_emit = 1.0f;
             float best_rate = 0.0f;
             for (int i = 1; i < tree_b; ++i) {
-                e_emit += fminf(1.0f, expf(node_lp[i] + (float)node_dep[i] * log_a));
+                e_emit += fminf(1.0f, expf(node_lp[i] * lp_scale + (float)node_dep[i] * log_a));
                 int b_now = i + 1;
                 float cost = 0.0f;
                 if (b_now == 2) cost = 8.4f;

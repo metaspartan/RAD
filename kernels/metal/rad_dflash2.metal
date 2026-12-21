@@ -1133,7 +1133,8 @@ kernel void mtl_dflash2_select_tree(
     threadgroup float pool_lp[32][16];
     threadgroup int pool_tok[32][16];
 
-    float log_a = (p.evict_alpha > 0.0f) ? log(fmin(p.evict_alpha, 1.0f)) : 0.0f;
+    float lp_scale = (p.evict_alpha > 1.0f) ? p.evict_alpha : 1.0f;
+    float log_a = (p.evict_alpha > 0.0f && p.evict_alpha < 1.0f) ? log(p.evict_alpha) : 0.0f;
     pool_lp[tid >> 4][tid & 15u] = -1e30f;
     pool_tok[tid >> 4][tid & 15u] = 0;
     pool_lp[(tid + 256u) >> 4][tid & 15u] = -1e30f;
@@ -1227,7 +1228,7 @@ kernel void mtl_dflash2_select_tree(
             float e_emit = 1.0f;
             float best_rate = 0.0f;
             for (int i = 1; i < p.tree_b; ++i) {
-                e_emit += fmin(1.0f, exp(node_lp[i] + float(node_dep[i]) * log_a));
+                e_emit += fmin(1.0f, exp(node_lp[i] * lp_scale + float(node_dep[i]) * log_a));
                 int b_now = i + 1;
                 float cost = 0.0f;
                 if (b_now == 2) cost = 14.5f;
