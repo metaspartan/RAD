@@ -4267,7 +4267,11 @@ impl DStreamerDrafter {
         let mut ran_full_df2_graph = false;
         let mut ran_graph = false;
         let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
-        let slim_draft = std::env::var("RAD_DSTREAMER_SLIM_DRAFT").map(|v| v != "0").unwrap_or(true);
+        let slim_draft = match std::env::var("RAD_DSTREAMER_SLIM_DRAFT").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => self.cfg.causal_block,
+        };
         let run_b = if slim_draft && sel_k < b { sel_k } else { b };
         let gkey = (seq, run_b, df2_graph_mode, sel_k);
         let tkey = target.tok_embd_ptr() ^ (df2_graph_mode << 48) ^ (sel_k << 40);
@@ -4611,7 +4615,11 @@ impl DStreamerDrafter {
         if verify_b > target.max_batch || abs_pos + verify_b > target.max_ctx {
             return Ok(None);
         }
-        let slim_draft = std::env::var("RAD_DSTREAMER_SLIM_DRAFT").map(|v| v != "0").unwrap_or(true);
+        let slim_draft = match std::env::var("RAD_DSTREAMER_SLIM_DRAFT").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => self.cfg.causal_block,
+        };
         let run_b = if slim_draft && ((!use_tree && verify_b < b) || (use_tree && self.cfg.causal_block && sel_k < b)) {
             sel_k
         } else {
