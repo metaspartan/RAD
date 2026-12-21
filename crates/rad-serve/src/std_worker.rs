@@ -3029,7 +3029,7 @@ pub(crate) fn run_standard_worker(
             let avail_ctx = engine.max_ctx.saturating_sub(engine.pos + 2);
             let rem_tok = slot.job.max_tokens.saturating_sub(slot.emitted);
             if avail_ctx >= 2 && rem_tok >= 2 {
-                let eff_k = adapt_k.min(max_k_cap).min(avail_ctx).min(rem_tok).max(2);
+                let eff_k = adapt_k.min(max_k_cap).min(avail_ctx).max(2);
                 let sample_cfg = if slot.greedy {
                     None
                 } else {
