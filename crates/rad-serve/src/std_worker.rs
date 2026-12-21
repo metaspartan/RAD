@@ -3046,7 +3046,7 @@ pub(crate) fn run_standard_worker(
                 let step_res = (|| -> anyhow::Result<(Vec<i32>, i32, bool)> {
                     let mut used_suffix = false;
                     let is_gdn = engine.has_gdn();
-                    let suf_default = if is_gdn { 6 } else { 12 };
+                    let suf_default = if is_gdn { 6 } else if use_dense_adapt { 8 } else { 12 };
                     let suf_max = std::env::var("RAD_SUFFIX_CAP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(suf_default);
                     let suf_cap = eff_k
                         .max(suf_max)
@@ -3056,7 +3056,7 @@ pub(crate) fn run_standard_worker(
                     let g_def = if is_gdn { 6 } else if use_dense_adapt { 8 } else { 24 };
                     let graft_max = std::env::var("RAD_SINGLE_GRAFT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(g_def);
                     let gpu_direct_on = std::env::var("RAD_DSTREAMER_GPU_DIRECT").map(|v| v != "0").unwrap_or(true);
-                    let ext_on = std::env::var("RAD_DSTREAMER_EXT").map(|v| v != "0").unwrap_or(true);
+                    let ext_on = std::env::var("RAD_DSTREAMER_EXT").map(|v| v == "1").unwrap_or(false);
                     let ext_lp = std::env::var("RAD_DSTREAMER_EXT_LP").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(-0.50f32);
                     let ext_min_ema = std::env::var("RAD_DSTREAMER_EXT_MIN_EMA").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(4.5f32);
                     let ext_max_n = std::env::var("RAD_DSTREAMER_EXT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(15usize);
