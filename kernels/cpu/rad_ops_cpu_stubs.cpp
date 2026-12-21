@@ -56,6 +56,23 @@ RAD_API int rad_dflash2_rope_norm_ctx_batch_dpos() { return 1; }
 RAD_API int rad_dflash2_rope_norm_ctx_multi() { return 1; }
 RAD_API int rad_dflash2_select_path() { return 1; }
 RAD_API int rad_dflash2_select_tree() { return 1; }
+RAD_API int rad_dstreamer_pack_verify_meta(void*, const int* d_tree_pack, int* d_verify_meta, int pos0, int b, int is_tree) {
+    if (!d_tree_pack || !d_verify_meta || b <= 0) return 1;
+    const unsigned int* anc_in = reinterpret_cast<const unsigned int*>(d_tree_pack) + 100;
+    for (int i = 0; i < b && i < 32; ++i) {
+        int tok = d_tree_pack[4 + i];
+        int par = is_tree ? d_tree_pack[36 + i] : (i - 1);
+        int dep = is_tree ? d_tree_pack[68 + i] : i;
+        unsigned int anc = is_tree ? anc_in[i] : ((i >= 31) ? 0xFFFFFFFFu : ((1u << (i + 1)) - 1u));
+        d_verify_meta[i] = tok;
+        d_verify_meta[64 + i] = pos0 + dep;
+        d_verify_meta[128 + i] = pos0 + i;
+        d_verify_meta[192 + i] = par;
+        d_verify_meta[256 + i * 2] = (int)anc;
+        d_verify_meta[256 + i * 2 + 1] = 0;
+    }
+    return 0;
+}
 RAD_API int rad_dflash2_topk16() { return 1; }
 RAD_API int rad_dspark_add_bias() { return 1; }
 RAD_API int rad_dspark_add_bias_multi() { return 1; }

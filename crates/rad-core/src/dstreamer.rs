@@ -2082,12 +2082,17 @@ impl DStreamerDrafter {
         }
     }
 
+    #[inline]
+    fn ring_cap(&self) -> usize {
+        self.cfg.tap_ring_window + 2 * self.cfg.n_mask
+    }
+
     fn ensure_ring_slot(&mut self, seq: usize) -> Result<()> {
         let w = self.cfg.tap_ring_window;
         if w == 0 {
             return Ok(());
         }
-        let ring_cap = w + self.cfg.n_mask;
+        let ring_cap = self.ring_cap();
         while self.ring_slots.len() <= seq {
             let bytes = ring_cap * self.n_kv_heads * self.head_dim * 2;
             let mut k_ring = Vec::with_capacity(self.layers.len());
@@ -2301,7 +2306,7 @@ impl DStreamerDrafter {
                         self.n_kv_heads as i32,
                         self.head_dim as i32,
                         self.head_dim as i32,
-                        (w + self.cfg.n_mask) as i32,
+                        self.ring_cap() as i32,
                         self.rope_theta,
                         self.rms_eps,
                         1,
@@ -2403,7 +2408,7 @@ impl DStreamerDrafter {
                         self.n_kv_heads as i32,
                         self.head_dim as i32,
                         self.head_dim as i32,
-                        (w + self.cfg.n_mask) as i32,
+                        self.ring_cap() as i32,
                         self.rope_theta,
                         self.rms_eps,
                         1,
@@ -2551,7 +2556,7 @@ impl DStreamerDrafter {
                         this.n_kv_heads as i32,
                         this.head_dim as i32,
                         this.head_dim as i32,
-                        (w + this.cfg.n_mask) as i32,
+                        this.ring_cap() as i32,
                         this.rope_theta,
                         this.rms_eps,
                         1,
@@ -2843,7 +2848,7 @@ impl DStreamerDrafter {
                 self.m_multi_ptrs_seqs.clear();
                 self.m_multi_ptrs_seqs.extend_from_slice(seqs);
             }
-            let ring_cap_i = (w + self.cfg.n_mask) as i32;
+            let ring_cap_i = self.ring_cap() as i32;
             let can_graph = std::env::var("RAD_MULTI_GRAPH").map(|v| v != "0").unwrap_or(true)
                 && std::env::var("RAD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
             let gkey = (seqs.len(), b_pad);
@@ -2952,7 +2957,7 @@ impl DStreamerDrafter {
             }
         }
         let max_pair_b = if cfg!(target_os = "macos") { 16 } else { 128 };
-        let ring_cap_i = (w + self.cfg.n_mask) as i32;
+        let ring_cap_i = self.ring_cap() as i32;
         let mut nz_seqs = [0usize; 16];
         let mut nz_offs = [0i32; 16];
         let mut nz_lens = [0i32; 16];
@@ -3600,7 +3605,7 @@ impl DStreamerDrafter {
             if ring_w > 0 {
                 let slot = self.ring_slots.get(seq).ok_or_else(|| anyhow!("missing tap ring slot {seq}"))?;
                 let ring_kv_len = slot.ring_len.min(ring_w) as i32;
-                let ring_cap = (ring_w + self.cfg.n_mask) as i32;
+                let ring_cap = self.ring_cap() as i32;
                 let anc_ptr = if self.cfg.causal_block {
                     self.d_causal_anc.ptr as *const u64
                 } else {
@@ -3695,10 +3700,45 @@ impl DStreamerDrafter {
                     if attn_rc != 0 {
                         bail!("dStreamer ring-KV NAX attention kernel failed rc={attn_rc}");
                     }
-                    if gqa_q8_ok {
-                        l.o_proj.matmul_prequant(s, self.xq.ptr, self.attn_out.ptr as *const f32, self.proj_out.ptr as *mut f32, n_mask)?;
-                    } else {
-                        l.o_proj.matmul(s, self.attn_out.ptr as *const f32, self.xq.ptr, self.proj_out.ptr as *mut f32, n_mask)?;
+                    let mut o_conv_fused = false;
+                    if gqa_q8_ok
+                        && has_aconv
+                        && !cfg!(target_os = "macos")
+                        && l.o_proj.fmt == LinearFormat::Q4_0
+                        && l.o_proj.bias.is_none()
+                        && l.o_proj.lora.is_empty()
+                        && matches!(n_mask, 4 | 6 | 8)
+                        && (l.o_proj.n_in & 31) == 0
+                        && conv_gs > 0
+                        && (self.n_embd % (conv_gs as usize)) == 0
+                    {
+                        let cb = l.attn_conv_base.as_ref().unwrap();
+                        let db = self.dyn_buf.as_ref().unwrap();
+                        o_conv_fused = ops::rad_dflash2_proj_conv_add_q4(
+                            s,
+                            l.o_proj.w.ptr as *const u8,
+                            self.xq.ptr,
+                            db.ptr as *const f32,
+                            cb.ptr as *const f32,
+                            self.x.ptr as *mut f32,
+                            h_i,
+                            l.o_proj.n_in as i32,
+                            conv_gs,
+                            1,
+                            nm_i,
+                        ) == 0;
+                    }
+                    if !o_conv_fused {
+                        if gqa_q8_ok {
+                            l.o_proj.matmul_prequant(s, self.xq.ptr, self.attn_out.ptr as *const f32, self.proj_out.ptr as *mut f32, n_mask)?;
+                        } else {
+                            l.o_proj.matmul(s, self.attn_out.ptr as *const f32, self.xq.ptr, self.proj_out.ptr as *mut f32, n_mask)?;
+                        }
+                        if has_aconv {
+                            let cb = l.attn_conv_base.as_ref().unwrap();
+                            let db = self.dyn_buf.as_ref().unwrap();
+                            ops::rad_dflash2_conv_add(s, self.proj_out.ptr as *const f32, db.ptr as *const f32, cb.ptr as *const f32, self.x.ptr as *mut f32, h_i, nm_i, conv_gs, 1, nm_i);
+                        }
                     }
                 }
             } else {
@@ -3790,13 +3830,15 @@ impl DStreamerDrafter {
                     }
                 }
                 l.o_proj.matmul(s, self.attn_out.ptr as *const f32, self.xq.ptr, self.proj_out.ptr as *mut f32, n_mask)?;
+                if has_aconv {
+                    let cb = l.attn_conv_base.as_ref().unwrap();
+                    let db = self.dyn_buf.as_ref().unwrap();
+                    unsafe {
+                        ops::rad_dflash2_conv_add(s, self.proj_out.ptr as *const f32, db.ptr as *const f32, cb.ptr as *const f32, self.x.ptr as *mut f32, h_i, nm_i, conv_gs, 1, nm_i);
+                    }
+                }
             }
             let attn_delta = if has_aconv {
-                let cb = l.attn_conv_base.as_ref().unwrap();
-                let db = self.dyn_buf.as_ref().unwrap();
-                unsafe {
-                    ops::rad_dflash2_conv_add(s, self.proj_out.ptr as *const f32, db.ptr as *const f32, cb.ptr as *const f32, self.x.ptr as *mut f32, h_i, nm_i, conv_gs, 1, nm_i);
-                }
                 std::ptr::null()
             } else {
                 self.proj_out.ptr as *const f32
@@ -3857,6 +3899,16 @@ impl DStreamerDrafter {
                 }
                 self.x_norm.ptr as *const f32
             };
+            let mut m_conv_fused = false;
+            let can_fuse_mconv = has_mconv
+                && !cfg!(target_os = "macos")
+                && l.down_proj.fmt == LinearFormat::Q4_0
+                && l.down_proj.bias.is_none()
+                && l.down_proj.lora.is_empty()
+                && matches!(n_mask, 4 | 6 | 8)
+                && (l.down_proj.n_in & 31) == 0
+                && conv_gs > 0
+                && (self.n_embd % (conv_gs as usize)) == 0;
             if let Some(ref gu) = l.gate_up_proj {
                 gu.matmul_prequant(s, self.xq.ptr, mlp_in_ptr, self.gate_up.ptr as *mut f32, n_mask)?;
                 let down_q8 = !cfg!(target_os = "macos") && matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
@@ -3871,7 +3923,28 @@ impl DStreamerDrafter {
                             rank_i,
                         );
                     }
-                    l.down_proj.matmul_prequant(s, self.xq.ptr, self.mlp_act.ptr as *const f32, self.proj_out.ptr as *mut f32, n_mask)?;
+                    if can_fuse_mconv {
+                        let cb = l.mlp_conv_base.as_ref().unwrap();
+                        let db = self.dyn_buf.as_ref().unwrap();
+                        m_conv_fused = unsafe {
+                            ops::rad_dflash2_proj_conv_add_q4(
+                                s,
+                                l.down_proj.w.ptr as *const u8,
+                                self.xq.ptr,
+                                db.ptr as *const f32,
+                                cb.ptr as *const f32,
+                                self.x.ptr as *mut f32,
+                                h_i,
+                                l.down_proj.n_in as i32,
+                                conv_gs,
+                                1,
+                                nm_i,
+                            ) == 0
+                        };
+                    }
+                    if !m_conv_fused {
+                        l.down_proj.matmul_prequant(s, self.xq.ptr, self.mlp_act.ptr as *const f32, self.proj_out.ptr as *mut f32, n_mask)?;
+                    }
                 } else {
                     unsafe {
                         ops_ext::rad_dstreamer_swiglu_split(s, self.gate_up.ptr as *const f32, self.mlp_act.ptr as *mut f32, nm_i, rank_i);
@@ -3906,7 +3979,28 @@ impl DStreamerDrafter {
                     };
                 }
                 if gu_fused {
-                    l.down_proj.matmul_prequant(s, self.mlp_act.ptr, self.mlp_act.ptr as *const f32, self.proj_out.ptr as *mut f32, n_mask)?;
+                    if can_fuse_mconv {
+                        let cb = l.mlp_conv_base.as_ref().unwrap();
+                        let db = self.dyn_buf.as_ref().unwrap();
+                        m_conv_fused = unsafe {
+                            ops::rad_dflash2_proj_conv_add_q4(
+                                s,
+                                l.down_proj.w.ptr as *const u8,
+                                self.mlp_act.ptr,
+                                db.ptr as *const f32,
+                                cb.ptr as *const f32,
+                                self.x.ptr as *mut f32,
+                                h_i,
+                                l.down_proj.n_in as i32,
+                                conv_gs,
+                                1,
+                                nm_i,
+                            ) == 0
+                        };
+                    }
+                    if !m_conv_fused {
+                        l.down_proj.matmul_prequant(s, self.mlp_act.ptr, self.mlp_act.ptr as *const f32, self.proj_out.ptr as *mut f32, n_mask)?;
+                    }
                 } else {
                     let g_ptr = self.gate_up.ptr as *mut f32;
                     let u_ptr = unsafe { (self.gate_up.ptr as *mut f32).add(n_mask * self.mlp_rank) };
@@ -3927,17 +4021,40 @@ impl DStreamerDrafter {
                         );
                     }
                     if wq_mode != 0 {
-                        l.down_proj.matmul_prequant(s, self.xq.ptr, self.mlp_act.ptr as *const f32, self.proj_out.ptr as *mut f32, n_mask)?;
+                        if can_fuse_mconv {
+                            let cb = l.mlp_conv_base.as_ref().unwrap();
+                            let db = self.dyn_buf.as_ref().unwrap();
+                            m_conv_fused = unsafe {
+                                ops::rad_dflash2_proj_conv_add_q4(
+                                    s,
+                                    l.down_proj.w.ptr as *const u8,
+                                    self.xq.ptr,
+                                    db.ptr as *const f32,
+                                    cb.ptr as *const f32,
+                                    self.x.ptr as *mut f32,
+                                    h_i,
+                                    l.down_proj.n_in as i32,
+                                    conv_gs,
+                                    1,
+                                    nm_i,
+                                ) == 0
+                            };
+                        }
+                        if !m_conv_fused {
+                            l.down_proj.matmul_prequant(s, self.xq.ptr, self.mlp_act.ptr as *const f32, self.proj_out.ptr as *mut f32, n_mask)?;
+                        }
                     } else {
                         l.down_proj.matmul(s, self.mlp_act.ptr as *const f32, self.xq.ptr, self.proj_out.ptr as *mut f32, n_mask)?;
                     }
                 }
             }
             if has_mconv {
-                let cb = l.mlp_conv_base.as_ref().unwrap();
-                let db = self.dyn_buf.as_ref().unwrap();
-                unsafe {
-                    ops::rad_dflash2_conv_add(s, self.proj_out.ptr as *const f32, db.ptr as *const f32, cb.ptr as *const f32, self.x.ptr as *mut f32, h_i, nm_i, conv_gs, 1, nm_i);
+                if !m_conv_fused {
+                    let cb = l.mlp_conv_base.as_ref().unwrap();
+                    let db = self.dyn_buf.as_ref().unwrap();
+                    unsafe {
+                        ops::rad_dflash2_conv_add(s, self.proj_out.ptr as *const f32, db.ptr as *const f32, cb.ptr as *const f32, self.x.ptr as *mut f32, h_i, nm_i, conv_gs, 1, nm_i);
+                    }
                 }
                 pending_delta = false;
             } else {
@@ -4120,14 +4237,26 @@ impl DStreamerDrafter {
                 }
             }
             let use_tree = (df2.tree_b > 0 && tree_nodes >= 6) || tree_nodes > b;
-            let sk = if use_tree || (df2.evict_alpha > 0.0 && tree_nodes >= b) {
+            let sk = if use_tree {
+                if self.cfg.causal_block && tree_nodes < b && df2.tree_b <= b {
+                    tree_nodes.clamp(2, b)
+                } else {
+                    b
+                }
+            } else if df2.evict_alpha > 0.0 && tree_nodes >= b {
                 b
             } else {
                 tree_nodes.clamp(2, b)
             };
             let sd = sk - 1;
+            let tb_n = if df2.tree_b > b {
+                df2.tree_b.max(tree_nodes)
+            } else {
+                tree_nodes
+            }
+            .clamp(4, 32);
             let mode = if target.can_screen_lm_head(sd) {
-                if use_tree { (if df2.tree_b > 0 { df2.tree_b.max(tree_nodes) } else { tree_nodes }).clamp(4, 32) } else { 1 }
+                if use_tree { tb_n } else { 1 }
             } else {
                 0
             };
@@ -4138,7 +4267,9 @@ impl DStreamerDrafter {
         let mut ran_full_df2_graph = false;
         let mut ran_graph = false;
         let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
-        let gkey = (seq, b, df2_graph_mode, sel_k);
+        let slim_draft = std::env::var("RAD_DSTREAMER_SLIM_DRAFT").map(|v| v != "0").unwrap_or(true);
+        let run_b = if slim_draft && sel_k < b { sel_k } else { b };
+        let gkey = (seq, run_b, df2_graph_mode, sel_k);
         let tkey = target.tok_embd_ptr() ^ (df2_graph_mode << 48) ^ (sel_k << 40);
         if !cfg!(target_os = "macos") && !no_graph && !self.df2_graph_failed.get(&gkey).copied().unwrap_or(false) {
             if self.df2_graphs.get(&gkey).map(|(tk, _)| *tk != tkey).unwrap_or(false) {
@@ -4146,7 +4277,7 @@ impl DStreamerDrafter {
                 self.df2_graph_warmed.remove(&gkey);
             }
             let run_body_and_df2 = |this: &Self, gs: HipStream| -> Result<()> {
-                this.enqueue_adapter_body(gs, seq, target, true, b)?;
+                this.enqueue_adapter_body(gs, seq, target, true, run_b)?;
                 if df2_graph_mode > 0 {
                     let df2 = this.df2_selector.as_ref().unwrap();
                     let hp = unsafe { (this.h_out.ptr as *const f32).add(n_embd) };
@@ -4406,6 +4537,615 @@ impl DStreamerDrafter {
         let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
         let anc: Vec<u64> = (0..n).map(|i| (1u64 << (i + 1)) - 1).collect();
         Ok(UBTreeProposal { tokens, parents, depths, anc })
+    }
+
+    pub fn draft_tree_enqueue_dev(
+        &mut self,
+        seq: usize,
+        pending_tok: i32,
+        target: &mut StandardLlm,
+        tree_nodes: usize,
+    ) -> Result<Option<(*const i32, usize, bool)>> {
+        if cfg!(target_os = "macos") || seq != 0 || self.df2_selector.is_none() || tree_nodes < 2 {
+            return Ok(None);
+        }
+        let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        if no_graph {
+            return Ok(None);
+        }
+        let b = self.cfg.n_mask;
+        let n_embd = self.n_embd;
+        let s = target.stream_handle();
+        let ring_w = self.cfg.tap_ring_window;
+        if ring_w > 0 {
+            self.ensure_ring_slot(seq)?;
+        }
+        let kv_len = if ring_w > 0 {
+            self.ring_slots[seq].ring_len.min(ring_w)
+        } else {
+            target.seq_pos(seq)
+        };
+        let abs_pos = target.seq_pos(seq);
+
+        let mut mask_ids = [0i32; 32];
+        let mut pos_ids = [0i32; 32];
+        let mut ring_kv_pos = [0i32; 32];
+        if b > 32 {
+            return Ok(None);
+        }
+        for i in 0..b {
+            mask_ids[i] = if i == 0 { pending_tok } else { self.cfg.mask_id };
+            pos_ids[i] = (abs_pos + i) as i32;
+            ring_kv_pos[i] = (kv_len + i) as i32;
+        }
+        let kv_len_i32 = kv_len as i32;
+        let (df2_sub_mode, df2_sub_n) = self.ensure_draft_vocab(target);
+        let (df2_graph_mode, sel_k, use_tree, verify_b): (usize, usize, bool, usize) = {
+            let df2 = self.df2_selector.as_ref().unwrap();
+            let ut = (df2.tree_b > 0 && tree_nodes >= 6) || tree_nodes > b;
+            let sk = if ut {
+                if self.cfg.causal_block && tree_nodes < b && df2.tree_b <= b {
+                    tree_nodes.clamp(2, b)
+                } else {
+                    b
+                }
+            } else if df2.evict_alpha > 0.0 && tree_nodes >= b {
+                b
+            } else {
+                tree_nodes.clamp(2, b)
+            };
+            let sd = sk - 1;
+            if !target.can_screen_lm_head(sd) {
+                return Ok(None);
+            }
+            let tb_n = if df2.tree_b > b {
+                df2.tree_b.max(tree_nodes)
+            } else {
+                tree_nodes
+            }
+            .clamp(4, 32);
+            let mode = if ut { tb_n } else { 1 };
+            let vb = if ut { tb_n } else { tree_nodes.clamp(2, b) };
+            (mode, sk, ut, vb)
+        };
+        if verify_b > target.max_batch || abs_pos + verify_b > target.max_ctx {
+            return Ok(None);
+        }
+        let slim_draft = std::env::var("RAD_DSTREAMER_SLIM_DRAFT").map(|v| v != "0").unwrap_or(true);
+        let run_b = if slim_draft && ((!use_tree && verify_b < b) || (use_tree && self.cfg.causal_block && sel_k < b)) {
+            sel_k
+        } else {
+            b
+        };
+        let gkey = (seq, run_b, df2_graph_mode, sel_k);
+        if self.df2_graph_failed.get(&gkey).copied().unwrap_or(false) {
+            return Ok(None);
+        }
+        let mb = unsafe { std::slice::from_raw_parts(mask_ids.as_ptr() as *const u8, b * 4) };
+        let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
+        let rb = unsafe { std::slice::from_raw_parts(ring_kv_pos.as_ptr() as *const u8, b * 4) };
+        let ab = unsafe { std::slice::from_raw_parts(&pending_tok as *const i32 as *const u8, 4) };
+        let pin_ptr = self.h_pin.as_ref().map(|p| (p.ptr, p.len));
+        let copy_pin = |dst: &mut DevBuf, bytes: &[u8], off: usize| -> Result<()> {
+            if let Some((hp, hlen)) = pin_ptr {
+                if off + bytes.len() <= hlen {
+                    unsafe {
+                        let hdst = (hp as *mut u8).add(off);
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), hdst, bytes.len());
+                        if rad_hip::hipMemcpyAsync(
+                            dst.ptr,
+                            hdst as *const core::ffi::c_void,
+                            bytes.len(),
+                            rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                            s,
+                        ) == rad_hip::HIP_SUCCESS
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Self::copy_small_h2d(dst, bytes, s)
+        };
+        copy_pin(&mut self.d_mask_ids, mb, 0)?;
+        copy_pin(&mut self.d_pos_ids, pb, 256)?;
+        if ring_w > 0 {
+            copy_pin(&mut self.d_ring_kv_pos, rb, 768)?;
+        } else {
+            copy_pin(&mut self.d_kv_len, &kv_len_i32.to_le_bytes(), 512)?;
+        }
+        {
+            let df2 = self.df2_selector.as_mut().unwrap();
+            let dst_tok_ptr = df2.draft_toks_ptr() as *mut core::ffi::c_void;
+            let mut copied = false;
+            if let Some((hp, hlen)) = pin_ptr {
+                if 1024 + 4 <= hlen {
+                    unsafe {
+                        let hdst = (hp as *mut u8).add(1024);
+                        std::ptr::copy_nonoverlapping(ab.as_ptr(), hdst, 4);
+                        copied = rad_hip::hipMemcpyAsync(
+                            dst_tok_ptr,
+                            hdst as *const core::ffi::c_void,
+                            4,
+                            rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                            s,
+                        ) == rad_hip::HIP_SUCCESS;
+                    }
+                }
+            }
+            if !copied {
+                unsafe {
+                    rad_hip::hipMemcpy(
+                        dst_tok_ptr,
+                        ab.as_ptr() as *const core::ffi::c_void,
+                        4,
+                        rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                    );
+                }
+            }
+        }
+        let sel_depth = sel_k - 1;
+        let tkey = target.tok_embd_ptr() ^ (df2_graph_mode << 48) ^ (sel_k << 40);
+        if self.df2_graphs.get(&gkey).map(|(tk, _)| *tk != tkey).unwrap_or(false) {
+            self.df2_graphs.remove(&gkey);
+            self.df2_graph_warmed.remove(&gkey);
+        }
+        let run_body_and_df2 = |this: &Self, gs: HipStream| -> Result<()> {
+            this.enqueue_adapter_body(gs, seq, target, true, run_b)?;
+            let df2 = this.df2_selector.as_ref().unwrap();
+            let hp = unsafe { (this.h_out.ptr as *const f32).add(n_embd) };
+            if n_embd <= 8192
+                && (n_embd & 31) == 0
+                && matches!(df2.hidden_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+            {
+                let xq_hp = unsafe { (this.xq.ptr as *mut u8).add((n_embd / 32) * 40) as *mut core::ffi::c_void };
+                df2.hidden_proj.matmul_prequant(gs, xq_hp, hp, df2.h_proj.ptr as *mut f32, sel_depth)?;
+                if !target.try_lm_head_screen_topk16_sub_prequant_on(
+                    gs,
+                    hp,
+                    xq_hp as *const core::ffi::c_void,
+                    sel_depth,
+                    df2_sub_mode,
+                    df2_sub_n,
+                    df2.d_cand_ids.ptr as *mut i32,
+                    df2.d_cand_vals.ptr as *mut f32,
+                ) {
+                    bail!("dstreamer df2 screen failed");
+                }
+            } else {
+                df2.hidden_proj.matmul(gs, hp, this.xq.ptr, df2.h_proj.ptr as *mut f32, sel_depth)?;
+                if !target.try_lm_head_screen_topk16_sub_on(
+                    gs,
+                    hp,
+                    this.xq.ptr,
+                    sel_depth,
+                    df2_sub_mode,
+                    df2_sub_n,
+                    df2.d_cand_ids.ptr as *mut i32,
+                    df2.d_cand_vals.ptr as *mut f32,
+                ) {
+                    bail!("dstreamer df2 screen failed");
+                }
+            }
+            let eff_softcap = if df2.softcap > 0.0 { df2.softcap } else { target.cfg.final_logit_softcap };
+            if df2_graph_mode > 1 {
+                unsafe {
+                    ops::rad_dflash2_select_tree(
+                        gs,
+                        df2.d_cand_ids.ptr as *const i32,
+                        df2.d_cand_vals.ptr as *const f32,
+                        df2.h_proj.ptr as *const f32,
+                        df2.pred_cb.ptr as *const u16,
+                        df2.succ_cb.ptr as *const u16,
+                        df2.draft_toks_ptr(),
+                        df2.tree_parent_ptr(),
+                        df2.tree_depth_ptr(),
+                        df2.tree_anc32_ptr(),
+                        df2.best_b_ptr(),
+                        b as i32,
+                        df2_graph_mode as i32,
+                        df2.rank as i32,
+                        eff_softcap,
+                        df2.evict_alpha,
+                    );
+                }
+            } else {
+                let eff_evict_alpha = if df2.evict_alpha > 0.0 && target.cfg.n_expert >= 128 {
+                    1.0 + df2.evict_alpha
+                } else {
+                    df2.evict_alpha
+                };
+                unsafe {
+                    ops::rad_dflash2_select_path(
+                        gs,
+                        df2.d_cand_ids.ptr as *const i32,
+                        df2.d_cand_vals.ptr as *const f32,
+                        df2.h_proj.ptr as *const f32,
+                        df2.pred_cb.ptr as *const u16,
+                        df2.succ_cb.ptr as *const u16,
+                        df2.draft_toks_ptr(),
+                        df2.best_b_ptr(),
+                        1,
+                        sel_k as i32,
+                        df2.rank as i32,
+                        eff_softcap,
+                        eff_evict_alpha,
+                    );
+                }
+            }
+            Ok(())
+        };
+        let mut ran = false;
+        if !self.df2_graphs.contains_key(&gkey) {
+            if !self.df2_graph_warmed.get(&gkey).copied().unwrap_or(false) {
+                self.df2_graph_warmed.insert(gkey, true);
+                if run_body_and_df2(self, s).is_ok() {
+                    ran = true;
+                }
+            } else {
+                unsafe { rad_hip::hipStreamSynchronize(s); }
+                let mut cap_ok = false;
+                let cap = unsafe {
+                    CapturedGraph::capture(|gs| {
+                        if run_body_and_df2(self, gs).is_ok() {
+                            cap_ok = true;
+                        }
+                    })
+                };
+                if let (true, Ok(g)) = (cap_ok, cap) {
+                    self.df2_graphs.insert(gkey, (tkey, g));
+                } else {
+                    self.df2_graph_failed.insert(gkey, true);
+                }
+            }
+        }
+        if !ran {
+            if let Some((_, ref g)) = self.df2_graphs.get(&gkey) {
+                g.launch_on(s).map_err(rad_hip::HipFail)?;
+                ran = true;
+            }
+        }
+        if !ran {
+            return Ok(None);
+        }
+        let d_pack = self.df2_selector.as_ref().unwrap().d_tree_pack.ptr as *const i32;
+        Ok(Some((d_pack, verify_b, use_tree)))
+    }
+
+    pub fn draft_tree_ext_seq(
+        &mut self,
+        seq: usize,
+        pending_tok: i32,
+        target: &mut StandardLlm,
+        tree_nodes: usize,
+        max_total: usize,
+        ext_lp_thresh: f32,
+    ) -> Result<(UBTreeProposal, bool)> {
+        let b = self.cfg.n_mask;
+        let ring_w = self.cfg.tap_ring_window;
+        if cfg!(target_os = "macos")
+            || seq != 0
+            || self.df2_selector.is_none()
+            || ring_w == 0
+            || b > 16
+            || max_total <= tree_nodes + 1
+        {
+            return Ok((self.draft_tree_seq(seq, pending_tok, target, Some(tree_nodes))?, false));
+        }
+        let abs_pos = target.seq_pos(seq);
+        if abs_pos + max_total > target.max_ctx || max_total > target.max_batch {
+            return Ok((self.draft_tree_seq(seq, pending_tok, target, Some(tree_nodes))?, false));
+        }
+        let Some((d_pack, v_b, is_tree)) = self.draft_tree_enqueue_dev(seq, pending_tok, target, tree_nodes)? else {
+            return Ok((self.draft_tree_seq(seq, pending_tok, target, Some(tree_nodes))?, false));
+        };
+        if !is_tree {
+            return Ok((self.draft_tree_seq(seq, pending_tok, target, Some(tree_nodes))?, false));
+        }
+        let s = target.stream_handle();
+        let mut pack = [0u8; 528];
+        let used_pin = if let Some(ref pin) = self.h_pin {
+            if pin.len >= 2048 + 528 {
+                unsafe {
+                    let h_base = (pin.ptr as *mut u8).add(2048);
+                    let rc = rad_hip::hipMemcpyAsync(
+                        h_base as *mut core::ffi::c_void,
+                        d_pack as *const core::ffi::c_void,
+                        528,
+                        rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                        s,
+                    );
+                    rad_hip::hipStreamSynchronize(s);
+                    if rc == rad_hip::HIP_SUCCESS {
+                        std::ptr::copy_nonoverlapping(h_base, pack.as_mut_ptr(), 528);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !used_pin {
+            unsafe {
+                rad_hip::hipStreamSynchronize(s);
+                rad_hip::hipMemcpy(
+                    pack.as_mut_ptr() as *mut core::ffi::c_void,
+                    d_pack as *const core::ffi::c_void,
+                    528,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                );
+            }
+        }
+        let hdr = unsafe { std::slice::from_raw_parts(pack.as_ptr() as *const i32, 4) };
+        let best_b1 = (hdr[0] as usize).clamp(2, v_b.clamp(2, 32));
+        let leaf_idx = hdr[1];
+        let leaf_lp = f32::from_bits(hdr[2] as u32);
+        let leaf_dep = hdr[3];
+        let n_full = v_b.clamp(2, 32);
+        let can_ext = leaf_idx > 0
+            && (leaf_idx as usize) < n_full
+            && leaf_dep == (b as i32 - 1)
+            && leaf_lp >= ext_lp_thresh
+            && n_full + 2 <= max_total
+            && max_total <= 32;
+        let n = if can_ext { n_full } else { best_b1 };
+        let mut tokens = unsafe { std::slice::from_raw_parts(pack.as_ptr().add(16) as *const i32, n).to_vec() };
+        let mut parents = unsafe { std::slice::from_raw_parts(pack.as_ptr().add(144) as *const i32, n).to_vec() };
+        let mut depths = unsafe { std::slice::from_raw_parts(pack.as_ptr().add(272) as *const i32, n).to_vec() };
+        let mut anc: Vec<u64> = unsafe { std::slice::from_raw_parts(pack.as_ptr().add(400) as *const u32, n) }
+            .iter()
+            .map(|&m| m as u64)
+            .collect();
+        if !can_ext {
+            return Ok((UBTreeProposal { tokens, parents, depths, anc }, false));
+        }
+        let leaf_u = leaf_idx as usize;
+        let leaf_tok = tokens[leaf_u];
+        let kv_len = self.ring_slots[seq].ring_len.min(ring_w);
+        let step_off = b - 1;
+        let mut mask_ids = [0i32; 32];
+        let mut pos_ids = [0i32; 32];
+        let mut ring_kv_pos = [0i32; 32];
+        for i in 0..b {
+            mask_ids[i] = if i == 0 { leaf_tok } else { self.cfg.mask_id };
+            pos_ids[i] = (abs_pos + step_off + i) as i32;
+            ring_kv_pos[i] = (kv_len + step_off + i) as i32;
+        }
+        let (df2_sub_mode, df2_sub_n) = self.ensure_draft_vocab(target);
+        if !target.can_screen_lm_head(b - 1) {
+            return Ok((UBTreeProposal { tokens, parents, depths, anc }, false));
+        }
+        let gkey2 = (seq, b, 1usize, b);
+        if self.df2_graph_failed.get(&gkey2).copied().unwrap_or(false) {
+            return Ok((UBTreeProposal { tokens, parents, depths, anc }, false));
+        }
+        let mb = unsafe { std::slice::from_raw_parts(mask_ids.as_ptr() as *const u8, b * 4) };
+        let pb = unsafe { std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, b * 4) };
+        let rb = unsafe { std::slice::from_raw_parts(ring_kv_pos.as_ptr() as *const u8, b * 4) };
+        let ab = unsafe { std::slice::from_raw_parts(&leaf_tok as *const i32 as *const u8, 4) };
+        let pin_ptr = self.h_pin.as_ref().map(|p| (p.ptr, p.len));
+        let copy_pin = |dst: &mut DevBuf, bytes: &[u8], off: usize| -> Result<()> {
+            if let Some((hp, hlen)) = pin_ptr {
+                if off + bytes.len() <= hlen {
+                    unsafe {
+                        let hdst = (hp as *mut u8).add(off);
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), hdst, bytes.len());
+                        if rad_hip::hipMemcpyAsync(
+                            dst.ptr,
+                            hdst as *const core::ffi::c_void,
+                            bytes.len(),
+                            rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                            s,
+                        ) == rad_hip::HIP_SUCCESS
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Self::copy_small_h2d(dst, bytes, s)
+        };
+        copy_pin(&mut self.d_mask_ids, mb, 0)?;
+        copy_pin(&mut self.d_pos_ids, pb, 256)?;
+        copy_pin(&mut self.d_ring_kv_pos, rb, 768)?;
+        {
+            let df2 = self.df2_selector.as_mut().unwrap();
+            let dst_tok_ptr = df2.draft_toks_ptr() as *mut core::ffi::c_void;
+            let mut copied = false;
+            if let Some((hp, hlen)) = pin_ptr {
+                if 1024 + 4 <= hlen {
+                    unsafe {
+                        let hdst = (hp as *mut u8).add(1024);
+                        std::ptr::copy_nonoverlapping(ab.as_ptr(), hdst, 4);
+                        copied = rad_hip::hipMemcpyAsync(
+                            dst_tok_ptr,
+                            hdst as *const core::ffi::c_void,
+                            4,
+                            rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                            s,
+                        ) == rad_hip::HIP_SUCCESS;
+                    }
+                }
+            }
+            if !copied {
+                unsafe {
+                    rad_hip::hipMemcpy(
+                        dst_tok_ptr,
+                        ab.as_ptr() as *const core::ffi::c_void,
+                        4,
+                        rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                    );
+                }
+            }
+        }
+        let n_embd = self.n_embd;
+        let sel_depth = b - 1;
+        let tkey2 = target.tok_embd_ptr() ^ (1usize << 48) ^ (b << 40);
+        if self.df2_graphs.get(&gkey2).map(|(tk, _)| *tk != tkey2).unwrap_or(false) {
+            self.df2_graphs.remove(&gkey2);
+            self.df2_graph_warmed.remove(&gkey2);
+        }
+        let run_p2 = |this: &Self, gs: HipStream| -> Result<()> {
+            this.enqueue_adapter_body(gs, seq, target, true, b)?;
+            let df2 = this.df2_selector.as_ref().unwrap();
+            let hp = unsafe { (this.h_out.ptr as *const f32).add(n_embd) };
+            if n_embd <= 8192
+                && (n_embd & 31) == 0
+                && matches!(df2.hidden_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+            {
+                let xq_hp = unsafe { (this.xq.ptr as *mut u8).add((n_embd / 32) * 40) as *mut core::ffi::c_void };
+                df2.hidden_proj.matmul_prequant(gs, xq_hp, hp, df2.h_proj.ptr as *mut f32, sel_depth)?;
+                if !target.try_lm_head_screen_topk16_sub_prequant_on(
+                    gs,
+                    hp,
+                    xq_hp as *const core::ffi::c_void,
+                    sel_depth,
+                    df2_sub_mode,
+                    df2_sub_n,
+                    df2.d_cand_ids.ptr as *mut i32,
+                    df2.d_cand_vals.ptr as *mut f32,
+                ) {
+                    bail!("dstreamer pass2 screen failed");
+                }
+            } else {
+                df2.hidden_proj.matmul(gs, hp, this.xq.ptr, df2.h_proj.ptr as *mut f32, sel_depth)?;
+                if !target.try_lm_head_screen_topk16_sub_on(
+                    gs,
+                    hp,
+                    this.xq.ptr,
+                    sel_depth,
+                    df2_sub_mode,
+                    df2_sub_n,
+                    df2.d_cand_ids.ptr as *mut i32,
+                    df2.d_cand_vals.ptr as *mut f32,
+                ) {
+                    bail!("dstreamer pass2 screen failed");
+                }
+            }
+            let eff_softcap = if df2.softcap > 0.0 { df2.softcap } else { target.cfg.final_logit_softcap };
+            let eff_evict_alpha = if df2.evict_alpha > 0.0 && target.cfg.n_expert >= 128 {
+                1.0 + df2.evict_alpha
+            } else {
+                df2.evict_alpha
+            };
+            unsafe {
+                ops::rad_dflash2_select_path(
+                    gs,
+                    df2.d_cand_ids.ptr as *const i32,
+                    df2.d_cand_vals.ptr as *const f32,
+                    df2.h_proj.ptr as *const f32,
+                    df2.pred_cb.ptr as *const u16,
+                    df2.succ_cb.ptr as *const u16,
+                    df2.draft_toks_ptr(),
+                    df2.best_b_ptr(),
+                    1,
+                    b as i32,
+                    df2.rank as i32,
+                    eff_softcap,
+                    eff_evict_alpha,
+                );
+            }
+            Ok(())
+        };
+        let mut ran2 = false;
+        if !self.df2_graphs.contains_key(&gkey2) {
+            if !self.df2_graph_warmed.get(&gkey2).copied().unwrap_or(false) {
+                self.df2_graph_warmed.insert(gkey2, true);
+                if run_p2(self, s).is_ok() {
+                    ran2 = true;
+                }
+            } else {
+                unsafe { rad_hip::hipStreamSynchronize(s); }
+                let mut cap_ok = false;
+                let cap = unsafe {
+                    CapturedGraph::capture(|gs| {
+                        if run_p2(self, gs).is_ok() {
+                            cap_ok = true;
+                        }
+                    })
+                };
+                if let (true, Ok(g)) = (cap_ok, cap) {
+                    self.df2_graphs.insert(gkey2, (tkey2, g));
+                } else {
+                    self.df2_graph_failed.insert(gkey2, true);
+                }
+            }
+        }
+        if !ran2 {
+            if let Some((_, ref g)) = self.df2_graphs.get(&gkey2) {
+                g.launch_on(s).map_err(rad_hip::HipFail)?;
+                ran2 = true;
+            }
+        }
+        if !ran2 {
+            return Ok((UBTreeProposal { tokens, parents, depths, anc }, false));
+        }
+        let bytes2 = 16 + b * 4;
+        let mut pack2 = [0u8; 16 + 16 * 4];
+        let used_pin2 = if let Some(ref pin) = self.h_pin {
+            if pin.len >= 2048 + bytes2 {
+                unsafe {
+                    let h_base = (pin.ptr as *mut u8).add(2048);
+                    let rc = rad_hip::hipMemcpyAsync(
+                        h_base as *mut core::ffi::c_void,
+                        d_pack as *const core::ffi::c_void,
+                        bytes2,
+                        rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                        s,
+                    );
+                    rad_hip::hipStreamSynchronize(s);
+                    if rc == rad_hip::HIP_SUCCESS {
+                        std::ptr::copy_nonoverlapping(h_base, pack2.as_mut_ptr(), bytes2);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !used_pin2 {
+            unsafe {
+                rad_hip::hipStreamSynchronize(s);
+                rad_hip::hipMemcpy(
+                    pack2.as_mut_ptr() as *mut core::ffi::c_void,
+                    d_pack as *const core::ffi::c_void,
+                    bytes2,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                );
+            }
+        }
+        let best_b2 = unsafe { *(pack2.as_ptr() as *const i32) } as usize;
+        if best_b2 < 4 {
+            return Ok((UBTreeProposal { tokens, parents, depths, anc }, false));
+        }
+        let target_tot = if best_b2 >= 6 && max_total >= 15 { 15 } else { 12.min(max_total) };
+        let add_n = target_tot.saturating_sub(n).min(b - 1);
+        let ext_toks = unsafe { std::slice::from_raw_parts(pack2.as_ptr().add(16) as *const i32, b) };
+        let mut par = leaf_u as i32;
+        let mut dep = depths[leaf_u];
+        let mut cur_anc = anc[leaf_u];
+        for j in 1..=add_n {
+            let idx = tokens.len();
+            if idx >= 32 {
+                break;
+            }
+            dep += 1;
+            cur_anc |= 1u64 << (idx as u32);
+            tokens.push(ext_toks[j]);
+            parents.push(par);
+            depths.push(dep);
+            anc.push(cur_anc);
+            par = idx as i32;
+        }
+        Ok((UBTreeProposal { tokens, parents, depths, anc }, true))
     }
 
     fn run_adapter_on_seq(&mut self, seq: usize, pending_tok: i32, target: &StandardLlm, run_k: usize) -> Result<()> {
@@ -5249,7 +5989,7 @@ impl DStreamerDrafter {
         let nkvh_i = self.n_kv_heads as i32;
         let dh_i = self.head_dim as i32;
         let rank_i = self.mlp_rank as i32;
-        let ring_cap = (self.cfg.tap_ring_window + self.cfg.n_mask) as i32;
+        let ring_cap = self.ring_cap() as i32;
         let caps_i = [ring_cap; 16];
         let nu_arg = -(1000 + n_users as i32);
         let anc_ptr = if self.cfg.causal_block {
@@ -5955,7 +6695,7 @@ impl DStreamerDrafter {
             let qn_ptr = l.q_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
             let kn_ptr = l.k_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
             if ring_w > 0 {
-                let ring_cap = (ring_w + self.cfg.n_mask) as i32;
+                let ring_cap = self.ring_cap() as i32;
                 let anc_ptr = if self.cfg.causal_block {
                     self.d_causal_anc.ptr as *const u64
                 } else {
@@ -6438,7 +7178,7 @@ impl DStreamerDrafter {
             let kn_ptr = l.k_norm.as_ref().map_or(std::ptr::null(), |b| b.ptr as *const f32);
             let mut gqa_q8_done = false;
             if ring_w > 0 {
-                let ring_cap = (ring_w + self.cfg.n_mask) as i32;
+                let ring_cap = self.ring_cap() as i32;
                 let anc_ptr = if self.cfg.causal_block {
                     self.d_causal_anc.ptr as *const u64
                 } else {

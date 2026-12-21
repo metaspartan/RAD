@@ -973,6 +973,8 @@ pub(crate) fn run_standard_worker(
     let mut last_snap: Option<PrefixEntry> = None;
     let mut last_ds_ring_snap: Option<(u64, Vec<i32>, rad_core::dstreamer::DStreamerRingSnap)> = None;
     let mut sys_ds_snaps: Vec<(u64, StdPrefixSnap, rad_core::dstreamer::DStreamerRingSnap)> = Vec::new();
+    let mut ds_ext_req_uid: u64 = 0;
+    let mut ds_ext_cooldown: u32 = 0;
     let mflash = if tp_ref.is_some() {
         None
     } else {
@@ -2998,19 +3000,22 @@ pub(crate) fn run_standard_worker(
                 ds.window_size()
             };
             let allow_wide = !engine.has_gdn();
-            let wide_n = std::env::var("RAD_WIDE_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if use_dense_adapt { ds.cfg.n_mask } else if ds.cfg.n_mask >= 16 { 12 } else { 8 });
+            let wide_n = std::env::var("RAD_WIDE_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if use_dense_adapt { ds.cfg.n_mask.min(8) } else if ds.cfg.n_mask >= 16 { 12 } else { 8 });
             let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
             let very_narrow_n = std::env::var("RAD_VERY_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3);
+            let gdn_narrow_k = std::env::var("RAD_DSTREAMER_GDN_NARROW_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8);
             let (adapt_k, max_k_cap) = if use_gdn_hybrid {
                 if engine.pos >= 16384 {
                     (12usize, 12usize)
+                } else if gdn_narrow_k < base_k && slot.spec_narrow {
+                    (gdn_narrow_k, ds.cfg.n_mask)
                 } else {
                     (base_k, ds.cfg.n_mask)
                 }
             } else if reload_spec.dstreamer_window < 2 && ds.has_tap_ring() {
                 let ak = if allow_wide && !cfg!(target_os = "macos") && wide_n > base_k && slot.spec_wide {
                     wide_n
-                } else if very_narrow_n < narrow_n && slot.spec_rounds >= (if use_dense_adapt { 4 } else { 8 }) && slot.spec_acc_ema < 1.85f32 {
+                } else if very_narrow_n < narrow_n && slot.spec_rounds >= (if use_dense_adapt { 4 } else { 8 }) && slot.spec_acc_ema < 1.75f32 {
                     very_narrow_n
                 } else if narrow_n < base_k && slot.spec_narrow {
                     narrow_n
@@ -3048,48 +3053,113 @@ pub(crate) fn run_standard_worker(
                         .min(avail_ctx)
                         .min(rem_tok.max(2))
                         .saturating_sub(1);
-                    let mut prop = if let Some(sp) = ds.propose_suffix_adaptive(
+                    let g_def = if is_gdn { 6 } else if use_dense_adapt { 8 } else { 24 };
+                    let graft_max = std::env::var("RAD_SINGLE_GRAFT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(g_def);
+                    let gpu_direct_on = std::env::var("RAD_DSTREAMER_GPU_DIRECT").map(|v| v != "0").unwrap_or(true);
+                    let ext_on = std::env::var("RAD_DSTREAMER_EXT").map(|v| v != "0").unwrap_or(true);
+                    let ext_lp = std::env::var("RAD_DSTREAMER_EXT_LP").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(-0.50f32);
+                    let ext_min_ema = std::env::var("RAD_DSTREAMER_EXT_MIN_EMA").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(4.5f32);
+                    let ext_max_n = std::env::var("RAD_DSTREAMER_EXT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(15usize);
+                    if slot.job.req_uid != ds_ext_req_uid {
+                        ds_ext_req_uid = slot.job.req_uid;
+                        ds_ext_cooldown = 0;
+                    }
+                    let ext_ready = if ds_ext_cooldown > 0 {
+                        ds_ext_cooldown -= 1;
+                        false
+                    } else {
+                        true
+                    };
+                    let pos0 = engine.pos;
+                    let want_ext = ext_on
+                        && ext_ready
+                        && is_gdn
+                        && tp_ref.is_none()
+                        && eff_k == ds.cfg.n_mask
+                        && ds.cfg.n_mask == 8
+                        && slot.spec_rounds >= 1
+                        && slot.spec_acc_ema >= ext_min_ema
+                        && avail_ctx >= ext_max_n + 2
+                        && rem_tok >= 10;
+                    let mut used_ext_p2 = false;
+                    let (prop, preds, real_len) = if let Some(mut sp) = ds.propose_suffix_adaptive(
                         slot.cur_tok,
                         suffix_corpus.as_ref(),
                         &suffix_stats,
                         suf_cap,
                     ) {
                         used_suffix = true;
-                        sp
-                    } else {
-                        let mut dp = ds.draft_tree_seq(0, slot.cur_tok, &mut engine, Some(eff_k))?;
-                        let g_def = if is_gdn { 6 } else { 24 };
-                        let graft_max = std::env::var("RAD_SINGLE_GRAFT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(g_def);
-                        ds.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
-                        dp
-                    };
-                    let real_len = prop.tokens.len();
-                    if used_suffix && real_len > 16 && real_len <= 64 {
-                        let blen = if real_len > 32 { 64 } else { 32 };
-                        if blen > real_len {
-                            let mut cur_d = prop.depths[real_len - 1];
-                            let mut cur_a = prop.anc[real_len - 1];
-                            for idx in real_len..blen {
-                                cur_d += 1;
-                                cur_a |= 1u64 << (idx as u32);
-                                prop.tokens.push(0);
-                                prop.parents.push((idx - 1) as i32);
-                                prop.depths.push(cur_d);
-                                prop.anc.push(cur_a);
+                        let rlen = sp.tokens.len();
+                        if rlen > 16 && rlen <= 64 {
+                            let blen = if rlen > 32 { 64 } else { 32 };
+                            if blen > rlen {
+                                let mut cur_d = sp.depths[rlen - 1];
+                                let mut cur_a = sp.anc[rlen - 1];
+                                for idx in rlen..blen {
+                                    cur_d += 1;
+                                    cur_a |= 1u64 << (idx as u32);
+                                    sp.tokens.push(0);
+                                    sp.parents.push((idx - 1) as i32);
+                                    sp.depths.push(cur_d);
+                                    sp.anc.push(cur_a);
+                                }
                             }
                         }
-                    }
-                    let pos0 = engine.pos;
-                    let preds = tp_exec(
-                        tp_ref,
-                        || TpCmd::VerifyUbtree {
-                            tokens: prop.tokens.clone(),
-                            parents: prop.parents.clone(),
-                            depths: prop.depths.clone(),
-                            anc: prop.anc.clone(),
-                        },
-                        || engine.verify_ubtree_sampled(&prop.tokens, &prop.parents, &prop.depths, &prop.anc, &[], sample_cfg),
-                    )?;
+                        let pr = tp_exec(
+                            tp_ref,
+                            || TpCmd::VerifyUbtree {
+                                tokens: sp.tokens.clone(),
+                                parents: sp.parents.clone(),
+                                depths: sp.depths.clone(),
+                                anc: sp.anc.clone(),
+                            },
+                            || engine.verify_ubtree_sampled(&sp.tokens, &sp.parents, &sp.depths, &sp.anc, &[], sample_cfg),
+                        )?;
+                        (sp, pr, rlen)
+                    } else if want_ext {
+                        let (dp, did_p2) = ds.draft_tree_ext_seq(0, slot.cur_tok, &mut engine, eff_k, ext_max_n, ext_lp)?;
+                        used_ext_p2 = did_p2;
+                        let rlen = dp.tokens.len();
+                        let pr = engine.verify_ubtree_sampled(&dp.tokens, &dp.parents, &dp.depths, &dp.anc, &[], sample_cfg)?;
+                        (dp, pr, rlen)
+                    } else if gpu_direct_on
+                        && tp_ref.is_none()
+                        && !engine.has_ple()
+                        && (graft_max <= eff_k || (!is_gdn && !slot.spec_wide))
+                    {
+                        if let Some((d_pack, v_b, is_tree)) = ds.draft_tree_enqueue_dev(0, slot.cur_tok, &mut engine, eff_k)? {
+                            let (tokens, parents, depths, anc, pr) = engine.verify_ubtree_dev_tree_sampled(
+                                d_pack,
+                                v_b,
+                                is_tree,
+                                &[],
+                                sample_cfg,
+                            )?;
+                            let rlen = tokens.len();
+                            (rad_core::UBTreeProposal { tokens, parents, depths, anc }, pr, rlen)
+                        } else {
+                            let mut dp = ds.draft_tree_seq(0, slot.cur_tok, &mut engine, Some(eff_k))?;
+                            ds.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
+                            let rlen = dp.tokens.len();
+                            let pr = engine.verify_ubtree_sampled(&dp.tokens, &dp.parents, &dp.depths, &dp.anc, &[], sample_cfg)?;
+                            (dp, pr, rlen)
+                        }
+                    } else {
+                        let mut dp = ds.draft_tree_seq(0, slot.cur_tok, &mut engine, Some(eff_k))?;
+                        ds.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
+                        let rlen = dp.tokens.len();
+                        let pr = tp_exec(
+                            tp_ref,
+                            || TpCmd::VerifyUbtree {
+                                tokens: dp.tokens.clone(),
+                                parents: dp.parents.clone(),
+                                depths: dp.depths.clone(),
+                                anc: dp.anc.clone(),
+                            },
+                            || engine.verify_ubtree_sampled(&dp.tokens, &dp.parents, &dp.depths, &dp.anc, &[], sample_cfg),
+                        )?;
+                        (dp, pr, rlen)
+                    };
                     let mut path: Vec<i32> = Vec::with_capacity(prop.tokens.len());
                     let mut extra: Vec<i32> = Vec::with_capacity(prop.tokens.len());
                     path.push(0);
@@ -3131,6 +3201,10 @@ pub(crate) fn run_standard_worker(
                             cancelled_early = true;
                         }
                     }
+                    if used_ext_p2 {
+                        let p2_acc = path.len().saturating_sub(8);
+                        ds_ext_cooldown = if p2_acc >= 2 { 0 } else if p2_acc == 1 { 2 } else { 6 };
+                    }
                     tp_exec(tp_ref, || TpCmd::CommitUbtree { path: path.clone() }, || engine.commit_ubtree_async(&path))?;
                     ds.inject_ring_accepted_dev(0, &engine, &path, pos0)?;
                     if used_suffix {
@@ -3146,21 +3220,21 @@ pub(crate) fn run_standard_worker(
                         let r_f = round_acc as f32;
                         slot.spec_rounds = slot.spec_rounds.saturating_add(1);
                         slot.spec_acc_ema = if slot.spec_rounds == 1 { r_f } else { slot.spec_acc_ema * 0.65 + r_f * 0.35 };
-                        if use_dense_adapt && slot.spec_rounds == 1 && r_f >= 4.0 {
+                        if use_dense_adapt && slot.spec_rounds == 1 && r_f >= 3.0 {
                             slot.spec_wide = true;
                             slot.spec_narrow = false;
                         } else if slot.spec_rounds >= 2 {
-                            let ema_hi = if use_dense_adapt { 4.0f32 } else if ds.cfg.n_mask >= 16 { 4.4f32 } else { 3.8f32 };
-                            let ema_lo = if use_dense_adapt { 3.4f32 } else if ds.cfg.n_mask >= 16 { 3.6f32 } else { 3.1f32 };
-                            let nar_hi = 2.5f32;
-                            let nar_lo = if use_dense_adapt { 3.2f32 } else { 3.0f32 };
+                            let ema_hi = if use_dense_adapt { 3.2f32 } else if ds.cfg.n_mask >= 16 { 4.4f32 } else { 3.8f32 };
+                            let ema_lo = if use_dense_adapt { 2.7f32 } else if ds.cfg.n_mask >= 16 { 3.6f32 } else { 3.1f32 };
+                            let nar_hi = if use_dense_adapt { 2.2f32 } else if use_gdn_hybrid { 2.65f32 } else { 2.5f32 };
+                            let nar_lo = if use_dense_adapt { 2.7f32 } else { 3.0f32 };
                             if !slot.spec_wide && slot.spec_acc_ema >= ema_hi {
                                 slot.spec_wide = true;
                                 slot.spec_narrow = false;
                             } else if slot.spec_wide && slot.spec_acc_ema < ema_lo {
                                 slot.spec_wide = false;
                             }
-                            if !slot.spec_wide && slot.spec_acc_ema < nar_hi {
+                            if !slot.spec_wide && slot.spec_acc_ema < nar_hi && (!use_gdn_hybrid || slot.spec_rounds >= 3) {
                                 slot.spec_narrow = true;
                             } else if slot.spec_narrow && slot.spec_acc_ema >= nar_lo {
                                 slot.spec_narrow = false;

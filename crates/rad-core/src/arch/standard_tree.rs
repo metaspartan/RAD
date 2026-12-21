@@ -844,11 +844,332 @@ impl StandardLlm {
                 }
             }
         }
-        unsafe { rad_hip::hipStreamSynchronize(s); }
         let mut preds = vec![0i32; b];
-        let raw_p = unsafe { std::slice::from_raw_parts_mut(preds.as_mut_ptr() as *mut u8, b * 4) };
-        dev_copy_to_host(&st.d_out_toks, raw_p)?;
+        let used_pin_d2h = if !cfg!(target_os = "macos") && b <= 256 {
+            if let Some(ref pin) = st.h_pin_multi {
+                if pin.len >= 4624 + b * 4 {
+                    unsafe {
+                        let dst_h = (pin.ptr as *mut u8).add(4624);
+                        let rc = rad_hip::hipMemcpyAsync(
+                            dst_h as *mut core::ffi::c_void,
+                            st.d_out_toks.ptr as *const core::ffi::c_void,
+                            b * 4,
+                            rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                            s,
+                        );
+                        rad_hip::hipStreamSynchronize(s);
+                        if rc == rad_hip::HIP_SUCCESS {
+                            std::ptr::copy_nonoverlapping(dst_h as *const i32, preds.as_mut_ptr(), b);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !used_pin_d2h {
+            unsafe { rad_hip::hipStreamSynchronize(s); }
+            let raw_p = unsafe { std::slice::from_raw_parts_mut(preds.as_mut_ptr() as *mut u8, b * 4) };
+            dev_copy_to_host(&st.d_out_toks, raw_p)?;
+        }
         Ok(preds)
+    }
+
+    pub fn verify_ubtree_dev_tree_sampled(
+        &mut self,
+        d_tree_pack: *const i32,
+        b: usize,
+        is_tree: bool,
+        target_layer_ids: &[usize],
+        sample_cfg: Option<(f32, i32, f32, f32, u64)>,
+    ) -> Result<(Vec<i32>, Vec<i32>, Vec<i32>, Vec<u64>, Vec<i32>)> {
+        self.seq0_clean = false;
+        if b < 2 || b > 32 || b > self.max_batch {
+            anyhow::bail!("invalid dev tree size {b}");
+        }
+        if self.pos + b > self.max_ctx {
+            anyhow::bail!("tree verify exceeds max_ctx");
+        }
+        if self.ple.is_some() || self.host_embd.is_some() {
+            anyhow::bail!("dev tree verify requires GPU embeddings without PLE");
+        }
+        let has_shortconv = self.layers.iter().any(|l| matches!(l.attn, StdAttn::ShortConv(_)));
+        if has_shortconv {
+            anyhow::bail!("dev tree verify unsupported with ShortConv");
+        }
+        let is_linear_chain = !is_tree;
+        let has_gdn = self.layers.iter().any(|l| matches!(l.attn, StdAttn::Gdn(_)));
+        let all_gdn_roll = has_gdn
+            && self.layers.iter().all(|l| match &l.attn {
+                StdAttn::Gdn(g) => g.head_dim == 128 && g.d_conv == 4,
+                _ => true,
+            });
+        let can_roll_b1 = !cfg!(target_os = "macos")
+            && all_gdn_roll
+            && std::env::var("RAD_GDN_B1_ROLL").map(|v| v != "0").unwrap_or(true);
+        self.ensure_tree_state(b)?;
+        let owned_taps: Vec<usize> = if target_layer_ids.is_empty() && !self.anchor_tap_layers.is_empty() {
+            self.anchor_tap_layers.clone()
+        } else {
+            Vec::new()
+        };
+        let target_layer_ids: &[usize] = if !owned_taps.is_empty() {
+            &owned_taps
+        } else {
+            target_layer_ids
+        };
+        let pos0 = self.pos;
+        let s = self.stream;
+        let n_embd = self.cfg.n_embd;
+        let n_cap = target_layer_ids.len();
+        if can_roll_b1 {
+            self.ensure_gdn_saved_alt()?;
+            let pend_ok = self.tree_state.as_ref().and_then(|st| st.gdn_pending.as_ref()).map(|p| p.seqs.len() == 1 && p.seqs[0] == 0).unwrap_or(false);
+            if !pend_ok { self.flush_pending_multi_gdn_commit(); }
+        } else {
+            self.flush_pending_multi_gdn_commit();
+        }
+        let (roll_mode, use_tree_roll) = {
+            let st = self.tree_state.as_mut().unwrap();
+            let need_cap_bytes = st.max_nodes * n_cap * n_embd * 4;
+            if st.d_cap_feats.as_ref().map(|buf| buf.len < need_cap_bytes).unwrap_or(true) || st.cap_n_layers < n_cap {
+                st.d_cap_feats = Some(dev_alloc(need_cap_bytes.max(16))?);
+                st.cap_n_layers = n_cap;
+                st.verify_graphs.clear();
+                st.verify_graph_warmed.clear();
+                st.multi_verify_graphs.clear();
+                st.multi_verify_warmed.clear();
+            }
+            st.cap_b = b;
+            st.last_pos0 = pos0;
+            st.last_b1_roll = can_roll_b1 && !st.gdn_saved_alt.is_empty();
+            unsafe {
+                ops::rad_dstreamer_pack_verify_meta(
+                    s,
+                    d_tree_pack,
+                    st.d_verify_meta.ptr as *mut i32,
+                    pos0 as i32,
+                    b as i32,
+                    if is_tree { 1 } else { 0 },
+                );
+            }
+            if st.last_b1_roll {
+                let mut tail = [0i32; 66];
+                let (po, pa, p_path) = if let Some(p) = st.gdn_pending.take() {
+                    (p.offsets[0] as i32, p.acc_lens[0] as i32, p.path)
+                } else {
+                    (0i32, 0i32, None)
+                };
+                let prev_has_tree = p_path.is_some();
+                if let Some(ref pv) = p_path {
+                    let plen = pv.len().min(64);
+                    for k in 0..plen {
+                        tail[k] = pv[k];
+                    }
+                } else {
+                    let plen = (pa.max(0) as usize).min(64);
+                    for k in 0..plen {
+                        tail[k] = k as i32;
+                    }
+                }
+                tail[64] = po;
+                tail[65] = pa;
+                let dst_dev = unsafe { (st.d_verify_meta.ptr as *mut u8).add(384 * 4) as *mut core::ffi::c_void };
+                let copied_pin = if let Some(ref pin) = st.h_pin_multi {
+                    if pin.len >= 2048 + 66 * 4 {
+                        unsafe {
+                            let dst_h = (pin.ptr as *mut u8).add(2048);
+                            std::ptr::copy_nonoverlapping(tail.as_ptr() as *const u8, dst_h, 66 * 4);
+                            rad_hip::hipMemcpyAsync(dst_dev, dst_h as *const core::ffi::c_void, 66 * 4, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s) == rad_hip::HIP_SUCCESS
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !copied_pin {
+                    unsafe {
+                        let rc = rad_hip::hipMemcpyAsync(dst_dev, tail.as_ptr() as *const core::ffi::c_void, 66 * 4, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                        if rc != rad_hip::HIP_SUCCESS {
+                            anyhow::bail!("dev tree verify gdn tail h2d failed rc={rc}");
+                        }
+                    }
+                }
+                (1 + st.gdn_cur_bank, !is_linear_chain || prev_has_tree)
+            } else {
+                (0, false)
+            }
+        };
+        let all_moe_gpu = self.layers.iter().all(|l| !matches!(l.ffn, StdFfn::Moe(_)));
+        let screen_in_body = sample_cfg.is_none() && self.can_screen_lm_head(b);
+        let can_graph = !cfg!(target_os = "macos")
+            && self.tp_world <= 1
+            && all_moe_gpu
+            && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
+        let short_qsa = self.qsa.as_ref().map(|q| pos0 + b <= q.top_k_blocks * q.kpool).unwrap_or(false);
+        let dec_tk = crate::arch::standard::DECODE_MOE_TOPK.load(std::sync::atomic::Ordering::Relaxed);
+        let roll_mode = roll_mode | if short_qsa { 4 } else { 0 } | 8 | if use_tree_roll { 16 } else { 0 } | (dec_tk << 8);
+        let mut ran_graph = false;
+        let mut screened_done = false;
+        if can_graph {
+            let gkey = (b, screen_in_body, roll_mode);
+            let have_graph = self.tree_state.as_ref().map(|st| {
+                st.verify_graphs.iter().any(|(gb, gsc, grm, gids, _)| *gb == b && *gsc == screen_in_body && *grm == roll_mode && gids.as_slice() == target_layer_ids)
+            }).unwrap_or(false);
+            let failed = self.tree_state.as_ref().map(|st| st.verify_graph_failed.contains(&gkey)).unwrap_or(false);
+            let warmed = self.tree_state.as_ref().map(|st| st.verify_graph_warmed.contains(&gkey)).unwrap_or(false);
+            if !have_graph && !failed {
+                if !warmed {
+                    self.tree_state.as_mut().unwrap().verify_graph_warmed.push(gkey);
+                    screened_done = self.enqueue_verify_body(s, b, pos0, target_layer_ids, true, screen_in_body, roll_mode)?;
+                    ran_graph = true;
+                } else {
+                    unsafe { rad_hip::hipStreamSynchronize(s) };
+                    let mut cap_ok = false;
+                    let mut cap_screened = false;
+                    let cap = unsafe {
+                        rad_hip::CapturedGraph::capture(|gs| {
+                            if let Ok(sc_ok) = self.enqueue_verify_body(gs, b, pos0, target_layer_ids, true, screen_in_body, roll_mode) {
+                                cap_ok = true;
+                                cap_screened = sc_ok;
+                            }
+                        })
+                    };
+                    let st = self.tree_state.as_mut().unwrap();
+                    if cap_ok && (!screen_in_body || cap_screened) {
+                        if let Ok(g) = cap {
+                            if st.verify_graphs.len() >= 160 { st.verify_graphs.remove(0); }
+                            st.verify_graphs.push((b, screen_in_body, roll_mode, target_layer_ids.to_vec(), g));
+                        } else { st.verify_graph_failed.push(gkey); }
+                    } else { st.verify_graph_failed.push(gkey); }
+                }
+            }
+            if !ran_graph {
+                if let Some((_, gsc, _, _, ref g)) = self.tree_state.as_ref().unwrap().verify_graphs.iter().find(|(gb, gsc, grm, gids, _)| *gb == b && *gsc == screen_in_body && *grm == roll_mode && gids.as_slice() == target_layer_ids) {
+                    g.launch_on(s).map_err(rad_hip::HipFail)?;
+                    ran_graph = true;
+                    screened_done = *gsc;
+                }
+            }
+        }
+        if !ran_graph {
+            screened_done = self.enqueue_verify_body(s, b, pos0, target_layer_ids, false, screen_in_body, roll_mode)?;
+        }
+        if self.has_lm_head {
+            let vocab = self.cfg.vocab_size;
+            let st = self.tree_state.as_ref().unwrap();
+            let logits_ptr = st.d_tree_logits.ptr as *mut f32;
+            if !screened_done && !self.try_screen_verify_sample(s, b, sample_cfg, st.d_out_toks.ptr as *mut i32) {
+                if self.can_screen_lm_head(b) {
+                    if let Some(ref head) = self.lm_head {
+                        let head_x_ptr = self.verify_head_x_ptr();
+                        head.matmul(s, head_x_ptr, self.xq_buf.ptr, logits_ptr, b)?;
+                    }
+                }
+                unsafe {
+                    if let Some((temp, top_k, top_p, min_p, seed)) = sample_cfg {
+                        if temp > 1e-5 {
+                            ops_ext::rad_llm_sample_topk_topp(s, logits_ptr as *const f32, st.d_out_toks.ptr as *mut i32, vocab as i32, b as i32, temp, top_k, top_p, min_p, seed);
+                        } else {
+                            ops::rad_softcap_argmax_batch(s, logits_ptr, self.cfg.final_logit_softcap, vocab as i32, vocab as i32, st.d_out_toks.ptr as *mut i32, b as i32);
+                        }
+                    } else {
+                        ops::rad_softcap_argmax_batch(s, logits_ptr, self.cfg.final_logit_softcap, vocab as i32, vocab as i32, st.d_out_toks.ptr as *mut i32, b as i32);
+                    }
+                }
+            }
+        }
+        let mut pack = [0u8; 528];
+        let mut preds = vec![0i32; b];
+        let st = self.tree_state.as_mut().unwrap();
+        let used_pin = if !cfg!(target_os = "macos") {
+            if let Some(ref pin) = st.h_pin_multi {
+                if pin.len >= 4624 + b * 4 {
+                    unsafe {
+                        let h_pack = (pin.ptr as *mut u8).add(4096);
+                        let h_pred = (pin.ptr as *mut u8).add(4624);
+                        let r0 = rad_hip::hipMemcpyAsync(
+                            h_pack as *mut core::ffi::c_void,
+                            d_tree_pack as *const core::ffi::c_void,
+                            528,
+                            rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                            s,
+                        );
+                        let r1 = if self.has_lm_head {
+                            rad_hip::hipMemcpyAsync(
+                                h_pred as *mut core::ffi::c_void,
+                                st.d_out_toks.ptr as *const core::ffi::c_void,
+                                b * 4,
+                                rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                                s,
+                            )
+                        } else {
+                            rad_hip::HIP_SUCCESS
+                        };
+                        rad_hip::hipStreamSynchronize(s);
+                        if r0 == rad_hip::HIP_SUCCESS && r1 == rad_hip::HIP_SUCCESS {
+                            std::ptr::copy_nonoverlapping(h_pack, pack.as_mut_ptr(), 528);
+                            if self.has_lm_head {
+                                std::ptr::copy_nonoverlapping(h_pred as *const i32, preds.as_mut_ptr(), b);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !used_pin {
+            unsafe {
+                rad_hip::hipStreamSynchronize(s);
+                let r0 = rad_hip::hipMemcpy(
+                    pack.as_mut_ptr() as *mut core::ffi::c_void,
+                    d_tree_pack as *const core::ffi::c_void,
+                    528,
+                    rad_hip::HIP_MEMCPY_DEVICE_TO_HOST,
+                );
+                if r0 != rad_hip::HIP_SUCCESS {
+                    anyhow::bail!("dev tree verify pack d2h failed rc={r0}");
+                }
+            }
+            if self.has_lm_head {
+                let raw_p = unsafe { std::slice::from_raw_parts_mut(preds.as_mut_ptr() as *mut u8, b * 4) };
+                dev_copy_to_host(&st.d_out_toks, raw_p)?;
+            }
+        }
+        let tokens = unsafe { std::slice::from_raw_parts(pack.as_ptr().add(16) as *const i32, b).to_vec() };
+        let (parents, depths, anc) = if is_tree {
+            let parents = unsafe { std::slice::from_raw_parts(pack.as_ptr().add(144) as *const i32, b).to_vec() };
+            let depths = unsafe { std::slice::from_raw_parts(pack.as_ptr().add(272) as *const i32, b).to_vec() };
+            let anc: Vec<u64> = unsafe { std::slice::from_raw_parts(pack.as_ptr().add(400) as *const u32, b) }
+                .iter()
+                .map(|&m| m as u64)
+                .collect();
+            (parents, depths, anc)
+        } else {
+            let parents: Vec<i32> = (0..b).map(|i| i as i32 - 1).collect();
+            let depths: Vec<i32> = (0..b).map(|i| i as i32).collect();
+            let anc: Vec<u64> = (0..b).map(|i| (1u64 << (i + 1)) - 1).collect();
+            (parents, depths, anc)
+        };
+        st.last_tree_tokens.clear();
+        st.last_tree_tokens.extend_from_slice(&tokens);
+        Ok((tokens, parents, depths, anc, preds))
     }
 
     fn enqueue_verify_body(

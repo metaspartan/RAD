@@ -2413,7 +2413,16 @@ __global__ void cu_dflash2_select_tree_k(
                 }
             }
         }
+        int leaf_idx = 0;
+        for (int i = 1; i < tree_b; ++i) {
+            if (node_dep[i] > node_dep[leaf_idx] || (node_dep[i] == node_dep[leaf_idx] && node_lp[i] > node_lp[leaf_idx])) {
+                leaf_idx = i;
+            }
+        }
         d_best_b[0] = best_b;
+        d_best_b[1] = leaf_idx;
+        d_best_b[2] = __float_as_int(node_lp[leaf_idx]);
+        d_best_b[3] = node_dep[leaf_idx];
     }
 }
 
@@ -2659,6 +2668,36 @@ extern "C" int rad_dflash2_select_path(void* s_v, const int* cand_ids, const flo
 extern "C" int rad_dflash2_select_tree(void* s_v, const int* cand_ids, const float* cand_vals, const float* h_proj, const uint16_t* pred_cb, const uint16_t* succ_cb, int* d_tree_toks, int* d_tree_parent, int* d_tree_depth, uint32_t* d_tree_anc, int* d_best_b, int k_len, int tree_b, int rank, float softcap, float evict_alpha) {
     cu_dflash2_select_tree_k<<<dim3(1), dim3(256), 0, (cudaStream_t)s_v>>>(
         cand_ids, cand_vals, h_proj, pred_cb, succ_cb, d_tree_toks, d_tree_parent, d_tree_depth, d_tree_anc, d_best_b, k_len, tree_b, rank, softcap, evict_alpha);
+    return 0;
+}
+
+__global__ void cu_dstreamer_pack_verify_meta_k(
+    const int* __restrict__ d_tree_pack,
+    int* __restrict__ d_verify_meta,
+    int pos0,
+    int b,
+    int is_tree
+) {
+    int i = threadIdx.x;
+    if (i >= b) return;
+    int tok = d_tree_pack[4 + i];
+    int par = is_tree ? d_tree_pack[36 + i] : (i - 1);
+    int dep = is_tree ? d_tree_pack[68 + i] : i;
+    uint32_t anc = is_tree
+        ? reinterpret_cast<const uint32_t*>(d_tree_pack)[100 + i]
+        : ((i >= 31) ? 0xFFFFFFFFu : ((1u << (i + 1)) - 1u));
+    d_verify_meta[i] = tok;
+    d_verify_meta[64 + i] = pos0 + dep;
+    d_verify_meta[128 + i] = pos0 + i;
+    d_verify_meta[192 + i] = par;
+    d_verify_meta[256 + i * 2] = (int)anc;
+    d_verify_meta[256 + i * 2 + 1] = 0;
+}
+
+extern "C" int rad_dstreamer_pack_verify_meta(void* s_v, const int* d_tree_pack, int* d_verify_meta, int pos0, int b, int is_tree) {
+    cu_dstreamer_pack_verify_meta_k<<<dim3(1), dim3(32), 0, (cudaStream_t)s_v>>>(
+        d_tree_pack, d_verify_meta, pos0, b, is_tree
+    );
     return 0;
 }
 

@@ -169,6 +169,7 @@ extern "C" {
     pub fn rad_kv_conv_qkvr_store_tree(s: HipStream, q: *mut f32, k_raw: *const f32, v_raw: *const f32, r: *mut f32, k_conv_w: *const f32, v_conv_w: *const f32, k_dyn: *const f32, v_dyn: *const f32, k_hist: *const f32, v_hist: *const f32, k_snap: *mut f32, v_snap: *mut f32, q_clip: *const f32, rel_clip: *const f32, kc: *mut core::ffi::c_void, vc: *mut core::ffi::c_void, ks: *mut u16, vs: *mut u16, d_pos0: *const i32, tree_parent: *const i32, tree_depth: *const i32, b: i32, is_swa: i32, is_q8kv: i32, n_head: i32, n_head_kv: i32, dh: i32, d_rel: i32, max_ctx: i32, qk_thresh: f32, rel_thresh: f32, log_floor: f32, log_alpha: f32) -> i32;
     pub fn rad_attn_tree(s: HipStream, q: *const f32, r: *const f32, sinks: *const f32, rel_bias: *const f32, kc: *const core::ffi::c_void, vc: *const core::ffi::c_void, ks: *const u16, vs: *const u16, gate: *const f32, d_pos0: *const i32, tree_depth: *const i32, tree_anc: *const u32, out_buf: *mut core::ffi::c_void, n_head: i32, n_head_kv: i32, dh: i32, d_rel: i32, rel_extent: i32, swa_window: i32, is_swa: i32, is_q8kv: i32, out_q8: i32, max_ctx: i32, b: i32) -> i32;
     pub fn rad_tree_compact_kv_slot(s: HipStream, kc: *mut core::ffi::c_void, vc: *mut core::ffi::c_void, ks: *mut u16, vs: *mut u16, d_path: *const i32, pos0: i32, max_ctx: i32, n_head_kv: i32, dh: i32, is_swa: i32, is_q8kv: i32, n_acc: i32) -> i32;
+    pub fn rad_dstreamer_pack_verify_meta(s: HipStream, d_tree_pack: *const i32, d_verify_meta: *mut i32, pos0: i32, b: i32, is_tree: i32) -> i32;
 }
 
 #[cfg(target_os = "macos")]
