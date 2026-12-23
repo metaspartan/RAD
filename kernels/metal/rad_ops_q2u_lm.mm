@@ -651,6 +651,7 @@ struct MtlGdnSaveConvHost {
 extern "C" int rad_mtl_alloc_pre_i8(const float* f32_tag, int k, int b, void** out_xi8, void** out_sx);
 extern "C" int rad_mtl_has_tp_q4(void);
 extern "C" int rad_mtl_consume_f16_out(const void* ptr);
+extern "C" void* rad_mtl_alloc_xf16_for_f32(const void* xq_tag, const void* f32_tag, int k, int b);
 
 struct RadLlmGdnNormHost {
     int n_k_heads;
@@ -675,7 +676,10 @@ extern "C" int rad_llm_gdn_recur_chain_multi_roll(
 {
     int commit_in_place = (d_conv == -4 || d_conv == -5) ? 1 : 0;
     int eff_d_conv = commit_in_place ? 4 : d_conv;
-    if (head_dim != 128 || eff_d_conv != 4 || n_users <= 0 || n_users > 256) return 1;
+    int out_f16 = (head_dim == -128) ? 1 : 0;
+    int eff_hd = out_f16 ? 128 : head_dim;
+    if (eff_hd != 128 || eff_d_conv != 4 || n_users <= 0 || n_users > 256) return 1;
+    if (out_f16 && (n_users >= 2 || !rad_mtl_has_nax())) return 1;
     int has_prev = (d_conv == -5) ? -2 : (commit_in_place ? -1 : ((prev_qkv_raw && prev_qkv_conv && prev_alpha && prev_beta && d_prev_offs && d_prev_accs) ? 1 : 0));
     int sf16 = q2u_mtl_gdn_state_f16();
     int max_ku = 0;
@@ -859,6 +863,14 @@ extern "C" int rad_llm_gdn_recur_chain_multi_roll(
         }
         return 0;
     }
+    void* out_dst = (void*)out;
+    int sf16_arg = sf16;
+    if (out_f16) {
+        if (tot_toks < 2) return 1;
+        out_dst = rad_mtl_alloc_xf16_for_f32(out, nullptr, n_v_heads * 128, tot_toks);
+        if (!out_dst) return 1;
+        sf16_arg |= 2;
+    }
     for (int u0 = 0; u0 < n_users; u0 += 8) {
         int nb = (n_users - u0 > 8) ? 8 : (n_users - u0);
         MtlGdnMulti8Host p{};
@@ -869,7 +881,7 @@ extern "C" int rad_llm_gdn_recur_chain_multi_roll(
         p.n_k_heads = n_k_heads;
         p.n_v_heads = n_v_heads;
         p.has_prev = has_prev;
-        p.state_f16 = sf16;
+        p.state_f16 = sf16_arg;
         p.eps = eps;
         const void* cbufs[14];
         cbufs[0] = (has_prev > 0) ? (const void*)prev_qkv_raw : (const void*)qkv_raw;
@@ -891,7 +903,7 @@ extern "C" int rad_llm_gdn_recur_chain_multi_roll(
         sbufs[9] = ssm_a;
         sbufs[10] = ssm_dt;
         sbufs[11] = ssm_norm;
-        sbufs[12] = out;
+        sbufs[12] = out_dst;
         int max_ku = 0;
         for (int i = 0; i < 8; ++i) {
             int ui = u0 + ((i < nb) ? i : 0);

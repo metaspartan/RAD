@@ -1748,7 +1748,7 @@ kernel void mtl_llm_gdn_recur_chain_multi8_roll_128(
     float4 sr[8];
     if (p.has_prev == -2) {
         for (int i = 0; i < 8; ++i) sr[i] = float4(0.0f);
-    } else if (p.state_f16 != 0) {
+    } else if ((p.state_f16 & 1) != 0) {
         for (int i = 0; i < 8; ++i) sr[i] = mtl_gdn_load4_f16(ssm_state, h_off + ulong(row0 + i) * 128ul, lane);
     } else {
         for (int i = 0; i < 8; ++i) sr[i] = reinterpret_cast<const device float4*>(ssm_state + h_off + ulong(row0 + i) * 128ul)[lane];
@@ -1793,7 +1793,7 @@ kernel void mtl_llm_gdn_recur_chain_multi8_roll_128(
             }
             if (p0 + 16 < p_acc) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (p.state_f16 != 0) {
+        if ((p.state_f16 & 1) != 0) {
             for (int i = 0; i < 8; ++i) mtl_gdn_store4_f16(ssm_state, h_off + ulong(row0 + i) * 128ul, lane, sr[i]);
         } else {
             for (int i = 0; i < 8; ++i) reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + i) * 128ul)[lane] = sr[i];
@@ -1805,6 +1805,7 @@ kernel void mtl_llm_gdn_recur_chain_multi8_roll_128(
     const device float* a_u = alpha + ulong(off) * ulong(p.n_v_heads);
     const device float* b_u = beta + ulong(off) * ulong(p.n_v_heads);
     device float* out_u = out + ulong(off) * ulong(v_dim);
+    device half* out_uh = reinterpret_cast<device half*>(out) + ulong(off) * ulong(v_dim);
     for (int t0 = 0; t0 < ku; t0 += 16) {
         int tblk = min(16, ku - t0);
         if (p_acc > 0 || t0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1854,11 +1855,16 @@ kernel void mtl_llm_gdn_recur_chain_multi8_roll_128(
             float inv = rsqrt(simd_sum(dot(yo, yo)) * (1.0f / 128.0f) + aeps);
             float4 zv = reinterpret_cast<const device float4*>(z_u + base)[lane];
             float4 gv = use_sig ? (float4(1.0f) / (float4(1.0f) + exp(-zv))) : (zv / (float4(1.0f) + exp(-zv)));
-            reinterpret_cast<device float4*>(out_u + base)[lane] = yo * inv * wv_norm * gv;
+            float4 res = yo * inv * wv_norm * gv;
+            if ((p.state_f16 & 2) != 0) {
+                reinterpret_cast<device half4*>(out_uh + base)[lane] = half4(res);
+            } else {
+                reinterpret_cast<device float4*>(out_u + base)[lane] = res;
+            }
         }
     }
     if (p.has_prev < 0) {
-        if (p.state_f16 != 0) {
+        if ((p.state_f16 & 1) != 0) {
             for (int i = 0; i < 8; ++i) mtl_gdn_store4_f16(ssm_state, h_off + ulong(row0 + i) * 128ul, lane, sr[i]);
         } else {
             for (int i = 0; i < 8; ++i) reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + i) * 128ul)[lane] = sr[i];
@@ -1945,7 +1951,7 @@ kernel void mtl_llm_gdn_recur_chain_multi8_roll_128_k4(
             for (int pass = 0; pass < 4; ++pass) {
                 int row0 = pass * 32 + int(sg) * 4;
                 float4 sr[4];
-                if (p.state_f16 != 0) {
+                if ((p.state_f16 & 1) != 0) {
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) sr[i] = mtl_gdn_load4_f16(ssm_state, h_off + ulong(row0 + i) * 128ul, lane);
                 } else {
@@ -1965,7 +1971,7 @@ kernel void mtl_llm_gdn_recur_chain_multi8_roll_128_k4(
                         sr[i] = fma(kv, float4((va[i] - km) * bv), sr[i]);
                     }
                 }
-                if (p.state_f16 != 0) {
+                if ((p.state_f16 & 1) != 0) {
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) mtl_gdn_store4_f16(ssm_state, h_off + ulong(row0 + i) * 128ul, lane, sr[i]);
                 } else {
@@ -1985,6 +1991,7 @@ kernel void mtl_llm_gdn_recur_chain_multi8_roll_128_k4(
     const device float* a_u = alpha + ulong(off) * ulong(p.n_v_heads);
     const device float* b_u = beta + ulong(off) * ulong(p.n_v_heads);
     device float* out_u = out + ulong(off) * ulong(v_dim);
+    device half* out_uh = reinterpret_cast<device half*>(out) + ulong(off) * ulong(v_dim);
 
     if (int(sg) < p_rem) {
         int t = p_base + int(sg);
@@ -2019,7 +2026,7 @@ kernel void mtl_llm_gdn_recur_chain_multi8_roll_128_k4(
     for (int pass = 0; pass < 4; ++pass) {
         int row0 = pass * 32 + int(sg) * 4;
         float4 sr0, sr1, sr2, sr3;
-        if (p.state_f16 != 0) {
+        if ((p.state_f16 & 1) != 0) {
             sr0 = mtl_gdn_load4_f16(ssm_state, h_off + ulong(row0 + 0) * 128ul, lane);
             sr1 = mtl_gdn_load4_f16(ssm_state, h_off + ulong(row0 + 1) * 128ul, lane);
             sr2 = mtl_gdn_load4_f16(ssm_state, h_off + ulong(row0 + 2) * 128ul, lane);
@@ -2045,7 +2052,7 @@ kernel void mtl_llm_gdn_recur_chain_multi8_roll_128_k4(
                 sr2 = fma(kv, float4(fma(-decay, km2, vh.z) * bv), sr2 * decay);
                 sr3 = fma(kv, float4(fma(-decay, km3, vh.w) * bv), sr3 * decay);
             }
-            if (p.state_f16 != 0) {
+            if ((p.state_f16 & 1) != 0) {
                 mtl_gdn_store4_f16(ssm_state, h_off + ulong(row0 + 0) * 128ul, lane, sr0);
                 mtl_gdn_store4_f16(ssm_state, h_off + ulong(row0 + 1) * 128ul, lane, sr1);
                 mtl_gdn_store4_f16(ssm_state, h_off + ulong(row0 + 2) * 128ul, lane, sr2);
@@ -2088,7 +2095,12 @@ kernel void mtl_llm_gdn_recur_chain_multi8_roll_128_k4(
         float4 zv = reinterpret_cast<const device float4*>(z_u + base)[lane];
         float4 wv_norm = reinterpret_cast<const device float4*>(ssm_norm)[lane];
         float4 gv = use_sig ? (float4(1.0f) / (float4(1.0f) + exp(-zv))) : (zv / (float4(1.0f) + exp(-zv)));
-        reinterpret_cast<device float4*>(out_u + base)[lane] = yo * inv * wv_norm * gv;
+        float4 res = yo * inv * wv_norm * gv;
+        if ((p.state_f16 & 2) != 0) {
+            reinterpret_cast<device half4*>(out_uh + base)[lane] = half4(res);
+        } else {
+            reinterpret_cast<device float4*>(out_u + base)[lane] = res;
+        }
     }
 }
 
@@ -2301,7 +2313,7 @@ kernel void mtl_llm_gdn_recur_chain_all_roll_128_k4(
     for (int pass = 0; pass < 4; ++pass) {
         int row0 = pass * 32 + int(sg) * 4;
         float4 sr0, sr1, sr2, sr3;
-        if (p.state_f16 != 0) {
+        if ((p.state_f16 & 1) != 0) {
             sr0 = mtl_gdn_load4_f16(ssm_state, h_off + ulong(row0 + 0) * 128ul, lane);
             sr1 = mtl_gdn_load4_f16(ssm_state, h_off + ulong(row0 + 1) * 128ul, lane);
             sr2 = mtl_gdn_load4_f16(ssm_state, h_off + ulong(row0 + 2) * 128ul, lane);
@@ -2327,7 +2339,7 @@ kernel void mtl_llm_gdn_recur_chain_all_roll_128_k4(
                 sr2 = fma(kv, float4(fma(-decay, km2, vh.z) * bv), sr2 * decay);
                 sr3 = fma(kv, float4(fma(-decay, km3, vh.w) * bv), sr3 * decay);
             }
-            if (p.state_f16 != 0) {
+            if ((p.state_f16 & 1) != 0) {
                 mtl_gdn_store4_f16(ssm_state, h_off + ulong(row0 + 0) * 128ul, lane, sr0);
                 mtl_gdn_store4_f16(ssm_state, h_off + ulong(row0 + 1) * 128ul, lane, sr1);
                 mtl_gdn_store4_f16(ssm_state, h_off + ulong(row0 + 2) * 128ul, lane, sr2);
@@ -2524,7 +2536,7 @@ kernel void mtl_llm_gdn_recur_chain_all_roll_128_k8(
     for (int pass = 0; pass < 4; ++pass) {
         int row0 = pass * 32 + int(sg) * 4;
         float4 sr0, sr1, sr2, sr3;
-        if (p.state_f16 != 0) {
+        if ((p.state_f16 & 1) != 0) {
             sr0 = mtl_gdn_load4_f16(ssm_state, h_off + ulong(row0 + 0) * 128ul, lane);
             sr1 = mtl_gdn_load4_f16(ssm_state, h_off + ulong(row0 + 1) * 128ul, lane);
             sr2 = mtl_gdn_load4_f16(ssm_state, h_off + ulong(row0 + 2) * 128ul, lane);
@@ -2550,7 +2562,7 @@ kernel void mtl_llm_gdn_recur_chain_all_roll_128_k8(
                 sr2 = fma(kv, float4(fma(-decay, km2, vh.z) * bv), sr2 * decay);
                 sr3 = fma(kv, float4(fma(-decay, km3, vh.w) * bv), sr3 * decay);
             }
-            if (p.state_f16 != 0) {
+            if ((p.state_f16 & 1) != 0) {
                 mtl_gdn_store4_f16(ssm_state, h_off + ulong(row0 + 0) * 128ul, lane, sr0);
                 mtl_gdn_store4_f16(ssm_state, h_off + ulong(row0 + 1) * 128ul, lane, sr1);
                 mtl_gdn_store4_f16(ssm_state, h_off + ulong(row0 + 2) * 128ul, lane, sr2);

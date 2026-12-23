@@ -761,7 +761,7 @@ int rad_llm_moe_gu_act_grouped_q4_0(hipStream_t s, const uint8_t* w_gate_exps, c
             return 0;
         }
         const void* bufs[8] = {w_gate_exps, w_up_exps, xh ? xh : xq, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, act_q8};
-        const char* kname = (b_tok <= 4) ? "mtl_nax_llm_moe_gu_act_grp4_q4_tp" : "mtl_nax_llm_moe_gu_act_grouped_q4_tp";
+        const char* kname = (b_tok <= 16) ? "mtl_nax_llm_moe_gu_act_grp4_q4_tp" : "mtl_nax_llm_moe_gu_act_grouped_q4_tp";
         rad_mtl_dispatch(s, kname, qm_cdiv(n_ff, 32), (uint32_t)gy, 1, 128, 1, 1, bufs, 8, &np, sizeof(np));
         return 0;
     }
@@ -887,7 +887,7 @@ int rad_llm_moe_dn_grouped_q4_0(hipStream_t s, const uint8_t* w_down_exps, const
         if (b_tok >= 128 && (n_embd & 127) == 0) {
             rad_mtl_dispatch(s, "mtl_nax_llm_moe_dn_prefill_n128_q4_tp", qm_cdiv(n_embd, 128), (uint32_t)gy, 1, 128, 1, 1, bufs, 8, &p, sizeof(p));
         } else {
-            const char* kname = (b_tok <= 8) ? "mtl_nax_llm_moe_dn_grp8_q4_tp" : "mtl_nax_llm_moe_dn_grouped_q4_tp";
+            const char* kname = (b_tok <= 16) ? "mtl_nax_llm_moe_dn_grp8_q4_tp" : "mtl_nax_llm_moe_dn_grouped_q4_tp";
             rad_mtl_dispatch(s, kname, qm_cdiv(n_embd, 32), (uint32_t)gy, 1, 128, 1, 1, bufs, 8, &p, sizeof(p));
         }
     } else if (b_tok >= 3 && (n_embd & 31) == 0 && (n_ff & 31) == 0) {
@@ -1270,10 +1270,8 @@ int rad_llm_hc_down_silu_inject_q4(hipStream_t s, const uint8_t* w_down, const v
     void* oh = rad_mtl_alloc_xf16_for_f32(q8_out, nullptr, low_rank, b);
     if (!oh) return 1;
     const void* bufs[4] = {w_down, xh, oh, ig};
-    if (b <= 4) {
-        rad_mtl_dispatch(s, "mtl_nax_hc_down_silu_inject_q4_tp_b4", qm_cdiv(n_out, 8), 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
-    } else if (b <= 8) {
-        rad_mtl_dispatch(s, "mtl_nax_hc_down_silu_inject_q4_tp_b8", qm_cdiv(n_out, 8), 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    if (b <= 16) {
+        rad_mtl_dispatch(s, "mtl_nax_hc_down_silu_inject_q4_tp_b4", qm_cdiv(n_out, 8), qm_cdiv(b, 4), 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
     } else if (b >= 256 && (k_dim & 127) == 0) {
         void* wi8 = nullptr; void* sw = nullptr;
         if (q4hc_get_hc_w8(s, w_down, n_out, k_dim, wi8, sw)) {

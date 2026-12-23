@@ -711,6 +711,49 @@ kernel void mtl_nax_router_reduce(
     Y[off] = s;
 }
 
+kernel void mtl_nax_router_b8_f16(
+    const device half* W [[buffer(0)]],
+    const device uchar* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant GemmParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    int row = int(tgid) * 8 + int(sg);
+    if (row >= p.n) return;
+    const device half4* w4 = reinterpret_cast<const device half4*>(W + ulong(row) * ulong(p.k));
+    int k4 = p.k >> 2;
+    int b_cnt = p.B;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (p.scale > 1.5f) {
+        const device half4* x4 = reinterpret_cast<const device half4*>(X);
+        for (int i = int(lane); i < k4; i += 32) {
+            float4 wv = float4(w4[i]);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < b_cnt) acc[m] += dot(wv, float4(x4[ulong(m) * ulong(k4) + ulong(i)]));
+            }
+        }
+    } else {
+        const device float4* x4 = reinterpret_cast<const device float4*>(X);
+        for (int i = int(lane); i < k4; i += 32) {
+            float4 wv = float4(w4[i]);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < b_cnt) acc[m] += dot(wv, x4[ulong(m) * ulong(k4) + ulong(i)]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < b_cnt) {
+            float s = simd_sum(acc[m]);
+            if (lane == 0u) Y[ulong(m) * ulong(p.n) + ulong(row)] = s;
+        }
+    }
+}
+
 kernel void mtl_nax_loop_ctrl_norm3_f16(
     const device float* cur0 [[buffer(0)]],
     const device float* cur1 [[buffer(1)]],
