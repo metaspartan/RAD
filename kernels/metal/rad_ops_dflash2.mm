@@ -492,21 +492,12 @@ int rad_dflash2_select_tree(hipStream_t s, const int* cand_ids, const float* can
     return 0;
 }
 
+struct DsPackVerifyMetaParams { int pos0; int b; int is_tree; };
+
 int rad_dstreamer_pack_verify_meta(hipStream_t s, const int* d_tree_pack, int* d_verify_meta, int pos0, int b, int is_tree) {
-    hipStreamSynchronize(s);
-    const uint32_t* anc_in = reinterpret_cast<const uint32_t*>(d_tree_pack) + 100;
-    for (int i = 0; i < b && i < 32; ++i) {
-        int tok = d_tree_pack[4 + i];
-        int par = is_tree ? d_tree_pack[36 + i] : (i - 1);
-        int dep = is_tree ? d_tree_pack[68 + i] : i;
-        uint32_t anc = is_tree ? anc_in[i] : ((i >= 31) ? 0xFFFFFFFFu : ((1u << (i + 1)) - 1u));
-        d_verify_meta[i] = tok;
-        d_verify_meta[64 + i] = pos0 + dep;
-        d_verify_meta[128 + i] = pos0 + i;
-        d_verify_meta[192 + i] = par;
-        d_verify_meta[256 + i * 2] = (int)anc;
-        d_verify_meta[256 + i * 2 + 1] = 0;
-    }
+    const void* bufs[2] = {d_tree_pack, d_verify_meta};
+    DsPackVerifyMetaParams p{pos0, b, is_tree};
+    rad_mtl_dispatch(s, "mtl_dstreamer_pack_verify_meta", 1, 1, 1, 32, 1, 1, bufs, 2, &p, sizeof(p));
     return 0;
 }
 

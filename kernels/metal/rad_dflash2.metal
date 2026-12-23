@@ -1254,8 +1254,39 @@ kernel void mtl_dflash2_select_tree(
                 }
             }
         }
+        int leaf_idx = 0;
+        for (int i = 1; i < p.tree_b; ++i) {
+            if (node_dep[i] > node_dep[leaf_idx] || (node_dep[i] == node_dep[leaf_idx] && node_lp[i] > node_lp[leaf_idx])) {
+                leaf_idx = i;
+            }
+        }
         d_best_b[0] = best_b;
+        d_best_b[1] = leaf_idx;
+        d_best_b[2] = as_type<int>(node_lp[leaf_idx]);
+        d_best_b[3] = node_dep[leaf_idx];
     }
+}
+
+struct DsPackVerifyMetaParams { int pos0; int b; int is_tree; };
+
+kernel void mtl_dstreamer_pack_verify_meta(
+    const device int* d_tree_pack [[buffer(0)]],
+    device int* d_verify_meta [[buffer(1)]],
+    constant DsPackVerifyMetaParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int i = int(gid);
+    if (i >= p.b || i >= 32) return;
+    int tok = d_tree_pack[4 + i];
+    int par = p.is_tree ? d_tree_pack[36 + i] : (i - 1);
+    int dep = p.is_tree ? d_tree_pack[68 + i] : i;
+    uint anc = p.is_tree ? as_type<uint>(d_tree_pack[100 + i]) : ((i >= 31) ? 0xFFFFFFFFu : ((1u << uint(i + 1)) - 1u));
+    d_verify_meta[i] = tok;
+    d_verify_meta[64 + i] = p.pos0 + dep;
+    d_verify_meta[128 + i] = p.pos0 + i;
+    d_verify_meta[192 + i] = par;
+    d_verify_meta[256 + i * 2] = int(anc);
+    d_verify_meta[256 + i * 2 + 1] = 0;
 }
 
 struct DsparkInitMultiParams { int n_embd; int n_users; int K_len; };
