@@ -5689,11 +5689,12 @@ impl DStreamerDrafter {
         let tree_budget = max_k.unwrap_or(self.cfg.window_size).clamp(1, 63);
         let avail = target.slot_max_ctx(seq).saturating_sub(target.seq_pos(seq) + 1).max(1);
         let max_nodes = tree_budget.min(avail).min(63);
-        if seq == 0 && self.df2_selector.is_none() {
+        if seq == 0 {
             let max_lin = if target.has_gdn() && cfg!(target_os = "macos") { 48 } else { 160 };
             let suf_cap = max_lin.min(avail).saturating_sub(1);
-            if suf_cap >= 2 {
-                if let Some(sp) = self.propose_suffix(pending_tok, suf_cap, 2) {
+            let min_suf = if self.df2_selector.is_some() && !self.copy_mode_active { 6 } else { 2 };
+            if suf_cap >= min_suf {
+                if let Some(sp) = self.propose_suffix(pending_tok, suf_cap, min_suf) {
                     return Ok(sp);
                 }
             }

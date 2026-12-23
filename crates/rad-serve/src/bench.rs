@@ -135,21 +135,33 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
     let pp2048_ids = &base_ids[..2048.min(base_ids.len())];
 
     engine.reset();
-    let tpp512 = Instant::now();
     let _ = engine.prefill(pp512_ids)?;
-    let pp512_tps = pp512_ids.len() as f64 / tpp512.elapsed().as_secs_f64();
+    let mut pp512_runs = Vec::new();
+    for _ in 0..3 {
+        engine.reset();
+        let tpp512 = Instant::now();
+        let _ = engine.prefill(pp512_ids)?;
+        pp512_runs.push(pp512_ids.len() as f64 / tpp512.elapsed().as_secs_f64());
+    }
+    let (pp512_tps, pp512_sd) = mean_std(&pp512_runs);
 
     engine.reset();
-    let tpp2048 = Instant::now();
     let _ = engine.prefill(pp2048_ids)?;
-    let pp2048_tps = pp2048_ids.len() as f64 / tpp2048.elapsed().as_secs_f64();
+    let mut pp2048_runs = Vec::new();
+    for _ in 0..2 {
+        engine.reset();
+        let tpp2048 = Instant::now();
+        let _ = engine.prefill(pp2048_ids)?;
+        pp2048_runs.push(pp2048_ids.len() as f64 / tpp2048.elapsed().as_secs_f64());
+    }
+    let (pp2048_tps, pp2048_sd) = mean_std(&pp2048_runs);
 
     println!("| Benchmark | Result | Details |");
     println!("| --- | --- | --- |");
     println!("| Cold Load | {:.2} s | spec={spec_mode}, kv={kv_desc}, {} |", load_s, engine.cfg.arch_name);
     println!("| Short Prompt TTFT | {:.1} ± {:.1} ms | {} tokens (3 runs) |", ttft_ms, ttft_sd, short_ids.len());
-    println!("| pp512 (No-Spec) | {:.1} tok/s | {} tokens |", pp512_tps, pp512_ids.len());
-    println!("| pp2048 (No-Spec) | {:.1} tok/s | {} tokens |", pp2048_tps, pp2048_ids.len());
+    println!("| pp512 (No-Spec) | {:.1} ± {:.1} tok/s | {} tokens (3 warm runs) |", pp512_tps, pp512_sd, pp512_ids.len());
+    println!("| pp2048 (No-Spec) | {:.1} ± {:.1} tok/s | {} tokens (2 warm runs) |", pp2048_tps, pp2048_sd, pp2048_ids.len());
     println!("| tg128 (No-Spec AR) | {:.1} ± {:.1} tok/s | B=1 baseline (2 runs) |", tg128_tps, tg128_sd);
 
     if let Some(ref mut ds) = ds_drafter {

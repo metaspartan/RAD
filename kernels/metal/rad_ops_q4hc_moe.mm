@@ -726,7 +726,7 @@ int rad_llm_moe_gu_act_grouped_q4_0(hipStream_t s, const uint8_t* w_gate_exps, c
         }
         if (!xh) xh = rad_mtl_ensure_xf16_for_xq(s, xq, k_dim, b_tok);
         NaxMoeGuGrpParamsHost np{n_ff, k_dim, topk, act_kind, xh != nullptr ? 1 : 0};
-        if (b_tok >= 64 && (n_ff & 63) == 0) {
+        if (b_tok >= 17 && (n_ff & 63) == 0) {
             void* af16 = q4hc_grow_buf(g_q4hc_moe_act_f16, g_q4hc_moe_act_f16_cap, ((size_t)total_pairs + 64u) * (size_t)n_ff * 2u);
             if (q4hc_moe_sorted_q4_enabled() && af16) {
                 size_t pad_p = (size_t)total_pairs + 64u;
@@ -1011,10 +1011,8 @@ int rad_llm_gu_act_q4_b4(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_
     if (!ah) return 1;
     const void* bufs[4] = {w_gate, w_up, xh, ah};
     NaxGuActB4Host p{n_ff, k_dim, b, act_kind};
-    if (b <= 4) {
-        rad_mtl_dispatch(s, "mtl_nax_gu_act_q4_tp_b4", qm_cdiv(n_ff, 16), 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
-    } else if (b <= 16) {
-        rad_mtl_dispatch(s, "mtl_nax_gu_act_q4_tp_b16", qm_cdiv(n_ff, 32), 1, 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
+    if (b <= 16) {
+        rad_mtl_dispatch(s, "mtl_nax_gu_act_q4_tp_b4", qm_cdiv(n_ff, 16), qm_cdiv(b, 4), 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
     } else {
         rad_mtl_dispatch(s, "mtl_nax_gu_act_q4_tp_b64", qm_cdiv(n_ff, 32), qm_cdiv(b, 32), 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
     }
@@ -1398,10 +1396,8 @@ int rad_llm_hc_up_collapse_q4(hipStream_t s, const uint8_t* w_up, const void* xq
     if (!xh) xh = rad_mtl_ensure_xf16_for_xq(s, xq, low_rank, b);
     if (!xh) return 1;
     const void* bufs[5] = {w_up, xh, norm_buf, dst, dst_h};
-    if (b <= 4) {
-        rad_mtl_dispatch(s, "mtl_nax_hc_up_collapse_q4_tp_b4", qm_cdiv(n_embd, 32), 1, 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
-    } else if (b <= 16) {
-        rad_mtl_dispatch(s, "mtl_nax_hc_up_collapse_q4_tp_b16", qm_cdiv(n_embd, 32), 1, 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
+    if (b <= 16) {
+        rad_mtl_dispatch(s, "mtl_nax_hc_up_collapse_q4_tp_b4", qm_cdiv(n_embd, 32), qm_cdiv(b, 4), 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
     } else {
         rad_mtl_dispatch(s, "mtl_nax_hc_up_collapse_q4_tp_b64", qm_cdiv(n_embd, 32), qm_cdiv(b, 32), 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
     }
