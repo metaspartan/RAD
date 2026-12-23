@@ -2,6 +2,22 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.96.0]
+
+### Added & Improved
+- **Muse-Glimmer-1.5-30B Full Weight Format Support & HF Vision Loader** (`crates/rad-core/src/weights/`, `crates/rad-core/src/vision.rs`):
+  - Added full weight loading and dequantization support for `INT8_q4` / `fractional_q4`, `int4_affine`, `int8_symmetric`, `compressed-tensors` `pack-quantized` (W4A8 / W4A16 + `GenesisRotation`), `W8A8-INT8`, AutoGPTQ/AWQ, EXL3-INT8 + `int8_w32`, NVFP4, MXFP4, MLX-4bit, GGUF, and HF Muse-Glimmer vision encoder weights (`25/25` `rad-core` weight tests passing).
+- **Apple Silicon Metal 4 NAX & `dStreamer` Speculative Decoding Upgrades** (`kernels/metal/`, `crates/rad-core/src/dstreamer.rs`, `crates/rad-serve/src/bench.rs`):
+  - Enabled INT8 NAX W8A8 MoE prefill by default at `pp512` on `>= 96 GB` Macs, lifting `pp512` by `+80%` and `pp2048` by `+100%`.
+  - Enabled Metal `verify_graphs`, `MTLResidencySet`, zero-sync GPU `mtl_dstreamer_pack_verify_meta` & `mtl_llm_gqa_tree_splitk_dpos`, fused `hc4_slots8`, single-launch zero-barrier `mtl_nax_router_b8_f16`, looped `gu_act_grp4` / `dn_grp8` and 2D `hc_down` / `hc_up` / `gu_act` `b4` kernels up to `b <= 16`, `sorted_n64` MoE starting at `b >= 17`, direct `f16` output on chain GDN tree-roll, and macOS async token copy + prompt-suffix grafting for `df2_selector`.
+- **`dStreamer` Auto-Enable, Multi-User Ring Drafting & ROCm/CUDA Speedups** (`crates/rad-core/src/dstreamer.rs`, `crates/rad-core/src/arch/`, `kernels/rocm/`, `crates/rad-serve/src/ui/`):
+  - Auto-enabled `dStreamer` by default for supported models with O(1) sink-preserving ring KV, packed HIP-graph multi-user drafting, RDNA4 WMMA `dh=128` split-K tree attention, adaptive K/tree budgeting, and Studio UI auto-matching for `dStreamer` drafters.
+
+### Fixed
+- **Cross-Backend `post_res_rmsnorm` Shared-Memory WAR Race & `q8_1_blk.s` Integer Sum** (`kernels/metal/{rad_llm,rad_lowbit,rad_llm_opt,rad_moe,rad_q4hc_moe}.metal`, `kernels/rocm/rad_llm.hip`, `kernels/cuda/rad_llm.cu`, `kernels/metal/rad_metal_rt.mm`):
+  - Fixed a warp-scheduling write-after-read race on `sm[0]` in `post_res_rmsnorm_q8` (`has_post != 0`, affecting `Muse-Glimmer-1.5-30B` and other post-norm architectures) across Metal, ROCm, and CUDA, plus a missing trailing barrier in `mtl_dsv41_tg_sum256`.
+  - Fixed `q8_1_blk.s` writing `float` sums instead of integer `simd_sum(qi)` in `mtl_rad_llm_elem_gate_mul_q8_b1` and `mtl_b1_router_and_q8`, and added Metal command-buffer error logging. Verified `64/64 exact` greedy parity on both `Muse-Glimmer-1.5-30B` (`K=16`) and `Qwen4-35B-A3B` (`K=8`).
+
 ## [v0.89.0]
 
 ### Added & Improved
