@@ -658,7 +658,11 @@ impl LlmConfig {
             .get("tie_word_embeddings")
             .or_else(|| root_cfg.get("tie_word_embeddings"))
             .and_then(|v| v.as_bool())
-            .unwrap_or_else(|| !src.has_tensor("lm_head.weight") && !src.has_tensor("language_model.lm_head.weight"));
+            .unwrap_or_else(|| {
+                !src.has_tensor("lm_head.weight")
+                    && !src.has_tensor("language_model.lm_head.weight")
+                    && !src.has_tensor("model.language_model.lm_head.weight")
+            });
         let norm_weight_offset = if src.jang_norm_plus1_applied() {
             0.0
         } else if matches!(arch, ArchKind::Gemma | ArchKind::Qwen4 | ArchKind::Qwen4Moe)
@@ -673,6 +677,7 @@ impl LlmConfig {
         let embd_scale = if arch == ArchKind::Gemma { (n_embd as f32).sqrt() } else { 1.0 };
         let act_kind = match tc
             .get("hidden_act")
+            .or_else(|| tc.get("hidden_activation"))
             .or_else(|| tc.get("ffn_type"))
             .and_then(|v| v.as_str())
             .unwrap_or("silu")
@@ -729,6 +734,10 @@ impl LlmConfig {
                 for li in 0..n_layer {
                     layer_no_rope[li] = ((li + 1) % step) == 0;
                 }
+            }
+        } else if arch == ArchKind::MuseGlimmer {
+            for li in 0..n_layer {
+                layer_no_rope[li] = !layer_is_swa[li];
             }
         }
         let attn_logit_softcap = tc.get("attn_logit_softcapping").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;

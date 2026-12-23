@@ -486,6 +486,19 @@ pub fn load_exl3_linear_gpu(
             lora: Vec::new(),
         });
     }
+    if target_fmt == LinearFormat::Bf16 {
+        let vals = decode_exl3_matrix_f32(st, name)?;
+        let bf: Vec<u16> = vals.iter().map(|&v| dequant::f32_to_bf16(v)).collect();
+        let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
+        return Ok(GpuLinear {
+            w: upload_bytes(raw)?,
+            bias,
+            fmt: LinearFormat::Bf16,
+            n_out: meta.n_out,
+            n_in: meta.n_in,
+            lora: Vec::new(),
+        });
+    }
     let (q8, n_out, n_in) = decode_exl3_matrix_q8_0(st, name)?;
     if target_fmt == LinearFormat::Q4_0 {
         Ok(GpuLinear {
@@ -565,6 +578,20 @@ pub fn load_int8_w32_linear_gpu(
             w: upload_f32(&vals)?,
             bias,
             fmt: LinearFormat::F32,
+            n_out: sh[0],
+            n_in: sh[1],
+            lora: Vec::new(),
+        });
+    }
+    if target_fmt == LinearFormat::Bf16 {
+        let sh = matrix_shape(st, name).ok_or_else(|| anyhow!("missing int8_w32 shape {name}"))?;
+        let vals = load_int8_w32_f32(st, name)?;
+        let bf: Vec<u16> = vals.iter().map(|&v| dequant::f32_to_bf16(v)).collect();
+        let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
+        return Ok(GpuLinear {
+            w: upload_bytes(raw)?,
+            bias,
+            fmt: LinearFormat::Bf16,
             n_out: sh[0],
             n_in: sh[1],
             lora: Vec::new(),

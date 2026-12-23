@@ -43,6 +43,194 @@ fn upload_lora_adapters(pairs: Vec<dit_lora::LoraPairF32>) -> Result<Vec<GpuLora
     Ok(out)
 }
 
+#[derive(Clone)]
+pub struct GenesisRotation {
+    pub bloque: usize,
+    pub signos: Vec<f32>,
+    pub had_entrada: Vec<(String, usize)>,
+    pub bloque_down: usize,
+    pub post_gain_before_rotation: bool,
+    pub cabeza_nativa: bool,
+}
+
+impl GenesisRotation {
+    pub fn from_config(config: &serde_json::Value) -> Option<Self> {
+        let gr = config.get("genesis_rotacion")?;
+        let bloque = gr.get("bloque").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+        if bloque == 0 || !bloque.is_power_of_two() {
+            return None;
+        }
+        let signos: Vec<f32> = gr
+            .get("signos")
+            .and_then(|v| v.as_array())?
+            .iter()
+            .filter_map(|v| v.as_f64().map(|x| x as f32))
+            .collect();
+        if signos.is_empty() || (signos.len() % bloque) != 0 {
+            return None;
+        }
+        let mut had_entrada = Vec::new();
+        if let Some(obj) = gr.get("had_entrada").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                if let Some(b) = v.as_u64() {
+                    let bs = b as usize;
+                    if bs > 1 && bs.is_power_of_two() {
+                        had_entrada.push((k.clone(), bs));
+                    }
+                }
+            }
+        }
+        let bloque_down = gr.get("bloque_down").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let post_gain_before_rotation = gr
+            .get("post_gain_before_rotation")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let cabeza_nativa = gr
+            .get("cabeza")
+            .and_then(|v| v.as_str())
+            .map(|s| s == "nativa")
+            .unwrap_or(false);
+        Some(Self {
+            bloque,
+            signos,
+            had_entrada,
+            bloque_down,
+            post_gain_before_rotation,
+            cabeza_nativa,
+        })
+    }
+
+    fn unrotate_rows(&self, data: &mut [f32], n_out: usize, n_in: usize) {
+        let width = self.signos.len();
+        if width == 0 || (n_in % width) != 0 || data.len() < n_out * n_in {
+            return;
+        }
+        let bloque = self.bloque;
+        let signos = &self.signos;
+        let n_thr = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(16)
+            .max(1);
+        let rows_per = (n_out + n_thr - 1) / n_thr;
+        std::thread::scope(|sc| {
+            for chunk in data[..n_out * n_in].chunks_mut(rows_per * n_in) {
+                sc.spawn(move || {
+                    for row in chunk.chunks_exact_mut(n_in) {
+                        for seg in row.chunks_exact_mut(width) {
+                            for blk in seg.chunks_exact_mut(bloque) {
+                                dequant::fwht_pow2_inplace(blk);
+                            }
+                            for (v, &s) in seg.iter_mut().zip(signos.iter()) {
+                                *v *= s;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn hadamard_rows(data: &mut [f32], n_out: usize, n_in: usize, block: usize) {
+        if block <= 1 || !block.is_power_of_two() || (n_in % block) != 0 || data.len() < n_out * n_in {
+            return;
+        }
+        let n_thr = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(16)
+            .max(1);
+        let rows_per = (n_out + n_thr - 1) / n_thr;
+        std::thread::scope(|sc| {
+            for chunk in data[..n_out * n_in].chunks_mut(rows_per * n_in) {
+                sc.spawn(move || {
+                    for row in chunk.chunks_exact_mut(n_in) {
+                        for blk in row.chunks_exact_mut(block) {
+                            dequant::fwht_pow2_inplace(blk);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn unrotate_cols(&self, data: &mut [f32], n_out: usize, n_in: usize) {
+        let width = self.signos.len();
+        if width == 0 || n_out != width || data.len() < n_out * n_in {
+            return;
+        }
+        let bloque = self.bloque;
+        let signos = &self.signos;
+        let mut col = vec![0.0f32; n_out];
+        for c in 0..n_in {
+            for r in 0..n_out {
+                col[r] = data[r * n_in + c];
+            }
+            for blk in col.chunks_exact_mut(bloque) {
+                dequant::fwht_pow2_inplace(blk);
+            }
+            for r in 0..n_out {
+                data[r * n_in + c] = col[r] * signos[r];
+            }
+        }
+    }
+
+    pub fn apply_to_weight(&self, name: &str, data: &mut [f32], n_out: usize, n_in: usize) {
+        let prefix = name.strip_suffix(".weight").unwrap_or(name);
+        if prefix.ends_with("embed_tokens") {
+            self.unrotate_rows(data, n_out, n_in);
+            return;
+        }
+        if prefix == "fc" {
+            self.unrotate_rows(data, n_out, n_in);
+            return;
+        }
+        if prefix.ends_with("lm_head") || prefix == "output" {
+            if !self.cabeza_nativa {
+                self.unrotate_rows(data, n_out, n_in);
+            }
+            return;
+        }
+        if prefix.ends_with("vision_projection") || prefix.ends_with("visual.merger.linear_fc2") {
+            self.unrotate_cols(data, n_out, n_in);
+            return;
+        }
+        if prefix.contains("vision_tower") || prefix.contains("vision_adapter") {
+            return;
+        }
+        let leaf = prefix.rsplit('.').next().unwrap_or(prefix);
+        let mut handled_row_had = false;
+        for (pat, blk) in &self.had_entrada {
+            if prefix.ends_with(pat.as_str()) {
+                Self::hadamard_rows(data, n_out, n_in, *blk);
+                handled_row_had = true;
+                break;
+            }
+        }
+        if leaf == "down_proj" {
+            if self.bloque_down > 1 && self.bloque_down.is_power_of_two() {
+                Self::hadamard_rows(data, n_out, n_in, self.bloque_down);
+            }
+            if !self.post_gain_before_rotation {
+                self.unrotate_cols(data, n_out, n_in);
+            }
+            return;
+        }
+        if leaf == "o_proj" || leaf == "out_proj" || handled_row_had {
+            if !self.post_gain_before_rotation {
+                self.unrotate_cols(data, n_out, n_in);
+            }
+            return;
+        }
+        if matches!(
+            leaf,
+            "q_proj" | "k_proj" | "v_proj" | "gate_proj" | "up_proj" | "in_proj_qkv" | "in_proj_z" | "in_proj_a" | "in_proj_b"
+        ) {
+            self.unrotate_rows(data, n_out, n_in);
+        }
+    }
+}
+
 pub enum WeightSource {
     Gguf(GgufFile, PathBuf, Option<LoraStack>),
     Safetensors {
@@ -51,6 +239,7 @@ pub enum WeightSource {
         jang_config: serde_json::Value,
         mirai: Option<mirai::MiraiTrellisIndex>,
         tfq: Option<tfq::TfqIndex>,
+        genesis_rot: Option<GenesisRotation>,
         mlx_bits: usize,
         mlx_group_size: usize,
         lora: Option<LoraStack>,
@@ -140,6 +329,7 @@ impl WeightSource {
         };
         let mirai = mirai::MiraiTrellisIndex::try_load(&st)?;
         let tfq = tfq::TfqIndex::try_load(&st.dir)?;
+        let genesis_rot = GenesisRotation::from_config(&config);
         let q_obj = config
             .get("quantization")
             .or_else(|| config.get("quantization_config"))
@@ -152,7 +342,7 @@ impl WeightSource {
             .and_then(|q| q.get("group_size"))
             .and_then(|v| v.as_u64())
             .unwrap_or(64) as usize;
-        Ok(Self::Safetensors { st, config, jang_config, mirai, tfq, mlx_bits, mlx_group_size, lora: lora_opt })
+        Ok(Self::Safetensors { st, config, jang_config, mirai, tfq, genesis_rot, mlx_bits, mlx_group_size, lora: lora_opt })
     }
 
     pub fn tfq_index(&self) -> Option<&tfq::TfqIndex> {
@@ -212,7 +402,11 @@ impl WeightSource {
         let Some(prefix) = name.strip_suffix(".weight") else {
             return false;
         };
-        st.has_tensor(&format!("{prefix}.weight_packed"))
+        let pk = format!("{prefix}.weight_packed");
+        let Ok((tp, _)) = st.tensor_bytes(&pk) else {
+            return false;
+        };
+        tp.dtype == "U8"
             && st.has_tensor(&format!("{prefix}.weight_scale"))
             && (st.has_tensor(&format!("{prefix}.weight_offset")) || st.has_tensor(&format!("{prefix}.weight_min")))
     }
@@ -238,12 +432,364 @@ impl WeightSource {
         Ok((vals, rows, cols))
     }
 
+    fn decode_packed_q4_st_q8_0(st: &ShardedSafetensors, name: &str, extra_scale: f32) -> Result<(Vec<u8>, usize, usize)> {
+        let prefix = name.strip_suffix(".weight").unwrap_or(name);
+        let (tp, pb) = st.tensor_bytes(&format!("{prefix}.weight_packed"))?;
+        let (ts, sb) = st.tensor_bytes(&format!("{prefix}.weight_scale"))?;
+        let (is_min, to, ob) = if st.has_tensor(&format!("{prefix}.weight_offset")) {
+            let (t, b) = st.tensor_bytes(&format!("{prefix}.weight_offset"))?;
+            (false, t, b)
+        } else {
+            let (t, b) = st.tensor_bytes(&format!("{prefix}.weight_min"))?;
+            (true, t, b)
+        };
+        let rows = tp.shape[0];
+        let cols = tp.shape[1] * 2;
+        let ng = ts.shape.last().copied().unwrap_or(1).max(1);
+        let gs = cols / ng;
+        let scales = dequant::decode_st_to_f32(&ts.dtype, sb);
+        let offsets = dequant::decode_st_to_f32(&to.dtype, ob);
+        let q8 = dequant::dequant_fractional_q4_to_q8_0(pb, &scales, &offsets, rows, cols, gs, is_min, extra_scale);
+        Ok((q8, rows, cols))
+    }
+
+    fn quant_cfg_obj(config: &serde_json::Value) -> Option<&serde_json::Value> {
+        config
+            .get("quantization_config")
+            .or_else(|| config.get("quantization"))
+            .or_else(|| {
+                config
+                    .get("text_config")
+                    .and_then(|tc| tc.get("quantization_config").or_else(|| tc.get("quantization")))
+            })
+    }
+
+    fn compressed_default_bits_gs(config: &serde_json::Value) -> (usize, usize) {
+        let Some(q) = Self::quant_cfg_obj(config) else {
+            return (4, 128);
+        };
+        if let Some(cgs) = q.get("config_groups").and_then(|v| v.as_object()) {
+            for grp in cgs.values() {
+                if let Some(w) = grp.get("weights").and_then(|v| v.as_object()) {
+                    let bits = w.get("num_bits").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+                    let gs = w.get("group_size").and_then(|v| v.as_u64()).unwrap_or(128) as usize;
+                    return (bits.clamp(1, 8), gs.max(1));
+                }
+            }
+        }
+        let bits = q.get("bits").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+        let gs = q.get("group_size").and_then(|v| v.as_u64()).unwrap_or(128) as usize;
+        (bits.clamp(1, 8), gs.max(1))
+    }
+
+    fn read_st_i64_vec(st: &ShardedSafetensors, name: &str) -> Result<Vec<i64>> {
+        let (t, bytes) = st.tensor_bytes(name)?;
+        match t.dtype.as_str() {
+            "I64" => Ok(bytes
+                .chunks_exact(8)
+                .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                .collect()),
+            "I32" => Ok(bytes
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64)
+                .collect()),
+            "U32" => Ok(bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64)
+                .collect()),
+            other => anyhow::bail!("unsupported integer dtype {other} for {name}"),
+        }
+    }
+
+    fn read_st_i32_vec(st: &ShardedSafetensors, name: &str) -> Result<Vec<i32>> {
+        let (t, bytes) = st.tensor_bytes(name)?;
+        match t.dtype.as_str() {
+            "I32" => Ok(bytes
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()),
+            "I64" => Ok(bytes
+                .chunks_exact(8)
+                .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as i32)
+                .collect()),
+            "U32" => Ok(bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i32)
+                .collect()),
+            other => anyhow::bail!("unsupported index dtype {other} for {name}"),
+        }
+    }
+
+    fn has_compressed_packed_st(st: &ShardedSafetensors, name: &str) -> bool {
+        let Some(prefix) = name.strip_suffix(".weight") else {
+            return false;
+        };
+        let pk = format!("{prefix}.weight_packed");
+        let Ok((tp, _)) = st.tensor_bytes(&pk) else {
+            return false;
+        };
+        (tp.dtype == "I32" || tp.dtype == "U32")
+            && tp.shape.len() == 2
+            && st.has_tensor(&format!("{prefix}.weight_scale"))
+    }
+
+    fn compressed_packed_meta(
+        st: &ShardedSafetensors,
+        config: &serde_json::Value,
+        name: &str,
+    ) -> Result<(usize, usize, usize)> {
+        let prefix = name.strip_suffix(".weight").unwrap_or(name);
+        let (tp, _) = st.tensor_bytes(&format!("{prefix}.weight_packed"))?;
+        let shape_key = format!("{prefix}.weight_shape");
+        if st.has_tensor(&shape_key) {
+            let sv = Self::read_st_i64_vec(st, &shape_key)?;
+            if sv.len() >= 2 && sv[0] > 0 && sv[1] > 0 {
+                let rows = sv[0] as usize;
+                let cols = sv[1] as usize;
+                let pcols = tp.shape[1].max(1);
+                let pf = ((cols + pcols - 1) / pcols).clamp(1, 32);
+                let bits = (32 / pf).clamp(1, 8);
+                return Ok((rows, cols, bits));
+            }
+        }
+        let (def_bits, _) = Self::compressed_default_bits_gs(config);
+        let pf = (32 / def_bits.max(1)).max(1);
+        Ok((tp.shape[0], tp.shape[1] * pf, def_bits))
+    }
+
+    fn decode_compressed_packed_st(
+        st: &ShardedSafetensors,
+        config: &serde_json::Value,
+        name: &str,
+    ) -> Result<(Vec<f32>, usize, usize)> {
+        let prefix = name.strip_suffix(".weight").unwrap_or(name);
+        let (_, pb) = st.tensor_bytes(&format!("{prefix}.weight_packed"))?;
+        let (ts, sb) = st.tensor_bytes(&format!("{prefix}.weight_scale"))?;
+        let (rows, cols, bits) = Self::compressed_packed_meta(st, config, name)?;
+        let (_, def_gs) = Self::compressed_default_bits_gs(config);
+        let scales = dequant::decode_st_to_f32(&ts.dtype, sb);
+        let (sc_rows, sc_cols) = if ts.shape.len() >= 2 {
+            (ts.shape[0].max(1), ts.shape[1].max(1))
+        } else if ts.shape.len() == 1 {
+            if ts.shape[0] == rows {
+                (rows, 1)
+            } else {
+                (1, ts.shape[0].max(1))
+            }
+        } else {
+            (1, 1)
+        };
+        let gs = if sc_cols > 1 {
+            (cols + sc_cols - 1) / sc_cols
+        } else if sc_cols == 1 {
+            cols.max(1)
+        } else {
+            def_gs
+        };
+        let g_idx_vec = if st.has_tensor(&format!("{prefix}.weight_g_idx")) {
+            Some(Self::read_st_i32_vec(st, &format!("{prefix}.weight_g_idx"))?)
+        } else if st.has_tensor(&format!("{prefix}.g_idx")) {
+            Some(Self::read_st_i32_vec(st, &format!("{prefix}.g_idx"))?)
+        } else {
+            None
+        };
+        let pack_factor = 32 / bits.max(1);
+        let zp_key = format!("{prefix}.weight_zero_point");
+        let zp_f32_holder: Vec<f32>;
+        let zp = if st.has_tensor(&zp_key) {
+            let (tz, zb) = st.tensor_bytes(&zp_key)?;
+            if tz.dtype == "I32" || tz.dtype == "U32" {
+                if tz.shape.len() == 2 && tz.shape[0] == rows && tz.shape[1] == sc_cols {
+                    zp_f32_holder = Self::read_st_i32_vec(st, &zp_key)?.into_iter().map(|v| v as f32).collect();
+                    dequant::CompressedZp::Float(&zp_f32_holder, rows, sc_cols)
+                } else if tz.shape.len() == 2
+                    && tz.shape[1] == sc_cols
+                    && tz.shape[0] < rows
+                    && tz.shape[0] * pack_factor >= rows
+                {
+                    dequant::CompressedZp::PackedDim0(zb, sc_cols)
+                } else if tz.shape.len() == 2
+                    && tz.shape[0] == rows
+                    && tz.shape[1] < sc_cols
+                    && tz.shape[1] * pack_factor >= sc_cols
+                {
+                    dequant::CompressedZp::PackedDim1(zb, tz.shape[1])
+                } else if tz.shape.len() == 1 && tz.shape[0] < rows && tz.shape[0] * pack_factor >= rows {
+                    dequant::CompressedZp::PackedDim0(zb, 1)
+                } else {
+                    zp_f32_holder = Self::read_st_i32_vec(st, &zp_key)?.into_iter().map(|v| v as f32).collect();
+                    let zr = tz.shape.first().copied().unwrap_or(1).max(1);
+                    let zc = tz.shape.get(1).copied().unwrap_or(1).max(1);
+                    dequant::CompressedZp::Float(&zp_f32_holder, zr, zc)
+                }
+            } else {
+                zp_f32_holder = dequant::decode_st_to_f32(&tz.dtype, zb);
+                let (zr, zc) = if tz.shape.len() >= 2 {
+                    (tz.shape[0].max(1), tz.shape[1].max(1))
+                } else if tz.shape.len() == 1 && tz.shape[0] == rows {
+                    (rows, 1)
+                } else {
+                    (1, tz.shape.first().copied().unwrap_or(1).max(1))
+                };
+                dequant::CompressedZp::Float(&zp_f32_holder, zr, zc)
+            }
+        } else {
+            dequant::CompressedZp::Symmetric((1u32 << (bits - 1)) as f32)
+        };
+        let vals = dequant::dequant_compressed_packed_to_f32(
+            pb,
+            &scales,
+            sc_rows,
+            sc_cols,
+            zp,
+            g_idx_vec.as_deref(),
+            rows,
+            cols,
+            bits,
+            gs,
+        );
+        Ok((vals, rows, cols))
+    }
+
+    fn has_gptq_awq_st(st: &ShardedSafetensors, name: &str) -> bool {
+        let Some(prefix) = name.strip_suffix(".weight") else {
+            return false;
+        };
+        let qk = format!("{prefix}.qweight");
+        let Ok((tq, _)) = st.tensor_bytes(&qk) else {
+            return false;
+        };
+        (tq.dtype == "I32" || tq.dtype == "U32")
+            && tq.shape.len() == 2
+            && st.has_tensor(&format!("{prefix}.scales"))
+    }
+
+    fn gptq_awq_meta(
+        st: &ShardedSafetensors,
+        config: &serde_json::Value,
+        name: &str,
+    ) -> Result<(usize, usize, usize, usize, u8, u32)> {
+        let prefix = name.strip_suffix(".weight").unwrap_or(name);
+        let (tq, _) = st.tensor_bytes(&format!("{prefix}.qweight"))?;
+        let (ts, _) = st.tensor_bytes(&format!("{prefix}.scales"))?;
+        let q = Self::quant_cfg_obj(config);
+        let qm = q
+            .and_then(|o| o.get("quant_method"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ver = q
+            .and_then(|o| o.get("version"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ckpt_fmt = q
+            .and_then(|o| o.get("checkpoint_format"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let bits = q.and_then(|o| o.get("bits")).and_then(|v| v.as_u64()).unwrap_or(4).clamp(1, 8) as usize;
+        let def_gs = q.and_then(|o| o.get("group_size")).and_then(|v| v.as_u64()).unwrap_or(128).max(1) as usize;
+        let pack_factor = 32 / bits;
+        let is_gemv = qm == "awq" && ver == "gemv";
+        let is_awq_gemm = !is_gemv
+            && (qm == "awq"
+                || (ts.shape.len() == 2 && tq.shape[1] * pack_factor == ts.shape[1]));
+        if is_gemv {
+            let n_out = tq.shape[0];
+            let n_in = tq.shape[1] * pack_factor;
+            let ng = ts.shape.get(1).copied().unwrap_or(1).max(1);
+            let gs = (n_in + ng - 1) / ng;
+            Ok((n_out, n_in, bits, gs, 2, 0))
+        } else if is_awq_gemm {
+            let n_in = tq.shape[0];
+            let n_out = tq.shape[1] * pack_factor;
+            let ng = ts.shape.first().copied().unwrap_or(1).max(1);
+            let gs = if ng > 0 { (n_in + ng - 1) / ng } else { def_gs };
+            Ok((n_out, n_in, bits, gs, 1, 0))
+        } else {
+            let n_in = tq.shape[0] * pack_factor;
+            let n_out = tq.shape[1];
+            let ng = ts.shape.first().copied().unwrap_or(1).max(1);
+            let gs = if ng > 0 { (n_in + ng - 1) / ng } else { def_gs };
+            let zp_add = if ckpt_fmt == "gptq_v2" || ckpt_fmt == "gptq-v2" { 0u32 } else { 1u32 };
+            Ok((n_out, n_in, bits, gs, 0, zp_add))
+        }
+    }
+
+    fn decode_gptq_awq_st(
+        st: &ShardedSafetensors,
+        config: &serde_json::Value,
+        name: &str,
+    ) -> Result<(Vec<f32>, usize, usize)> {
+        let prefix = name.strip_suffix(".weight").unwrap_or(name);
+        let (_, qb) = st.tensor_bytes(&format!("{prefix}.qweight"))?;
+        let (ts, sb) = st.tensor_bytes(&format!("{prefix}.scales"))?;
+        let scales = dequant::decode_st_to_f32(&ts.dtype, sb);
+        let (n_out, n_in, bits, gs, mode, zp_add) = Self::gptq_awq_meta(st, config, name)?;
+        let qz_key = format!("{prefix}.qzeros");
+        let qzeros = if st.has_tensor(&qz_key) {
+            Some(st.tensor_bytes(&qz_key)?.1)
+        } else {
+            None
+        };
+        let vals = if mode == 1 {
+            dequant::dequant_autoawq_gemm_to_f32(qb, &scales, qzeros, n_out, n_in, bits, gs)
+        } else if mode == 2 {
+            let sc_cols = ts.shape.get(1).copied().unwrap_or(1).max(1);
+            let zp = if let Some(zb) = qzeros {
+                let (tz, _) = st.tensor_bytes(&qz_key)?;
+                dequant::CompressedZp::PackedDim1(zb, tz.shape.get(1).copied().unwrap_or(1))
+            } else {
+                dequant::CompressedZp::Symmetric((1u32 << (bits - 1)) as f32)
+            };
+            dequant::dequant_compressed_packed_to_f32(qb, &scales, n_out, sc_cols, zp, None, n_out, n_in, bits, gs)
+        } else {
+            let g_idx = if st.has_tensor(&format!("{prefix}.g_idx")) {
+                Some(Self::read_st_i32_vec(st, &format!("{prefix}.g_idx"))?)
+            } else {
+                None
+            };
+            dequant::dequant_autogptq_to_f32(qb, &scales, qzeros, g_idx.as_deref(), n_out, n_in, bits, gs, zp_add)
+        };
+        Ok((vals, n_out, n_in))
+    }
+
+    fn resolve_2d_scale_blocks(
+        sc_shape: &[usize],
+        sc_len: usize,
+        n_out: usize,
+        n_in: usize,
+    ) -> Option<(usize, usize)> {
+        if sc_len == 1 {
+            return Some((n_out.max(1), n_in.max(1)));
+        }
+        if sc_shape.len() == 2 && sc_shape[0] > 0 && sc_shape[1] > 0 {
+            let sr = sc_shape[0];
+            let sc_c = sc_shape[1];
+            if sr * sc_c == sc_len {
+                let blk_r = (n_out + sr - 1) / sr;
+                let blk_c = (n_in + sc_c - 1) / sc_c;
+                return Some((blk_r.max(1), blk_c.max(1)));
+            }
+        }
+        if sc_len == n_out {
+            return Some((1, n_in.max(1)));
+        }
+        if sc_len == n_in {
+            return Some((n_out.max(1), 1));
+        }
+        None
+    }
+
     pub fn has_tensor(&self, name: &str) -> bool {
         match self {
             Self::Gguf(g, _, _) => g.has_tensor(name),
             Self::Safetensors { st, mirai, .. } => {
                 st.has_tensor(name)
                     || Self::has_packed_q4_st(st, name)
+                    || Self::has_compressed_packed_st(st, name)
+                    || Self::has_gptq_awq_st(st, name)
                     || mirai.as_ref().map(|m| m.has_matrix(name)).unwrap_or(false)
                     || exl3::has_exl3(st, name)
                     || exl3::has_int8_w32(st, name)
@@ -304,7 +850,7 @@ impl WeightSource {
                 }
                 Ok(dims)
             }
-            Self::Safetensors { st, mirai, .. } => {
+            Self::Safetensors { st, config, mirai, .. } => {
                 if !st.has_tensor(name) {
                     if Self::has_packed_q4_st(st, name) {
                         let prefix = name.strip_suffix(".weight").unwrap_or(name);
@@ -314,6 +860,14 @@ impl WeightSource {
                             *last *= 2;
                         }
                         return Ok(sh);
+                    }
+                    if Self::has_compressed_packed_st(st, name) {
+                        let (r, c, _) = Self::compressed_packed_meta(st, config, name)?;
+                        return Ok(vec![r, c]);
+                    }
+                    if Self::has_gptq_awq_st(st, name) {
+                        let (r, c, _, _, _, _) = Self::gptq_awq_meta(st, config, name)?;
+                        return Ok(vec![r, c]);
                     }
                     if let Some(m) = mirai {
                         if let Some(sh) = m.matrix_shape(name) {
@@ -374,108 +928,132 @@ impl WeightSource {
                 }
                 Ok(out)
             }
-            Self::Safetensors { st, mirai, lora, .. } => {
-                if !st.has_tensor(name) {
+            Self::Safetensors { st, config, mirai, genesis_rot, lora, .. } => {
+                let (mut out, shape_hint) = if !st.has_tensor(name) {
                     if Self::has_packed_q4_st(st, name) {
-                        let (vals, _, _) = Self::decode_packed_q4_st(st, name)?;
-                        return Ok(vals);
-                    }
-                    if let Some(m) = mirai {
-                        if m.has_matrix(name) {
-                            return mirai::decode_mirai_matrix_f32(st, m, name);
-                        }
-                    }
-                    if exl3::has_exl3(st, name) {
-                        return exl3::decode_exl3_matrix_f32(st, name);
-                    }
-                    if exl3::has_int8_w32(st, name) {
-                        return exl3::load_int8_w32_f32(st, name);
-                    }
-                }
-                let (t, bytes) = st.tensor_bytes(name)?;
-                let prefix = name.strip_suffix(".weight").unwrap_or(name);
-                let scales_key = format!("{prefix}.scales");
-                let biases_key = format!("{prefix}.biases");
-                let mut out = if t.dtype == "U32" && t.shape.len() == 2 && st.has_tensor(&scales_key) && st.has_tensor(&biases_key) {
-                    let (st_sc, sc_b) = st.tensor_bytes(&scales_key)?;
-                    let (st_bi, bi_b) = st.tensor_bytes(&biases_key)?;
-                    let scales = dequant::decode_st_to_f32(&st_sc.dtype, sc_b);
-                    let biases = dequant::decode_st_to_f32(&st_bi.dtype, bi_b);
-                    let (bits, def_gs) = self.mlx_quant_for(name);
-                    let rows = t.shape[0];
-                    let cols = (t.shape[1] * 32) / bits.max(1);
-                    let s_cols = st_sc.shape.last().copied().unwrap_or(0);
-                    let gs = if s_cols > 0 { cols / s_cols } else { def_gs };
-                    dequant::dequant_mlx_affine_to_f32(bytes, &scales, &biases, rows, cols, bits, gs)
-                } else if t.dtype == "U8" && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.weight_scale")) && st.has_tensor(&format!("{prefix}.weight_scale_2")) {
-                    let (_, s1_b) = st.tensor_bytes(&format!("{prefix}.weight_scale"))?;
-                    let (s2_t, s2_b) = st.tensor_bytes(&format!("{prefix}.weight_scale_2"))?;
-                    let s2 = dequant::decode_st_to_f32(&s2_t.dtype, s2_b).first().copied().unwrap_or(1.0);
-                    dequant::dequant_nvfp4_st_to_f32(bytes, s1_b, s2, t.shape[0], t.shape[1] * 2)
-                } else if t.dtype == "U8" && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.qscale_weight")) {
-                    let (_, sc_b) = st.tensor_bytes(&format!("{prefix}.qscale_weight"))?;
-                    dequant::dequant_mxfp4_st_to_f32(bytes, sc_b, t.shape[0], t.shape[1] * 2)
-                } else if (t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && (st.has_tensor(&format!("{prefix}.weight_scale")) || st.has_tensor(&format!("{prefix}.scale_weight")) || st.has_tensor(&format!("{prefix}.qscale_weight"))) {
-                    let sk = if st.has_tensor(&format!("{prefix}.weight_scale")) {
-                        format!("{prefix}.weight_scale")
-                    } else if st.has_tensor(&format!("{prefix}.scale_weight")) {
-                        format!("{prefix}.scale_weight")
+                        let (vals, r, c) = Self::decode_packed_q4_st(st, name)?;
+                        (vals, vec![r, c])
+                    } else if Self::has_compressed_packed_st(st, name) {
+                        let (vals, r, c) = Self::decode_compressed_packed_st(st, config, name)?;
+                        (vals, vec![r, c])
+                    } else if Self::has_gptq_awq_st(st, name) {
+                        let (vals, r, c) = Self::decode_gptq_awq_st(st, config, name)?;
+                        (vals, vec![r, c])
+                    } else if mirai.as_ref().map(|m| m.has_matrix(name)).unwrap_or(false) {
+                        let m = mirai.as_ref().unwrap();
+                        let sh = m.matrix_shape(name).unwrap_or_default();
+                        (mirai::decode_mirai_matrix_f32(st, m, name)?, sh)
+                    } else if exl3::has_exl3(st, name) {
+                        let sh = exl3::matrix_shape(st, name).unwrap_or_default();
+                        (exl3::decode_exl3_matrix_f32(st, name)?, sh)
+                    } else if exl3::has_int8_w32(st, name) {
+                        let sh = exl3::matrix_shape(st, name).unwrap_or_default();
+                        (exl3::load_int8_w32_f32(st, name)?, sh)
                     } else {
-                        format!("{prefix}.qscale_weight")
-                    };
-                    let (sc_t, sc_b) = st.tensor_bytes(&sk)?;
-                    let n_out = t.shape[0];
-                    let n_in = t.shape[1];
-                    if t.dtype == "F8_E4M3" && (sc_t.dtype == "U8" || sc_t.dtype == "F8_E8M0") && (n_in % 32) == 0 && sc_b.len() == n_out * (n_in / 32) {
-                        dequant::dequant_mxfp8_st_to_f32(bytes, sc_b, n_out, n_in)
-                    } else {
-                        let sc = dequant::decode_st_to_f32(&sc_t.dtype, sc_b);
-                        if t.dtype == "F8_E4M3" && sc_t.shape.len() == 2 && sc_t.shape[0] > 0 && sc_t.shape[1] > 0 && sc.len() > 1 && sc.len() != n_out && sc.len() != n_in {
-                            let blk_r = (n_out + sc_t.shape[0] - 1) / sc_t.shape[0];
-                            let blk_c = (n_in + sc_t.shape[1] - 1) / sc_t.shape[1];
-                            dequant::dequant_fp8_block_to_f32(bytes, &sc, n_out, n_in, blk_r, blk_c)
+                        anyhow::bail!("missing tensor {name}");
+                    }
+                } else {
+                    let (t, bytes) = st.tensor_bytes(name)?;
+                    let prefix = name.strip_suffix(".weight").unwrap_or(name);
+                    let scales_key = format!("{prefix}.scales");
+                    let biases_key = format!("{prefix}.biases");
+                    let mut sh_eff = t.shape.clone();
+                    let decoded = if t.dtype == "U32" && t.shape.len() == 2 && st.has_tensor(&scales_key) && st.has_tensor(&biases_key) {
+                        let (st_sc, sc_b) = st.tensor_bytes(&scales_key)?;
+                        let (st_bi, bi_b) = st.tensor_bytes(&biases_key)?;
+                        let scales = dequant::decode_st_to_f32(&st_sc.dtype, sc_b);
+                        let biases = dequant::decode_st_to_f32(&st_bi.dtype, bi_b);
+                        let (bits, def_gs) = self.mlx_quant_for(name);
+                        let rows = t.shape[0];
+                        let cols = (t.shape[1] * 32) / bits.max(1);
+                        sh_eff = vec![rows, cols];
+                        let s_cols = st_sc.shape.last().copied().unwrap_or(0);
+                        let gs = if s_cols > 0 { cols / s_cols } else { def_gs };
+                        dequant::dequant_mlx_affine_to_f32(bytes, &scales, &biases, rows, cols, bits, gs)
+                    } else if t.dtype == "U8" && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.weight_scale")) && st.has_tensor(&format!("{prefix}.weight_scale_2")) {
+                        let (_, s1_b) = st.tensor_bytes(&format!("{prefix}.weight_scale"))?;
+                        let (s2_t, s2_b) = st.tensor_bytes(&format!("{prefix}.weight_scale_2"))?;
+                        let s2 = dequant::decode_st_to_f32(&s2_t.dtype, s2_b).first().copied().unwrap_or(1.0);
+                        sh_eff = vec![t.shape[0], t.shape[1] * 2];
+                        dequant::dequant_nvfp4_st_to_f32(bytes, s1_b, s2, t.shape[0], t.shape[1] * 2)
+                    } else if t.dtype == "U8" && t.shape.len() == 2 && st.has_tensor(&format!("{prefix}.qscale_weight")) {
+                        let (_, sc_b) = st.tensor_bytes(&format!("{prefix}.qscale_weight"))?;
+                        sh_eff = vec![t.shape[0], t.shape[1] * 2];
+                        dequant::dequant_mxfp4_st_to_f32(bytes, sc_b, t.shape[0], t.shape[1] * 2)
+                    } else if (t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && (st.has_tensor(&format!("{prefix}.weight_scale")) || st.has_tensor(&format!("{prefix}.scale_weight")) || st.has_tensor(&format!("{prefix}.qscale_weight")) || st.has_tensor(&format!("{prefix}.weight_scale_inv")) || st.has_tensor(&format!("{prefix}.scale_inv"))) {
+                        let sk = if st.has_tensor(&format!("{prefix}.weight_scale")) {
+                            format!("{prefix}.weight_scale")
+                        } else if st.has_tensor(&format!("{prefix}.scale_weight")) {
+                            format!("{prefix}.scale_weight")
+                        } else if st.has_tensor(&format!("{prefix}.qscale_weight")) {
+                            format!("{prefix}.qscale_weight")
+                        } else if st.has_tensor(&format!("{prefix}.weight_scale_inv")) {
+                            format!("{prefix}.weight_scale_inv")
                         } else {
-                            let mut raw = dequant::decode_st_to_f32(&t.dtype, bytes);
-                            if sc.len() == 1 {
-                                let s0 = sc[0];
-                                for v in &mut raw { *v *= s0; }
-                            } else if sc.len() == n_out {
-                                for r in 0..n_out {
-                                    let sr = sc[r];
-                                    let row = &mut raw[r * n_in..(r + 1) * n_in];
-                                    for v in row { *v *= sr; }
+                            format!("{prefix}.scale_inv")
+                        };
+                        let (sc_t, sc_b) = st.tensor_bytes(&sk)?;
+                        let n_out = t.shape[0];
+                        let n_in = t.shape[1];
+                        let mut raw = if t.dtype == "F8_E4M3" && (sc_t.dtype == "U8" || sc_t.dtype == "F8_E8M0") && (n_in % 32) == 0 && sc_b.len() == n_out * (n_in / 32) {
+                            dequant::dequant_mxfp8_st_to_f32(bytes, sc_b, n_out, n_in)
+                        } else {
+                            let sc = dequant::decode_st_to_f32(&sc_t.dtype, sc_b);
+                            let blk = Self::resolve_2d_scale_blocks(&sc_t.shape, sc.len(), n_out, n_in);
+                            if t.dtype == "I8" {
+                                let zp_key = format!("{prefix}.weight_zero_point");
+                                let zp_holder: Vec<f32>;
+                                let zp_opt = if st.has_tensor(&zp_key) {
+                                    let (zt, zb) = st.tensor_bytes(&zp_key)?;
+                                    zp_holder = dequant::decode_st_to_f32(&zt.dtype, zb);
+                                    Self::resolve_2d_scale_blocks(&zt.shape, zp_holder.len(), n_out, n_in)
+                                        .map(|(zbr, zbc)| (zp_holder.as_slice(), zbr, zbc))
+                                } else {
+                                    None
+                                };
+                                if let Some((blk_r, blk_c)) = blk {
+                                    dequant::dequant_i8_block_to_f32(bytes, &sc, zp_opt, n_out, n_in, blk_r, blk_c)
+                                } else {
+                                    dequant::decode_st_to_f32(&t.dtype, bytes)
                                 }
-                            } else if sc.len() == n_in {
-                                for r in 0..n_out {
-                                    let row = &mut raw[r * n_in..(r + 1) * n_in];
-                                    for c in 0..n_in { row[c] *= sc[c]; }
-                                }
+                            } else if let Some((blk_r, blk_c)) = blk {
+                                dequant::dequant_fp8_block_to_f32(bytes, &sc, n_out, n_in, blk_r, blk_c)
+                            } else {
+                                dequant::decode_st_to_f32(&t.dtype, bytes)
                             }
-                            let cq_key = format!("{prefix}.comfy_quant");
-                            if st.has_tensor(&cq_key) {
-                                if let Ok((_, cq_b)) = st.tensor_bytes(&cq_key) {
-                                    if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(cq_b) {
-                                        if meta.get("convrot").and_then(|v| v.as_bool()).unwrap_or(false) {
-                                            let gs = meta.get("convrot_groupsize").and_then(|v| v.as_u64()).unwrap_or(256) as usize;
-                                            apply_convrot_hadamard_rows(&mut raw, n_out, n_in, gs);
-                                        }
+                        };
+                        let cq_key = format!("{prefix}.comfy_quant");
+                        if st.has_tensor(&cq_key) {
+                            if let Ok((_, cq_b)) = st.tensor_bytes(&cq_key) {
+                                if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(cq_b) {
+                                    if meta.get("convrot").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                        let gs = meta.get("convrot_groupsize").and_then(|v| v.as_u64()).unwrap_or(256) as usize;
+                                        apply_convrot_hadamard_rows(&mut raw, n_out, n_in, gs);
                                     }
                                 }
                             }
-                            raw
                         }
-                    }
-                } else {
-                    dequant::decode_st_to_f32(&t.dtype, bytes)
+                        raw
+                    } else {
+                        dequant::decode_st_to_f32(&t.dtype, bytes)
+                    };
+                    (decoded, sh_eff)
                 };
+                if let Some(gr) = genesis_rot {
+                    if shape_hint.len() >= 2 {
+                        let n_out = shape_hint[0];
+                        let n_in: usize = shape_hint[1..].iter().product();
+                        gr.apply_to_weight(name, &mut out, n_out, n_in);
+                    }
+                }
                 if let Some(lr) = lora {
-                    if t.shape.len() >= 2 && lr.has_match(name) {
-                        let n_out = t.shape[0];
-                        let n_in: usize = t.shape[1..].iter().product();
+                    if shape_hint.len() >= 2 && lr.has_match(name) {
+                        let n_out = shape_hint[0];
+                        let n_in: usize = shape_hint[1..].iter().product();
                         if n_out * n_in == out.len() {
                             lr.apply_2d(name, &mut out, n_out, n_in)?;
                         }
-                    } else if t.shape.len() == 1 {
+                    } else if shape_hint.len() == 1 {
                         lr.apply_1d(name, &mut out)?;
                     }
                 }
@@ -767,7 +1345,7 @@ impl WeightSource {
                 };
                 Ok(GpuLinear { w: buf, bias, fmt, n_out, n_in, lora: runtime_lora })
             }
-            Self::Safetensors { st, mirai, lora, .. } => {
+            Self::Safetensors { st, config, mirai, genesis_rot, lora, .. } => {
                 let sh_st = self.tensor_shape(weight_name)?;
                 let st_out = sh_st.first().copied().unwrap_or(1);
                 let st_in: usize = if sh_st.len() >= 2 { sh_st[1..].iter().product() } else { 1 };
@@ -788,10 +1366,20 @@ impl WeightSource {
                     Vec::new()
                 };
                 let merge_lora_f32 = has_lora && runtime_lora.is_empty();
+                let has_gen_rot = genesis_rot.is_some();
                 if !st.has_tensor(weight_name) {
                     if Self::has_packed_q4_st(st, weight_name) {
-                        let (vals, n_out, n_in) = Self::decode_packed_q4_st(st, weight_name)?;
-                        let can_q = (n_in % 32) == 0;
+                        let can_q = (st_in % 32) == 0;
+                        if can_q && !merge_lora_f32 && !has_gen_rot && matches!(target_fmt, LinearFormat::Q8_0 | LinearFormat::Q4_0) {
+                            let (q8, n_out, n_in) = Self::decode_packed_q4_st_q8_0(st, weight_name, 1.0)?;
+                            if target_fmt == LinearFormat::Q4_0 {
+                                return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: runtime_lora });
+                            }
+                            return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: runtime_lora });
+                        }
+                        let vals = self.load_f32(weight_name)?;
+                        let n_out = st_out;
+                        let n_in = st_in;
                         if target_fmt == LinearFormat::F32 || !can_q {
                             return Ok(GpuLinear { w: upload_f32(&vals)?, bias, fmt: LinearFormat::F32, n_out, n_in, lora: runtime_lora });
                         }
@@ -805,6 +1393,26 @@ impl WeightSource {
                             return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: runtime_lora });
                         }
                         return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: runtime_lora });
+                    }
+                    if Self::has_compressed_packed_st(st, weight_name) || Self::has_gptq_awq_st(st, weight_name) {
+                        let vals = self.load_f32(weight_name)?;
+                        let n_out = st_out;
+                        let n_in = st_in;
+                        let can_q = (n_in % 32) == 0;
+                        let out_lora = if merge_lora_f32 { Vec::new() } else { runtime_lora };
+                        if target_fmt == LinearFormat::F32 || !can_q {
+                            return Ok(GpuLinear { w: upload_f32(&vals)?, bias, fmt: LinearFormat::F32, n_out, n_in, lora: out_lora });
+                        }
+                        if target_fmt == LinearFormat::Bf16 {
+                            let bf: Vec<u16> = vals.iter().map(|&v| dequant::f32_to_bf16(v)).collect();
+                            let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
+                            return Ok(GpuLinear { w: upload_bytes(raw)?, bias, fmt: LinearFormat::Bf16, n_out, n_in, lora: out_lora });
+                        }
+                        let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
+                        if target_fmt == LinearFormat::Q4_0 {
+                            return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: out_lora });
+                        }
+                        return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: out_lora });
                     }
                     if let Some(m) = mirai {
                         if m.has_matrix(weight_name) {
@@ -821,12 +1429,35 @@ impl WeightSource {
                         return Ok(exl3::load_int8_w32_linear_gpu(st, weight_name, bias, target_fmt)?.with_lora(runtime_lora));
                     }
                 }
+                let _ = config;
                 let (t, bytes) = st.tensor_bytes(weight_name)?;
                 let prefix = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
                 let has_comfy_scale = st.has_tensor(&format!("{prefix}.weight_scale"))
                     || st.has_tensor(&format!("{prefix}.scale_weight"))
                     || st.has_tensor(&format!("{prefix}.qscale_weight"));
-                if merge_lora_f32 || ((t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && has_comfy_scale && !st.has_tensor(&format!("{prefix}.weight_scale_2"))) {
+                if t.dtype == "I8"
+                    && t.shape.len() == 2
+                    && !has_lora
+                    && !has_gen_rot
+                    && !st.has_tensor(&format!("{prefix}.comfy_quant"))
+                    && !st.has_tensor(&format!("{prefix}.weight_zero_point"))
+                    && st.has_tensor(&format!("{prefix}.weight_scale"))
+                    && matches!(target_fmt, LinearFormat::Q8_0 | LinearFormat::Q4_0)
+                {
+                    let n_out = t.shape[0];
+                    let n_in = t.shape[1];
+                    if (n_in % 32) == 0 {
+                        let (sc_t, sc_b) = st.tensor_bytes(&format!("{prefix}.weight_scale"))?;
+                        if sc_t.shape.len() == 2 && sc_t.shape[0] == n_out && sc_t.shape[1] == n_in / 32 {
+                            let q8 = dequant::pack_i8_gs32_to_q8_0(bytes, &sc_t.dtype, sc_b, n_out, n_in);
+                            if target_fmt == LinearFormat::Q4_0 {
+                                return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: runtime_lora });
+                            }
+                            return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: runtime_lora });
+                        }
+                    }
+                }
+                if merge_lora_f32 || has_gen_rot || ((t.dtype == "I8" || t.dtype == "F8_E4M3") && t.shape.len() == 2 && has_comfy_scale && !st.has_tensor(&format!("{prefix}.weight_scale_2"))) {
                     let sh = self.tensor_shape(weight_name)?;
                     let n_out = sh[0];
                     let n_in: usize = sh[1..].iter().product();
@@ -1037,6 +1668,34 @@ impl WeightSource {
                     return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() });
                 }
                 return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() });
+            }
+        }
+        if let Self::Safetensors { st, genesis_rot, lora, .. } = self {
+            let has_lora = lora.as_ref().map(|l| l.has_match(weight_name)).unwrap_or(false);
+            if !has_lora && genesis_rot.is_none() && can_q && matches!(target_fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                if !st.has_tensor(weight_name) && Self::has_packed_q4_st(st, weight_name) {
+                    let (q8, n_o, n_i) = Self::decode_packed_q4_st_q8_0(st, weight_name, scale)?;
+                    if target_fmt == LinearFormat::Q4_0 {
+                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_o, n_i)?, bias, fmt: LinearFormat::Q4_0, n_out: n_o, n_in: n_i, lora: Vec::new() });
+                    }
+                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out: n_o, n_in: n_i, lora: Vec::new() });
+                }
+                if !st.has_tensor(weight_name) && exl3::has_exl3(st, weight_name) {
+                    let (mut q8, n_o, n_i) = exl3::decode_exl3_matrix_q8_0(st, weight_name)?;
+                    dequant::scale_q8_0_in_place(&mut q8, scale);
+                    if target_fmt == LinearFormat::Q4_0 {
+                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_o, n_i)?, bias, fmt: LinearFormat::Q4_0, n_out: n_o, n_in: n_i, lora: Vec::new() });
+                    }
+                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out: n_o, n_in: n_i, lora: Vec::new() });
+                }
+                if !st.has_tensor(weight_name) && exl3::has_int8_w32(st, weight_name) {
+                    let (mut q8, n_o, n_i) = exl3::load_int8_w32_q8_0(st, weight_name)?;
+                    dequant::scale_q8_0_in_place(&mut q8, scale);
+                    if target_fmt == LinearFormat::Q4_0 {
+                        return Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_o, n_i)?, bias, fmt: LinearFormat::Q4_0, n_out: n_o, n_in: n_i, lora: Vec::new() });
+                    }
+                    return Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out: n_o, n_in: n_i, lora: Vec::new() });
+                }
             }
         }
         let mut vals = self.load_f32(weight_name)?;
@@ -2162,4 +2821,594 @@ fn apply_convrot_hadamard_rows(data: &mut [f32], n_out: usize, n_in: usize, grou
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn write_safetensors(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut payload = Vec::new();
+        for (name, dtype, shape, bytes) in tensors {
+            let start = offset;
+            let end = start + bytes.len();
+            offset = end;
+            payload.extend_from_slice(bytes);
+            let mut entry = serde_json::Map::new();
+            entry.insert("dtype".to_string(), serde_json::json!(dtype));
+            entry.insert("shape".to_string(), serde_json::json!(shape));
+            entry.insert("data_offsets".to_string(), serde_json::json!([start, end]));
+            header.insert((*name).to_string(), serde_json::Value::Object(entry));
+        }
+        let hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut out = Vec::with_capacity(8 + hdr_bytes.len() + payload.len());
+        out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hdr_bytes);
+        out.extend_from_slice(&payload);
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn f16_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            out.extend_from_slice(&dequant::f32_to_f16(v).to_le_bytes());
+        }
+        out
+    }
+
+    fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            out.extend_from_slice(&dequant::f32_to_bf16(v).to_le_bytes());
+        }
+        out
+    }
+
+    fn i32_bytes(vals: &[i32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn i64_bytes(vals: &[i64]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "rad_wt_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn fractional_q4_and_int4_affine_exact() {
+        let dir = make_temp_dir("frac_q4");
+        let rows = 2usize;
+        let cols = 512usize;
+        let gs = 256usize;
+        let ng = cols / gs;
+        let mut packed = vec![0u8; rows * (cols / 2)];
+        let mut scales = Vec::new();
+        let mut offsets = Vec::new();
+        let mut expected = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for g in 0..ng {
+                let s = dequant::f16_to_f32(dequant::f32_to_f16(0.125 * (1 + r * ng + g) as f32));
+                let o = dequant::f16_to_f32(dequant::f32_to_f16(-7.25 + 0.5 * (r + g) as f32));
+                scales.push(s);
+                offsets.push(o);
+                for j in 0..(gs / 2) {
+                    let q0 = ((r * 3 + g * 5 + j) & 15) as u8;
+                    let q1 = ((r * 7 + g * 2 + j + 4) & 15) as u8;
+                    packed[r * (cols / 2) + g * (gs / 2) + j] = q0 | (q1 << 4);
+                    expected[r * cols + g * gs + j * 2] = (q0 as f32 + o) * s;
+                    expected[r * cols + g * gs + j * 2 + 1] = (q1 as f32 + o) * s;
+                }
+            }
+        }
+
+        let v_rows = 2usize;
+        let v_cols = 64usize;
+        let v_gs = 32usize;
+        let v_ng = v_cols / v_gs;
+        let mut v_packed = vec![0u8; v_rows * (v_cols / 2)];
+        let mut v_scales = Vec::new();
+        let mut v_mins = Vec::new();
+        let mut v_expected = vec![0.0f32; v_rows * v_cols];
+        for r in 0..v_rows {
+            for g in 0..v_ng {
+                let s = dequant::f16_to_f32(dequant::f32_to_f16(0.0625 * (1 + r + g) as f32));
+                let m = dequant::f16_to_f32(dequant::f32_to_f16(-0.5 - 0.25 * r as f32));
+                v_scales.push(s);
+                v_mins.push(m);
+                for j in 0..(v_gs / 2) {
+                    let q0 = ((r + g * 3 + j) & 15) as u8;
+                    let q1 = ((r * 2 + g + j + 5) & 15) as u8;
+                    v_packed[r * (v_cols / 2) + g * (v_gs / 2) + j] = q0 | (q1 << 4);
+                    v_expected[r * v_cols + g * v_gs + j * 2] = (q0 as f32) * s + m;
+                    v_expected[r * v_cols + g * v_gs + j * 2 + 1] = (q1 as f32) * s + m;
+                }
+            }
+        }
+
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            &[
+                ("model.language_model.embed_tokens.weight_packed", "U8", vec![rows, cols / 2], packed.clone()),
+                ("model.language_model.embed_tokens.weight_scale", "F16", vec![rows, ng], f16_bytes(&scales)),
+                ("model.language_model.embed_tokens.weight_offset", "F16", vec![rows, ng], f16_bytes(&offsets)),
+                ("model.vision_tower.layers.0.attn.q_proj.weight_packed", "U8", vec![v_rows, v_cols / 2], v_packed),
+                ("model.vision_tower.layers.0.attn.q_proj.weight_scale", "F16", vec![v_rows, v_ng], f16_bytes(&v_scales)),
+                ("model.vision_tower.layers.0.attn.q_proj.weight_min", "F16", vec![v_rows, v_ng], f16_bytes(&v_mins)),
+            ],
+        );
+
+        let src = WeightSource::open(&dir).unwrap();
+        assert!(src.has_tensor("model.language_model.embed_tokens.weight"));
+        assert_eq!(src.tensor_shape("model.language_model.embed_tokens.weight").unwrap(), vec![rows, cols]);
+        let got = src.load_f32("model.language_model.embed_tokens.weight").unwrap();
+        for (i, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-6, "frac_q4 mismatch at {i}: {a} vs {b}");
+        }
+
+        let q8 = dequant::dequant_fractional_q4_to_q8_0(&packed, &scales, &offsets, rows, cols, gs, false, 0.5);
+        let q8_deq = dequant::dequant_gguf_to_f32(8, &q8, rows * cols);
+        for (i, (&a, &b)) in q8_deq.iter().zip(expected.iter()).enumerate() {
+            assert!((a - b * 0.5).abs() < 0.05, "frac_q4 q8 mismatch at {i}: {a} vs {}", b * 0.5);
+        }
+
+        assert!(src.has_tensor("model.vision_tower.layers.0.attn.q_proj.weight"));
+        assert_eq!(src.tensor_shape("model.vision_tower.layers.0.attn.q_proj.weight").unwrap(), vec![v_rows, v_cols]);
+        let v_got = src.load_f32("model.vision_tower.layers.0.attn.q_proj.weight").unwrap();
+        for (i, (&a, &b)) in v_got.iter().zip(v_expected.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-6, "int4_affine mismatch at {i}: {a} vs {b}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn int8_symmetric_gs32_and_w8a8_per_channel_exact() {
+        let dir = make_temp_dir("int8_sym");
+        let rows = 3usize;
+        let cols = 64usize;
+        let ng = cols / 32;
+        let mut w_i8 = vec![0u8; rows * cols];
+        let mut sc_gs32 = Vec::new();
+        let mut exp_gs32 = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for g in 0..ng {
+                let s = dequant::f16_to_f32(dequant::f32_to_f16(0.03125 * (1 + r * ng + g) as f32));
+                sc_gs32.push(s);
+                for j in 0..32 {
+                    let q = (((r * 19 + g * 7 + j * 5) % 251) as i32 - 125) as i8;
+                    w_i8[r * cols + g * 32 + j] = q as u8;
+                    exp_gs32[r * cols + g * 32 + j] = (q as f32) * s;
+                }
+            }
+        }
+
+        let mut sc_chan = Vec::new();
+        let mut exp_chan = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            let s = dequant::bf16_to_f32(dequant::f32_to_bf16(0.02 * (r + 1) as f32));
+            sc_chan.push(s);
+            for c in 0..cols {
+                let q = w_i8[r * cols + c] as i8;
+                exp_chan[r * cols + c] = (q as f32) * s;
+            }
+        }
+
+        let sc_gs32_f16 = f16_bytes(&sc_gs32);
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            &[
+                ("vision.v_proj.weight", "I8", vec![rows, cols], w_i8.clone()),
+                ("vision.v_proj.weight_scale", "F16", vec![rows, ng], sc_gs32_f16.clone()),
+                ("lm.q_proj.weight", "I8", vec![rows, cols], w_i8.clone()),
+                ("lm.q_proj.weight_scale", "BF16", vec![rows, 1], bf16_bytes(&sc_chan)),
+                ("lm.q_proj.input_scale", "BF16", vec![1], bf16_bytes(&[0.01])),
+            ],
+        );
+
+        let src = WeightSource::open(&dir).unwrap();
+        let got_gs32 = src.load_f32("vision.v_proj.weight").unwrap();
+        for (i, (&a, &b)) in got_gs32.iter().zip(exp_gs32.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-6, "int8_gs32 mismatch at {i}: {a} vs {b}");
+        }
+
+        let q8 = dequant::pack_i8_gs32_to_q8_0(&w_i8, "F16", &sc_gs32_f16, rows, cols);
+        let q8_deq = dequant::dequant_gguf_to_f32(8, &q8, rows * cols);
+        for (i, (&a, &b)) in q8_deq.iter().zip(exp_gs32.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "q8_0 pack not bit-exact at {i}: {a} vs {b}");
+        }
+
+        let got_chan = src.load_f32("lm.q_proj.weight").unwrap();
+        for (i, (&a, &b)) in got_chan.iter().zip(exp_chan.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-6, "w8a8 mismatch at {i}: {a} vs {b}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compressed_tensors_pack_quantized_sym_asym_gidx_and_int8() {
+        let dir = make_temp_dir("comp_pack");
+        let rows = 8usize;
+        let cols = 256usize;
+        let gs = 128usize;
+        let ng = cols / gs;
+
+        let mut packed_sym = vec![0i32; rows * (cols / 8)];
+        let mut sc_sym = Vec::new();
+        let mut exp_sym = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for g in 0..ng {
+                sc_sym.push(dequant::f16_to_f32(dequant::f32_to_f16(0.1 * (1 + r + g) as f32)));
+            }
+            for c in 0..cols {
+                let q = ((r * 3 + c * 5) & 15) as u32;
+                packed_sym[r * (cols / 8) + c / 8] |= (q << ((c % 8) * 4)) as i32;
+                let g = c / gs;
+                exp_sym[r * cols + c] = (q as f32 - 8.0) * sc_sym[r * ng + g];
+            }
+        }
+
+        let mut g_idx = vec![0i32; cols];
+        for c in 0..cols {
+            g_idx[c] = ((c % 2) as i32) % (ng as i32);
+        }
+        let mut zp_dim0 = vec![0i32; (rows / 8) * ng];
+        let mut exp_asym = vec![0.0f32; rows * cols];
+        let mut z_table = vec![0u32; rows * ng];
+        for r in 0..rows {
+            for g in 0..ng {
+                let zv = ((r + g * 3 + 5) & 15) as u32;
+                z_table[r * ng + g] = zv;
+                zp_dim0[(r / 8) * ng + g] |= (zv << ((r % 8) * 4)) as i32;
+            }
+            for c in 0..cols {
+                let q = ((r * 3 + c * 5) & 15) as u32;
+                let g = g_idx[c] as usize;
+                exp_asym[r * cols + c] = (q as f32 - z_table[r * ng + g] as f32) * sc_sym[r * ng + g];
+            }
+        }
+
+        let mut packed_i8 = vec![0i32; rows * (cols / 4)];
+        let mut exp_i8 = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let q = ((r * 17 + c * 11) & 255) as u32;
+                packed_i8[r * (cols / 4) + c / 4] |= (q << ((c % 4) * 8)) as i32;
+                let g = c / gs;
+                exp_i8[r * cols + c] = (q as f32 - 128.0) * sc_sym[r * ng + g];
+            }
+        }
+
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            &[
+                ("sym.weight_packed", "I32", vec![rows, cols / 8], i32_bytes(&packed_sym)),
+                ("sym.weight_scale", "F16", vec![rows, ng], f16_bytes(&sc_sym)),
+                ("sym.weight_shape", "I64", vec![2], i64_bytes(&[rows as i64, cols as i64])),
+                ("asym.weight_packed", "I32", vec![rows, cols / 8], i32_bytes(&packed_sym)),
+                ("asym.weight_scale", "F16", vec![rows, ng], f16_bytes(&sc_sym)),
+                ("asym.weight_shape", "I64", vec![2], i64_bytes(&[rows as i64, cols as i64])),
+                ("asym.weight_zero_point", "I32", vec![rows / 8, ng], i32_bytes(&zp_dim0)),
+                ("asym.g_idx", "I32", vec![cols], i32_bytes(&g_idx)),
+                ("p8.weight_packed", "I32", vec![rows, cols / 4], i32_bytes(&packed_i8)),
+                ("p8.weight_scale", "F16", vec![rows, ng], f16_bytes(&sc_sym)),
+                ("p8.weight_shape", "I64", vec![2], i64_bytes(&[rows as i64, cols as i64])),
+            ],
+        );
+
+        let src = WeightSource::open(&dir).unwrap();
+        assert!(src.has_tensor("sym.weight"));
+        assert_eq!(src.tensor_shape("sym.weight").unwrap(), vec![rows, cols]);
+        let got_sym = src.load_f32("sym.weight").unwrap();
+        for (i, (&a, &b)) in got_sym.iter().zip(exp_sym.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-5, "sym mismatch at {i}: {a} vs {b}");
+        }
+
+        let got_asym = src.load_f32("asym.weight").unwrap();
+        for (i, (&a, &b)) in got_asym.iter().zip(exp_asym.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-5, "asym+gidx mismatch at {i}: {a} vs {b}");
+        }
+
+        assert_eq!(src.tensor_shape("p8.weight").unwrap(), vec![rows, cols]);
+        let got_i8 = src.load_f32("p8.weight").unwrap();
+        for (i, (&a, &b)) in got_i8.iter().zip(exp_i8.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-4, "pack8 mismatch at {i}: {a} vs {b}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autogptq_and_autoawq_gemm_dequant_exact() {
+        let n_out = 16usize;
+        let n_in = 64usize;
+        let gs = 32usize;
+        let ng = n_in / gs;
+
+        let mut g_idx = vec![0i32; n_in];
+        for k in 0..n_in {
+            g_idx[k] = (k % ng) as i32;
+        }
+        let mut scales = vec![0.0f32; ng * n_out];
+        let mut qzeros = vec![0i32; ng * (n_out / 8)];
+        let mut z_raw = vec![0u32; ng * n_out];
+        for g in 0..ng {
+            for n in 0..n_out {
+                scales[g * n_out + n] = dequant::f16_to_f32(dequant::f32_to_f16(0.05 * (1 + g + (n % 5)) as f32));
+                let zr = ((g * 3 + n + 4) & 15) as u32;
+                z_raw[g * n_out + n] = zr;
+                qzeros[g * (n_out / 8) + n / 8] |= (zr << ((n % 8) * 4)) as i32;
+            }
+        }
+        let mut qweight = vec![0i32; (n_in / 8) * n_out];
+        let mut exp_gptq = vec![0.0f32; n_out * n_in];
+        for n in 0..n_out {
+            for k in 0..n_in {
+                let q = ((n * 5 + k * 3) & 15) as u32;
+                qweight[(k / 8) * n_out + n] |= (q << ((k % 8) * 4)) as i32;
+                let g = g_idx[k] as usize;
+                exp_gptq[n * n_in + k] = (q as f32 - (z_raw[g * n_out + n] + 1) as f32) * scales[g * n_out + n];
+            }
+        }
+
+        let dir_g = make_temp_dir("autogptq");
+        std::fs::write(
+            dir_g.join("config.json"),
+            r#"{"quantization_config":{"quant_method":"gptq","bits":4,"group_size":32}}"#,
+        )
+        .unwrap();
+        write_safetensors(
+            &dir_g.join("model.safetensors"),
+            &[
+                ("proj.qweight", "I32", vec![n_in / 8, n_out], i32_bytes(&qweight)),
+                ("proj.scales", "F16", vec![ng, n_out], f16_bytes(&scales)),
+                ("proj.qzeros", "I32", vec![ng, n_out / 8], i32_bytes(&qzeros)),
+                ("proj.g_idx", "I32", vec![n_in], i32_bytes(&g_idx)),
+            ],
+        );
+        let src_g = WeightSource::open(&dir_g).unwrap();
+        assert!(src_g.has_tensor("proj.weight"));
+        assert_eq!(src_g.tensor_shape("proj.weight").unwrap(), vec![n_out, n_in]);
+        let got_g = src_g.load_f32("proj.weight").unwrap();
+        for (i, (&a, &b)) in got_g.iter().zip(exp_gptq.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-5, "gptq mismatch at {i}: {a} vs {b}");
+        }
+        let _ = std::fs::remove_dir_all(&dir_g);
+
+        const AWQ_ORDER: [usize; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
+        let mut awq_qw = vec![0i32; n_in * (n_out / 8)];
+        let mut awq_qz = vec![0i32; ng * (n_out / 8)];
+        let mut exp_awq = vec![0.0f32; n_out * n_in];
+        for g in 0..ng {
+            for blk in 0..(n_out / 8) {
+                let mut w = 0u32;
+                for slot in 0..8 {
+                    let n = blk * 8 + AWQ_ORDER[slot];
+                    w |= z_raw[g * n_out + n] << (slot * 4);
+                }
+                awq_qz[g * (n_out / 8) + blk] = w as i32;
+            }
+        }
+        for k in 0..n_in {
+            let g = k / gs;
+            for blk in 0..(n_out / 8) {
+                let mut w = 0u32;
+                for slot in 0..8 {
+                    let n = blk * 8 + AWQ_ORDER[slot];
+                    let q = ((n * 7 + k * 11) & 15) as u32;
+                    w |= q << (slot * 4);
+                    exp_awq[n * n_in + k] = (q as f32 - z_raw[g * n_out + n] as f32) * scales[g * n_out + n];
+                }
+                awq_qw[k * (n_out / 8) + blk] = w as i32;
+            }
+        }
+        let dir_a = make_temp_dir("autoawq");
+        std::fs::write(
+            dir_a.join("config.json"),
+            r#"{"quantization_config":{"quant_method":"awq","bits":4,"group_size":32,"version":"gemm"}}"#,
+        )
+        .unwrap();
+        write_safetensors(
+            &dir_a.join("model.safetensors"),
+            &[
+                ("proj.qweight", "I32", vec![n_in, n_out / 8], i32_bytes(&awq_qw)),
+                ("proj.scales", "F16", vec![ng, n_out], f16_bytes(&scales)),
+                ("proj.qzeros", "I32", vec![ng, n_out / 8], i32_bytes(&awq_qz)),
+            ],
+        );
+        let src_a = WeightSource::open(&dir_a).unwrap();
+        assert!(src_a.has_tensor("proj.weight"));
+        assert_eq!(src_a.tensor_shape("proj.weight").unwrap(), vec![n_out, n_in]);
+        let got_a = src_a.load_f32("proj.weight").unwrap();
+        for (i, (&a, &b)) in got_a.iter().zip(exp_awq.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-5, "awq mismatch at {i}: {a} vs {b}");
+        }
+        let _ = std::fs::remove_dir_all(&dir_a);
+    }
+
+    #[test]
+    fn genesis_rotacion_unrotates_glimmer_weights_exact() {
+        let dir = make_temp_dir("genesis_rot");
+        let width = 32usize;
+        let bloque = 16usize;
+        let signos: Vec<i32> = (0..width).map(|i| if (i * 7 + 3) % 2 == 0 { 1 } else { -1 }).collect();
+        let rotate_vec = |v: &[f32]| -> Vec<f32> {
+            let mut out: Vec<f32> = v.iter().enumerate().map(|(i, &x)| x * (signos[i] as f32)).collect();
+            for blk in out.chunks_exact_mut(bloque) {
+                dequant::fwht_pow2_inplace(blk);
+            }
+            out
+        };
+
+        let mut emb_orig = vec![0.0f32; 4 * width];
+        let mut emb_rot = vec![0.0f32; 4 * width];
+        for r in 0..4 {
+            for c in 0..width {
+                emb_orig[r * width + c] = ((r * width + c) as f32 * 0.17).sin();
+            }
+            let rot = rotate_vec(&emb_orig[r * width..(r + 1) * width]);
+            emb_rot[r * width..(r + 1) * width].copy_from_slice(&rot);
+        }
+
+        let mut o_orig = vec![0.0f32; width * 16];
+        let mut o_rot = vec![0.0f32; width * 16];
+        for r in 0..width {
+            for c in 0..16 {
+                o_orig[r * 16 + c] = ((r * 13 + c) as f32 * 0.23).cos();
+            }
+            let mut row = o_orig[r * 16..(r + 1) * 16].to_vec();
+            for blk in row.chunks_exact_mut(8) {
+                dequant::fwht_pow2_inplace(blk);
+            }
+            o_rot[r * 16..(r + 1) * 16].copy_from_slice(&row);
+        }
+
+        let mut vp_orig = vec![0.0f32; width * 8];
+        let mut vp_rot = vec![0.0f32; width * 8];
+        for r in 0..width {
+            for c in 0..8 {
+                vp_orig[r * 8 + c] = ((r * 5 + c * 11) as f32 * 0.11).sin();
+            }
+        }
+        for c in 0..8 {
+            let col: Vec<f32> = (0..width).map(|r| vp_orig[r * 8 + c]).collect();
+            let col_r = rotate_vec(&col);
+            for r in 0..width {
+                vp_rot[r * 8 + c] = col_r[r];
+            }
+        }
+
+        let mut lm_orig = vec![0.0f32; 4 * width];
+        for i in 0..lm_orig.len() {
+            lm_orig[i] = (i as f32 * 0.09).cos();
+        }
+
+        let f32_bytes = |v: &[f32]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(v.len() * 4);
+            for &x in v {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+            b
+        };
+
+        let mut had_map = BTreeMap::new();
+        had_map.insert("self_attn.o_proj", 8);
+        let cfg = serde_json::json!({
+            "genesis_rotacion": {
+                "version": "glimmer-h512-v1",
+                "bloque": bloque,
+                "signos": signos,
+                "had_entrada": had_map,
+                "bloque_down": 16,
+                "post_gain_before_rotation": true,
+                "cabeza": "nativa"
+            }
+        });
+        std::fs::write(dir.join("config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            &[
+                ("model.language_model.embed_tokens.weight", "F32", vec![4, width], f32_bytes(&emb_rot)),
+                ("model.language_model.layers.0.self_attn.o_proj.weight", "F32", vec![width, 16], f32_bytes(&o_rot)),
+                ("model.vision_projection.weight", "F32", vec![width, 8], f32_bytes(&vp_rot)),
+                ("lm_head.weight", "F32", vec![4, width], f32_bytes(&lm_orig)),
+            ],
+        );
+
+        let src = WeightSource::open(&dir).unwrap();
+        let got_emb = src.load_f32("model.language_model.embed_tokens.weight").unwrap();
+        for (i, (&a, &b)) in got_emb.iter().zip(emb_orig.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-5, "emb unrot mismatch at {i}: {a} vs {b}");
+        }
+        let got_o = src.load_f32("model.language_model.layers.0.self_attn.o_proj.weight").unwrap();
+        for (i, (&a, &b)) in got_o.iter().zip(o_orig.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-5, "o_proj unrot mismatch at {i}: {a} vs {b}");
+        }
+        let got_vp = src.load_f32("model.vision_projection.weight").unwrap();
+        for (i, (&a, &b)) in got_vp.iter().zip(vp_orig.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-5, "vp unrot mismatch at {i}: {a} vs {b}");
+        }
+        let got_lm = src.load_f32("lm_head.weight").unwrap();
+        for (i, (&a, &b)) in got_lm.iter().zip(lm_orig.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-6, "native lm_head altered at {i}: {a} vs {b}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_glimmer_int4_config_detects_packed_embed_and_lm_head() {
+        let dir = make_temp_dir("glimmer_cfg");
+        let cfg = serde_json::json!({
+            "model_type": "muse_glimmer",
+            "text_config": {
+                "model_type": "muse_glimmer_text",
+                "num_hidden_layers": 4,
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "vocab_size": 1024,
+                "sliding_window": 2048,
+                "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0],
+                "output_multiplier": 0.25,
+                "qk_scale_factor": 3.87,
+                "rms_norm_eps": 1e-5,
+                "post_norm_eps": 1e-8,
+                "tie_word_embeddings": false
+            }
+        });
+        std::fs::write(dir.join("config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            &[
+                ("model.language_model.embed_tokens.weight_packed", "U8", vec![1024, 128], vec![0u8; 1024 * 128]),
+                ("model.language_model.embed_tokens.weight_scale", "F16", vec![1024, 1], f16_bytes(&vec![1.0; 1024])),
+                ("model.language_model.embed_tokens.weight_offset", "F16", vec![1024, 1], f16_bytes(&vec![0.0; 1024])),
+                ("lm_head.weight_packed", "U8", vec![1024, 128], vec![0u8; 1024 * 128]),
+                ("lm_head.weight_scale", "F16", vec![1024, 1], f16_bytes(&vec![1.0; 1024])),
+                ("lm_head.weight_offset", "F16", vec![1024, 1], f16_bytes(&vec![0.0; 1024])),
+                ("model.language_model.layers.0.pre_feedforward_layernorm.weight", "BF16", vec![256], bf16_bytes(&vec![0.0; 256])),
+                ("model.language_model.layers.0.post_feedforward_layernorm.weight", "BF16", vec![256], bf16_bytes(&vec![0.0; 256])),
+            ],
+        );
+        let src = WeightSource::open(&dir).unwrap();
+        let detected = crate::arch::config::LlmConfig::detect(&src).unwrap();
+        assert_eq!(detected.arch, crate::arch::config::ArchKind::MuseGlimmer);
+        assert_eq!(detected.weight_prefix, "model.language_model.");
+        assert_eq!(detected.layer_prefix, "model.language_model.layers.");
+        assert!(detected.has_qk_norm);
+        assert!(detected.has_post_attn_norm);
+        assert!(detected.has_post_ffn_norm);
+        assert!(detected.embed_rms_norm);
+        assert!(!detected.tie_word_embeddings);
+        assert_eq!(detected.layer_is_swa, vec![true, true, true, false]);
+        assert_eq!(detected.layer_no_rope, vec![false, false, false, true]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

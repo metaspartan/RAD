@@ -349,6 +349,15 @@ unsafe impl Send for VisionEncoder {}
 
 impl VisionEncoder {
     pub fn load(path: &Path) -> Result<Self> {
+        let is_hf = path.is_dir()
+            || path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|e| e.eq_ignore_ascii_case("safetensors"))
+                .unwrap_or(false);
+        if is_hf {
+            return Self::load_hf(path);
+        }
         let g = GgufFile::open(path)?;
         let proj_type = g
             .kv_str("clip.vision.projector_type")
@@ -598,6 +607,261 @@ impl VisionEncoder {
             patch_bias,
             pos_embd,
             pos_embd_host,
+            pos_grid_orig,
+            pre_ln_w,
+            pre_ln_b,
+            post_ln_w,
+            post_ln_b,
+            layers,
+            mm0,
+            mm0_dim,
+            mm1,
+            mm1_b,
+            mm2,
+            mm2_b,
+            cap_tokens,
+            patches_buf: DevBuf::new(cap_tokens * patch_dim * 4).map_err(he)?,
+            dyn_pos_buf: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
+            cos_buf: DevBuf::new(cap_tokens * dh * 4).map_err(he)?,
+            sin_buf: DevBuf::new(cap_tokens * dh * 4).map_err(he)?,
+            fwd_idx_buf: DevBuf::new(cap_tokens * 4).map_err(he)?,
+            cu_seq_buf: DevBuf::new(16).map_err(he)?,
+            cu_seq_win_buf: DevBuf::new(cap_cu_win * 4).map_err(he)?,
+            cap_cu_win,
+            x: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
+            h: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
+            q: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
+            k: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
+            v: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
+            attn_out: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
+            o_out: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
+            ff_mid: DevBuf::new(cap_tokens * n_ff * 4).map_err(he)?,
+            merged: DevBuf::new(cap_out * merged_dim * 4).map_err(he)?,
+            proj_mid: DevBuf::new(cap_out * mid_dim * 4).map_err(he)?,
+            proj_mid2: DevBuf::new(cap_out * mid_dim * 4).map_err(he)?,
+            proj_out: DevBuf::new(cap_out * proj_dim * 4).map_err(he)?,
+            stream,
+            embed_cache: Vec::new(),
+        })
+    }
+
+    pub fn load_hf(path: &Path) -> Result<Self> {
+        let src = crate::weights::WeightSource::open_filtered(path, Some("vision"))?;
+        let base_dir = src.base_dir();
+        let cfg_path = base_dir.join("config.json");
+        let cfg_val: serde_json::Value = if cfg_path.is_file() {
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path)?).unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Null
+        };
+        let proc_path = base_dir.join("processor_config.json");
+        let proc_val: serde_json::Value = if proc_path.is_file() {
+            serde_json::from_str(&std::fs::read_to_string(&proc_path)?).unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Null
+        };
+        let vc = cfg_val.get("vision_config").unwrap_or(&cfg_val);
+        let tc = cfg_val.get("text_config").unwrap_or(&cfg_val);
+        let vp = if src.has_tensor("model.vision_tower.layers.0.norm1.weight") {
+            "model.vision_tower."
+        } else if src.has_tensor("vision_tower.layers.0.norm1.weight") {
+            "vision_tower."
+        } else {
+            return Err(anyhow!("unsupported safetensors vision layout in {}", path.display()));
+        };
+        let ap = if src.has_tensor("model.vision_adapter.fc1.weight") {
+            "model.vision_adapter."
+        } else {
+            "vision_adapter."
+        };
+        let pp = if src.has_tensor("model.vision_projection.weight") {
+            "model.vision_projection"
+        } else {
+            "vision_projection"
+        };
+
+        let patch_size = vc.get("patch_size").and_then(|v| v.as_u64()).unwrap_or(14) as usize;
+        let n_embd = vc.get("hidden_size").and_then(|v| v.as_u64()).unwrap_or(1536) as usize;
+        let n_ff = vc.get("intermediate_size").and_then(|v| v.as_u64()).unwrap_or(8960) as usize;
+        let n_layers = vc.get("num_hidden_layers").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+        let n_head = vc.get("num_attention_heads").and_then(|v| v.as_u64()).unwrap_or(16) as usize;
+        let merge_size = vc.get("merge_size").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+        let eps = vc.get("layer_norm_eps").and_then(|v| v.as_f64()).unwrap_or(1e-5) as f32;
+        let rope_theta = vc
+            .get("rope_parameters")
+            .and_then(|r| r.get("rope_theta"))
+            .or_else(|| vc.get("rope_theta"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(10000.0) as f32;
+        let swap_pos_wh = !vc.get("use_ij_pos_encoding").and_then(|v| v.as_bool()).unwrap_or(true);
+        let sparse_factor = vc
+            .get("layer_types")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .position(|e| e.as_str().map(|s| s.contains("full")).unwrap_or(false))
+                    .map(|idx| idx + 1)
+            })
+            .unwrap_or(4)
+            .max(1);
+        let proj_dim = src
+            .tensor_shape(&format!("{pp}.weight"))
+            .ok()
+            .and_then(|s| s.first().copied())
+            .unwrap_or_else(|| tc.get("hidden_size").and_then(|v| v.as_u64()).unwrap_or(6656) as usize);
+        let mm0_dim = src
+            .tensor_shape(&format!("{ap}fc1.weight"))
+            .ok()
+            .and_then(|s| s.first().copied())
+            .unwrap_or_else(|| cfg_val.get("projector_hidden_size").and_then(|v| v.as_u64()).unwrap_or(4096) as usize);
+
+        let pe_host = src.load_f32(&format!("{vp}patch_embedder.position_embedding_table.weight"))?;
+        let n_pos_orig = pe_host.len() / n_embd.max(1);
+        let pos_grid_orig = (n_pos_orig as f64).sqrt().round() as usize;
+        if pos_grid_orig * pos_grid_orig != n_pos_orig || pos_grid_orig == 0 {
+            return Err(anyhow!("non-square hf muse_glimmer position_embd rows={n_pos_orig}"));
+        }
+        let image_size = (pos_grid_orig * 2 * patch_size).max(896);
+        let grid_size = image_size / patch_size;
+        let n_patches = grid_size * grid_size;
+        let n_tokens = n_patches;
+        let out_tokens = (grid_size / merge_size) * (grid_size / merge_size);
+        let dh = n_embd / n_head.max(1);
+
+        let ip = proc_val.get("image_processor").unwrap_or(&proc_val);
+        let read_rgb = |key: &str| -> [f32; 3] {
+            ip.get(key)
+                .and_then(|v| v.as_array())
+                .filter(|a| a.len() >= 3)
+                .map(|a| [
+                    a[0].as_f64().unwrap_or(0.5) as f32,
+                    a[1].as_f64().unwrap_or(0.5) as f32,
+                    a[2].as_f64().unwrap_or(0.5) as f32,
+                ])
+                .unwrap_or([0.5, 0.5, 0.5])
+        };
+        let mean = read_rgb("image_mean");
+        let std = read_rgb("image_std");
+
+        let load_f16_src = |name: &str| -> Result<DevBuf> {
+            let vals = src.load_f32(name)?;
+            upload_f16_from_f32(&vals)
+        };
+        let load_f32_src_opt = |name: &str| -> Result<Option<DevBuf>> {
+            if src.has_tensor(name) {
+                Ok(Some(src.load_f32_dev(name)?))
+            } else {
+                Ok(None)
+            }
+        };
+        let load_f32_src_or_zero = |name: &str, len: usize| -> Result<DevBuf> {
+            if src.has_tensor(name) {
+                src.load_f32_dev(name)
+            } else {
+                upload_f32_slice(&vec![0.0f32; len])
+            }
+        };
+
+        let mut layers = Vec::with_capacity(n_layers);
+        for i in 0..n_layers {
+            let p = |s: &str| format!("{vp}layers.{i}.{s}");
+            let wo_w_name = if src.has_tensor(&p("attn.proj.weight")) {
+                p("attn.proj.weight")
+            } else {
+                p("attn.o_proj.weight")
+            };
+            let wo_b_name = if src.has_tensor(&p("attn.proj.bias")) {
+                p("attn.proj.bias")
+            } else {
+                p("attn.o_proj.bias")
+            };
+            layers.push(VitLayer {
+                ln1_w: src.load_f32_dev(&p("norm1.weight"))?,
+                ln1_b: load_f32_src_or_zero(&p("norm1.bias"), n_embd)?,
+                ln2_w: src.load_f32_dev(&p("norm2.weight"))?,
+                ln2_b: load_f32_src_or_zero(&p("norm2.bias"), n_embd)?,
+                ls1_w: load_f32_src_opt(&p("ls1.gamma"))?,
+                ls2_w: load_f32_src_opt(&p("ls2.gamma"))?,
+                wq: load_f16_src(&p("attn.q_proj.weight"))?,
+                bq: load_f32_src_or_zero(&p("attn.q_proj.bias"), n_embd)?,
+                wk: load_f16_src(&p("attn.k_proj.weight"))?,
+                bk: load_f32_src_or_zero(&p("attn.k_proj.bias"), n_embd)?,
+                wv: load_f16_src(&p("attn.v_proj.weight"))?,
+                bv: load_f32_src_or_zero(&p("attn.v_proj.bias"), n_embd)?,
+                wo: load_f16_src(&wo_w_name)?,
+                bo: load_f32_src_or_zero(&wo_b_name, n_embd)?,
+                ffn_up_w: load_f16_src(&p("mlp.fc1.weight"))?,
+                ffn_up_b: load_f32_src_or_zero(&p("mlp.fc1.bias"), n_ff)?,
+                ffn_dn_w: load_f16_src(&p("mlp.fc2.weight"))?,
+                ffn_dn_b: load_f32_src_or_zero(&p("mlp.fc2.bias"), n_embd)?,
+            });
+        }
+
+        let patch_dim = 3 * patch_size * patch_size;
+        let pw_raw = src.load_f32(&format!("{vp}patch_embedder.patch_embedding.weight"))?;
+        let patch_embd = if pw_raw.len() == n_embd * patch_dim * 2 {
+            let mut summed = vec![0.0f32; n_embd * patch_dim];
+            for r in 0..n_embd {
+                let srow = &pw_raw[r * patch_dim * 2..(r + 1) * patch_dim * 2];
+                let drow = &mut summed[r * patch_dim..(r + 1) * patch_dim];
+                for j in 0..patch_dim {
+                    drow[j] = srow[j] + srow[patch_dim + j];
+                }
+            }
+            upload_f16_from_f32(&summed)?
+        } else {
+            upload_f16_from_f32(&pw_raw)?
+        };
+        let patch_bias = load_f32_src_opt(&format!("{vp}patch_embedder.patch_embedding.bias"))?;
+        let pre_ln_w = load_f32_src_opt(&format!("{vp}ln_pre.weight"))?;
+        let pre_ln_b = load_f32_src_opt(&format!("{vp}ln_pre.bias"))?;
+        let post_ln_w = load_f32_src_opt(&format!("{vp}ln_post.weight"))?;
+        let post_ln_b = load_f32_src_opt(&format!("{vp}ln_post.bias"))?;
+        let mm0 = Some(load_f16_src(&format!("{ap}fc1.weight"))?);
+        let mm1 = load_f16_src(&format!("{ap}fc2.weight"))?;
+        let mm1_b = load_f32_src_opt(&format!("{ap}fc2.bias"))?;
+        let mm2 = load_f16_src(&format!("{pp}.weight"))?;
+        let mm2_b = load_f32_src_opt(&format!("{pp}.bias"))?;
+
+        extern "C" {
+            fn hipStreamCreate(s: *mut HipStream) -> i32;
+        }
+        let mut stream: HipStream = std::ptr::null_mut();
+        unsafe { hipStreamCreate(&mut stream) };
+
+        let cap_tokens = n_tokens.max(1024);
+        let merged_dim = merge_size * merge_size * n_embd;
+        let mid_dim = merged_dim.max(mm0_dim);
+        let cap_out = (cap_tokens / (merge_size * merge_size)).max(out_tokens).max(1);
+        let cap_cu_win = 64usize;
+
+        Ok(Self {
+            kind: VisionKind::MuseGlimmer,
+            image_size,
+            patch_size,
+            grid_size,
+            n_patches,
+            n_tokens,
+            out_tokens,
+            n_embd,
+            n_ff,
+            n_head,
+            dh,
+            n_layers,
+            proj_dim,
+            merge_size,
+            eps,
+            rope_theta,
+            sparse_factor,
+            swap_pos_wh,
+            mean,
+            std,
+            class_embd: None,
+            class_pos_embd: None,
+            patch_embd,
+            patch_bias,
+            pos_embd: None,
+            pos_embd_host: pe_host,
             pos_grid_orig,
             pre_ln_w,
             pre_ln_b,

@@ -1219,6 +1219,9 @@ pub fn dequant_fractional_q4_to_f32(
     group_size: usize,
     is_min_additive: bool,
 ) -> Vec<f32> {
+    if rows == 0 || cols == 0 {
+        return Vec::new();
+    }
     let gs = group_size.max(2);
     let ng = cols / gs;
     let half_gs = gs / 2;
@@ -1263,6 +1266,415 @@ pub fn dequant_fractional_q4_to_f32(
         }
     });
     out
+}
+
+pub fn dequant_fractional_q4_to_q8_0(
+    packed: &[u8],
+    scales: &[f32],
+    offsets: &[f32],
+    rows: usize,
+    cols: usize,
+    group_size: usize,
+    is_min_additive: bool,
+    extra_scale: f32,
+) -> Vec<u8> {
+    if rows == 0 || cols == 0 {
+        return Vec::new();
+    }
+    let gs = group_size.max(2);
+    let ng = cols / gs;
+    let half_gs = gs / 2;
+    let half_cols = cols / 2;
+    let nblk_row = cols / 32;
+    let row_q8 = nblk_row * 34;
+    let mut out = vec![0u8; rows * row_q8];
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16)
+        .max(1);
+    let rows_per_t = (rows + n_threads - 1) / n_threads;
+    std::thread::scope(|sc| {
+        for (ti, dst_chunk) in out.chunks_mut(rows_per_t * row_q8).enumerate() {
+            let r0 = ti * rows_per_t;
+            let rc = dst_chunk.len() / row_q8;
+            sc.spawn(move || {
+                let mut row_f = vec![0.0f32; cols];
+                for dr in 0..rc {
+                    let r = r0 + dr;
+                    let prow = &packed[r * half_cols..(r + 1) * half_cols];
+                    for g in 0..ng {
+                        let s = scales[r * ng + g] * extra_scale;
+                        let o = offsets[r * ng + g];
+                        let pblk = &prow[g * half_gs..(g + 1) * half_gs];
+                        let base = g * gs;
+                        if is_min_additive {
+                            let om = o * extra_scale;
+                            for j in 0..half_gs {
+                                let b = pblk[j];
+                                row_f[base + j * 2] = ((b & 0x0f) as f32) * s + om;
+                                row_f[base + j * 2 + 1] = ((b >> 4) as f32) * s + om;
+                            }
+                        } else {
+                            for j in 0..half_gs {
+                                let b = pblk[j];
+                                row_f[base + j * 2] = (((b & 0x0f) as f32) + o) * s;
+                                row_f[base + j * 2 + 1] = (((b >> 4) as f32) + o) * s;
+                            }
+                        }
+                    }
+                    let drow = &mut dst_chunk[dr * row_q8..(dr + 1) * row_q8];
+                    for b in 0..nblk_row {
+                        let arr: &[f32; 32] = row_f[b * 32..(b + 1) * 32].try_into().unwrap();
+                        quantize_32_to_q8_0(arr, &mut drow[b * 34..(b + 1) * 34]);
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+pub fn dequant_i8_block_to_f32(
+    w_bytes: &[u8],
+    scales: &[f32],
+    zp: Option<(&[f32], usize, usize)>,
+    rows: usize,
+    cols: usize,
+    blk_r: usize,
+    blk_c: usize,
+) -> Vec<f32> {
+    if rows == 0 || cols == 0 {
+        return Vec::new();
+    }
+    let br = blk_r.max(1);
+    let bc = blk_c.max(1);
+    let sc_cols = (cols + bc - 1) / bc;
+    let mut out = vec![0.0f32; rows * cols];
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16)
+        .max(1);
+    let rows_per_t = (rows + n_threads - 1) / n_threads;
+    std::thread::scope(|sc| {
+        for (ti, dst_chunk) in out.chunks_mut(rows_per_t * cols).enumerate() {
+            let r0 = ti * rows_per_t;
+            let rc = dst_chunk.len() / cols;
+            sc.spawn(move || {
+                for dr in 0..rc {
+                    let r = r0 + dr;
+                    let sr = r / br;
+                    let w_row = &w_bytes[r * cols..(r + 1) * cols];
+                    let o_row = &mut dst_chunk[dr * cols..(dr + 1) * cols];
+                    if let Some((zvals, z_br, z_bc)) = zp {
+                        let zbr = z_br.max(1);
+                        let zbc = z_bc.max(1);
+                        let z_cols = (cols + zbc - 1) / zbc;
+                        let zr = r / zbr;
+                        for c in 0..cols {
+                            let s = scales[sr * sc_cols + c / bc];
+                            let z = zvals[zr * z_cols + c / zbc];
+                            o_row[c] = ((w_row[c] as i8 as f32) - z) * s;
+                        }
+                    } else if bc >= cols {
+                        let s = scales[sr * sc_cols];
+                        for c in 0..cols {
+                            o_row[c] = (w_row[c] as i8 as f32) * s;
+                        }
+                    } else {
+                        for c in 0..cols {
+                            let s = scales[sr * sc_cols + c / bc];
+                            o_row[c] = (w_row[c] as i8 as f32) * s;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+pub fn pack_i8_gs32_to_q8_0(
+    w_bytes: &[u8],
+    sc_dtype: &str,
+    sc_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Vec<u8> {
+    if rows == 0 || cols == 0 {
+        return Vec::new();
+    }
+    let n_blocks = rows * (cols / 32);
+    let mut out = vec![0u8; n_blocks * 34];
+    if sc_dtype == "F16" {
+        for b in 0..n_blocks {
+            let dst = &mut out[b * 34..(b + 1) * 34];
+            dst[0] = sc_bytes[b * 2];
+            dst[1] = sc_bytes[b * 2 + 1];
+            dst[2..34].copy_from_slice(&w_bytes[b * 32..(b + 1) * 32]);
+        }
+    } else {
+        let sc = decode_st_to_f32(sc_dtype, sc_bytes);
+        for b in 0..n_blocks {
+            let dh = f32_to_f16(sc[b]).to_le_bytes();
+            let dst = &mut out[b * 34..(b + 1) * 34];
+            dst[0] = dh[0];
+            dst[1] = dh[1];
+            dst[2..34].copy_from_slice(&w_bytes[b * 32..(b + 1) * 32]);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+pub enum CompressedZp<'a> {
+    Symmetric(f32),
+    Float(&'a [f32], usize, usize),
+    PackedDim0(&'a [u8], usize),
+    PackedDim1(&'a [u8], usize),
+}
+
+pub fn dequant_compressed_packed_to_f32(
+    packed_bytes: &[u8],
+    scales: &[f32],
+    sc_rows: usize,
+    sc_cols: usize,
+    zp: CompressedZp<'_>,
+    g_idx: Option<&[i32]>,
+    rows: usize,
+    cols: usize,
+    bits: usize,
+    group_size: usize,
+) -> Vec<f32> {
+    if rows == 0 || cols == 0 {
+        return Vec::new();
+    }
+    let b = bits.clamp(1, 8);
+    let pack_factor = 32 / b;
+    let mask = ((1u32 << b) - 1) as u32;
+    let packed_cols = (cols + pack_factor - 1) / pack_factor;
+    let ng = sc_cols.max(1);
+    let gs = group_size.max(1);
+    let mut out = vec![0.0f32; rows * cols];
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16)
+        .max(1);
+    let rows_per_t = (rows + n_threads - 1) / n_threads;
+    std::thread::scope(|sc| {
+        for (ti, dst_chunk) in out.chunks_mut(rows_per_t * cols).enumerate() {
+            let r0 = ti * rows_per_t;
+            let rc = dst_chunk.len() / cols;
+            sc.spawn(move || {
+                for dr in 0..rc {
+                    let r = r0 + dr;
+                    let sr = if sc_rows <= 1 { 0 } else { r.min(sc_rows - 1) };
+                    let srow = &scales[sr * ng..(sr + 1) * ng];
+                    let prow = &packed_bytes[r * packed_cols * 4..(r + 1) * packed_cols * 4];
+                    let orow = &mut dst_chunk[dr * cols..(dr + 1) * cols];
+                    for c in 0..cols {
+                        let wi = c / pack_factor;
+                        let sh = (c % pack_factor) * b;
+                        let bo = wi * 4;
+                        let word = u32::from_le_bytes([prow[bo], prow[bo + 1], prow[bo + 2], prow[bo + 3]]);
+                        let q = ((word >> sh) & mask) as f32;
+                        let g = if let Some(gi) = g_idx {
+                            (gi[c].max(0) as usize).min(ng - 1)
+                        } else {
+                            (c / gs).min(ng - 1)
+                        };
+                        let z = match zp {
+                            CompressedZp::Symmetric(zv) => zv,
+                            CompressedZp::Float(zvals, zr, zc) => {
+                                let zri = if zr <= 1 { 0 } else { r.min(zr - 1) };
+                                let zci = if zc <= 1 { 0 } else { g.min(zc - 1) };
+                                zvals[zri * zc.max(1) + zci]
+                            }
+                            CompressedZp::PackedDim0(zb, z_ng) => {
+                                let zri = r / pack_factor;
+                                let zsh = (r % pack_factor) * b;
+                                let zci = g.min(z_ng.max(1) - 1);
+                                let zoff = (zri * z_ng.max(1) + zci) * 4;
+                                let zw = u32::from_le_bytes([zb[zoff], zb[zoff + 1], zb[zoff + 2], zb[zoff + 3]]);
+                                ((zw >> zsh) & mask) as f32
+                            }
+                            CompressedZp::PackedDim1(zb, z_pcols) => {
+                                let zwi = g / pack_factor;
+                                let zsh = (g % pack_factor) * b;
+                                let zoff = (r * z_pcols + zwi) * 4;
+                                let zw = u32::from_le_bytes([zb[zoff], zb[zoff + 1], zb[zoff + 2], zb[zoff + 3]]);
+                                ((zw >> zsh) & mask) as f32
+                            }
+                        };
+                        orow[c] = (q - z) * srow[g];
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+pub fn dequant_autogptq_to_f32(
+    qweight_bytes: &[u8],
+    scales: &[f32],
+    qzeros_bytes: Option<&[u8]>,
+    g_idx: Option<&[i32]>,
+    rows_out: usize,
+    cols_in: usize,
+    bits: usize,
+    group_size: usize,
+    zp_add: u32,
+) -> Vec<f32> {
+    if rows_out == 0 || cols_in == 0 {
+        return Vec::new();
+    }
+    let b = bits.clamp(1, 8);
+    let pack_factor = 32 / b;
+    let mask = ((1u32 << b) - 1) as u32;
+    let sym_zp = (1u32 << (b - 1)) as f32;
+    let ng = (scales.len() / rows_out.max(1)).max(1);
+    let gs = group_size.max(1);
+    let z_cols = (rows_out + pack_factor - 1) / pack_factor;
+    let mut out = vec![0.0f32; rows_out * cols_in];
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16)
+        .max(1);
+    let rows_per_t = (rows_out + n_threads - 1) / n_threads;
+    std::thread::scope(|sc| {
+        for (ti, dst_chunk) in out.chunks_mut(rows_per_t * cols_in).enumerate() {
+            let n0 = ti * rows_per_t;
+            let nc = dst_chunk.len() / cols_in;
+            sc.spawn(move || {
+                for dn in 0..nc {
+                    let n = n0 + dn;
+                    let orow = &mut dst_chunk[dn * cols_in..(dn + 1) * cols_in];
+                    for k in 0..cols_in {
+                        let wi = k / pack_factor;
+                        let sh = (k % pack_factor) * b;
+                        let qoff = (wi * rows_out + n) * 4;
+                        let qw = u32::from_le_bytes([
+                            qweight_bytes[qoff],
+                            qweight_bytes[qoff + 1],
+                            qweight_bytes[qoff + 2],
+                            qweight_bytes[qoff + 3],
+                        ]);
+                        let q = ((qw >> sh) & mask) as f32;
+                        let g = if let Some(gi) = g_idx {
+                            (gi[k].max(0) as usize).min(ng - 1)
+                        } else {
+                            (k / gs).min(ng - 1)
+                        };
+                        let z = if let Some(zb) = qzeros_bytes {
+                            let zwi = n / pack_factor;
+                            let zsh = (n % pack_factor) * b;
+                            let zoff = (g * z_cols + zwi) * 4;
+                            let zw = u32::from_le_bytes([zb[zoff], zb[zoff + 1], zb[zoff + 2], zb[zoff + 3]]);
+                            (((zw >> zsh) & mask) + zp_add) as f32
+                        } else {
+                            sym_zp
+                        };
+                        orow[k] = (q - z) * scales[g * rows_out + n];
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+pub fn dequant_autoawq_gemm_to_f32(
+    qweight_bytes: &[u8],
+    scales: &[f32],
+    qzeros_bytes: Option<&[u8]>,
+    rows_out: usize,
+    cols_in: usize,
+    bits: usize,
+    group_size: usize,
+) -> Vec<f32> {
+    if rows_out == 0 || cols_in == 0 {
+        return Vec::new();
+    }
+    const AWQ_INV_ORDER_4: [usize; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
+    let b = bits.clamp(1, 8);
+    let pack_factor = 32 / b;
+    let mask = ((1u32 << b) - 1) as u32;
+    let sym_zp = (1u32 << (b - 1)) as f32;
+    let ng = (scales.len() / rows_out.max(1)).max(1);
+    let gs = group_size.max(1);
+    let p_cols = (rows_out + pack_factor - 1) / pack_factor;
+    let mut out = vec![0.0f32; rows_out * cols_in];
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16)
+        .max(1);
+    let rows_per_t = (rows_out + n_threads - 1) / n_threads;
+    std::thread::scope(|sc| {
+        for (ti, dst_chunk) in out.chunks_mut(rows_per_t * cols_in).enumerate() {
+            let n0 = ti * rows_per_t;
+            let nc = dst_chunk.len() / cols_in;
+            sc.spawn(move || {
+                for dn in 0..nc {
+                    let n = n0 + dn;
+                    let wi = n / pack_factor;
+                    let lane = n % pack_factor;
+                    let sh = if b == 4 { AWQ_INV_ORDER_4[lane] * 4 } else { lane * b };
+                    let orow = &mut dst_chunk[dn * cols_in..(dn + 1) * cols_in];
+                    for k in 0..cols_in {
+                        let qoff = (k * p_cols + wi) * 4;
+                        let qw = u32::from_le_bytes([
+                            qweight_bytes[qoff],
+                            qweight_bytes[qoff + 1],
+                            qweight_bytes[qoff + 2],
+                            qweight_bytes[qoff + 3],
+                        ]);
+                        let q = ((qw >> sh) & mask) as f32;
+                        let g = (k / gs).min(ng - 1);
+                        let z = if let Some(zb) = qzeros_bytes {
+                            let zoff = (g * p_cols + wi) * 4;
+                            let zw = u32::from_le_bytes([zb[zoff], zb[zoff + 1], zb[zoff + 2], zb[zoff + 3]]);
+                            ((zw >> sh) & mask) as f32
+                        } else {
+                            sym_zp
+                        };
+                        orow[k] = (q - z) * scales[g * rows_out + n];
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+pub fn fwht_pow2_inplace(x: &mut [f32]) {
+    let n = x.len();
+    if n <= 1 || !n.is_power_of_two() {
+        return;
+    }
+    let mut len = 1usize;
+    while len < n {
+        let step = len << 1;
+        let mut i = 0usize;
+        while i < n {
+            for j in 0..len {
+                let a = x[i + j];
+                let b = x[i + j + len];
+                x[i + j] = a + b;
+                x[i + j + len] = a - b;
+            }
+            i += step;
+        }
+        len <<= 1;
+    }
+    let inv_sqrt = 1.0f32 / (n as f32).sqrt();
+    for v in x.iter_mut() {
+        *v *= inv_sqrt;
+    }
 }
 
 pub fn scale_q8_0_in_place(q8: &mut [u8], factor: f32) {
