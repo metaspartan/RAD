@@ -64,6 +64,12 @@ struct RadMtlStream {
 
 static id<MTLDevice> g_dev = nil;
 static id<MTLCommandQueue> g_queue = nil;
+static id g_res_set = nil;
+static std::mutex g_res_mtx;
+static size_t g_res_bytes = 0;
+static size_t g_res_limit = 0;
+static bool g_res_dirty = false;
+static bool g_res_all_covered = true;
 static id<MTLLibrary> g_lib = nil;
 static id<MTLLibrary> g_nax_lib = nil;
 static id<MTLBuffer> g_dummy_buf = nil;
@@ -166,6 +172,22 @@ static void init_impl() {
             abort();
         }
         g_queue = [g_dev newCommandQueue];
+        if (@available(macOS 15.0, *)) {
+            const char* res_env = getenv("RAD_MTL_RESIDENCY");
+            if (!res_env || strcmp(res_env, "0") != 0) {
+                MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+                rdesc.initialCapacity = 4096;
+                NSError* rerr = nil;
+                id<MTLResidencySet> rset = [g_dev newResidencySetWithDescriptor:rdesc error:&rerr];
+                if (rset) {
+                    [rset commit];
+                    [rset requestResidency];
+                    [g_queue addResidencySet:rset];
+                    g_res_set = rset;
+                    g_res_limit = (size_t)((double)g_dev.recommendedMaxWorkingSetSize * 0.90);
+                }
+            }
+        }
         g_dummy_buf = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
         memset(g_dummy_buf.contents, 0, 256);
         g_stage_buf = [g_dev newBufferWithLength:kStageBufSize options:MTLResourceStorageModeShared];
@@ -385,7 +407,19 @@ static void resolve_ptr(const void* ptr, __strong id<MTLBuffer>& out_buf, NSUInt
     abort();
 }
 
+static void flush_residency_if_dirty() {
+    if (@available(macOS 15.0, *)) {
+        if (!g_res_set) return;
+        std::lock_guard<std::mutex> rlk(g_res_mtx);
+        if (g_res_dirty) {
+            [(id<MTLResidencySet>)g_res_set commit];
+            g_res_dirty = false;
+        }
+    }
+}
+
 static void ensure_cmd(RadMtlStream* st) {
+    flush_residency_if_dirty();
     if (!st->cmd) {
         st->cmd = [g_queue commandBufferWithUnretainedReferences];
     }
@@ -633,7 +667,13 @@ void rad_mtl_dispatch_res(
         [st->enc setComputePipelineState:pso];
         st->last_pso = pso;
     }
-    if (nr > 0) {
+    bool skip_read_use = false;
+    if (@available(macOS 15.0, *)) {
+        if (g_res_set != nil && !res_write && g_res_all_covered) {
+            skip_read_use = true;
+        }
+    }
+    if (nr > 0 && !skip_read_use) {
         MTLResourceUsage u = res_write ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
         [st->enc useResources:rlist count:(NSUInteger)nr usage:u];
         if (res_write) {
@@ -970,6 +1010,18 @@ int hipMalloc(void** ptr, size_t size) {
         }
         void* p = buf.contents;
         uintptr_t base = reinterpret_cast<uintptr_t>(p);
+        if (@available(macOS 15.0, *)) {
+            if (g_res_set != nil) {
+                std::lock_guard<std::mutex> rlk(g_res_mtx);
+                if (g_res_bytes + alloc_sz <= g_res_limit) {
+                    [(id<MTLResidencySet>)g_res_set addAllocation:buf];
+                    g_res_bytes += alloc_sz;
+                    g_res_dirty = true;
+                } else {
+                    g_res_all_covered = false;
+                }
+            }
+        }
         std::lock_guard<std::mutex> lk(g_alloc_mtx);
         g_allocs.emplace(base + alloc_sz, BufEntry{base, alloc_sz, buf});
         *ptr = p;
@@ -987,6 +1039,15 @@ int hipFree(void* ptr) {
     std::lock_guard<std::mutex> lk(g_alloc_mtx);
     auto it = g_allocs.lower_bound(addr + 1);
     if (it != g_allocs.end() && it->second.base == addr) {
+        if (@available(macOS 15.0, *)) {
+            if (g_res_set != nil) {
+                std::lock_guard<std::mutex> rlk(g_res_mtx);
+                [(id<MTLResidencySet>)g_res_set removeAllocation:it->second.buf];
+                if (g_res_bytes >= it->second.len) g_res_bytes -= it->second.len;
+                else g_res_bytes = 0;
+                g_res_dirty = true;
+            }
+        }
         g_allocs.erase(it);
         g_alloc_gen.fetch_add(1, std::memory_order_release);
     }

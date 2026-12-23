@@ -2975,7 +2975,6 @@ pub(crate) fn run_standard_worker(
             let slot = &mut active[0];
             let adapt_tree = std::env::var("RAD_DSTREAMER_ADAPT_TREE").map(|v| v != "0").unwrap_or(true);
             let use_gdn_hybrid = reload_spec.dstreamer_window < 2
-                && !cfg!(target_os = "macos")
                 && engine.has_gdn()
                 && ds.has_tap_ring()
                 && ds.has_df2_selector()

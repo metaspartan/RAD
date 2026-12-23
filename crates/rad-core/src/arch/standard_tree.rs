@@ -406,6 +406,7 @@ impl StandardLlm {
             multi_verify_failed: Vec::new(),
             chain_meta_len: 0,
             draft_done_ev: {
+                #[allow(unused_mut)]
                 let mut ev: rad_hip::HipEvent = std::ptr::null_mut();
                 #[cfg(not(target_os = "macos"))]
                 unsafe { let _ = rad_hip::hipEventCreateWithFlags(&mut ev, 2); }
@@ -607,8 +608,7 @@ impl StandardLlm {
                 StdAttn::Gdn(g) => g.head_dim == 128 && g.d_conv == 4,
                 _ => true,
             });
-        let can_roll_b1 = !cfg!(target_os = "macos")
-            && all_gdn_roll
+        let can_roll_b1 = all_gdn_roll
             && (is_linear_chain || b <= 64)
             && std::env::var("RAD_GDN_B1_ROLL").map(|v| v != "0").unwrap_or(true);
         let max_b_allowed = if is_linear_chain && (!has_gdn || can_roll_b1) { 256 } else { 64 };

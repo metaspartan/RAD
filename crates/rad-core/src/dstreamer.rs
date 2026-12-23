@@ -975,7 +975,7 @@ impl DStreamerDrafter {
             } else {
                 0.0
             };
-            let default_tree_b = if !cfg!(target_os = "macos") && target.has_gdn() && n_mask == 8 {
+            let default_tree_b = if target.has_gdn() && n_mask == 8 {
                 8usize
             } else {
                 0usize
@@ -3901,7 +3901,6 @@ impl DStreamerDrafter {
             };
             let mut m_conv_fused = false;
             let can_fuse_mconv = has_mconv
-                && !cfg!(target_os = "macos")
                 && l.down_proj.fmt == LinearFormat::Q4_0
                 && l.down_proj.bias.is_none()
                 && l.down_proj.lora.is_empty()
@@ -4275,7 +4274,7 @@ impl DStreamerDrafter {
         let run_b = if slim_draft && sel_k < b { sel_k } else { b };
         let gkey = (seq, run_b, df2_graph_mode, sel_k);
         let tkey = target.tok_embd_ptr() ^ (df2_graph_mode << 48) ^ (sel_k << 40);
-        if !cfg!(target_os = "macos") && !no_graph && !self.df2_graph_failed.get(&gkey).copied().unwrap_or(false) {
+        if !no_graph && !self.df2_graph_failed.get(&gkey).copied().unwrap_or(false) {
             if self.df2_graphs.get(&gkey).map(|(tk, _)| *tk != tkey).unwrap_or(false) {
                 self.df2_graphs.remove(&gkey);
                 self.df2_graph_warmed.remove(&gkey);

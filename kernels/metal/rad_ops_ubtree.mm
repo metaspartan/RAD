@@ -258,12 +258,55 @@ int rad_llm_gdn_recur_chain_multi(hipStream_t s, const float* qkv_raw, const flo
         conv_ptrs, ssm_ptrs, offsets, lengths, out, conv_dim, d_conv, n_k_heads, n_v_heads, head_dim, n_users, eps);
 }
 
+struct UbtGdnConvRollParams {
+    int conv_dim4;
+    int b_cnt;
+    int has_prev;
+};
+
+struct UbtGdnRecurRollParams {
+    int n_k_heads;
+    int n_v_heads;
+    int head_dim;
+    int b_cnt;
+    int has_prev;
+    float eps;
+};
+
 int rad_llm_gdn_recur_tree_roll(
-    hipStream_t, const float*, const float*, const float*, const float*, const int*, const int*,
-    const float*, const float*, float*, const float*, const float*, const float*,
-    const float*, const float*, const float*, float*, float*, float*, const int*,
-    float*, int, int, int, int, int, int, float) {
-    return 1;
+    hipStream_t s,
+    const float* prev_qkv_raw, const float* prev_qkv_conv, const float* prev_alpha, const float* prev_beta,
+    const int* d_prev_path, const int* d_prev_nacc,
+    const float* qkv_raw, const float* conv_w, float* qkv_conv,
+    const float* z, const float* alpha, const float* beta,
+    const float* ssm_a, const float* ssm_dt, const float* ssm_norm,
+    float* conv_state, float* ssm_state, float* tree_ssm,
+    const int* d_tree_parent, float* out,
+    int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int b, float eps)
+{
+    if (head_dim != 128 || d_conv != 4 || (conv_dim & 3) != 0 || b <= 0 || b > 64 || !out) return 1;
+    int has_prev = (prev_qkv_raw && prev_qkv_conv && prev_alpha && prev_beta && d_prev_path && d_prev_nacc) ? 1 : 0;
+    int cd4 = conv_dim >> 2;
+    UbtGdnConvRollParams pc{cd4, b, has_prev};
+    const void* bc[8] = {
+        has_prev ? prev_qkv_raw : qkv_raw,
+        has_prev ? d_prev_path : d_tree_parent,
+        has_prev ? d_prev_nacc : d_tree_parent,
+        qkv_raw, conv_w, conv_state, d_tree_parent, qkv_conv
+    };
+    rad_mtl_dispatch(s, "mtl_llm_gdn_conv_silu_tree_roll_f4", ubt_cdiv(cd4, 128), 1, 1, 128, 1, 1, bc, 8, &pc, sizeof(pc));
+    int hd_arg = ubt_mtl_gdn_state_f16() ? -128 : 128;
+    UbtGdnRecurRollParams pr{n_k_heads, n_v_heads, hd_arg, b, has_prev, eps};
+    const void* br[16] = {
+        has_prev ? prev_qkv_conv : qkv_conv,
+        has_prev ? prev_alpha : alpha,
+        has_prev ? prev_beta : beta,
+        has_prev ? d_prev_path : d_tree_parent,
+        has_prev ? d_prev_nacc : d_tree_parent,
+        qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_state, tree_ssm, d_tree_parent, out
+    };
+    rad_mtl_dispatch(s, "mtl_llm_gdn_recur_norm_gate_tree_roll_128", (uint32_t)n_v_heads, 1, 1, 512, 1, 1, br, 16, &pr, sizeof(pr));
+    return 0;
 }
 
 struct UbtGdnAllHost {
