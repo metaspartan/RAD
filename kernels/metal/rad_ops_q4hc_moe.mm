@@ -1401,9 +1401,8 @@ int rad_llm_hc_up_collapse_q4(hipStream_t s, const uint8_t* w_up, const void* xq
     }
     if (!xh) xh = rad_mtl_ensure_xf16_for_xq(s, xq, low_rank, b);
     if (!xh) return 1;
-    const void* bufs[5] = {w_up, xh, (b <= 16 && norm_h != nullptr) ? norm_h : (const void*)norm_buf, dst, dst_h};
+    const void* bufs[5] = {w_up, xh, norm_buf, dst, dst_h};
     if (b <= 16) {
-        if (norm_h != nullptr) p.write_q8 |= 4;
         rad_mtl_dispatch(s, "mtl_nax_hc_up_collapse_q4_tp_b4", qm_cdiv(n_embd, 32), qm_cdiv(b, 4), 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
     } else {
         rad_mtl_dispatch(s, "mtl_nax_hc_up_collapse_q4_tp_b64", qm_cdiv(n_embd, 32), qm_cdiv(b, 32), 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
