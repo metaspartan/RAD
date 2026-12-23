@@ -10,6 +10,121 @@ struct UbtGqaTreeParams {
     int n_splits;
 };
 
+kernel void mtl_llm_gqa_tree_splitk_dpos(
+    const device float* q [[buffer(0)]],
+    const device half* kc [[buffer(1)]],
+    const device half* vc [[buffer(2)]],
+    const device ulong* d_tree_anc [[buffer(3)]],
+    const device int* d_pos0 [[buffer(4)]],
+    device float* sk_m [[buffer(5)]],
+    device float* sk_l [[buffer(6)]],
+    device float* sk_o [[buffer(7)]],
+    constant UbtGqaTreeParams& p [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int kh = int(tgid.x);
+    int sp = int(tgid.z);
+    int gqa = p.n_head / p.n_head_kv;
+    int total_q = gqa * p.b_cnt;
+    int wid = int(tid >> 5);
+    int lane = int(tid & 31u);
+    int qi = int(tgid.y) * 8 + wid;
+    bool active = (kh < p.n_head_kv && qi < total_q);
+    int t = active ? (qi / gqa) : 0;
+    int h = active ? (kh * gqa + (qi % gqa)) : 0;
+    int pos0 = d_pos0[0];
+    int end_all = pos0 + p.b_cnt;
+    int start_all = (p.swa_window > 0 && end_all > p.swa_window) ? (end_all - p.swa_window) : 0;
+    int span = end_all - start_all;
+    int chunk = (span + p.n_splits - 1) / p.n_splits;
+    int s_beg = start_all + sp * chunk;
+    int s_end = min(end_all, s_beg + chunk);
+    const float LOG2E = 1.4426950408889634f;
+    float scale = rsqrt(float(p.dh)) * (p.softcap > 0.0f ? 1.0f : LOG2E);
+    ulong anc = (active && p.has_anc != 0) ? d_tree_anc[t] : ~0ul;
+
+    int d_per_lane = (p.dh + 31) >> 5;
+    float q_reg[8];
+    float o_reg[8];
+    if (active) {
+        const device float* qh = q + (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(p.dh);
+        for (int i = 0; i < d_per_lane; ++i) {
+            int d = lane + i * 32;
+            q_reg[i] = (d < p.dh) ? (qh[d] * scale) : 0.0f;
+            o_reg[i] = 0.0f;
+        }
+    }
+
+    threadgroup half sm_k[8 * 256];
+    threadgroup half sm_v[8 * 256];
+
+    float m_loc = -1e30f;
+    float l_loc = 0.0f;
+    for (int s0 = s_beg; s0 < s_end; s0 += 8) {
+        int s_load = s0 + wid;
+        if (s_load < s_end) {
+            ulong off = (ulong(s_load) * ulong(p.n_head_kv) + ulong(kh)) * ulong(p.dh);
+            for (int d = lane; d < p.dh; d += 32) {
+                sm_k[wid * 256 + d] = kc[off + ulong(d)];
+                sm_v[wid * 256 + d] = vc[off + ulong(d)];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            int tile_n = s_end - s0;
+            if (tile_n > 8) tile_n = 8;
+            for (int k = 0; k < tile_n; ++k) {
+                int s = s0 + k;
+                if (s >= pos0) {
+                    int j = s - pos0;
+                    if (((anc >> uint(j)) & 1ul) == 0ul) continue;
+                }
+                const threadgroup half* kp = sm_k + k * 256;
+                const threadgroup half* vp = sm_v + k * 256;
+                float dot = 0.0f;
+                for (int i = 0; i < d_per_lane; ++i) {
+                    int d = lane + i * 32;
+                    if (d < p.dh) dot = fma(q_reg[i], float(kp[d]), dot);
+                }
+                dot = simd_sum(dot);
+                if (p.softcap > 0.0f) dot = p.softcap * tanh(dot / p.softcap) * LOG2E;
+                if (dot > m_loc) {
+                    float eo = exp2(m_loc - dot);
+                    l_loc = fma(l_loc, eo, 1.0f);
+                    m_loc = dot;
+                    for (int i = 0; i < d_per_lane; ++i) {
+                        int d = lane + i * 32;
+                        float vv = (d < p.dh) ? float(vp[d]) : 0.0f;
+                        o_reg[i] = fma(o_reg[i], eo, vv);
+                    }
+                } else {
+                    float ec = exp2(dot - m_loc);
+                    l_loc += ec;
+                    for (int i = 0; i < d_per_lane; ++i) {
+                        int d = lane + i * 32;
+                        float vv = (d < p.dh) ? float(vp[d]) : 0.0f;
+                        o_reg[i] = fma(ec, vv, o_reg[i]);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (active) {
+        ulong sidx = (ulong(t) * ulong(p.n_head) + ulong(h)) * ulong(p.n_splits) + ulong(sp);
+        if (lane == 0) {
+            sk_m[sidx] = m_loc;
+            sk_l[sidx] = l_loc;
+        }
+        device float* op = sk_o + sidx * ulong(p.dh);
+        for (int i = 0; i < d_per_lane; ++i) {
+            int d = lane + i * 32;
+            if (d < p.dh) op[d] = o_reg[i];
+        }
+    }
+}
+
 kernel void mtl_llm_gqa_tree_splitk(
     const device float* q [[buffer(0)]],
     const device half* kc [[buffer(1)]],
