@@ -579,6 +579,11 @@ void rad_mtl_sync(hipStream_t stream) {
         }
         if (cb) {
             [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) {
+                fprintf(stderr, "[rad-metal] command buffer error: %s\n",
+                        cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+                fflush(stderr);
+            }
         }
     }
 }

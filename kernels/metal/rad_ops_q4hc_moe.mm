@@ -631,7 +631,7 @@ static bool q4hc_get_moe_w8(hipStream_t s, const uint8_t* w, int total_rows, int
     size_t cap = (tot_b > (24ULL << 30)) ? (tot_b - (24ULL << 30)) : (36ULL << 30);
     size_t max_cap = (tot_b >= (96ULL << 30)) ? (56ULL << 30) : (48ULL << 30);
     if (cap > max_cap) cap = max_cap;
-    size_t min_free = env_force_w8 ? (12ULL << 30) : ((tot_b >= (96ULL << 30) && g_q4hc_w8_bytes == 0) ? (20ULL << 30) : (12ULL << 30));
+    size_t min_free = env_force_w8 ? (16ULL << 30) : ((tot_b >= (96ULL << 30) && g_q4hc_w8_bytes == 0) ? (44ULL << 30) : (18ULL << 30));
     if (g_q4hc_w8_bytes + need <= cap && free_b > need + min_free) {
         void* wi8 = nullptr;
         void* sw = nullptr;

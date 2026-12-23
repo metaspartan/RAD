@@ -2255,7 +2255,9 @@ static inline float mtl_dsv41_tg_sum256(float v, threadgroup float* sm, uint tid
         sm[0] = tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return sm[0];
+    float res = sm[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
 }
 
 kernel void mtl_dsv41_mhc_pre_mix(
