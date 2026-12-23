@@ -349,14 +349,17 @@ int rad_dflash2_rmsnorm_q8_pred_multi(hipStream_t s, const float* x, const float
 
 int rad_dflash2_qkv_q4(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k_out, float* v_out, int k_dim, int q_dim, int kv_dim, int b) {
     Df2QkvParams p{k_dim, q_dim, kv_dim, b};
-    if (rad_mtl_has_nax() && b >= 2 && (k_dim & 31) == 0 && (q_dim & 31) == 0 && (kv_dim & 31) == 0
-        && rad_mtl_is_tp_q4(wq) && rad_mtl_is_tp_q4(wk) && rad_mtl_is_tp_q4(wv)) {
-        void* xh = rad_mtl_find_xf16_slot(xq);
-        if (xh != nullptr) {
-            const void* fbufs[7] = {wq, wk, wv, xh, q, k_out, v_out};
-            rad_mtl_dispatch(s, "mtl_nax_dflash2_qkv_q4_tp_f16", cdiv(q_dim + 2 * kv_dim, 32), cdiv(b, 16), 1, 64, 1, 1, fbufs, 7, &p, sizeof(p));
-            return 0;
+    if (rad_mtl_is_tp_q4(wq) || rad_mtl_is_tp_q4(wk) || rad_mtl_is_tp_q4(wv)) {
+        if (rad_mtl_has_nax() && b >= 2 && (k_dim & 31) == 0 && (q_dim & 31) == 0 && (kv_dim & 31) == 0
+            && rad_mtl_is_tp_q4(wq) && rad_mtl_is_tp_q4(wk) && rad_mtl_is_tp_q4(wv)) {
+            void* xh = rad_mtl_find_xf16_slot(xq);
+            if (xh != nullptr) {
+                const void* fbufs[7] = {wq, wk, wv, xh, q, k_out, v_out};
+                rad_mtl_dispatch(s, "mtl_nax_dflash2_qkv_q4_tp_f16", cdiv(q_dim + 2 * kv_dim, 32), cdiv(b, 16), 1, 64, 1, 1, fbufs, 7, &p, sizeof(p));
+                return 0;
+            }
         }
+        return 1;
     }
     const void* bufs[7] = {wq, wk, wv, xq, q, k_out, v_out};
     if (b >= 3 && rad_mtl_has_nax() && (k_dim & 31) == 0 && (q_dim & 31) == 0 && (kv_dim & 31) == 0) {
@@ -375,15 +378,18 @@ int rad_dflash2_kv_q4(hipStream_t s, const uint8_t* wk, const uint8_t* wv, const
 
 int rad_dflash2_gu_swiglu_q8(hipStream_t s, const uint8_t* wg, const uint8_t* wu, const void* xq, void* out_q8, int n_ff, int k_dim, int b) {
     Df2GuParams p{n_ff, k_dim, b};
-    if (rad_mtl_has_nax() && b >= 2 && (k_dim & 31) == 0 && (n_ff & 31) == 0
-        && rad_mtl_is_tp_q4(wg) && rad_mtl_is_tp_q4(wu)) {
-        void* xh = rad_mtl_find_xf16_slot(xq);
-        if (xh != nullptr) {
-            void* oh = rad_mtl_alloc_xf16_slot(out_q8, (size_t)(b + 64) * (size_t)n_ff * 2u);
-            const void* fbufs[4] = {wg, wu, xh, oh};
-            rad_mtl_dispatch(s, "mtl_nax_dflash2_gu_swiglu_q4_tp_f16", cdiv(n_ff, 32), cdiv(b, 16), 1, 128, 1, 1, fbufs, 4, &p, sizeof(p));
-            return 0;
+    if (rad_mtl_is_tp_q4(wg) || rad_mtl_is_tp_q4(wu)) {
+        if (rad_mtl_has_nax() && b >= 2 && (k_dim & 31) == 0 && (n_ff & 31) == 0
+            && rad_mtl_is_tp_q4(wg) && rad_mtl_is_tp_q4(wu)) {
+            void* xh = rad_mtl_find_xf16_slot(xq);
+            if (xh != nullptr) {
+                void* oh = rad_mtl_alloc_xf16_slot(out_q8, (size_t)(b + 64) * (size_t)n_ff * 2u);
+                const void* fbufs[4] = {wg, wu, xh, oh};
+                rad_mtl_dispatch(s, "mtl_nax_dflash2_gu_swiglu_q4_tp_f16", cdiv(n_ff, 32), cdiv(b, 16), 1, 128, 1, 1, fbufs, 4, &p, sizeof(p));
+                return 0;
+            }
         }
+        return 1;
     }
     rad_mtl_invalidate_xf16(out_q8);
     const void* bufs[4] = {wg, wu, xq, out_q8};
@@ -399,13 +405,16 @@ int rad_dflash2_proj_conv_add_q4(hipStream_t s, const uint8_t* w, const void* xq
     int bs = (side >> 8) ? (side >> 8) : 8;
     int s_clean = side & 1;
     Df2ProjConvAddParams p{n_embd, k_dim, group_size, s_clean, b, bs};
-    if (rad_mtl_has_nax() && b >= 2 && (k_dim & 31) == 0 && (n_embd & 31) == 0 && rad_mtl_is_tp_q4(w)) {
-        void* xh = rad_mtl_find_xf16_slot(xq);
-        if (xh != nullptr) {
-            const void* fbufs[5] = {w, xh, dynamic, base_kernel, x_inout};
-            rad_mtl_dispatch(s, "mtl_nax_dflash2_proj_conv_add_q4_tp_f16", cdiv(n_embd, 32), cdiv(b, 16), 1, 128, 1, 1, fbufs, 5, &p, sizeof(p));
-            return 0;
+    if (rad_mtl_is_tp_q4(w)) {
+        if (rad_mtl_has_nax() && b >= 2 && (k_dim & 31) == 0 && (n_embd & 31) == 0) {
+            void* xh = rad_mtl_find_xf16_slot(xq);
+            if (xh != nullptr) {
+                const void* fbufs[5] = {w, xh, dynamic, base_kernel, x_inout};
+                rad_mtl_dispatch(s, "mtl_nax_dflash2_proj_conv_add_q4_tp_f16", cdiv(n_embd, 32), cdiv(b, 16), 1, 128, 1, 1, fbufs, 5, &p, sizeof(p));
+                return 0;
+            }
         }
+        return 1;
     }
     const void* bufs[5] = {w, xq, dynamic, base_kernel, x_inout};
     if (b >= 3 && rad_mtl_has_nax() && (k_dim & 31) == 0 && (n_embd & 31) == 0) {
