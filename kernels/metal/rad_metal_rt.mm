@@ -34,6 +34,7 @@ struct MtlOp {
     id<MTLBuffer> bufs[24];
     NSUInteger offs[24];
     uint8_t params[512];
+    std::vector<uint8_t> ext_params;
     size_t params_size;
     size_t tg_mem_bytes;
     id<MTLBuffer> blit_src;
@@ -43,6 +44,8 @@ struct MtlOp {
     size_t blit_bytes;
     id<MTLBuffer> ind_buf;
     NSUInteger ind_off;
+    std::vector<id<MTLBuffer>> res_bufs;
+    int res_write = 0;
 };
 
 struct RadMtlGraph {
@@ -484,11 +487,21 @@ static void encode_op(RadMtlStream* st, const MtlOp& op) {
             [st->enc setComputePipelineState:op.pso];
             st->last_pso = op.pso;
         }
+        if (!op.res_bufs.empty()) {
+            MTLResourceUsage u = op.res_write ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
+            [st->enc useResources:(const __unsafe_unretained id<MTLResource>*)op.res_bufs.data()
+                            count:(NSUInteger)op.res_bufs.size()
+                            usage:u];
+            if (op.res_write) {
+                [st->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+        }
         if (op.n_bufs > 0) {
             [st->enc setBuffers:op.bufs offsets:op.offs withRange:NSMakeRange(0, (NSUInteger)op.n_bufs)];
         }
         if (op.params_size > 0) {
-            [st->enc setBytes:op.params length:op.params_size atIndex:(NSUInteger)op.n_bufs];
+            const void* pdata = op.ext_params.empty() ? (const void*)op.params : (const void*)op.ext_params.data();
+            [st->enc setBytes:pdata length:op.params_size atIndex:(NSUInteger)op.n_bufs];
         }
         if (op.tg_mem_bytes > 0) {
             [st->enc setThreadgroupMemoryLength:op.tg_mem_bytes atIndex:0];
@@ -500,6 +513,9 @@ static void encode_op(RadMtlStream* st, const MtlOp& op) {
         } else {
             [st->enc dispatchThreadgroups:MTLSizeMake(op.gx, op.gy, op.gz)
                     threadsPerThreadgroup:MTLSizeMake(op.tx, op.ty, op.tz)];
+        }
+        if (op.res_write && !op.res_bufs.empty()) {
+            [st->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
     } else if (op.kind == 1) {
         ensure_blit_enc(st);
@@ -649,6 +665,49 @@ void rad_mtl_dispatch_res(
         if (rb) rlist[nr++] = rb;
     }
     std::lock_guard<std::recursive_mutex> slk(st->mtx);
+    bool skip_read_use = false;
+    if (@available(macOS 15.0, *)) {
+        if (g_res_set != nil && !res_write && g_res_all_covered) {
+            skip_read_use = true;
+        }
+    }
+    if (st->capturing && st->cap_graph) {
+        MtlOp op;
+        op.kind = 0;
+        op.name = kernel_name;
+        op.pso = get_pso(kernel_name);
+        op.gx = gx; op.gy = gy; op.gz = gz;
+        op.tx = tx; op.ty = ty; op.tz = tz;
+        op.n_bufs = n_bufs;
+        for (int i = 0; i < n_bufs; ++i) {
+            resolve_ptr(bufs[i], op.bufs[i], op.offs[i]);
+        }
+        op.params_size = params_size;
+        if (params && params_size > 0) {
+            if (params_size <= sizeof(op.params)) {
+                memcpy(op.params, params, params_size);
+            } else {
+                const uint8_t* pb = static_cast<const uint8_t*>(params);
+                op.ext_params.assign(pb, pb + params_size);
+            }
+        }
+        op.tg_mem_bytes = 0;
+        op.ind_buf = nil;
+        op.ind_off = 0;
+        op.res_write = res_write;
+        if (nr > 0 && !skip_read_use) {
+            op.res_bufs.reserve((size_t)cap_r);
+            for (int i = 0; i < cap_r; ++i) {
+                id<MTLBuffer> rb = nil;
+                NSUInteger ro = 0;
+                if (try_resolve_ptr(res_ptrs[i], rb, ro) && rb) {
+                    op.res_bufs.push_back(rb);
+                }
+            }
+        }
+        st->cap_graph->ops.push_back(std::move(op));
+        return;
+    }
     if (g_profile == 1) {
         @autoreleasepool {
             end_all_enc(st);
@@ -666,12 +725,6 @@ void rad_mtl_dispatch_res(
     if (st->last_pso != pso) {
         [st->enc setComputePipelineState:pso];
         st->last_pso = pso;
-    }
-    bool skip_read_use = false;
-    if (@available(macOS 15.0, *)) {
-        if (g_res_set != nil && !res_write && g_res_all_covered) {
-            skip_read_use = true;
-        }
     }
     if (nr > 0 && !skip_read_use) {
         MTLResourceUsage u = res_write ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;

@@ -763,8 +763,7 @@ impl StandardLlm {
         }
         let all_moe_gpu = self.layers.iter().all(|l| !matches!(l.ffn, StdFfn::Moe(_)));
         let screen_in_body = sample_cfg.is_none() && self.can_screen_lm_head(b);
-        let can_graph = !cfg!(target_os = "macos")
-            && self.tp_world <= 1
+        let can_graph = self.tp_world <= 1
             && (b <= 32 || b == 48 || b == 64)
             && !has_shortconv
             && all_moe_gpu
@@ -911,8 +910,7 @@ impl StandardLlm {
                 StdAttn::Gdn(g) => g.head_dim == 128 && g.d_conv == 4,
                 _ => true,
             });
-        let can_roll_b1 = !cfg!(target_os = "macos")
-            && all_gdn_roll
+        let can_roll_b1 = all_gdn_roll
             && std::env::var("RAD_GDN_B1_ROLL").map(|v| v != "0").unwrap_or(true);
         self.ensure_tree_state(b)?;
         let owned_taps: Vec<usize> = if target_layer_ids.is_empty() && !self.anchor_tap_layers.is_empty() {
@@ -1010,8 +1008,7 @@ impl StandardLlm {
         };
         let all_moe_gpu = self.layers.iter().all(|l| !matches!(l.ffn, StdFfn::Moe(_)));
         let screen_in_body = sample_cfg.is_none() && self.can_screen_lm_head(b);
-        let can_graph = !cfg!(target_os = "macos")
-            && self.tp_world <= 1
+        let can_graph = self.tp_world <= 1
             && all_moe_gpu
             && std::env::var("RAD_STD_NO_GRAPH").map(|v| v != "1").unwrap_or(true);
         let short_qsa = self.qsa.as_ref().map(|q| pos0 + b <= q.top_k_blocks * q.kpool).unwrap_or(false);

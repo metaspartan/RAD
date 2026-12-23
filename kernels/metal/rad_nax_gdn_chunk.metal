@@ -1465,13 +1465,20 @@ kernel void mtl_nax_llm_moe_gu_act_sorted_n64_q4_tp(
             acc0[e] = 0.0f;
             acc1[e] = 0.0f;
         }
-        if (rvalid) {
+        if (rvalid && nblk > 0) {
+            const device uchar* bp = tbase;
+            uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
+            half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
             for (int b = 0; b < nblk; ++b) {
-                const device uchar* bp = tbase + ulong(b) * 576ul;
-                uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
-                half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 half d[4] = {dw.x, dw.y, dw.z, dw.w};
+                uint4 wv_n;
+                half4 dw_n;
+                if (b + 1 < nblk) {
+                    const device uchar* bpn = tbase + ulong(b + 1) * 576ul;
+                    wv_n = reinterpret_cast<const device uint4*>(bpn)[lane];
+                    dw_n = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
+                }
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     half4 dv = half4(d[q]);
@@ -1488,6 +1495,8 @@ kernel void mtl_nax_llm_moe_gu_act_sorted_n64_q4_tp(
                     auto sA1 = tA.slice(b * 32, cur + 16);
                     op.run(sA1, ct_b, acc1);
                 }
+                wv = wv_n;
+                dw = dw_n;
             }
         }
         acc0.store(tS);
@@ -1572,13 +1581,20 @@ kernel void mtl_nax_llm_moe_dn_sorted_n128_q4_tp(
             acc0[e] = 0.0f;
             acc1[e] = 0.0f;
         }
-        if (rvalid) {
+        if (rvalid && nblk > 0) {
+            const device uchar* bp = tbase;
+            uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
+            half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
             for (int b = 0; b < nblk; ++b) {
-                const device uchar* bp = tbase + ulong(b) * 576ul;
-                uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
-                half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 half d[4] = {dw.x, dw.y, dw.z, dw.w};
+                uint4 wv_n;
+                half4 dw_n;
+                if (b + 1 < nblk) {
+                    const device uchar* bpn = tbase + ulong(b + 1) * 576ul;
+                    wv_n = reinterpret_cast<const device uint4*>(bpn)[lane];
+                    dw_n = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
+                }
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     half4 dv = half4(d[q]);
@@ -1595,6 +1611,8 @@ kernel void mtl_nax_llm_moe_dn_sorted_n128_q4_tp(
                     auto sA1 = tA.slice(b * 32, cur + 16);
                     op.run(sA1, ct_b, acc1);
                 }
+                wv = wv_n;
+                dw = dw_n;
             }
         }
         acc0.store(tS);
