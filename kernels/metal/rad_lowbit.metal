@@ -1682,6 +1682,7 @@ kernel void mtl_rad_llm_post_res_rmsnorm_fwht(
     device float4* yr4 = reinterpret_cast<device float4*>(rot_out + ulong(row) * ulong(p.n));
 
     threadgroup float sm_r[8];
+    threadgroup float sm_inv;
     threadgroup float4 sm4[5 * 256];
     float4 c_reg[8];
     float sq_c = 0.0f;
@@ -1700,10 +1701,11 @@ kernel void mtl_rad_llm_post_res_rmsnorm_fwht(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid == 0u) {
                 float tot = (sm_r[0] + sm_r[1]) + (sm_r[2] + sm_r[3]) + (sm_r[4] + sm_r[5]) + (sm_r[6] + sm_r[7]);
-                sm_r[0] = rsqrt(tot / float(p.n) + p.eps);
+                float peps = (p.has_post == 2) ? 1e-8f : p.eps;
+                sm_inv = rsqrt(tot / float(p.n) + peps);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float inv_d = sm_r[0];
+            float inv_d = sm_inv;
             float4 off4(p.offset);
             for (int blk = 0; blk < nblk; ++blk) {
                 int idx = blk * 256 + int(tid);

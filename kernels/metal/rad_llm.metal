@@ -1350,6 +1350,7 @@ kernel void mtl_rad_llm_post_res_rmsnorm_q8(
     device const float* dr = delta + ulong(row) * ulong(p.n);
     device float* nr = norm_out + ulong(row) * ulong(p.n);
     threadgroup float sm[8];
+    threadgroup float sm_inv;
 
     if ((p.n & 31) == 0 && p.n <= 8192) {
         int n4 = p.n >> 2;
@@ -1377,10 +1378,10 @@ kernel void mtl_rad_llm_post_res_rmsnorm_q8(
                 if (tid == 0u) {
                     float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]) + (sm[4] + sm[5]) + (sm[6] + sm[7]);
                     float peps = (p.has_post == 2) ? 1e-8f : p.eps;
-                    sm[0] = rsqrt(tot / float(p.n) + peps);
+                    sm_inv = rsqrt(tot / float(p.n) + peps);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                float inv_d = sm[0];
+                float inv_d = sm_inv;
                 float4 off4(p.offset);
                 k_it = 0;
                 for (int i = int(tid); i < n4; i += 256, ++k_it) {
@@ -1409,10 +1410,10 @@ kernel void mtl_rad_llm_post_res_rmsnorm_q8(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {
             float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]) + (sm[4] + sm[5]) + (sm[6] + sm[7]);
-            sm[0] = rsqrt(tot / float(p.n) + p.eps);
+            sm_inv = rsqrt(tot / float(p.n) + p.eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv_c = sm[0];
+        float inv_c = sm_inv;
         float4 off4(p.offset);
         device q8_1_blk* qr = q8_out + ulong(row) * ulong(nblk);
         k_it = 0;
@@ -1452,10 +1453,10 @@ kernel void mtl_rad_llm_post_res_rmsnorm_q8(
                 float tot = 0.0f;
                 for (int k = 0; k < 8; ++k) tot += sm[k];
                 float peps = (p.has_post == 2) ? 1e-8f : p.eps;
-                sm[0] = rsqrt(tot / float(p.n) + peps);
+                sm_inv = rsqrt(tot / float(p.n) + peps);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float inv_d = sm[0];
+            float inv_d = sm_inv;
             for (int i = int(tid); i < p.n; i += 256) {
                 float c = cr[i] + dr[i] * inv_d * (post_w[i] + p.offset);
                 cr[i] = c;
@@ -1481,10 +1482,10 @@ kernel void mtl_rad_llm_post_res_rmsnorm_q8(
     if (tid == 0u) {
         float tot = 0.0f;
         for (int k = 0; k < 8; ++k) tot += sm[k];
-        sm[0] = rsqrt(tot / float(p.n) + p.eps);
+        sm_inv = rsqrt(tot / float(p.n) + p.eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv_c = sm[0];
+    float inv_c = sm_inv;
 
     if (p.write_q8 != 0 && (p.n & 31) == 0) {
         int nblk = p.n >> 5;

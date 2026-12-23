@@ -167,7 +167,7 @@ kernel void mtl_b1_router_and_q8(
     float d = amax / 127.0f;
     float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     int qi = clamp(int(rint(v * id)), -127, 127);
-    float s = simd_sum(v);
+    int s = simd_sum(qi);
     device char* dst_q = reinterpret_cast<device char*>(xq_out[blk].q);
     dst_q[lane] = char(qi);
     if (lane == 0u) {

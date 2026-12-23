@@ -1060,7 +1060,7 @@ kernel void mtl_rad_llm_elem_gate_mul_q8_b1(
     float d = amax / 127.0f;
     float id = d > 0.0f ? (1.0f / d) : 0.0f;
     int qi = clamp(int(rint(ov * id)), -127, 127);
-    float s = simd_sum(float(qi) * d);
+    int s = simd_sum(qi);
     device q8_1_blk* out = dst_q8 + ulong(blk);
     if (lane == 0u) {
         out->d = d;

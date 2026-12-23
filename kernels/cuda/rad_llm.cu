@@ -50,7 +50,9 @@ static __device__ __forceinline__ float llm_block_sum256(float v, float* sm) {
         sm[0] = tot;
     }
     __syncthreads();
-    return sm[0];
+    float res = sm[0];
+    __syncthreads();
+    return res;
 }
 
 extern "C" __global__ void rad_llm_embed_lookup_k(
@@ -1292,7 +1294,8 @@ extern "C" __global__ void rad_llm_post_res_rmsnorm_q8_k(
                 sq_d = fmaf(dv, dv, sq_d);
             }
             float tot_d = llm_block_sum256(sq_d, sm);
-            float inv_d = rsqrtf(tot_d / (float)n + eps);
+            float peps = (has_post == 2) ? 1e-8f : eps;
+            float inv_d = rsqrtf(tot_d / (float)n + peps);
             for (int i = tid; i < n; i += 256) {
                 float c = cr[i] + dr[i] * inv_d * (post_w[i] + offset);
                 cr[i] = c;
