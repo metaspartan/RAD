@@ -1547,14 +1547,22 @@ kernel void mtl_nax_hc_up_collapse_q4_tp_b4(
         int row = row_base + int(lane);
         ulong base = ulong(tg) * ulong(p.hc_mult * p.n_embd);
         float sum = 0.0f;
-        for (int m = 0; m < p.hc_mult; ++m) {
-            float g = 1.0f / (1.0f + exp(-(sm[t][m][lane] + sm[t][m + 4][lane])));
-            sum = fma(norm_buf[base + ulong(m) * ulong(p.n_embd) + ulong(row)], g, sum);
+        if ((p.write_q8 & 4) != 0) {
+            const device half* nh = reinterpret_cast<const device half*>(norm_buf);
+            for (int m = 0; m < p.hc_mult; ++m) {
+                float g = 1.0f / (1.0f + exp(-(sm[t][m][lane] + sm[t][m + 4][lane])));
+                sum = fma(float(nh[base + ulong(m) * ulong(p.n_embd) + ulong(row)]), g, sum);
+            }
+        } else {
+            for (int m = 0; m < p.hc_mult; ++m) {
+                float g = 1.0f / (1.0f + exp(-(sm[t][m][lane] + sm[t][m + 4][lane])));
+                sum = fma(norm_buf[base + ulong(m) * ulong(p.n_embd) + ulong(row)], g, sum);
+            }
         }
         float val = sum / float(p.hc_mult);
         ulong oi = ulong(tg) * ulong(p.n_embd) + ulong(row);
         dst[oi] = val;
-        if (p.write_q8 == 2) dst_h[oi] = half(val);
+        if ((p.write_q8 & 3) == 2) dst_h[oi] = half(val);
     }
 }
 

@@ -546,7 +546,13 @@ static int q4hc_moe_w8_min_b() {
     static int mb = -1;
     if (mb < 0) {
         const char* e = getenv("RAD_MOE_PREFILL_I8_B");
-        mb = (e && atoi(e) > 0) ? atoi(e) : 1536;
+        if (e && atoi(e) > 0) {
+            mb = atoi(e);
+        } else {
+            size_t free_b = 0, tot_b = 0;
+            hipMemGetInfo(&free_b, &tot_b);
+            mb = (tot_b >= (96ULL << 30)) ? 512 : 1536;
+        }
     }
     return mb;
 }
@@ -625,7 +631,7 @@ static bool q4hc_get_moe_w8(hipStream_t s, const uint8_t* w, int total_rows, int
     size_t cap = (tot_b > (24ULL << 30)) ? (tot_b - (24ULL << 30)) : (36ULL << 30);
     size_t max_cap = (tot_b >= (96ULL << 30)) ? (56ULL << 30) : (48ULL << 30);
     if (cap > max_cap) cap = max_cap;
-    size_t min_free = env_force_w8 ? (16ULL << 30) : ((tot_b >= (96ULL << 30) && g_q4hc_w8_bytes == 0) ? (68ULL << 30) : (22ULL << 30));
+    size_t min_free = env_force_w8 ? (16ULL << 30) : ((tot_b >= (96ULL << 30) && g_q4hc_w8_bytes == 0) ? (44ULL << 30) : (18ULL << 30));
     if (g_q4hc_w8_bytes + need <= cap && free_b > need + min_free) {
         void* wi8 = nullptr;
         void* sw = nullptr;
@@ -1395,8 +1401,9 @@ int rad_llm_hc_up_collapse_q4(hipStream_t s, const uint8_t* w_up, const void* xq
     }
     if (!xh) xh = rad_mtl_ensure_xf16_for_xq(s, xq, low_rank, b);
     if (!xh) return 1;
-    const void* bufs[5] = {w_up, xh, norm_buf, dst, dst_h};
+    const void* bufs[5] = {w_up, xh, (b <= 16 && norm_h != nullptr) ? norm_h : (const void*)norm_buf, dst, dst_h};
     if (b <= 16) {
+        if (norm_h != nullptr) p.write_q8 |= 4;
         rad_mtl_dispatch(s, "mtl_nax_hc_up_collapse_q4_tp_b4", qm_cdiv(n_embd, 32), qm_cdiv(b, 4), 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
     } else {
         rad_mtl_dispatch(s, "mtl_nax_hc_up_collapse_q4_tp_b64", qm_cdiv(n_embd, 32), qm_cdiv(b, 32), 1, 128, 1, 1, bufs, 5, &p, sizeof(p));

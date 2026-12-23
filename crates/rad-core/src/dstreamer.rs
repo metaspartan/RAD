@@ -3339,7 +3339,17 @@ impl DStreamerDrafter {
             if cap_add < 2 {
                 return;
             }
-            if let Some(ext) = self.suffix.propose_graft(&path_rev, corpus, stats, cap_add, 6, 0.35, 3.0) {
+            let ext_opt = if self.suffix.prompt_len() >= 64 || self.copy_mode_active {
+                let min_m = if self.copy_mode_active { 3 } else { 4 };
+                self.suffix
+                    .match_after_tail_prompt(&path_rev, cap_add, false, 2)
+                    .filter(|(mlen, ext)| *mlen >= min_m && ext.len() >= 2)
+                    .map(|(_, ext)| ext)
+                    .or_else(|| self.suffix.propose_graft(&path_rev, corpus, stats, cap_add, 4, 0.25, 2.2))
+            } else {
+                self.suffix.propose_graft(&path_rev, corpus, stats, cap_add, 6, 0.35, 3.0)
+            };
+            if let Some(ext) = ext_opt {
                 let mut parent = leaf as i32;
                 let mut depth = prop.depths[leaf];
                 let mut anc = prop.anc[leaf];
