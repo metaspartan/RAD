@@ -292,7 +292,11 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                     sp
                 } else {
                     let mut dp = ds.draft_tree_seq(0, ct, &mut engine, Some(win_k))?;
+                    let before_n = dp.tokens.len();
                     ds.try_graft_suffix(&mut dp, None, &suf_stats, avail_c, max_lin.min(avail_c));
+                    if dp.tokens.len() > before_n {
+                        used_suf = true;
+                    }
                     dp
                 };
                 d_ms += td0.elapsed().as_secs_f64() * 1000.0;

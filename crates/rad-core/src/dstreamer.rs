@@ -976,7 +976,7 @@ impl DStreamerDrafter {
                 0.0
             };
             let default_tree_b = if target.has_gdn() && n_mask == 8 {
-                8usize
+                if cfg!(target_os = "macos") { 12usize } else { 8usize }
             } else {
                 0usize
             };
@@ -3186,6 +3186,9 @@ impl DStreamerDrafter {
         }
         let cap = max_len.clamp(1, 159);
         if self.df2_selector.is_some() {
+            if let Some(sp) = self.propose_suffix(anchor_tok, cap.min(63), if self.copy_mode_active { 2 } else { 4 }) {
+                return Some(sp);
+            }
             let mut draft = self.suffix.propose_adaptive(corpus, stats, cap, 4, 0.20, 2.2)?;
             let lim = if draft.match_len <= 5 {
                 15.min(cap)
@@ -3372,6 +3375,21 @@ impl DStreamerDrafter {
         if self.df2_selector.is_some() {
             if cur_n < 4 {
                 return;
+            }
+            if self.suffix.prompt_len() >= 64 || self.copy_mode_active {
+                let min_m = if self.copy_mode_active { 3 } else { 4 };
+                if let Some((mlen, ext)) = self.suffix.match_after_tail_prompt(&prop.tokens[1..], max_add, false, 2) {
+                    if mlen >= min_m && ext.len() >= 2 {
+                        for tok in ext {
+                            let idx = prop.tokens.len();
+                            prop.tokens.push(tok);
+                            prop.parents.push(idx as i32 - 1);
+                            prop.depths.push(idx as i32);
+                            prop.anc.push(if idx >= 63 { u64::MAX } else { (1u64 << (idx + 1)) - 1 });
+                        }
+                        return;
+                    }
+                }
             }
             if let Some(ext) = self.suffix.propose_graft(&prop.tokens[1..], corpus, stats, max_add, 4, 0.25, 2.0) {
                 for tok in ext {
@@ -4237,12 +4255,21 @@ impl DStreamerDrafter {
                 }
             } else {
                 unsafe {
-                    rad_hip::hipMemcpy(
+                    if rad_hip::hipMemcpyAsync(
                         dst_tok_ptr,
                         ab.as_ptr() as *const core::ffi::c_void,
                         4,
                         rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
-                    );
+                        s,
+                    ) != rad_hip::HIP_SUCCESS
+                    {
+                        rad_hip::hipMemcpy(
+                            dst_tok_ptr,
+                            ab.as_ptr() as *const core::ffi::c_void,
+                            4,
+                            rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                        );
+                    }
                 }
             }
             let use_tree = (df2.tree_b > 0 && tree_nodes >= 6) || tree_nodes > b;
