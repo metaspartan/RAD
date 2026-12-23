@@ -880,6 +880,20 @@ kernel void mtl_nax_llm_moe_dn_grp4_q4_tp(
     }
 }
 
+inline void nax_q4hc_load_x_f32(const device uchar* x_raw, int tok, int nblk, int b, int cx, int x_is_f16, thread float4& xl, thread float4& xh) {
+    if (x_is_f16 != 0) {
+        const device half4* xf = reinterpret_cast<const device half4*>(x_raw) + ulong(tok) * ulong(nblk * 8);
+        xl = float4(xf[b * 8 + cx]);
+        xh = float4(xf[b * 8 + 4 + cx]);
+    } else {
+        const device q8_1_blk* xq = reinterpret_cast<const device q8_1_blk*>(x_raw);
+        q8_1_blk xb = xq[ulong(tok) * ulong(nblk) + ulong(b)];
+        float xd = xb.d;
+        xl = float4(xb.q[cx]) * xd;
+        xh = float4(xb.q[4 + cx]) * xd;
+    }
+}
+
 kernel void mtl_nax_llm_moe_gu_act_grp8_q4_tp(
     const device uchar* w_gate_exps [[buffer(0)]],
     const device uchar* w_up_exps [[buffer(1)]],
@@ -926,28 +940,31 @@ kernel void mtl_nax_llm_moe_gu_act_grp8_q4_tp(
             const device uchar* bp = tbase + ulong(b0) * 576ul;
             uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
             half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
-            half4 xl, xh;
-            half sx;
-            nax_q4hc_load_x(x_raw, tok, nblk, b0, cx, p.x_is_f16, xl, xh, sx);
+            float4 xl, xh;
+            nax_q4hc_load_x_f32(x_raw, tok, nblk, b0, cx, p.x_is_f16, xl, xh);
             for (int b = b0; b < b1; ++b) {
                 uint4 wv_n;
-                half4 dw_n, xl_n, xh_n;
-                half sx_n;
+                half4 dw_n;
+                float4 xl_n, xh_n;
                 if (b + 1 < b1) {
                     const device uchar* bpn = tbase + ulong(b + 1) * 576ul;
                     wv_n = reinterpret_cast<const device uint4*>(bpn)[lane];
                     dw_n = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
-                    nax_q4hc_load_x(x_raw, tok, nblk, b + 1, cx, p.x_is_f16, xl_n, xh_n, sx_n);
+                    nax_q4hc_load_x_f32(x_raw, tok, nblk, b + 1, cx, p.x_is_f16, xl_n, xh_n);
                 }
-                half4 r0 = fma(half4(as_type<uchar4>(wv.x & 0x0f0f0f0fu)), xl, half4(as_type<uchar4>((wv.x >> 4) & 0x0f0f0f0fu)) * xh);
-                half2 q0 = r0.xy + r0.zw; a0 = fma(float(dw.x), float((q0.x + q0.y) + sx), a0);
-                half4 r1 = fma(half4(as_type<uchar4>(wv.y & 0x0f0f0f0fu)), xl, half4(as_type<uchar4>((wv.y >> 4) & 0x0f0f0f0fu)) * xh);
-                half2 q1 = r1.xy + r1.zw; a1 = fma(float(dw.y), float((q1.x + q1.y) + sx), a1);
-                half4 r2 = fma(half4(as_type<uchar4>(wv.z & 0x0f0f0f0fu)), xl, half4(as_type<uchar4>((wv.z >> 4) & 0x0f0f0f0fu)) * xh);
-                half2 q2 = r2.xy + r2.zw; a2 = fma(float(dw.z), float((q2.x + q2.y) + sx), a2);
-                half4 r3 = fma(half4(as_type<uchar4>(wv.w & 0x0f0f0f0fu)), xl, half4(as_type<uchar4>((wv.w >> 4) & 0x0f0f0f0fu)) * xh);
-                half2 q3 = r3.xy + r3.zw; a3 = fma(float(dw.w), float((q3.x + q3.y) + sx), a3);
-                wv = wv_n; dw = dw_n; xl = xl_n; xh = xh_n; sx = sx_n;
+                float4 lo0 = float4(as_type<uchar4>(wv.x & 0x0f0f0f0fu)) - 8.0f;
+                float4 hi0 = float4(as_type<uchar4>((wv.x >> 4) & 0x0f0f0f0fu)) - 8.0f;
+                a0 = fma(float(dw.x), dot(lo0, xl) + dot(hi0, xh), a0);
+                float4 lo1 = float4(as_type<uchar4>(wv.y & 0x0f0f0f0fu)) - 8.0f;
+                float4 hi1 = float4(as_type<uchar4>((wv.y >> 4) & 0x0f0f0f0fu)) - 8.0f;
+                a1 = fma(float(dw.y), dot(lo1, xl) + dot(hi1, xh), a1);
+                float4 lo2 = float4(as_type<uchar4>(wv.z & 0x0f0f0f0fu)) - 8.0f;
+                float4 hi2 = float4(as_type<uchar4>((wv.z >> 4) & 0x0f0f0f0fu)) - 8.0f;
+                a2 = fma(float(dw.z), dot(lo2, xl) + dot(hi2, xh), a2);
+                float4 lo3 = float4(as_type<uchar4>(wv.w & 0x0f0f0f0fu)) - 8.0f;
+                float4 hi3 = float4(as_type<uchar4>((wv.w >> 4) & 0x0f0f0f0fu)) - 8.0f;
+                a3 = fma(float(dw.w), dot(lo3, xl) + dot(hi3, xh), a3);
+                wv = wv_n; dw = dw_n; xl = xl_n; xh = xh_n;
             }
         }
         a0 += simd_shuffle_xor(a0, 1u); a0 += simd_shuffle_xor(a0, 8u);
@@ -983,33 +1000,32 @@ kernel void mtl_nax_llm_moe_gu_act_grp8_q4_tp(
             const device uchar* bp = tbase + ulong(b0) * 576ul;
             uint4 wv = reinterpret_cast<const device uint4*>(bp)[lane];
             half4 dw = reinterpret_cast<const device half4*>(bp + 512ul)[cy];
-            half4 xl0, xh0, xl1, xh1;
-            half sx0, sx1;
-            nax_q4hc_load_x(x_raw, tk0, nblk, b0, cx, p.x_is_f16, xl0, xh0, sx0);
-            nax_q4hc_load_x(x_raw, tk1, nblk, b0, cx, p.x_is_f16, xl1, xh1, sx1);
+            float4 xl0, xh0, xl1, xh1;
+            nax_q4hc_load_x_f32(x_raw, tk0, nblk, b0, cx, p.x_is_f16, xl0, xh0);
+            nax_q4hc_load_x_f32(x_raw, tk1, nblk, b0, cx, p.x_is_f16, xl1, xh1);
             for (int b = b0; b < b1; ++b) {
                 uint4 wv_n;
-                half4 dw_n, xl0_n, xh0_n, xl1_n, xh1_n;
-                half sx0_n, sx1_n;
+                half4 dw_n;
+                float4 xl0_n, xh0_n, xl1_n, xh1_n;
                 if (b + 1 < b1) {
                     const device uchar* bpn = tbase + ulong(b + 1) * 576ul;
                     wv_n = reinterpret_cast<const device uint4*>(bpn)[lane];
                     dw_n = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
-                    nax_q4hc_load_x(x_raw, tk0, nblk, b + 1, cx, p.x_is_f16, xl0_n, xh0_n, sx0_n);
-                    nax_q4hc_load_x(x_raw, tk1, nblk, b + 1, cx, p.x_is_f16, xl1_n, xh1_n, sx1_n);
+                    nax_q4hc_load_x_f32(x_raw, tk0, nblk, b + 1, cx, p.x_is_f16, xl0_n, xh0_n);
+                    nax_q4hc_load_x_f32(x_raw, tk1, nblk, b + 1, cx, p.x_is_f16, xl1_n, xh1_n);
                 }
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    half4 vlo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
-                    half4 vhi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
-                    half4 r0 = fma(vlo, xl0, vhi * xh0); half2 s0 = r0.xy + r0.zw; a0[q] = fma(d[q], float((s0.x + s0.y) + sx0), a0[q]);
-                    half4 r1 = fma(vlo, xl1, vhi * xh1); half2 s1 = r1.xy + r1.zw; a1[q] = fma(d[q], float((s1.x + s1.y) + sx1), a1[q]);
+                    float4 vlo = float4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)) - 8.0f;
+                    float4 vhi = float4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) - 8.0f;
+                    a0[q] = fma(d[q], dot(vlo, xl0) + dot(vhi, xh0), a0[q]);
+                    a1[q] = fma(d[q], dot(vlo, xl1) + dot(vhi, xh1), a1[q]);
                 }
                 wv = wv_n; dw = dw_n;
-                xl0 = xl0_n; xh0 = xh0_n; sx0 = sx0_n;
-                xl1 = xl1_n; xh1 = xh1_n; sx1 = sx1_n;
+                xl0 = xl0_n; xh0 = xh0_n;
+                xl1 = xl1_n; xh1 = xh1_n;
             }
         }
         #pragma unroll
@@ -1062,21 +1078,20 @@ kernel void mtl_nax_llm_moe_gu_act_grp8_q4_tp(
                 }
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
-                half4 xl0, xh0, xl1, xh1, xl2, xh2, xl3, xh3;
-                half sx0, sx1, sx2, sx3;
-                nax_q4hc_load_x(x_raw, tk[0], nblk, b, cx, p.x_is_f16, xl0, xh0, sx0);
-                xl1 = xl0; xh1 = xh0; sx1 = sx0; xl2 = xl0; xh2 = xh0; sx2 = sx0; xl3 = xl0; xh3 = xh0; sx3 = sx0;
-                if (nc > 1) nax_q4hc_load_x(x_raw, tk[1], nblk, b, cx, p.x_is_f16, xl1, xh1, sx1);
-                if (nc > 2) nax_q4hc_load_x(x_raw, tk[2], nblk, b, cx, p.x_is_f16, xl2, xh2, sx2);
-                if (nc > 3) nax_q4hc_load_x(x_raw, tk[3], nblk, b, cx, p.x_is_f16, xl3, xh3, sx3);
+                float4 xl0, xh0, xl1, xh1, xl2, xh2, xl3, xh3;
+                nax_q4hc_load_x_f32(x_raw, tk[0], nblk, b, cx, p.x_is_f16, xl0, xh0);
+                xl1 = xl0; xh1 = xh0; xl2 = xl0; xh2 = xh0; xl3 = xl0; xh3 = xh0;
+                if (nc > 1) nax_q4hc_load_x_f32(x_raw, tk[1], nblk, b, cx, p.x_is_f16, xl1, xh1);
+                if (nc > 2) nax_q4hc_load_x_f32(x_raw, tk[2], nblk, b, cx, p.x_is_f16, xl2, xh2);
+                if (nc > 3) nax_q4hc_load_x_f32(x_raw, tk[3], nblk, b, cx, p.x_is_f16, xl3, xh3);
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    half4 vlo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
-                    half4 vhi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
-                    half4 r0 = fma(vlo, xl0, vhi * xh0); half2 s0 = r0.xy + r0.zw; a0[q] = fma(d[q], float((s0.x + s0.y) + sx0), a0[q]);
-                    if (nc > 1) { half4 r1 = fma(vlo, xl1, vhi * xh1); half2 s1 = r1.xy + r1.zw; a1[q] = fma(d[q], float((s1.x + s1.y) + sx1), a1[q]); }
-                    if (nc > 2) { half4 r2 = fma(vlo, xl2, vhi * xh2); half2 s2 = r2.xy + r2.zw; a2[q] = fma(d[q], float((s2.x + s2.y) + sx2), a2[q]); }
-                    if (nc > 3) { half4 r3 = fma(vlo, xl3, vhi * xh3); half2 s3 = r3.xy + r3.zw; a3[q] = fma(d[q], float((s3.x + s3.y) + sx3), a3[q]); }
+                    float4 vlo = float4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)) - 8.0f;
+                    float4 vhi = float4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) - 8.0f;
+                    a0[q] = fma(d[q], dot(vlo, xl0) + dot(vhi, xh0), a0[q]);
+                    if (nc > 1) a1[q] = fma(d[q], dot(vlo, xl1) + dot(vhi, xh1), a1[q]);
+                    if (nc > 2) a2[q] = fma(d[q], dot(vlo, xl2) + dot(vhi, xh2), a2[q]);
+                    if (nc > 3) a3[q] = fma(d[q], dot(vlo, xl3) + dot(vhi, xh3), a3[q]);
                 }
                 wv = wv_n; dw = dw_n;
             }
@@ -1162,19 +1177,21 @@ kernel void mtl_nax_llm_moe_dn_grp8_q4_tp(
                     dw_n = reinterpret_cast<const device half4*>(bpn + 512ul)[cy];
                     xb_n = act_q8[ulong(pm) * ulong(nblk) + ulong(b + 1)];
                 }
-                half xd = half(xb.d);
-                half4 xl = half4(xb.q[cx]) * xd;
-                half4 xh = half4(xb.q[4 + cx]) * xd;
-                half2 h0 = (xl.xy + xl.zw) + (xh.xy + xh.zw);
-                half sx = half(-8.0h) * (h0.x + h0.y);
-                half4 r0 = fma(half4(as_type<uchar4>(wv.x & 0x0f0f0f0fu)), xl, half4(as_type<uchar4>((wv.x >> 4) & 0x0f0f0f0fu)) * xh);
-                half2 q0 = r0.xy + r0.zw; a0 = fma(float(dw.x), float((q0.x + q0.y) + sx), a0);
-                half4 r1 = fma(half4(as_type<uchar4>(wv.y & 0x0f0f0f0fu)), xl, half4(as_type<uchar4>((wv.y >> 4) & 0x0f0f0f0fu)) * xh);
-                half2 q1 = r1.xy + r1.zw; a1 = fma(float(dw.y), float((q1.x + q1.y) + sx), a1);
-                half4 r2 = fma(half4(as_type<uchar4>(wv.z & 0x0f0f0f0fu)), xl, half4(as_type<uchar4>((wv.z >> 4) & 0x0f0f0f0fu)) * xh);
-                half2 q2 = r2.xy + r2.zw; a2 = fma(float(dw.z), float((q2.x + q2.y) + sx), a2);
-                half4 r3 = fma(half4(as_type<uchar4>(wv.w & 0x0f0f0f0fu)), xl, half4(as_type<uchar4>((wv.w >> 4) & 0x0f0f0f0fu)) * xh);
-                half2 q3 = r3.xy + r3.zw; a3 = fma(float(dw.w), float((q3.x + q3.y) + sx), a3);
+                float xd = xb.d;
+                float4 xl = float4(xb.q[cx]);
+                float4 xh = float4(xb.q[4 + cx]);
+                float4 lo0 = float4(as_type<uchar4>(wv.x & 0x0f0f0f0fu)) - 8.0f;
+                float4 hi0 = float4(as_type<uchar4>((wv.x >> 4) & 0x0f0f0f0fu)) - 8.0f;
+                a0 = fma(float(dw.x) * xd, dot(lo0, xl) + dot(hi0, xh), a0);
+                float4 lo1 = float4(as_type<uchar4>(wv.y & 0x0f0f0f0fu)) - 8.0f;
+                float4 hi1 = float4(as_type<uchar4>((wv.y >> 4) & 0x0f0f0f0fu)) - 8.0f;
+                a1 = fma(float(dw.y) * xd, dot(lo1, xl) + dot(hi1, xh), a1);
+                float4 lo2 = float4(as_type<uchar4>(wv.z & 0x0f0f0f0fu)) - 8.0f;
+                float4 hi2 = float4(as_type<uchar4>((wv.z >> 4) & 0x0f0f0f0fu)) - 8.0f;
+                a2 = fma(float(dw.z) * xd, dot(lo2, xl) + dot(hi2, xh), a2);
+                float4 lo3 = float4(as_type<uchar4>(wv.w & 0x0f0f0f0fu)) - 8.0f;
+                float4 hi3 = float4(as_type<uchar4>((wv.w >> 4) & 0x0f0f0f0fu)) - 8.0f;
+                a3 = fma(float(dw.w) * xd, dot(lo3, xl) + dot(hi3, xh), a3);
                 wv = wv_n; dw = dw_n; xb = xb_n;
             }
         }
@@ -1222,18 +1239,16 @@ kernel void mtl_nax_llm_moe_dn_grp8_q4_tp(
                     xb0_n = act_q8[ulong(pm0) * ulong(nblk) + ulong(b + 1)];
                     xb1_n = act_q8[ulong(pm1) * ulong(nblk) + ulong(b + 1)];
                 }
-                half xd0 = half(xb0.d); half4 xl0 = half4(xb0.q[cx]) * xd0, xh0 = half4(xb0.q[4 + cx]) * xd0;
-                half2 h0 = (xl0.xy + xl0.zw) + (xh0.xy + xh0.zw); half sx0 = half(-8.0h) * (h0.x + h0.y);
-                half xd1 = half(xb1.d); half4 xl1 = half4(xb1.q[cx]) * xd1, xh1 = half4(xb1.q[4 + cx]) * xd1;
-                half2 h1 = (xl1.xy + xl1.zw) + (xh1.xy + xh1.zw); half sx1 = half(-8.0h) * (h1.x + h1.y);
+                float xd0 = xb0.d; float4 xl0 = float4(xb0.q[cx]), xh0 = float4(xb0.q[4 + cx]);
+                float xd1 = xb1.d; float4 xl1 = float4(xb1.q[cx]), xh1 = float4(xb1.q[4 + cx]);
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    half4 vlo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
-                    half4 vhi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
-                    half4 r0 = fma(vlo, xl0, vhi * xh0); half2 s0 = r0.xy + r0.zw; a0[q] = fma(d[q], float((s0.x + s0.y) + sx0), a0[q]);
-                    half4 r1 = fma(vlo, xl1, vhi * xh1); half2 s1 = r1.xy + r1.zw; a1[q] = fma(d[q], float((s1.x + s1.y) + sx1), a1[q]);
+                    float4 vlo = float4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)) - 8.0f;
+                    float4 vhi = float4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) - 8.0f;
+                    a0[q] = fma(d[q] * xd0, dot(vlo, xl0) + dot(vhi, xh0), a0[q]);
+                    a1[q] = fma(d[q] * xd1, dot(vlo, xl1) + dot(vhi, xh1), a1[q]);
                 }
                 wv = wv_n; dw = dw_n; xb0 = xb0_n; xb1 = xb1_n;
             }
@@ -1287,21 +1302,20 @@ kernel void mtl_nax_llm_moe_dn_grp8_q4_tp(
                 }
                 uint w[4] = {wv.x, wv.y, wv.z, wv.w};
                 float d[4] = {float(dw.x), float(dw.y), float(dw.z), float(dw.w)};
-                half4 xl0, xh0, xl1, xh1, xl2, xh2, xl3, xh3;
-                half sx0, sx1, sx2, sx3;
-                nax_q4hc_load_x(reinterpret_cast<const device uchar*>(act_q8), pr[0], nblk, b, cx, 0, xl0, xh0, sx0);
-                xl1 = xl0; xh1 = xh0; sx1 = sx0; xl2 = xl0; xh2 = xh0; sx2 = sx0; xl3 = xl0; xh3 = xh0; sx3 = sx0;
-                if (nc > 1) nax_q4hc_load_x(reinterpret_cast<const device uchar*>(act_q8), pr[1], nblk, b, cx, 0, xl1, xh1, sx1);
-                if (nc > 2) nax_q4hc_load_x(reinterpret_cast<const device uchar*>(act_q8), pr[2], nblk, b, cx, 0, xl2, xh2, sx2);
-                if (nc > 3) nax_q4hc_load_x(reinterpret_cast<const device uchar*>(act_q8), pr[3], nblk, b, cx, 0, xl3, xh3, sx3);
+                float4 xl0, xh0, xl1, xh1, xl2, xh2, xl3, xh3;
+                nax_q4hc_load_x_f32(reinterpret_cast<const device uchar*>(act_q8), pr[0], nblk, b, cx, 0, xl0, xh0);
+                xl1 = xl0; xh1 = xh0; xl2 = xl0; xh2 = xh0; xl3 = xl0; xh3 = xh0;
+                if (nc > 1) nax_q4hc_load_x_f32(reinterpret_cast<const device uchar*>(act_q8), pr[1], nblk, b, cx, 0, xl1, xh1);
+                if (nc > 2) nax_q4hc_load_x_f32(reinterpret_cast<const device uchar*>(act_q8), pr[2], nblk, b, cx, 0, xl2, xh2);
+                if (nc > 3) nax_q4hc_load_x_f32(reinterpret_cast<const device uchar*>(act_q8), pr[3], nblk, b, cx, 0, xl3, xh3);
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    half4 vlo = half4(as_type<uchar4>(w[q] & 0x0f0f0f0fu));
-                    half4 vhi = half4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu));
-                    half4 r0 = fma(vlo, xl0, vhi * xh0); half2 s0 = r0.xy + r0.zw; a0[q] = fma(d[q], float((s0.x + s0.y) + sx0), a0[q]);
-                    if (nc > 1) { half4 r1 = fma(vlo, xl1, vhi * xh1); half2 s1 = r1.xy + r1.zw; a1[q] = fma(d[q], float((s1.x + s1.y) + sx1), a1[q]); }
-                    if (nc > 2) { half4 r2 = fma(vlo, xl2, vhi * xh2); half2 s2 = r2.xy + r2.zw; a2[q] = fma(d[q], float((s2.x + s2.y) + sx2), a2[q]); }
-                    if (nc > 3) { half4 r3 = fma(vlo, xl3, vhi * xh3); half2 s3 = r3.xy + r3.zw; a3[q] = fma(d[q], float((s3.x + s3.y) + sx3), a3[q]); }
+                    float4 vlo = float4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)) - 8.0f;
+                    float4 vhi = float4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) - 8.0f;
+                    a0[q] = fma(d[q], dot(vlo, xl0) + dot(vhi, xh0), a0[q]);
+                    if (nc > 1) a1[q] = fma(d[q], dot(vlo, xl1) + dot(vhi, xh1), a1[q]);
+                    if (nc > 2) a2[q] = fma(d[q], dot(vlo, xl2) + dot(vhi, xh2), a2[q]);
+                    if (nc > 3) a3[q] = fma(d[q], dot(vlo, xl3) + dot(vhi, xh3), a3[q]);
                 }
                 wv = wv_n; dw = dw_n;
             }

@@ -1491,7 +1491,7 @@ impl StandardLlm {
                     let nk_arg = if gdn.v_grouped { -(gdn.n_k_heads as i32) } else { gdn.n_k_heads as i32 };
                     let mut rolled = false;
                     let mut gdn_wo_q8_ready = false;
-                    let want_gdn_q8 = !cfg!(target_os = "macos") && !gdn.rot_o && gdn.head_dim == 128 && matches!(gdn.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
+                    let want_gdn_q8 = (!cfg!(target_os = "macos") || b >= 2) && !gdn.rot_o && gdn.head_dim == 128 && matches!(gdn.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
                     if roll_mode > 0 {
                         if let Some(st_ref) = self.tree_state.as_ref() {
                             let prev_vec = if cur_bank == 1 { &st_ref.gdn_saved } else { &st_ref.gdn_saved_alt };

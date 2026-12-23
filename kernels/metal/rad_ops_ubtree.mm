@@ -3,6 +3,7 @@
 
 extern "C" int hipMalloc(void** ptr, size_t size);
 extern "C" int hipFree(void* ptr);
+extern "C" void* rad_mtl_alloc_xf16_for_f32(const void* xq, const float* x, int k, int b);
 
 static inline uint32_t ubt_cdiv(int a, int b) {
     return (uint32_t)((a + b - 1) / b);
@@ -195,6 +196,7 @@ int rad_llm_gdn_recur_tree(
     const float* ssm_state, float* tree_ssm, const int* d_tree_parent,
     float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps
 ) {
+    if (head_dim < 0) return 1;
     int hd_arg = (head_dim == 128 && ubt_mtl_gdn_state_f16()) ? -128 : head_dim;
     UbtGdnRecurParams p{n_k_heads, n_v_heads, hd_arg, b, eps};
     if (head_dim == 128) {
@@ -298,7 +300,15 @@ int rad_llm_gdn_recur_tree_roll(
     const int* d_tree_parent, float* out,
     int conv_dim, int d_conv, int n_k_heads, int n_v_heads, int head_dim, int b, float eps)
 {
-    if (head_dim != 128 || d_conv != 4 || (conv_dim & 3) != 0 || b <= 0 || b > 64 || !out) return 1;
+    if ((head_dim != 128 && head_dim != -128) || d_conv != 4 || (conv_dim & 3) != 0 || b <= 0 || b > 64 || !out) return 1;
+    void* out_dst = (void*)out;
+    int out_f16 = 0;
+    if (head_dim == -128) {
+        if (b < 2 || !rad_mtl_has_nax()) return 1;
+        out_dst = rad_mtl_alloc_xf16_for_f32(out, nullptr, n_v_heads * 128, b);
+        if (!out_dst) return 1;
+        out_f16 = 2;
+    }
     int has_prev = (prev_qkv_raw && prev_qkv_conv && prev_alpha && prev_beta && d_prev_path && d_prev_nacc) ? 1 : 0;
     int cd4 = conv_dim >> 2;
     UbtGdnConvRollParams pc{cd4, b, has_prev};
@@ -310,14 +320,14 @@ int rad_llm_gdn_recur_tree_roll(
     };
     rad_mtl_dispatch(s, "mtl_llm_gdn_conv_silu_tree_roll_f4", ubt_cdiv(cd4, 128), 1, 1, 128, 1, 1, bc, 8, &pc, sizeof(pc));
     int hd_arg = ubt_mtl_gdn_state_f16() ? -128 : 128;
-    UbtGdnRecurRollParams pr{n_k_heads, n_v_heads, hd_arg, b, has_prev, eps};
+    UbtGdnRecurRollParams pr{n_k_heads, n_v_heads, hd_arg, b, has_prev | out_f16, eps};
     const void* br[16] = {
         has_prev ? prev_qkv_conv : qkv_conv,
         has_prev ? prev_alpha : alpha,
         has_prev ? prev_beta : beta,
         has_prev ? d_prev_path : d_tree_parent,
         has_prev ? d_prev_nacc : d_tree_parent,
-        qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_state, tree_ssm, d_tree_parent, out
+        qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_state, tree_ssm, d_tree_parent, out_dst
     };
     rad_mtl_dispatch(s, "mtl_llm_gdn_recur_norm_gate_tree_roll_128", (uint32_t)n_v_heads, 1, 1, 512, 1, 1, br, 16, &pr, sizeof(pr));
     return 0;

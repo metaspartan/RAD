@@ -261,7 +261,10 @@ int rad_mtl_q8_tp_i8_prefill(hipStream_t s, const void* wtp, void* xi8, void* sx
     bool want_f16_out = (rad_mtl_try_claim_expect_f16(y) != 0);
     rad_mtl_clear_f16_out(y);
     const void* ibufs[5] = {wi8, xi8, y, sw, sx};
-    if (want_f16_out && (n & 255) == 0 && n >= 512 && b >= 512) {
+    if (want_f16_out && (n & 127) == 0 && n >= 512 && n <= 1024 && b >= 512 && b <= 768) {
+        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv(n, 128), cdiv(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
+        rad_mtl_mark_f16_out(y);
+    } else if (want_f16_out && (n & 255) == 0 && n >= 512 && b >= 512) {
         uint32_t gx = (n >= 4096) ? cdiv(n, 256) : cdiv(b, 64);
         uint32_t gy = (n >= 4096) ? cdiv(b, 64) : cdiv(n, 256);
         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x256_8sg_dyn_f16", gx, gy, 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
@@ -882,6 +885,7 @@ extern "C" int rad_quantize_q8_1(hipStream_t s, const float* x, void* y, int k, 
 extern "C" void* rad_mtl_alloc_xf16_for_f32(const void* xq, const float* x, int k, int b);
 
 int rad_llm_post_res_rmsnorm_q8(hipStream_t s, float* cur, const float* delta, const float* post_w, const float* norm_w, float* norm_out, void* q8_out, int n, int b, float eps, float weight_offset, int write_q8) {
+    rad_mtl_flush_pending_moe_slots(s, delta);
     int want_q8 = (write_q8 & 1) != 0 ? 1 : 0;
     int post_mode = (post_w != nullptr) ? (((write_q8 & 2) != 0) ? 2 : 1) : 0;
     if (want_q8 != 0 && delta == nullptr && q8_out != nullptr && rad_nax_rmsnorm_to_i8_try(s, cur, norm_w, q8_out, n, b, eps, weight_offset)) {

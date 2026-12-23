@@ -3232,6 +3232,110 @@ kernel void mtl_nax_hc_down_w8a8_64x256_i8(
     }
 }
 
+kernel void mtl_nax_hc_down_w8a8_16x256_i8(
+    device int8_t* W [[buffer(0)]],
+    const device float* sw [[buffer(1)]],
+    device int8_t* Xi8 [[buffer(2)]],
+    const device float* sx [[buffer(3)]],
+    device int8_t* low_xi8 [[buffer(4)]],
+    device float* low_sx [[buffer(5)]],
+    device float* inject_g [[buffer(6)]],
+    constant NaxHcDownSplitParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int m0 = int(tgid.y) * 16;
+    if (m0 >= p.b_cnt) return;
+    int nb = min(16, p.b_cnt - m0);
+    int n_pad = ((p.n_out + 127) & ~127);
+    int b_pad = ((p.b_cnt + 127) & ~63);
+    threadgroup float sm_sx[16];
+    threadgroup float sm_sw[256];
+    threadgroup half sm_y[16 * 256];
+    float inv_hc = 1.0f / float(p.hc_mult);
+    sm_sw[tid] = sw[tid];
+    sm_sw[tid + 128u] = sw[tid + 128u];
+    if (tid < 16u) {
+        sm_sx[tid] = (int(tid) < nb) ? (sx[m0 + int(tid)] * inv_hc) : 0.0f;
+    }
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tA(Xi8, dextents<int, 2>(p.k_dim, b_pad));
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.k_dim, n_pad));
+    constexpr auto desc_k = matmul2d_descriptor(16, 256, 2048, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_ig_k = matmul2d_descriptor(16, 32, 2048, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_k, execution_simdgroups<4>> op_k;
+    matmul2d<desc_ig_k, execution_simdgroups<4>> op_ig_k;
+    auto acc = op_k.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(tB)>, int32_t>();
+    auto acc_ig = op_ig_k.template get_destination_cooperative_tensor<nax_unqual_t<decltype(tA)>, nax_unqual_t<decltype(tB)>, int32_t>();
+    if ((p.k_dim & 2047) == 0 && p.fused_inject != 0) {
+        for (ushort i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0;
+        for (ushort i = 0; i < acc_ig.get_capacity(); ++i) if (acc_ig.is_valid_element(i)) acc_ig[i] = 0;
+        for (int k0 = 0; k0 < p.k_dim; k0 += 2048) {
+            auto sA = tA.slice(k0, m0);
+            auto sB = tB.slice(k0, 0);
+            auto sBig = tB.slice(k0, 256);
+            op_k.run(sA, sB, acc);
+            op_ig_k.run(sA, sBig, acc_ig);
+        }
+    } else {
+        constexpr auto desc = matmul2d_descriptor(16, 256, dynamic_extent, false, true, false, matmul2d_descriptor::mode::multiply);
+        matmul2d<desc, execution_simdgroups<4>> op;
+        auto sA = tA.slice(0, m0);
+        auto sB = tB.slice(0, 0);
+        op.run(sA, sB, acc);
+        if (p.fused_inject != 0) {
+            constexpr auto desc_ig = matmul2d_descriptor(16, 32, dynamic_extent, false, true, false, matmul2d_descriptor::mode::multiply);
+            matmul2d<desc_ig, execution_simdgroups<4>> op_ig;
+            auto sBig = tB.slice(0, 256);
+            op_ig.run(sA, sBig, acc_ig);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        int lm = int(idx[1]);
+        if (lm < nb) {
+            int ln = int(idx[0]);
+            float v = float(acc[i]) * (sm_sx[lm] * sm_sw[ln]);
+            sm_y[lm * 256 + ln] = half(v / (1.0f + exp(-v)));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int r = int(sg); r < nb; r += 4) {
+        float4 a0 = float4(*reinterpret_cast<threadgroup half4*>(&sm_y[r * 256 + int(lane) * 8 + 0]));
+        float4 a1 = float4(*reinterpret_cast<threadgroup half4*>(&sm_y[r * 256 + int(lane) * 8 + 4]));
+        float4 mx4 = fmax(fabs(a0), fabs(a1));
+        float lmax = fmax(fmax(mx4.x, mx4.y), fmax(mx4.z, mx4.w));
+        float rmax = simd_max(lmax);
+        float sc = (rmax > 1e-12f) ? (rmax * (1.0f / 127.0f)) : (1.0f / 127.0f);
+        float inv = (rmax > 1e-12f) ? (127.0f / rmax) : 0.0f;
+        int gm = m0 + r;
+        if (lane == 0u) low_sx[gm] = sc;
+        device char4* dp = reinterpret_cast<device char4*>(low_xi8 + ulong(gm) * 256ul);
+        dp[lane * 2u + 0u] = char4(clamp(rint(a0 * inv), -127.0f, 127.0f));
+        dp[lane * 2u + 1u] = char4(clamp(rint(a1 * inv), -127.0f, 127.0f));
+    }
+    if (p.fused_inject != 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            sm_sw[tid] = (256 + int(tid) < p.n_out) ? sw[256 + int(tid)] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (ushort i = 0; i < acc_ig.get_capacity(); ++i) {
+            if (!acc_ig.is_valid_element(i)) continue;
+            auto idx = acc_ig.get_multidimensional_index(i);
+            int ln = int(idx[0]);
+            int lm = int(idx[1]);
+            if (lm < nb && ln < p.hc_mult) {
+                float val = float(acc_ig[i]) * (sm_sx[lm] * sm_sw[ln]);
+                inject_g[ulong(m0 + lm) * ulong(p.hc_mult) + ulong(ln)] = 2.0f / (1.0f + exp(-val));
+            }
+        }
+    }
+}
+
 kernel void mtl_nax_hc_up_collapse_w8a8_64x64(
     device int8_t* W [[buffer(0)]],
     const device float* sw [[buffer(1)]],

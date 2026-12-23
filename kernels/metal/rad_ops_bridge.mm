@@ -886,7 +886,10 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
                         rad_mtl_dispatch(s, "mtl_nax_q4_0_tp_dequant_i8", cdiv(n, 32), 1, 1, 128, 1, 1, qwbufs, 3, &p, sizeof(p));
                     }
                     const void* ibufs[5] = {wi8, xi8_p, y, sw, sx_p};
-                    if (want_f16_out && (n & 255) == 0 && n >= 512 && b >= 512 && (n <= 32768 || g_flux_i8_mode > 0)) {
+                    if (want_f16_out && (n & 127) == 0 && n >= 512 && n <= 1024 && b >= 512 && b <= 768) {
+                        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv(n, 128), cdiv(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
+                        rad_mtl_mark_f16_out(y);
+                    } else if (want_f16_out && (n & 255) == 0 && n >= 512 && b >= 512 && (n <= 32768 || g_flux_i8_mode > 0)) {
                         uint32_t gx = (n >= 4096) ? cdiv(n, 256) : cdiv(b, 64), gy = (n >= 4096) ? cdiv(b, 64) : cdiv(n, 256);
                         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x256_8sg_dyn_f16", gx, gy, 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
                         rad_mtl_mark_f16_out(y);

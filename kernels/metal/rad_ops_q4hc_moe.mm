@@ -761,7 +761,7 @@ int rad_llm_moe_gu_act_grouped_q4_0(hipStream_t s, const uint8_t* w_gate_exps, c
             return 0;
         }
         const void* bufs[8] = {w_gate_exps, w_up_exps, xh ? xh : xq, d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, act_q8};
-        const char* kname = (b_tok <= 8) ? "mtl_nax_llm_moe_gu_act_grp8_q4_tp" : "mtl_nax_llm_moe_gu_act_grouped_q4_tp";
+        const char* kname = (b_tok <= 4) ? "mtl_nax_llm_moe_gu_act_grp4_q4_tp" : "mtl_nax_llm_moe_gu_act_grouped_q4_tp";
         rad_mtl_dispatch(s, kname, qm_cdiv(n_ff, 32), (uint32_t)gy, 1, 128, 1, 1, bufs, 8, &np, sizeof(np));
         return 0;
     }
@@ -783,6 +783,11 @@ static float* g_q4hc_pending_slots_dst = nullptr;
 static int g_q4hc_pending_slots_embd = 0;
 static int g_q4hc_pending_slots_topk = 0;
 static int g_q4hc_pending_slots_b = 0;
+static const float* g_q4hc_defer_reduce_dst = nullptr;
+
+extern "C" void rad_llm_moe_defer_reduce(const float* out_f32, int enable) {
+    g_q4hc_defer_reduce_dst = (enable != 0) ? out_f32 : nullptr;
+}
 
 struct MoeSlotRedHost { int n_embd; int n_used; int B; int add_mode; };
 
@@ -891,7 +896,9 @@ int rad_llm_moe_dn_grouped_q4_0(hipStream_t s, const uint8_t* w_down_exps, const
         int rows_per_blk = ((n_ff >> 5) <= 16) ? 16 : 8;
         rad_mtl_dispatch(s, "mtl_llm_moe_dn_grouped_slots_q4_0", qm_cdiv(n_embd, rows_per_blk), (uint32_t)gy, 1, 256, 1, 1, bufs, 8, &p, sizeof(p));
     }
-    if (g_hc_streams_f16_ptr != nullptr && g_hc_streams_h != nullptr && b_tok >= 256 && topk == 8 && (n_embd & 3) == 0 && (n_embd >> 2) <= 512) {
+    if ((((g_hc_streams_f16_ptr != nullptr && g_hc_streams_h != nullptr && b_tok >= 256) ||
+          (g_q4hc_defer_reduce_dst == out_f32 && b_tok >= 2 && rad_mtl_has_nax())) &&
+         topk == 8 && (n_embd & 3) == 0 && (n_embd >> 2) <= 512)) {
         g_q4hc_pending_slots_dst = out_f32;
         g_q4hc_pending_slots_embd = n_embd;
         g_q4hc_pending_slots_topk = topk;
@@ -1077,7 +1084,7 @@ int rad_llm_hc_inject_group_rmsnorm_q8(hipStream_t s, float* streams, const floa
     }
     const void* bufs[6] = {streams, delta, inject_g, w_norm, norm_buf, dst_q};
     HcFusedParamsHost p{n_embd, hc_mult, b, delta_f16 ? 2 : 1, do_q8, eps};
-    if (hc_mult == 4 && b >= 64 && (n_embd & 3) == 0 && do_q8 != 1) {
+    if (hc_mult == 4 && b >= 2 && (n_embd & 3) == 0 && (b >= 64 || (n_embd >> 2) <= 512) && do_q8 != 1) {
         if (streams == g_hc_streams_f16_ptr && g_hc_streams_h != nullptr) {
             void* xi8 = dst_q;
             void* sx = dst_q;
@@ -1136,7 +1143,7 @@ int rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8(hipStream_t s, const floa
     const void* bufs[9] = {norm_in, gate_w, sh_out, moe_accum, streams, inject_g, w_next, next_norm_buf, dst_q};
     int flg = 1 | (sh_f16 ? 2 : 0);
     HcFusedParamsHost p{n_embd, hc_mult, b, flg, do_q8, eps};
-    if (hc_mult == 4 && b >= 64 && do_q8 != 1) {
+    if (hc_mult == 4 && b >= 2 && (b >= 64 || (n_embd >> 2) <= 512) && do_q8 != 1) {
         if (streams == g_hc_streams_f16_ptr && g_hc_streams_h != nullptr) {
             void* xi8 = dst_q;
             void* sx = dst_q;
@@ -1168,6 +1175,10 @@ int rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8(hipStream_t s, const floa
                 const void* sbufs[11] = {norm_arg, gate_w, sh_out, moe_accum, g_hc_streams_h, inject_g, w_next, next_norm_buf, dst_q, xi8, sx};
                 rad_mtl_dispatch(s, "mtl_llm_shared_gate_res_hc4_inject_group_rmsnorm_q8_sh", (uint32_t)b, 1, 1, 256, 1, 1, sbufs, 11, &p, sizeof(p));
             }
+        } else if (g_q4hc_pending_slots_dst == moe_accum && g_q4hc_pending_slots_embd == n_embd && g_q4hc_pending_slots_topk == 8 && g_q4hc_pending_slots_b == b && (n_embd >> 2) <= 512) {
+            g_q4hc_pending_slots_dst = nullptr;
+            const void* sbufs[9] = {norm_in, gate_w, sh_out, g_q4hc_moe_slots, streams, inject_g, w_next, next_norm_buf, dst_q};
+            rad_mtl_dispatch(s, "mtl_llm_shared_gate_res_hc4_slots8_inject_group_rmsnorm_q8", (uint32_t)b, 1, 1, 256, 1, 1, sbufs, 9, &p, sizeof(p));
         } else {
             rad_mtl_flush_pending_moe_slots(s, moe_accum);
             rad_mtl_dispatch(s, "mtl_llm_shared_gate_res_hc4_inject_group_rmsnorm_q8", (uint32_t)b, 1, 1, 256, 1, 1, bufs, 9, &p, sizeof(p));
@@ -1242,7 +1253,11 @@ int rad_llm_hc_down_silu_inject_q4(hipStream_t s, const uint8_t* w_down, const v
                 if (lxi8 && lsx) {
                     NaxHcDownSplitHost sp{n_out, low_rank, k_dim, hc_mult, b, fused_inject, 1};
                     const void* wbufs[7] = {wi8, sw, xi8, sx, lxi8, lsx, ig};
-                    rad_mtl_dispatch(s, "mtl_nax_hc_down_w8a8_64x256_i8", 1, qm_cdiv(b, 64), 1, 256, 1, 1, wbufs, 7, &sp, sizeof(sp));
+                    if (b <= 1024) {
+                        rad_mtl_dispatch(s, "mtl_nax_hc_down_w8a8_16x256_i8", 1, qm_cdiv(b, 16), 1, 128, 1, 1, wbufs, 7, &sp, sizeof(sp));
+                    } else {
+                        rad_mtl_dispatch(s, "mtl_nax_hc_down_w8a8_64x256_i8", 1, qm_cdiv(b, 64), 1, 256, 1, 1, wbufs, 7, &sp, sizeof(sp));
+                    }
                     g_hc_low_i8_tag = q8_out;
                     g_hc_low_i8_b = b;
                     return 0;

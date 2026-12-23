@@ -715,7 +715,7 @@ kernel void mtl_llm_gdn_conv_silu_tree_roll_f4(
     float4 h0 = cs4[ulong(0) * ulong(p.conv_dim4) + ulong(c4)];
     float4 h1 = cs4[ulong(1) * ulong(p.conv_dim4) + ulong(c4)];
     float4 h2 = cs4[ulong(2) * ulong(p.conv_dim4) + ulong(c4)];
-    int p_acc = p.has_prev ? d_prev_nacc[0] : 0;
+    int p_acc = (p.has_prev & 1) ? d_prev_nacc[0] : 0;
     if (p_acc > 0) {
         for (int k = 0; k < p_acc; ++k) {
             int pid = d_prev_path[k];
@@ -826,7 +826,7 @@ kernel void mtl_llm_gdn_recur_norm_gate_tree_roll_128(
         for (int i = 0; i < 8; ++i) sr[i] = reinterpret_cast<const device float4*>(ssm_state + h_off + ulong(row0 + i) * 128ul)[lane];
     }
 
-    int p_acc = p.has_prev ? d_prev_nacc[0] : 0;
+    int p_acc = (p.has_prev & 1) ? d_prev_nacc[0] : 0;
     if (p_acc > 0) {
         for (int p0 = 0; p0 < p_acc; p0 += 16) {
             int pb = min(16, p_acc - p0);
@@ -959,9 +959,14 @@ kernel void mtl_llm_gdn_recur_norm_gate_tree_roll_128(
             float gy = use_sig ? (1.0f / (1.0f + exp(-zv.y))) : (zv.y / (1.0f + exp(-zv.y)));
             float gz = use_sig ? (1.0f / (1.0f + exp(-zv.z))) : (zv.z / (1.0f + exp(-zv.z)));
             float gw = use_sig ? (1.0f / (1.0f + exp(-zv.w))) : (zv.w / (1.0f + exp(-zv.w)));
-            reinterpret_cast<device float4*>(out + base)[lane] = float4(
+            float4 out_v = float4(
                 yo.x * inv * wv_norm.x * gx, yo.y * inv * wv_norm.y * gy,
                 yo.z * inv * wv_norm.z * gz, yo.w * inv * wv_norm.w * gw);
+            if ((p.has_prev & 2) != 0) {
+                reinterpret_cast<device half4*>(reinterpret_cast<device half*>(out) + base)[lane] = half4(out_v);
+            } else {
+                reinterpret_cast<device float4*>(out + base)[lane] = out_v;
+            }
         }
     }
 }

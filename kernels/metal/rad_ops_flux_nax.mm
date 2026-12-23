@@ -276,7 +276,10 @@ extern "C" int rad_mtl_q8_direct_i8_prefill(
     bool want_f16_out = (rad_mtl_try_claim_expect_f16(y) != 0);
     rad_mtl_clear_f16_out(y);
     const void* ibufs[5] = {wi8, xi8, y, sw, sx};
-    if (want_f16_out && (n & 255) == 0 && n >= 512 && b >= 512) {
+    if (want_f16_out && (n & 127) == 0 && n >= 512 && n <= 1024 && b >= 512 && b <= 768) {
+        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv_u(n, 128), cdiv_u(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
+        rad_mtl_mark_f16_out(y);
+    } else if (want_f16_out && (n & 255) == 0 && n >= 512 && b >= 512) {
         uint32_t gx = (n >= 4096) ? cdiv_u(n, 256) : cdiv_u(b, 64);
         uint32_t gy = (n >= 4096) ? cdiv_u(b, 64) : cdiv_u(n, 256);
         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x256_8sg_dyn_f16", gx, gy, 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
