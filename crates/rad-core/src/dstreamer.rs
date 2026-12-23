@@ -976,7 +976,7 @@ impl DStreamerDrafter {
                 0.0
             };
             let default_tree_b = if target.has_gdn() && n_mask == 8 {
-                if cfg!(target_os = "macos") { 12usize } else { 8usize }
+                8usize
             } else {
                 0usize
             };
