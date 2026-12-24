@@ -98,26 +98,97 @@ __global__ void rad_dstreamer_attn_f16_d128_k(
     const float* qh = q + ((size_t)t * n_head + h) * dh;
     float qreg[4];
     float o_w[4];
+    bool exact128 = (dh == 128);
+    if (exact128) {
+        float4 qv = reinterpret_cast<const float4*>(qh)[lane];
+        qreg[0] = qv.x * scale; qreg[1] = qv.y * scale; qreg[2] = qv.z * scale; qreg[3] = qv.w * scale;
+        o_w[0] = 0.0f; o_w[1] = 0.0f; o_w[2] = 0.0f; o_w[3] = 0.0f;
+    } else {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        int d = lane + i * 32;
-        qreg[i] = (d < dh) ? (qh[d] * scale) : 0.0f;
-        o_w[i] = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            int d = lane + i * 32;
+            qreg[i] = (d < dh) ? (qh[d] * scale) : 0.0f;
+            o_w[i] = 0.0f;
+        }
     }
     float m_w = -1e30f;
     float l_w = 0.0f;
     if (k_cache && v_cache && kv_len > lo) {
-        for (int pos = lo + wid; pos < kv_len; pos += 8) {
-            size_t kv_off = ((size_t)pos * (size_t)n_head_kv + (size_t)kh) * (size_t)dh;
-            const __half* kp = k_cache + kv_off;
-            const __half* vp = v_cache + kv_off;
+        if (exact128) {
+            for (int pos = lo + wid; pos < kv_len; pos += 8) {
+                size_t kv_off = ((size_t)pos * (size_t)n_head_kv + (size_t)kh) * 128u;
+                uint2 ku = reinterpret_cast<const uint2*>(k_cache + kv_off)[lane];
+                uint2 vu = reinterpret_cast<const uint2*>(v_cache + kv_off)[lane];
+                const __half2* kh2 = reinterpret_cast<const __half2*>(&ku);
+                const __half2* vh2 = reinterpret_cast<const __half2*>(&vu);
+                float2 k0 = __half22float2(kh2[0]), k1 = __half22float2(kh2[1]);
+                float2 v0 = __half22float2(vh2[0]), v1 = __half22float2(vh2[1]);
+                float dot = fmaf(qreg[0], k0.x, fmaf(qreg[1], k0.y, fmaf(qreg[2], k1.x, qreg[3] * k1.y)));
+                dot = ds_warp_sum(dot);
+                float nm = fmaxf(m_w, dot);
+                float a = (m_w > -1e29f) ? expf(m_w - nm) : 0.0f;
+                float b = expf(dot - nm);
+                l_w = l_w * a + b;
+                m_w = nm;
+                o_w[0] = fmaf(o_w[0], a, b * v0.x);
+                o_w[1] = fmaf(o_w[1], a, b * v0.y);
+                o_w[2] = fmaf(o_w[2], a, b * v1.x);
+                o_w[3] = fmaf(o_w[3], a, b * v1.y);
+            }
+        } else {
+            for (int pos = lo + wid; pos < kv_len; pos += 8) {
+                size_t kv_off = ((size_t)pos * (size_t)n_head_kv + (size_t)kh) * (size_t)dh;
+                const __half* kp = k_cache + kv_off;
+                const __half* vp = v_cache + kv_off;
+                float dot = 0.0f;
+                float vval[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    int d = lane + i * 32;
+                    float kv = (d < dh) ? __half2float(kp[d]) : 0.0f;
+                    vval[i] = (d < dh) ? __half2float(vp[d]) : 0.0f;
+                    dot = fmaf(qreg[i], kv, dot);
+                }
+                dot = ds_warp_sum(dot);
+                float nm = fmaxf(m_w, dot);
+                float a = (m_w > -1e29f) ? expf(m_w - nm) : 0.0f;
+                float b = expf(dot - nm);
+                l_w = l_w * a + b;
+                m_w = nm;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) o_w[i] = fmaf(o_w[i], a, b * vval[i]);
+            }
+        }
+    }
+    int j_end = causal_blk ? (t + 1) : blk_len;
+    if (exact128) {
+        for (int j = wid; j < j_end; j += 8) {
+            size_t b_off = ((size_t)j * n_head_kv + kh) * 128u;
+            float4 kv = reinterpret_cast<const float4*>(k_blk + b_off)[lane];
+            float4 vv = reinterpret_cast<const float4*>(v_blk + b_off)[lane];
+            float dot = fmaf(qreg[0], kv.x, fmaf(qreg[1], kv.y, fmaf(qreg[2], kv.z, qreg[3] * kv.w)));
+            dot = ds_warp_sum(dot);
+            float nm = fmaxf(m_w, dot);
+            float a = (m_w > -1e29f) ? expf(m_w - nm) : 0.0f;
+            float b = expf(dot - nm);
+            l_w = l_w * a + b;
+            m_w = nm;
+            o_w[0] = fmaf(o_w[0], a, b * vv.x);
+            o_w[1] = fmaf(o_w[1], a, b * vv.y);
+            o_w[2] = fmaf(o_w[2], a, b * vv.z);
+            o_w[3] = fmaf(o_w[3], a, b * vv.w);
+        }
+    } else {
+        for (int j = wid; j < j_end; j += 8) {
+            const float* kp = k_blk + ((size_t)j * n_head_kv + kh) * dh;
+            const float* vp = v_blk + ((size_t)j * n_head_kv + kh) * dh;
             float dot = 0.0f;
             float vval[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 int d = lane + i * 32;
-                float kv = (d < dh) ? __half2float(kp[d]) : 0.0f;
-                vval[i] = (d < dh) ? __half2float(vp[d]) : 0.0f;
+                float kv = (d < dh) ? kp[d] : 0.0f;
+                vval[i] = (d < dh) ? vp[d] : 0.0f;
                 dot = fmaf(qreg[i], kv, dot);
             }
             dot = ds_warp_sum(dot);
@@ -130,28 +201,6 @@ __global__ void rad_dstreamer_attn_f16_d128_k(
             for (int i = 0; i < 4; ++i) o_w[i] = fmaf(o_w[i], a, b * vval[i]);
         }
     }
-    int j_end = causal_blk ? (t + 1) : blk_len;
-    for (int j = wid; j < j_end; j += 8) {
-        const float* kp = k_blk + ((size_t)j * n_head_kv + kh) * dh;
-        const float* vp = v_blk + ((size_t)j * n_head_kv + kh) * dh;
-        float dot = 0.0f;
-        float vval[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            int d = lane + i * 32;
-            float kv = (d < dh) ? kp[d] : 0.0f;
-            vval[i] = (d < dh) ? vp[d] : 0.0f;
-            dot = fmaf(qreg[i], kv, dot);
-        }
-        dot = ds_warp_sum(dot);
-        float nm = fmaxf(m_w, dot);
-        float a = (m_w > -1e29f) ? expf(m_w - nm) : 0.0f;
-        float b = expf(dot - nm);
-        l_w = l_w * a + b;
-        m_w = nm;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) o_w[i] = fmaf(o_w[i], a, b * vval[i]);
-    }
     __shared__ float sm_m[8];
     __shared__ float sm_l[8];
     __shared__ float sm_o[8][128];
@@ -159,9 +208,13 @@ __global__ void rad_dstreamer_attn_f16_d128_k(
         sm_m[wid] = m_w;
         sm_l[wid] = l_w;
     }
-    for (int i = 0; i < n_iters; ++i) {
-        int d = lane + i * 32;
-        if (d < dh) sm_o[wid][d] = o_w[i];
+    if (exact128) {
+        *reinterpret_cast<float4*>(&sm_o[wid][lane * 4]) = make_float4(o_w[0], o_w[1], o_w[2], o_w[3]);
+    } else {
+        for (int i = 0; i < n_iters; ++i) {
+            int d = lane + i * 32;
+            if (d < dh) sm_o[wid][d] = o_w[i];
+        }
     }
     __syncthreads();
     if (wid == 0) {
@@ -177,13 +230,26 @@ __global__ void rad_dstreamer_attn_f16_d128_k(
         }
         float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
         float* oh = out + ((size_t)t * n_head + h) * dh;
-        for (int i = 0; i < n_iters; ++i) {
-            int d = lane + i * 32;
-            if (d < dh) {
-                float acc = 0.0f;
+        if (exact128) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
-                for (int w = 0; w < 8; ++w) acc = fmaf(sm_o[w][d], ww[w], acc);
-                oh[d] = acc * inv;
+            for (int w = 0; w < 8; ++w) {
+                float4 v = *reinterpret_cast<const float4*>(&sm_o[w][lane * 4]);
+                acc.x = fmaf(v.x, ww[w], acc.x);
+                acc.y = fmaf(v.y, ww[w], acc.y);
+                acc.z = fmaf(v.z, ww[w], acc.z);
+                acc.w = fmaf(v.w, ww[w], acc.w);
+            }
+            reinterpret_cast<float4*>(oh)[lane] = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+        } else {
+            for (int i = 0; i < n_iters; ++i) {
+                int d = lane + i * 32;
+                if (d < dh) {
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) acc = fmaf(sm_o[w][d], ww[w], acc);
+                    oh[d] = acc * inv;
+                }
             }
         }
     }
@@ -221,26 +287,106 @@ __global__ void rad_dstreamer_attn_f16_d256_k(
     const float* qh = q + ((size_t)t * n_head + h) * dh;
     float qreg[8];
     float o_w[8];
+    bool exact256 = (dh == 256);
+    if (exact256) {
+        const float4* q4 = reinterpret_cast<const float4*>(qh) + lane * 2;
+        float4 qa = q4[0], qb = q4[1];
+        qreg[0] = qa.x * scale; qreg[1] = qa.y * scale; qreg[2] = qa.z * scale; qreg[3] = qa.w * scale;
+        qreg[4] = qb.x * scale; qreg[5] = qb.y * scale; qreg[6] = qb.z * scale; qreg[7] = qb.w * scale;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        int d = lane + i * 32;
-        qreg[i] = (d < dh) ? (qh[d] * scale) : 0.0f;
-        o_w[i] = 0.0f;
+        for (int i = 0; i < 8; ++i) o_w[i] = 0.0f;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int d = lane + i * 32;
+            qreg[i] = (d < dh) ? (qh[d] * scale) : 0.0f;
+            o_w[i] = 0.0f;
+        }
     }
     float m_w = -1e30f;
     float l_w = 0.0f;
     if (k_cache && v_cache && kv_len > lo) {
-        for (int pos = lo + wid; pos < kv_len; pos += 8) {
-            size_t kv_off = ((size_t)pos * (size_t)n_head_kv + (size_t)kh) * (size_t)dh;
-            const __half* kp = k_cache + kv_off;
-            const __half* vp = v_cache + kv_off;
+        if (exact256) {
+            for (int pos = lo + wid; pos < kv_len; pos += 8) {
+                size_t kv_off = ((size_t)pos * (size_t)n_head_kv + (size_t)kh) * 256u;
+                uint4 ku = reinterpret_cast<const uint4*>(k_cache + kv_off)[lane];
+                uint4 vu = reinterpret_cast<const uint4*>(v_cache + kv_off)[lane];
+                const __half2* kh2 = reinterpret_cast<const __half2*>(&ku);
+                const __half2* vh2 = reinterpret_cast<const __half2*>(&vu);
+                float2 k0 = __half22float2(kh2[0]), k1 = __half22float2(kh2[1]);
+                float2 k2 = __half22float2(kh2[2]), k3 = __half22float2(kh2[3]);
+                float2 v0 = __half22float2(vh2[0]), v1 = __half22float2(vh2[1]);
+                float2 v2 = __half22float2(vh2[2]), v3 = __half22float2(vh2[3]);
+                float dot = fmaf(qreg[0], k0.x, fmaf(qreg[1], k0.y, fmaf(qreg[2], k1.x, fmaf(qreg[3], k1.y,
+                            fmaf(qreg[4], k2.x, fmaf(qreg[5], k2.y, fmaf(qreg[6], k3.x, qreg[7] * k3.y)))))));
+                dot = ds_warp_sum(dot);
+                float nm = fmaxf(m_w, dot);
+                float a = (m_w > -1e29f) ? expf(m_w - nm) : 0.0f;
+                float b = expf(dot - nm);
+                l_w = l_w * a + b;
+                m_w = nm;
+                o_w[0] = fmaf(o_w[0], a, b * v0.x); o_w[1] = fmaf(o_w[1], a, b * v0.y);
+                o_w[2] = fmaf(o_w[2], a, b * v1.x); o_w[3] = fmaf(o_w[3], a, b * v1.y);
+                o_w[4] = fmaf(o_w[4], a, b * v2.x); o_w[5] = fmaf(o_w[5], a, b * v2.y);
+                o_w[6] = fmaf(o_w[6], a, b * v3.x); o_w[7] = fmaf(o_w[7], a, b * v3.y);
+            }
+        } else {
+            for (int pos = lo + wid; pos < kv_len; pos += 8) {
+                size_t kv_off = ((size_t)pos * (size_t)n_head_kv + (size_t)kh) * (size_t)dh;
+                const __half* kp = k_cache + kv_off;
+                const __half* vp = v_cache + kv_off;
+                float dot = 0.0f;
+                float vval[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int d = lane + i * 32;
+                    float kv = (d < dh) ? __half2float(kp[d]) : 0.0f;
+                    vval[i] = (d < dh) ? __half2float(vp[d]) : 0.0f;
+                    dot = fmaf(qreg[i], kv, dot);
+                }
+                dot = ds_warp_sum(dot);
+                float nm = fmaxf(m_w, dot);
+                float a = (m_w > -1e29f) ? expf(m_w - nm) : 0.0f;
+                float b = expf(dot - nm);
+                l_w = l_w * a + b;
+                m_w = nm;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o_w[i] = fmaf(o_w[i], a, b * vval[i]);
+            }
+        }
+    }
+    int j_end = causal_blk ? (t + 1) : blk_len;
+    if (exact256) {
+        for (int j = wid; j < j_end; j += 8) {
+            size_t b_off = ((size_t)j * n_head_kv + kh) * 256u;
+            const float4* k4 = reinterpret_cast<const float4*>(k_blk + b_off) + lane * 2;
+            const float4* v4 = reinterpret_cast<const float4*>(v_blk + b_off) + lane * 2;
+            float4 ka = k4[0], kb = k4[1];
+            float4 va = v4[0], vb = v4[1];
+            float dot = fmaf(qreg[0], ka.x, fmaf(qreg[1], ka.y, fmaf(qreg[2], ka.z, fmaf(qreg[3], ka.w,
+                        fmaf(qreg[4], kb.x, fmaf(qreg[5], kb.y, fmaf(qreg[6], kb.z, qreg[7] * kb.w)))))));
+            dot = ds_warp_sum(dot);
+            float nm = fmaxf(m_w, dot);
+            float a = (m_w > -1e29f) ? expf(m_w - nm) : 0.0f;
+            float b = expf(dot - nm);
+            l_w = l_w * a + b;
+            m_w = nm;
+            o_w[0] = fmaf(o_w[0], a, b * va.x); o_w[1] = fmaf(o_w[1], a, b * va.y);
+            o_w[2] = fmaf(o_w[2], a, b * va.z); o_w[3] = fmaf(o_w[3], a, b * va.w);
+            o_w[4] = fmaf(o_w[4], a, b * vb.x); o_w[5] = fmaf(o_w[5], a, b * vb.y);
+            o_w[6] = fmaf(o_w[6], a, b * vb.z); o_w[7] = fmaf(o_w[7], a, b * vb.w);
+        }
+    } else {
+        for (int j = wid; j < j_end; j += 8) {
+            const float* kp = k_blk + ((size_t)j * n_head_kv + kh) * dh;
+            const float* vp = v_blk + ((size_t)j * n_head_kv + kh) * dh;
             float dot = 0.0f;
             float vval[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 int d = lane + i * 32;
-                float kv = (d < dh) ? __half2float(kp[d]) : 0.0f;
-                vval[i] = (d < dh) ? __half2float(vp[d]) : 0.0f;
+                float kv = (d < dh) ? kp[d] : 0.0f;
+                vval[i] = (d < dh) ? vp[d] : 0.0f;
                 dot = fmaf(qreg[i], kv, dot);
             }
             dot = ds_warp_sum(dot);
@@ -253,28 +399,6 @@ __global__ void rad_dstreamer_attn_f16_d256_k(
             for (int i = 0; i < 8; ++i) o_w[i] = fmaf(o_w[i], a, b * vval[i]);
         }
     }
-    int j_end = causal_blk ? (t + 1) : blk_len;
-    for (int j = wid; j < j_end; j += 8) {
-        const float* kp = k_blk + ((size_t)j * n_head_kv + kh) * dh;
-        const float* vp = v_blk + ((size_t)j * n_head_kv + kh) * dh;
-        float dot = 0.0f;
-        float vval[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            int d = lane + i * 32;
-            float kv = (d < dh) ? kp[d] : 0.0f;
-            vval[i] = (d < dh) ? vp[d] : 0.0f;
-            dot = fmaf(qreg[i], kv, dot);
-        }
-        dot = ds_warp_sum(dot);
-        float nm = fmaxf(m_w, dot);
-        float a = (m_w > -1e29f) ? expf(m_w - nm) : 0.0f;
-        float b = expf(dot - nm);
-        l_w = l_w * a + b;
-        m_w = nm;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) o_w[i] = fmaf(o_w[i], a, b * vval[i]);
-    }
     __shared__ float sm_m[8];
     __shared__ float sm_l[8];
     __shared__ float sm_o[8][256];
@@ -282,9 +406,15 @@ __global__ void rad_dstreamer_attn_f16_d256_k(
         sm_m[wid] = m_w;
         sm_l[wid] = l_w;
     }
-    for (int i = 0; i < n_iters; ++i) {
-        int d = lane + i * 32;
-        if (d < dh) sm_o[wid][d] = o_w[i];
+    if (exact256) {
+        float4* so4 = reinterpret_cast<float4*>(&sm_o[wid][lane * 8]);
+        so4[0] = make_float4(o_w[0], o_w[1], o_w[2], o_w[3]);
+        so4[1] = make_float4(o_w[4], o_w[5], o_w[6], o_w[7]);
+    } else {
+        for (int i = 0; i < n_iters; ++i) {
+            int d = lane + i * 32;
+            if (d < dh) sm_o[wid][d] = o_w[i];
+        }
     }
     __syncthreads();
     if (wid == 0) {
@@ -300,13 +430,30 @@ __global__ void rad_dstreamer_attn_f16_d256_k(
         }
         float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
         float* oh = out + ((size_t)t * n_head + h) * dh;
-        for (int i = 0; i < n_iters; ++i) {
-            int d = lane + i * 32;
-            if (d < dh) {
-                float acc = 0.0f;
+        if (exact256) {
+            float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
-                for (int w = 0; w < 8; ++w) acc = fmaf(sm_o[w][d], ww[w], acc);
-                oh[d] = acc * inv;
+            for (int w = 0; w < 8; ++w) {
+                const float4* sp = reinterpret_cast<const float4*>(&sm_o[w][lane * 8]);
+                float4 v0 = sp[0], v1 = sp[1];
+                a0.x = fmaf(v0.x, ww[w], a0.x); a0.y = fmaf(v0.y, ww[w], a0.y);
+                a0.z = fmaf(v0.z, ww[w], a0.z); a0.w = fmaf(v0.w, ww[w], a0.w);
+                a1.x = fmaf(v1.x, ww[w], a1.x); a1.y = fmaf(v1.y, ww[w], a1.y);
+                a1.z = fmaf(v1.z, ww[w], a1.z); a1.w = fmaf(v1.w, ww[w], a1.w);
+            }
+            float4* o4 = reinterpret_cast<float4*>(oh) + lane * 2;
+            o4[0] = make_float4(a0.x * inv, a0.y * inv, a0.z * inv, a0.w * inv);
+            o4[1] = make_float4(a1.x * inv, a1.y * inv, a1.z * inv, a1.w * inv);
+        } else {
+            for (int i = 0; i < n_iters; ++i) {
+                int d = lane + i * 32;
+                if (d < dh) {
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) acc = fmaf(sm_o[w][d], ww[w], acc);
+                    oh[d] = acc * inv;
+                }
             }
         }
     }

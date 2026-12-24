@@ -3214,10 +3214,11 @@ impl DStreamerDrafter {
 
     fn adaptive_suffix_cap(&self, max_len: usize) -> usize {
         const BUCKETS: [usize; 6] = [16, 32, 48, 64, 96, 128];
+        let min_stage = if self.cfg.window_size >= 16 { 1 } else { 0 };
         let stage = if self.copy_mode_active {
-            self.suffix_ramp_stage.min(5)
+            self.suffix_ramp_stage.max(min_stage).min(5)
         } else {
-            self.suffix_ramp_stage.min(0)
+            min_stage
         };
         (BUCKETS[stage].saturating_sub(1)).min(max_len)
     }
@@ -3228,14 +3229,15 @@ impl DStreamerDrafter {
         if proposed == 0 {
             return;
         }
+        let min_stage = if self.cfg.window_size >= 16 { 1 } else { 0 };
         if num_accepted * 10 >= proposed * 6 && num_accepted >= 10 {
-            self.suffix_ramp_stage = (self.suffix_ramp_stage + 1).min(5);
+            self.suffix_ramp_stage = (self.suffix_ramp_stage.max(min_stage) + 1).min(5);
         } else if num_accepted == 0 {
-            self.suffix_ramp_stage = 0;
+            self.suffix_ramp_stage = min_stage;
         } else if num_accepted * 10 < proposed * 4 || num_accepted <= 4 {
-            self.suffix_ramp_stage = 0;
+            self.suffix_ramp_stage = min_stage;
         } else {
-            self.suffix_ramp_stage = self.suffix_ramp_stage.saturating_sub(1);
+            self.suffix_ramp_stage = self.suffix_ramp_stage.saturating_sub(1).max(min_stage);
         }
     }
 
@@ -3610,6 +3612,10 @@ impl DStreamerDrafter {
     pub fn observe_suffix_verdict(&mut self, stats: &mut AdaptiveSuffixStats, num_accepted: usize) {
         if num_accepted >= 6 {
             self.copy_mode_active = true;
+        }
+        if self.last_suffix_draft_len == 0 && num_accepted >= 12 {
+            let min_s = if self.cfg.window_size >= 16 { 2 } else { 1 };
+            self.suffix_ramp_stage = self.suffix_ramp_stage.max(min_s);
         }
         self.update_suffix_ramp(num_accepted);
         self.suffix.observe_prompt_verdict(num_accepted);

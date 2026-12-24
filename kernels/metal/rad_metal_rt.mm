@@ -64,6 +64,10 @@ struct RadMtlStream {
     bool capturing = false;
     RadMtlGraph* cap_graph = nullptr;
     uint32_t op_count = 0;
+    int concurrent_depth = 0;
+    bool enc_concurrent = false;
+    bool enc_has_op = false;
+    bool no_barrier_next = false;
 };
 
 static id<MTLDevice> g_dev = nil;
@@ -448,6 +452,8 @@ static void end_compute_enc(RadMtlStream* st) {
         st->enc = nil;
         st->last_pso = nil;
         st->last_ind_buf = nil;
+        st->enc_concurrent = false;
+        st->enc_has_op = false;
     }
 }
 
@@ -467,7 +473,83 @@ static void ensure_compute_enc(RadMtlStream* st) {
     end_blit_enc(st);
     ensure_cmd(st);
     if (!st->enc) {
-        st->enc = [st->cmd computeCommandEncoder];
+        if (st->concurrent_depth > 0) {
+            st->enc = [st->cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            st->enc_concurrent = true;
+        } else {
+            st->enc = [st->cmd computeCommandEncoder];
+            st->enc_concurrent = false;
+        }
+        st->enc_has_op = false;
+    }
+}
+
+static inline int rad_mtl_concurrent_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("RAD_MTL_CONCURRENT");
+        v = (e && e[0] == '0') ? 0 : 1;
+    }
+    return v;
+}
+
+static inline void maybe_concurrent_barrier_before(RadMtlStream* st) {
+    if (st->enc_concurrent && st->enc_has_op) {
+        if (st->no_barrier_next) {
+            st->no_barrier_next = false;
+        } else {
+            [st->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+    } else {
+        st->no_barrier_next = false;
+    }
+    st->enc_has_op = true;
+}
+
+void rad_mtl_concurrent_enter(hipStream_t stream) {
+    if (!rad_mtl_concurrent_enabled() || g_profile == 1) return;
+    rad_mtl_init();
+    RadMtlStream* st = get_stream(stream);
+    std::lock_guard<std::recursive_mutex> slk(st->mtx);
+    if (st->capturing) return;
+    st->concurrent_depth += 1;
+    if (st->concurrent_depth == 1 && st->enc && !st->enc_concurrent) {
+        @autoreleasepool { end_compute_enc(st); }
+    }
+}
+
+void rad_mtl_next_no_barrier(hipStream_t stream) {
+    if (!rad_mtl_concurrent_enabled() || g_profile == 1) return;
+    RadMtlStream* st = get_stream(stream);
+    std::lock_guard<std::recursive_mutex> slk(st->mtx);
+    if (st->capturing) return;
+    if (st->concurrent_depth > 0) {
+        st->no_barrier_next = true;
+    }
+}
+
+void rad_mtl_force_barrier(hipStream_t stream) {
+    if (!rad_mtl_concurrent_enabled() || g_profile == 1) return;
+    RadMtlStream* st = get_stream(stream);
+    std::lock_guard<std::recursive_mutex> slk(st->mtx);
+    if (st->capturing) return;
+    st->no_barrier_next = false;
+}
+
+void rad_mtl_concurrent_leave(hipStream_t stream) {
+    if (!rad_mtl_concurrent_enabled() || g_profile == 1) return;
+    RadMtlStream* st = get_stream(stream);
+    std::lock_guard<std::recursive_mutex> slk(st->mtx);
+    if (st->capturing) return;
+    st->no_barrier_next = false;
+    if (st->concurrent_depth > 0) {
+        st->concurrent_depth -= 1;
+        if (st->concurrent_depth == 0 && st->enc && st->enc_concurrent) {
+            if (st->enc_has_op) {
+                [st->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            @autoreleasepool { end_compute_enc(st); }
+        }
     }
 }
 
@@ -744,6 +826,7 @@ void rad_mtl_dispatch_res(
     if (st->blit_enc || !st->enc) {
         @autoreleasepool { ensure_compute_enc(st); }
     }
+    maybe_concurrent_barrier_before(st);
     st->last_ind_buf = nil;
     if (st->last_pso != pso) {
         [st->enc setComputePipelineState:pso];
@@ -782,7 +865,7 @@ void rad_mtl_dispatch_res(
             e.first += 1;
             e.second += ms;
         }
-    } else if (!st->capturing && ++st->op_count >= rad_mtl_cb_max_ops()) {
+    } else if (!st->capturing && st->concurrent_depth == 0 && ++st->op_count >= rad_mtl_cb_max_ops()) {
         @autoreleasepool {
             end_all_enc(st);
             id<MTLCommandBuffer> cb = st->cmd;
@@ -823,6 +906,7 @@ void rad_mtl_dispatch_tgmem(
         if (st->blit_enc || !st->enc) {
             @autoreleasepool { ensure_compute_enc(st); }
         }
+        maybe_concurrent_barrier_before(st);
         st->last_ind_buf = nil;
         if (st->last_pso != pso) {
             [st->enc setComputePipelineState:pso];
@@ -839,7 +923,7 @@ void rad_mtl_dispatch_tgmem(
         }
         [st->enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
                 threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
-        if (++st->op_count >= rad_mtl_cb_max_ops()) {
+        if (st->concurrent_depth == 0 && ++st->op_count >= rad_mtl_cb_max_ops()) {
             @autoreleasepool {
                 end_all_enc(st);
                 id<MTLCommandBuffer> cb = st->cmd;
@@ -922,6 +1006,7 @@ void rad_mtl_dispatch_indirect(
         if (st->blit_enc || !st->enc) {
             @autoreleasepool { ensure_compute_enc(st); }
         }
+        maybe_concurrent_barrier_before(st);
         st->last_ind_buf = ind_b;
         if (st->last_pso != pso) {
             [st->enc setComputePipelineState:pso];
@@ -936,7 +1021,7 @@ void rad_mtl_dispatch_indirect(
         [st->enc dispatchThreadgroupsWithIndirectBuffer:ind_b
                                    indirectBufferOffset:ind_off
                                   threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
-        if (++st->op_count >= rad_mtl_cb_max_ops()) {
+        if (st->concurrent_depth == 0 && ++st->op_count >= rad_mtl_cb_max_ops()) {
             @autoreleasepool {
                 end_all_enc(st);
                 id<MTLCommandBuffer> cb = st->cmd;

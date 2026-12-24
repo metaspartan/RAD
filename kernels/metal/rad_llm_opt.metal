@@ -2949,6 +2949,82 @@ kernel void mtl_llm_gdn_commit_conv_qk(
     conv_state[cd * 2ul + cu] = h2;
 }
 
+struct MtlQwen4L0TableParams {
+    int n_qkv;
+    int n_z;
+    int n_a;
+    int n_b;
+    int hc_mult;
+    int stride;
+    int row_off;
+    int b_cnt;
+};
+
+kernel void mtl_qwen4_l0_pack_f16(
+    const device float* qkv [[buffer(0)]],
+    const device float* z [[buffer(1)]],
+    const device float* alpha [[buffer(2)]],
+    const device float* beta [[buffer(3)]],
+    const device float* ig [[buffer(4)]],
+    device half* table [[buffer(5)]],
+    constant MtlQwen4L0TableParams& p [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int col = int(gid.x);
+    int t = int(gid.y);
+    if (col >= p.stride || t >= p.b_cnt) return;
+    float v;
+    int o1 = p.n_qkv;
+    int o2 = o1 + p.n_z;
+    int o3 = o2 + p.n_a;
+    int o4 = o3 + p.n_b;
+    if (col < o1) {
+        v = qkv[ulong(t) * ulong(p.n_qkv) + ulong(col)];
+    } else if (col < o2) {
+        v = z[ulong(t) * ulong(p.n_z) + ulong(col - o1)];
+    } else if (col < o3) {
+        v = alpha[ulong(t) * ulong(p.n_a) + ulong(col - o2)];
+    } else if (col < o4) {
+        v = beta[ulong(t) * ulong(p.n_b) + ulong(col - o3)];
+    } else {
+        v = ig[ulong(t) * ulong(p.hc_mult) + ulong(col - o4)];
+    }
+    table[ulong(p.row_off + t) * ulong(p.stride) + ulong(col)] = half(v);
+}
+
+kernel void mtl_qwen4_l0_gather_f16(
+    const device half* table [[buffer(0)]],
+    const device int* toks [[buffer(1)]],
+    device float* qkv [[buffer(2)]],
+    device float* z [[buffer(3)]],
+    device float* alpha [[buffer(4)]],
+    device float* beta [[buffer(5)]],
+    device float* ig [[buffer(6)]],
+    constant MtlQwen4L0TableParams& p [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int col = int(gid.x);
+    int t = int(gid.y);
+    if (col >= p.stride || t >= p.b_cnt) return;
+    int tid = toks[t];
+    float v = float(table[ulong(tid) * ulong(p.stride) + ulong(col)]);
+    int o1 = p.n_qkv;
+    int o2 = o1 + p.n_z;
+    int o3 = o2 + p.n_a;
+    int o4 = o3 + p.n_b;
+    if (col < o1) {
+        qkv[ulong(t) * ulong(p.n_qkv) + ulong(col)] = v;
+    } else if (col < o2) {
+        z[ulong(t) * ulong(p.n_z) + ulong(col - o1)] = v;
+    } else if (col < o3) {
+        alpha[ulong(t) * ulong(p.n_a) + ulong(col - o2)] = v;
+    } else if (col < o4) {
+        beta[ulong(t) * ulong(p.n_b) + ulong(col - o3)] = v;
+    } else {
+        ig[ulong(t) * ulong(p.hc_mult) + ulong(col - o4)] = v;
+    }
+}
+
 struct MtlGdnFusedB16Params {
     int off;
     int len;

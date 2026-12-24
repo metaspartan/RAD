@@ -110,6 +110,7 @@ static inline uint32_t qm_cdiv(int a, int b) {
 
 extern "C" int rad_mtl_ensure_xf16_i8_slot(hipStream_t s, const void* xq, int k, int b, void** out_xi8, void** out_sx);
 extern "C" int rad_mtl_consume_f16_out(const void* ptr);
+extern "C" void rad_mtl_clear_f16_out(const void* ptr);
 
 static const void* g_hc_in_i8_tag = nullptr;
 static int g_hc_in_i8_b = 0;
@@ -1082,7 +1083,7 @@ int rad_llm_ple_gate_val(hipStream_t s, const float* key_normed, const float* q_
 
 int rad_llm_ple_conv_add(hipStream_t s, const float* gv, const float* gv_normed, const float* conv_w, float* conv_state, float* streams, int hc_dim, int kern, int dil, int b) {
     PleConvParamsHost p{hc_dim, kern, dil, b};
-    if (b >= 64) {
+    if (b >= 16) {
         const void* bufs[5] = {gv, gv_normed, conv_w, conv_state, streams};
         rad_mtl_dispatch(s, "mtl_llm_ple_conv_add_par", qm_cdiv(hc_dim, 256), qm_cdiv(b, 8), 1, 256, 1, 1, bufs, 5, &p, sizeof(p));
         const void* sbufs[2] = {gv_normed, conv_state};
@@ -1144,9 +1145,17 @@ int rad_mtl_nax_gemv_q4_tp_b4(hipStream_t s, const uint8_t* w, const void* xh, f
     return 0;
 }
 
+extern "C" int rad_mtl_try_gu_act_w8a8(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind);
+
 int rad_llm_gu_act_q4_b4(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind) {
-    if (!rad_mtl_has_nax() || k_dim <= 0 || b < 2 || b > 256 || !rad_mtl_is_tp_q4(w_gate) || !rad_mtl_is_tp_q4(w_up) || (n_ff & 31) != 0 || (k_dim & 31) != 0) {
+    if (!rad_mtl_has_nax() || k_dim <= 0 || b < 2 || b > 16384 || !rad_mtl_is_tp_q4(w_gate) || !rad_mtl_is_tp_q4(w_up) || (n_ff & 31) != 0 || (k_dim & 31) != 0) {
         return 1;
+    }
+    if (b >= 128) {
+        if (rad_mtl_try_gu_act_w8a8(s, w_gate, w_up, xq, act_q8, n_ff, k_dim, b, act_kind) == 0) {
+            return 0;
+        }
+        if (b > 256) return 1;
     }
     void* xh = rad_mtl_ensure_xf16_for_xq(s, xq, k_dim, b);
     if (!xh) return 1;
@@ -1154,8 +1163,10 @@ int rad_llm_gu_act_q4_b4(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_
     if (!ah) return 1;
     const void* bufs[4] = {w_gate, w_up, xh, ah};
     NaxGuActB4Host p{n_ff, k_dim, b, act_kind};
-    if (b <= 16) {
-        rad_mtl_dispatch(s, "mtl_nax_gu_act_q4_tp_b4", qm_cdiv(n_ff, 16), qm_cdiv(b, 4), 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    if (b <= 4) {
+        rad_mtl_dispatch(s, "mtl_nax_gu_act_q4_tp_b4", qm_cdiv(n_ff, 16), 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    } else if (b <= 16) {
+        rad_mtl_dispatch(s, "mtl_nax_gu_act_q4_tp_b16", qm_cdiv(n_ff, 32), 1, 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
     } else {
         rad_mtl_dispatch(s, "mtl_nax_gu_act_q4_tp_b64", qm_cdiv(n_ff, 32), qm_cdiv(b, 32), 1, 128, 1, 1, bufs, 4, &p, sizeof(p));
     }
@@ -1218,7 +1229,7 @@ int rad_llm_hc_inject_group_rmsnorm_q8(hipStream_t s, float* streams, const floa
             void* xh = rad_mtl_alloc_xf16_for_f32(q8_out, norm_buf, n_embd * hc_mult, b);
             if (xh != nullptr) {
                 dst_q = xh;
-                do_q8 = (g_hc_up_used_h && hc_mult == 4 && b >= 64 && b <= 16384) ? 3 : 2;
+                do_q8 = (g_hc_up_used_h && hc_mult == 4 && b >= 17 && b <= 16384) ? 3 : 2;
             }
         } else {
             do_q8 = 1;
@@ -1276,7 +1287,7 @@ int rad_llm_shared_gate_res_hc_inject_group_rmsnorm_q8(hipStream_t s, const floa
             void* xh = rad_mtl_alloc_xf16_for_f32(q8_out, next_norm_buf, n_embd * hc_mult, b);
             if (xh != nullptr) {
                 dst_q = xh;
-                do_q8 = (g_hc_up_used_h && hc_mult == 4 && b >= 64 && b <= 16384) ? 3 : 2;
+                do_q8 = (g_hc_up_used_h && hc_mult == 4 && b >= 17 && b <= 16384) ? 3 : 2;
             }
         } else {
             do_q8 = 1;
@@ -1490,7 +1501,7 @@ int rad_llm_hc_down_silu_inject_q4(hipStream_t s, const uint8_t* w_down, const v
         }
         NaxHcDownSplitHost sp{n_out, low_rank, k_dim, hc_mult, b, fused_inject, 1};
         rad_mtl_dispatch(s, "mtl_nax_hc_down_b64_bm64", qm_cdiv(n_out, 32), qm_cdiv(b, 64), 1, 128, 1, 1, bufs, 4, &sp, sizeof(sp));
-    } else if (b >= 64) {
+    } else if (b >= 128) {
         NaxHcDownSplitHost sp{n_out, low_rank, k_dim, hc_mult, b, fused_inject, 1};
         rad_mtl_dispatch(s, "mtl_nax_hc_down_b64_bm64", qm_cdiv(n_out, 32), qm_cdiv(b, 64), 1, 128, 1, 1, bufs, 4, &sp, sizeof(sp));
     } else {
@@ -1540,7 +1551,7 @@ int rad_llm_hc_up_collapse_q4(hipStream_t s, const uint8_t* w_up, const void* xq
     }
     NaxHcUpCollapseHost p{n_embd, low_rank, hc_mult, b, do_q8};
     bool has_norm_i8 = (g_hc_norm_i8_ptr == norm_buf && g_hc_norm_i8_b == b && g_hc_xi8 && g_hc_sx);
-    if (b >= 64 && (norm_h != nullptr || has_norm_i8)) {
+    if (b >= 17 && (norm_h != nullptr || has_norm_i8)) {
         g_hc_up_used_h = true;
         if (b >= 256 && (n_embd & 63) == 0 && (low_rank & 63) == 0) {
             void* wi8 = nullptr; void* sw = nullptr;
@@ -1629,13 +1640,13 @@ extern "C" int rad_mtl_hc_ring_prefill(
     float eps,
     int skip_f32_dst
 ) {
-    if (!rad_mtl_has_nax() || down_is_q8 != 0 || up_is_q8 != 0 || b < 32 || b > 16384 || hc_mult != 4 || n_embd != 2048 || !norm_buf || !mix_buf || !q8_out) {
+    if (!rad_mtl_has_nax() || down_is_q8 != 0 || up_is_q8 != 0 || b < 17 || b > 16384 || hc_mult != 4 || n_embd != 2048 || !norm_buf || !mix_buf || !q8_out) {
         return 1;
     }
     if (!rad_mtl_is_tp_q4(w_down) || !rad_mtl_is_tp_q4(w_up)) {
         return 1;
     }
-    if (b >= 64) g_hc_up_used_h = true;
+    if (b >= 17) g_hc_up_used_h = true;
     int rc = 0;
     if (mode == 0) {
         rc = rad_llm_hc_inject_group_rmsnorm_q8(s, streams, delta_or_sh, inject_g, w_norm, norm_buf, q8_out, n_embd, hc_mult, b, eps, 1);
@@ -1678,6 +1689,60 @@ int rad_llm_pair_q4_b14(hipStream_t s, const uint8_t* wa, const uint8_t* wb, con
         rad_mtl_dispatch(s, "mtl_nax_pair_q4_tp_b16", gx, 1, 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
     } else {
         rad_mtl_dispatch(s, "mtl_nax_pair_q4_tp_b64", gx, qm_cdiv(b, 32), 1, 128, 1, 1, bufs, 5, &p, sizeof(p));
+    }
+    return 0;
+}
+
+extern "C" int rad_mtl_gdn_in4_q4_f16(
+    hipStream_t s,
+    const uint8_t* wqkv,
+    const uint8_t* wz,
+    const float* walpha,
+    const float* wbeta,
+    const void* xq,
+    const float* x_f32,
+    float* yqkv,
+    float* yz,
+    float* yalpha,
+    float* ybeta,
+    int n_qkv,
+    int n_z,
+    int n_alpha,
+    int n_beta,
+    int k,
+    int b
+) {
+    if (!rad_mtl_has_nax() || k <= 0 || b < 1 || b > 64 || (k & 31) != 0) return 1;
+    if (!rad_mtl_is_tp_q4(wqkv) || !rad_mtl_is_tp_q4(wz)) return 1;
+    if ((n_alpha & 31) != 0 || (n_beta & 31) != 0) return 1;
+    void* wha = rad_mtl_cached_w_f16(walpha, (size_t)n_alpha * (size_t)k);
+    void* whb = rad_mtl_cached_w_f16(wbeta, (size_t)n_beta * (size_t)k);
+    if (!wha || !whb) return 1;
+    rad_mtl_clear_f16_out(yqkv);
+    rad_mtl_clear_f16_out(yz);
+    struct { int n_qkv; int n_z; int n_a; int n_b; int k; int B; } p{n_qkv, n_z, n_alpha, n_beta, k, b};
+    if (b == 1) {
+        if (!x_f32) return 1;
+        uint32_t gx = qm_cdiv(n_qkv, 64) + qm_cdiv(n_z, 64) + qm_cdiv(n_alpha, 8) + qm_cdiv(n_beta, 8);
+        const void* bufs[10] = {wqkv, wz, wha, whb, xq, x_f32, yqkv, yz, yalpha, ybeta};
+        rad_mtl_dispatch(s, "mtl_nax_gdn_in4_q4_f16_b1", gx, 1, 1, 128, 1, 1, bufs, 10, &p, sizeof(p));
+        return 0;
+    }
+    void* xh = rad_mtl_ensure_xf16_for_xq(s, xq, k, b);
+    if (!xh) return 1;
+    if (b <= 4) {
+        if (!x_f32) return 1;
+        uint32_t gx = qm_cdiv(n_qkv, 32) + qm_cdiv(n_z, 32) + qm_cdiv(n_alpha, 8) + qm_cdiv(n_beta, 8);
+        const void* bufs[10] = {wqkv, wz, wha, whb, xh, x_f32, yqkv, yz, yalpha, ybeta};
+        rad_mtl_dispatch(s, "mtl_nax_gdn_in4_q4_f16_b4", gx, 1, 1, 256, 1, 1, bufs, 10, &p, sizeof(p));
+        return 0;
+    }
+    uint32_t gx = qm_cdiv(n_qkv, 32) + qm_cdiv(n_z, 32) + qm_cdiv(n_alpha, 32) + qm_cdiv(n_beta, 32);
+    const void* bufs[9] = {wqkv, wz, wha, whb, xh, yqkv, yz, yalpha, ybeta};
+    if (b <= 16) {
+        rad_mtl_dispatch(s, "mtl_nax_gdn_in4_q4_f16_b16", gx, 1, 1, 128, 1, 1, bufs, 9, &p, sizeof(p));
+    } else {
+        rad_mtl_dispatch(s, "mtl_nax_gdn_in4_q4_f16_b64", gx, qm_cdiv(b, 32), 1, 128, 1, 1, bufs, 9, &p, sizeof(p));
     }
     return 0;
 }
@@ -2155,6 +2220,8 @@ static void* g_hc_fold_streams_tmp = nullptr;
 static size_t g_hc_fold_streams_tmp_cap = 0;
 static void* g_hc_fold_ig_tmp = nullptr;
 static size_t g_hc_fold_ig_tmp_cap = 0;
+static void* g_hc_fold_low_tmp = nullptr;
+static size_t g_hc_fold_low_tmp_cap = 0;
 
 struct NaxHcFoldDownHost {
     int mode;
@@ -2192,7 +2259,7 @@ static int rad_mtl_hc_fold_impl(
     int write_q8
 ) {
     if (!rad_mtl_has_nax() || !rad_mtl_is_tp_q4(w_down) || !rad_mtl_is_tp_q4(w_up)) return 1;
-    if (b < 1 || b > 4 || hc_mult != 4 || n_embd != 2048 || (low_rank & 31) != 0 || down_n_out < low_rank + hc_mult) return 1;
+    if (b < 2 || b > 4 || hc_mult != 4 || n_embd != 2048 || (low_rank & 31) != 0 || down_n_out < low_rank + hc_mult) return 1;
     if (streams == g_hc_streams_f16_ptr) return 1;
     if (mode != 0) {
         if (!x_norm || !gate_w || !moe_accum) return 1;
@@ -2208,7 +2275,9 @@ static int rad_mtl_hc_fold_impl(
     void* ig_tmp = q4hc_grow_buf(g_hc_fold_ig_tmp, g_hc_fold_ig_tmp_cap, ig_need);
     if (!s_tmp || !ig_tmp) return 1;
 
-    void* low_dst = rad_mtl_alloc_xf16_for_f32(low_q, nullptr, low_rank, b);
+    void* low_dst = (b == 1)
+        ? q4hc_grow_buf(g_hc_fold_low_tmp, g_hc_fold_low_tmp_cap, (size_t)low_rank * 2u)
+        : rad_mtl_alloc_xf16_for_f32(low_q, nullptr, low_rank, b);
     if (!low_dst) return 1;
     const void* b1[12] = {
         streams,
@@ -2387,7 +2456,7 @@ int rad_mtl_moe_gu_act_grouped_sh_q4_0(
     void* sh_act_q8,
     int b
 ) {
-    if (!rad_mtl_has_nax() || b < 2 || b > 16 ||
+    if (!rad_mtl_has_nax() || b < 2 || b > 48 ||
         !rad_mtl_is_tp_q4(w_gate_exps) || !rad_mtl_is_tp_q4(w_up_exps) ||
         !rad_mtl_is_tp_q4(sh_w_gate) || !rad_mtl_is_tp_q4(sh_w_up) ||
         (n_ff & 31) != 0 || (n_embd & 255) != 0) {
@@ -2423,7 +2492,7 @@ int rad_mtl_moe_dn_grouped_sh_q4_0(
     float* sh_out_f32,
     int b
 ) {
-    if (!rad_mtl_has_nax() || b < 2 || b > 16 ||
+    if (!rad_mtl_has_nax() || b < 2 || b > 48 ||
         !rad_mtl_is_tp_q4(w_down_exps) || !rad_mtl_is_tp_q4(sh_w_down) ||
         (n_embd & 31) != 0 || (n_ff & 31) != 0) {
         return 1;
@@ -2454,6 +2523,98 @@ int rad_mtl_moe_dn_grouped_sh_q4_0(
     } else {
         rad_mtl_dispatch(s, "mtl_moe_slot_reduce_f16", qm_cdiv(n_embd >> 2, 128), (uint32_t)b, 1, 128, 1, 1, rbufs, 2, &rp, sizeof(rp));
     }
+    return 0;
+}
+
+extern "C" int rad_mtl_gdn_conv_recur_norm_gate_q8_b1(
+    hipStream_t s,
+    const float* qkv_raw,
+    const float* conv_w,
+    float* conv_state,
+    const float* z,
+    const float* alpha,
+    const float* beta,
+    const float* ssm_a,
+    const float* ssm_dt,
+    const float* ssm_norm,
+    float* ssm_state,
+    float* out,
+    void* q8_out,
+    int n_k_heads,
+    int n_v_heads,
+    int head_dim,
+    float eps
+) {
+    static int env_gdn_b1 = -1;
+    if (env_gdn_b1 < 0) {
+        const char* e = getenv("RAD_GDN_FUSED_B1");
+        env_gdn_b1 = (e && e[0] == '0') ? 0 : 1;
+    }
+    if (!env_gdn_b1 || head_dim != 128 || n_v_heads <= 0 || !q8_out) return 1;
+    int nk = (n_k_heads < 0) ? -n_k_heads : n_k_heads;
+    if (nk <= 0 || (n_v_heads % nk) != 0) return 1;
+    static int state_f16 = -1;
+    if (state_f16 < 0) {
+        const char* e = getenv("RAD_GDN_STATE_F16");
+        state_f16 = (e && e[0] == '0') ? 0 : 1;
+    }
+    rad_mtl_clear_f16_out(qkv_raw);
+    rad_mtl_clear_f16_out(z);
+    struct { int n_k_heads; int n_v_heads; int head_dim; int B; float eps; } p{
+        n_k_heads, n_v_heads, state_f16 ? -128 : 128, 1, eps
+    };
+    const void* bufs[12] = {qkv_raw, conv_w, conv_state, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_state, out, q8_out};
+    rad_mtl_dispatch(s, "mtl_llm_gdn_conv_recur_norm_gate_q8_b1_128", (uint32_t)nk, 1, 1, 512, 1, 1, bufs, 12, &p, sizeof(p));
+    return 0;
+}
+
+extern "C" int rad_mtl_qwen4_l0_pack_f16(
+    hipStream_t s,
+    const float* qkv,
+    const float* z,
+    const float* alpha,
+    const float* beta,
+    const float* ig,
+    void* table,
+    int n_qkv,
+    int n_z,
+    int n_a,
+    int n_b,
+    int hc_mult,
+    int row_off,
+    int b
+) {
+    if (!qkv || !z || !alpha || !beta || !ig || !table || b <= 0) return 1;
+    int stride = n_qkv + n_z + n_a + n_b + hc_mult;
+    struct { int n_qkv; int n_z; int n_a; int n_b; int hc_mult; int stride; int row_off; int b_cnt; } p{n_qkv, n_z, n_a, n_b, hc_mult, stride, row_off, b};
+    const void* bufs[6] = {qkv, z, alpha, beta, ig, table};
+    rad_mtl_dispatch(s, "mtl_qwen4_l0_pack_f16", qm_cdiv(stride, 256), (uint32_t)b, 1, 256, 1, 1, bufs, 6, &p, sizeof(p));
+    return 0;
+}
+
+extern "C" int rad_mtl_qwen4_l0_gather_f16(
+    hipStream_t s,
+    const void* table,
+    const int* d_toks,
+    float* qkv,
+    float* z,
+    float* alpha,
+    float* beta,
+    float* ig,
+    int n_qkv,
+    int n_z,
+    int n_a,
+    int n_b,
+    int hc_mult,
+    int b
+) {
+    if (!table || !d_toks || !qkv || !z || !alpha || !beta || !ig || b <= 0) return 1;
+    rad_mtl_clear_f16_out(qkv);
+    rad_mtl_clear_f16_out(z);
+    int stride = n_qkv + n_z + n_a + n_b + hc_mult;
+    struct { int n_qkv; int n_z; int n_a; int n_b; int hc_mult; int stride; int row_off; int b_cnt; } p{n_qkv, n_z, n_a, n_b, hc_mult, stride, 0, b};
+    const void* bufs[7] = {table, d_toks, qkv, z, alpha, beta, ig};
+    rad_mtl_dispatch(s, "mtl_qwen4_l0_gather_f16", qm_cdiv(stride, 256), (uint32_t)b, 1, 256, 1, 1, bufs, 7, &p, sizeof(p));
     return 0;
 }
 

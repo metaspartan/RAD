@@ -1410,7 +1410,7 @@ extern "C" __global__ void rad_llm_head_gate_mul_k(
     if (idx >= total) return;
     int lane = threadIdx.x & 31;
     size_t hd = idx / (size_t)dh;
-    float g = 1.0f / (1.0f + expf(-gate_logits[hd]));
+    float g = 1.0f / (1.0f + __expf(-gate_logits[hd]));
     float v = attn_out[idx] * g;
     attn_out[idx] = v;
     if (write_q8 && b == 1) {
@@ -1887,11 +1887,11 @@ extern "C" __global__ void rad_llm_gu_act_q8_b1_k(
         if (act_kind == 3) {
             float gc = fminf(g, 10.0f);
             float uc = fminf(fmaxf(u, -10.0f), 10.0f);
-            yv = (gc / (1.0f + expf(-gc))) * uc;
+            yv = (gc / (1.0f + __expf(-gc))) * uc;
         } else if (act_kind == 1) {
             yv = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))) * u;
         } else {
-            yv = (g / (1.0f + expf(-g))) * u;
+            yv = (g / (1.0f + __expf(-g))) * u;
         }
         float y = (row_base + tid < n_ff) ? yv : 0.0f;
         hip_store_q8_1_warp(out_q8 + (size_t)n_tile, y, tid);
@@ -2076,10 +2076,12 @@ int rad_llm_post_res_rmsnorm_q8(hipStream_t s, float* cur, const float* delta, c
     if (norm_out != nullptr) rad_rocm_invalidate_xi8(norm_out);
     if (cur != nullptr) rad_rocm_invalidate_xi8(cur);
     if (do_q8) rad_rocm_invalidate_xi8(q8_out);
-    if ((write_q8 & 4) != 0 && !do_q8 && b >= 65 && (n & 63) == 0 && n <= 8192 && norm_out != nullptr) {
+    if ((write_q8 & 4) != 0 && !do_q8 && b >= 9 && (n & 63) == 0 && n <= 8192 && norm_out != nullptr) {
         uint8_t* fp8_buf = nullptr;
         float* sx_buf = nullptr;
-        if (rad_rocm_try_prep_fp8_buf(s, norm_out, n, b, &fp8_buf, &sx_buf)) {
+        int ok = (b <= 64) ? rad_rocm_try_prep_cap_fp8_buf(s, norm_out, n, b, &fp8_buf, &sx_buf)
+                           : rad_rocm_try_prep_fp8_buf(s, norm_out, n, b, &fp8_buf, &sx_buf);
+        if (ok) {
             int write_f32 = ((write_q8 & 8) != 0) ? 0 : 1;
             rad_llm_post_res_rmsnorm_fp8_k<<<dim3(b), dim3(256), 0, s>>>(
                 cur, delta ? delta : cur, post_w ? post_w : norm_w, norm_w, norm_out, fp8_buf, sx_buf,
@@ -2832,9 +2834,13 @@ int rad_llm_elem_gate_mul(hipStream_t s, float* attn_out, const float* gate, int
     if (strided_dh > 0) skip_f32 = 1;
     uint8_t* fp8_buf = nullptr;
     float* sx_buf = nullptr;
-    if (abs_b >= 65 && (abs_n & 63) == 0 && rad_rocm_try_prep_fp8_buf(s, attn_out, abs_n, abs_b, &fp8_buf, &sx_buf)) {
-        rad_llm_elem_gate_mul_fp8_k<<<dim3(abs_b), dim3(256), 0, s>>>(attn_out, gate, fp8_buf, sx_buf, abs_n, abs_b, strided_dh, skip_f32 ? 0 : 1);
-        return 0;
+    if ((abs_b >= 65 || (!skip_f32 && abs_b >= 9 && abs_b <= 64)) && (abs_n & 63) == 0) {
+        int ok = (abs_b <= 64) ? rad_rocm_try_prep_cap_fp8_buf(s, attn_out, abs_n, abs_b, &fp8_buf, &sx_buf)
+                               : rad_rocm_try_prep_fp8_buf(s, attn_out, abs_n, abs_b, &fp8_buf, &sx_buf);
+        if (ok) {
+            rad_llm_elem_gate_mul_fp8_k<<<dim3(abs_b), dim3(256), 0, s>>>(attn_out, gate, fp8_buf, sx_buf, abs_n, abs_b, strided_dh, skip_f32 ? 0 : 1);
+            return 0;
+        }
     }
     rad_rocm_invalidate_xi8(attn_out);
     if (strided_dh > 0) return 1;

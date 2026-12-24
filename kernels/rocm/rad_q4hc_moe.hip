@@ -1944,6 +1944,117 @@ __device__ __constant__ int8_t QM_IQ4NL_LUT[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
+static __device__ __forceinline__ uint64_t rocm_ple_compute_row(
+    const int* __restrict__ tokens,
+    const int* __restrict__ prev_tokens,
+    const uint64_t* __restrict__ multipliers,
+    const uint64_t* __restrict__ head_vocab_sizes,
+    const uint64_t* __restrict__ head_offsets,
+    int i, int h_i, int ngram_size, int heads_per_ngram, int eos_token_id)
+{
+    int n_prev = ngram_size - 1;
+    int ord = (h_i / heads_per_ngram) + 2;
+    int t0 = tokens[i];
+    uint64_t mixed = (uint64_t)(int64_t)t0 * multipliers[0];
+    bool cut = false;
+    for (int shift = 1; shift < ord; ++shift) {
+        int t;
+        if (cut) {
+            t = -1;
+        } else if (i >= shift) {
+            t = tokens[i - shift];
+        } else {
+            int need_back = shift - i;
+            t = (need_back <= n_prev) ? prev_tokens[n_prev - need_back] : -1;
+        }
+        int cv;
+        if (t < 0 || t == eos_token_id) {
+            cut = true;
+            cv = eos_token_id;
+        } else {
+            cv = t;
+        }
+        mixed ^= (uint64_t)(int64_t)cv * multipliers[shift];
+    }
+    return (mixed % head_vocab_sizes[h_i]) + head_offsets[h_i];
+}
+
+extern "C" __global__ void rad_rocm_ple_ngram_gather_gguf_k(
+    const int* __restrict__ tokens,
+    const int* __restrict__ prev_tokens,
+    const uint64_t* __restrict__ multipliers,
+    const uint64_t* __restrict__ head_vocab_sizes,
+    const uint64_t* __restrict__ head_offsets,
+    const uint8_t* __restrict__ table_dev,
+    float* __restrict__ dst,
+    int b_cnt, int ngram_size, int heads_per_ngram, int n_heads, int head_dim,
+    int eos_token_id, int ggml_type, uint64_t table_rows, uint64_t row_bytes)
+{
+    int h_i = blockIdx.x;
+    int tok_i = blockIdx.y;
+    if (h_i >= n_heads || tok_i >= b_cnt) return;
+    int tid = threadIdx.x;
+    uint64_t row = rocm_ple_compute_row(
+        tokens, prev_tokens, multipliers, head_vocab_sizes, head_offsets,
+        tok_i, h_i, ngram_size, heads_per_ngram, eos_token_id);
+    float* out = dst + ((size_t)tok_i * (size_t)n_heads + (size_t)h_i) * (size_t)head_dim;
+    if (row >= table_rows) {
+        for (int c = tid; c < head_dim; c += 128) out[c] = 0.0f;
+        return;
+    }
+    const uint8_t* rb = table_dev + row * row_bytes;
+    if (ggml_type == 20) {
+        for (int c = tid; c < head_dim; c += 128) {
+            int b = c >> 5;
+            int l = c & 31;
+            const uint8_t* blk = rb + (size_t)b * 18u;
+            uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+            float d = __half2float(*reinterpret_cast<const __half*>(&dh));
+            uint8_t by = blk[2 + (l & 15)];
+            uint32_t q = (l < 16) ? ((uint32_t)by & 0xFu) : ((uint32_t)by >> 4);
+            out[c] = d * (float)QM_IQ4NL_LUT[q];
+        }
+    } else if (ggml_type == 2) {
+        for (int c = tid; c < head_dim; c += 128) {
+            int b = c >> 5;
+            int l = c & 31;
+            const uint8_t* blk = rb + (size_t)b * 18u;
+            uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+            float d = __half2float(*reinterpret_cast<const __half*>(&dh));
+            uint8_t by = blk[2 + (l & 15)];
+            int q = (l < 16) ? (int)(by & 0xFu) : (int)(by >> 4);
+            out[c] = d * (float)(q - 8);
+        }
+    } else if (ggml_type == 8) {
+        for (int c = tid; c < head_dim; c += 128) {
+            int b = c >> 5;
+            int l = c & 31;
+            const uint8_t* blk = rb + (size_t)b * 34u;
+            uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+            float d = __half2float(*reinterpret_cast<const __half*>(&dh));
+            out[c] = d * (float)((int8_t)blk[2 + l]);
+        }
+    } else if (ggml_type == 30) {
+        for (int c = tid; c < head_dim; c += 128) {
+            const uint8_t* p = rb + (size_t)c * 2u;
+            uint32_t bits = ((uint32_t)p[0] | ((uint32_t)p[1] << 8)) << 16;
+            out[c] = __uint_as_float(bits);
+        }
+    } else if (ggml_type == 1) {
+        for (int c = tid; c < head_dim; c += 128) {
+            const uint8_t* p = rb + (size_t)c * 2u;
+            uint16_t dh = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+            out[c] = __half2float(*reinterpret_cast<const __half*>(&dh));
+        }
+    } else if (ggml_type == 0) {
+        for (int c = tid; c < head_dim; c += 128) {
+            const uint8_t* p = rb + (size_t)c * 4u;
+            uint32_t bits = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+            out[c] = __uint_as_float(bits);
+        }
+    }
+}
+
 extern "C" __global__ void rad_llm_ple_dequant_iq4nl_q8_k(
     const uint8_t* __restrict__ raw,
     q8_1_blk_qm* __restrict__ q8_out,
@@ -2217,7 +2328,7 @@ static int rocm_moe_wmma_min_b() {
     static int v = -1;
     if (v < 0) {
         const char* ev = getenv("RAD_MOE_WMMA_MIN_B");
-        int parsed = (ev && ev[0]) ? atoi(ev) : 256;
+        int parsed = (ev && ev[0]) ? atoi(ev) : 128;
         v = (parsed >= 32) ? parsed : 32;
     }
     return v;
@@ -2310,6 +2421,66 @@ int rad_llm_moe_dn_grouped_q4_0(hipStream_t s, const uint8_t* w_down_exps, const
     rad_llm_moe_dn_grouped_q4_0_k<<<dim3((n_embd + rows_per_blk - 1) / rows_per_blk, gy), dim3(256), 0, s>>>(
         w_down_exps, reinterpret_cast<const q8_1_blk_qm*>(act_q8), d_wtop,
         d_act_exps, d_exp_offsets, d_exp_pairs, d_n_act, out_f32, n_embd, n_ff, topk);
+    return 0;
+}
+
+int rad_rocm_ple_register_host(const void* ptr, size_t len, void** out_reg_ptr, void** out_dev_ptr) {
+    if (!ptr || len == 0 || !out_reg_ptr || !out_dev_ptr) return 1;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    uintptr_t base = addr & ~(uintptr_t)4095u;
+    size_t off = (size_t)(addr - base);
+    size_t reg_len = (len + off + 4095u) & ~(size_t)4095u;
+    void* reg_ptr = reinterpret_cast<void*>(base);
+    hipError_t e = hipHostRegister(reg_ptr, reg_len, hipHostRegisterMapped | hipHostRegisterReadOnly);
+    if (e != hipSuccess) {
+        e = hipHostRegister(reg_ptr, reg_len, hipHostRegisterMapped);
+    }
+    if (e != hipSuccess) return 1;
+    void* dptr = nullptr;
+    e = hipHostGetDevicePointer(&dptr, reg_ptr, 0);
+    if (e != hipSuccess || !dptr) {
+        (void)hipHostUnregister(reg_ptr);
+        return 1;
+    }
+    *out_reg_ptr = reg_ptr;
+    *out_dev_ptr = reinterpret_cast<uint8_t*>(dptr) + off;
+    return 0;
+}
+
+void rad_rocm_ple_unregister_host(void* reg_ptr) {
+    if (reg_ptr) {
+        (void)hipHostUnregister(reg_ptr);
+    }
+}
+
+int rad_rocm_ple_ngram_gather_gguf(
+    hipStream_t s,
+    const int* d_tokens,
+    const int* d_prev,
+    const uint64_t* d_mult,
+    const uint64_t* d_voc,
+    const uint64_t* d_offs,
+    const void* table_dev,
+    float* d_dst,
+    int b,
+    int ngram_size,
+    int heads_per_ngram,
+    int n_heads,
+    int head_dim,
+    int eos_token_id,
+    int ggml_type,
+    uint64_t table_rows,
+    uint64_t row_bytes)
+{
+    if (!d_tokens || !d_prev || !d_mult || !d_voc || !d_offs || !table_dev || !d_dst || b <= 0 || n_heads <= 0 || head_dim <= 0) {
+        return 1;
+    }
+    rad_rocm_invalidate_xi8(d_dst);
+    rad_rocm_ple_ngram_gather_gguf_k<<<dim3(n_heads, b), dim3(128), 0, s>>>(
+        d_tokens, d_prev, d_mult, d_voc, d_offs,
+        reinterpret_cast<const uint8_t*>(table_dev), d_dst,
+        b, ngram_size, heads_per_ngram, n_heads, head_dim,
+        eos_token_id, ggml_type, table_rows, row_bytes);
     return 0;
 }
 

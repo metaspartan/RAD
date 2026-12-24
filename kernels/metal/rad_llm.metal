@@ -1515,6 +1515,111 @@ kernel void mtl_rad_llm_post_res_rmsnorm_q8(
     }
 }
 
+kernel void mtl_rad_llm_post_res_rmsnorm_i8(
+    device float* cur [[buffer(0)]],
+    device const float* delta [[buffer(1)]],
+    device const float* post_w [[buffer(2)]],
+    device const float* norm_w [[buffer(3)]],
+    device float* norm_out [[buffer(4)]],
+    device int8_t* xi8_out [[buffer(5)]],
+    device float* sx_out [[buffer(6)]],
+    constant RadLlmPostResRmsParams& p [[buffer(7)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    int row = int(gid);
+    if (row >= p.B) return;
+    int n4 = p.n >> 2;
+    device float4* cr4 = reinterpret_cast<device float4*>(cur + ulong(row) * ulong(p.n));
+    device const float4* dr4 = reinterpret_cast<device const float4*>(delta + ulong(row) * ulong(p.n));
+    device const float4* pw4 = reinterpret_cast<device const float4*>(post_w);
+    device const float4* nw4 = reinterpret_cast<device const float4*>(norm_w);
+    device float4* nr4 = reinterpret_cast<device float4*>(norm_out + ulong(row) * ulong(p.n));
+    device char4* qi4 = reinterpret_cast<device char4*>(xi8_out + ulong(row) * ulong(p.n));
+    threadgroup float sm[8];
+    threadgroup float sm_inv;
+    float4 d_reg[8];
+    float4 c_reg[8];
+    int k_it = 0;
+    float sq_c = 0.0f;
+    if (p.has_delta != 0) {
+        if (p.has_post != 0) {
+            float sq_d = 0.0f;
+            for (int i = int(tid); i < n4; i += 256, ++k_it) {
+                float4 dv = dr4[i];
+                d_reg[k_it] = dv;
+                sq_d += dot(dv, dv);
+            }
+            sq_d = simd_sum(sq_d);
+            if (lane == 0u) sm[sg] = sq_d;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]) + (sm[4] + sm[5]) + (sm[6] + sm[7]);
+                float peps = (p.has_post == 2) ? 1e-8f : p.eps;
+                sm_inv = rsqrt(tot / float(p.n) + peps);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv_d = sm_inv;
+            float4 off4(p.offset);
+            k_it = 0;
+            for (int i = int(tid); i < n4; i += 256, ++k_it) {
+                float4 c = fma(d_reg[k_it] * inv_d, pw4[i] + off4, cr4[i]);
+                c_reg[k_it] = c;
+                cr4[i] = c;
+                sq_c += dot(c, c);
+            }
+        } else {
+            for (int i = int(tid); i < n4; i += 256, ++k_it) {
+                float4 c = cr4[i] + dr4[i];
+                c_reg[k_it] = c;
+                cr4[i] = c;
+                sq_c += dot(c, c);
+            }
+        }
+    } else {
+        for (int i = int(tid); i < n4; i += 256, ++k_it) {
+            float4 c = cr4[i];
+            c_reg[k_it] = c;
+            sq_c += dot(c, c);
+        }
+    }
+    sq_c = simd_sum(sq_c);
+    if (lane == 0u) sm[sg] = sq_c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]) + (sm[4] + sm[5]) + (sm[6] + sm[7]);
+        sm_inv = rsqrt(tot / float(p.n) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_c = sm_inv;
+    float4 off4(p.offset);
+    float lmx = 0.0f;
+    k_it = 0;
+    for (int i = int(tid); i < n4; i += 256, ++k_it) {
+        float4 y4 = c_reg[k_it] * inv_c * (nw4[i] + off4);
+        c_reg[k_it] = y4;
+        nr4[i] = y4;
+        float4 a4 = fabs(y4);
+        lmx = fmax(lmx, fmax(fmax(a4.x, a4.y), fmax(a4.z, a4.w)));
+    }
+    lmx = simd_max(lmx);
+    if (lane == 0u) sm[sg] = lmx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float rmx = fmax(fmax(fmax(sm[0], sm[1]), fmax(sm[2], sm[3])), fmax(fmax(sm[4], sm[5]), fmax(sm[6], sm[7])));
+        sx_out[row] = rmx * (1.0f / 127.0f);
+        sm_inv = (rmx > 1e-8f) ? (127.0f / rmx) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_q = sm_inv;
+    k_it = 0;
+    for (int i = int(tid); i < n4; i += 256, ++k_it) {
+        qi4[i] = char4(clamp(rint(c_reg[k_it] * inv_q), -127.0f, 127.0f));
+    }
+}
+
 struct RadLlmGuActParams { int n_ff; int k_dim; int act_kind; };
 
 kernel void mtl_nax_gu_act_q8_q4_tp_b1(

@@ -1093,6 +1093,8 @@ impl StandardLlm {
         #[cfg(target_os = "macos")]
         model.prepack_q2_weights();
         model.prewarm_q2u_lm_head();
+        #[cfg(target_os = "macos")]
+        model.init_qwen4_l0_table();
         let n_lay = model.layers.len();
         if n_lay >= 32 {
             let nv3_edge = std::env::var("RAD_NVFP3_EDGE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2);
@@ -1178,6 +1180,124 @@ impl StandardLlm {
             }
         }
         Ok(model)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn init_qwen4_l0_table(&mut self) {
+        if !std::env::var("RAD_L0_TABLE").map(|v| v == "1").unwrap_or(false) {
+            return;
+        }
+        if self.layer_offset != 0 || self.inv_embd || self.embed_norm_ones.is_some() || self.layers.is_empty() || self.hc.is_none() || self.dsv41_mhc.is_some() {
+            return;
+        }
+        if self.ple.as_ref().map_or(false, |p| p.layer_slot_idx(0).is_some()) {
+            return;
+        }
+        let gdn = match &self.layers[0].attn {
+            StdAttn::Gdn(g) if !g.rot_in && g.wqkv.fmt == LinearFormat::Q4_0 && g.wgate.fmt == LinearFormat::Q4_0 && g.walpha.fmt == LinearFormat::F32 && g.wbeta.fmt == LinearFormat::F32 && g.wqkv.bias.is_none() && g.wgate.bias.is_none() && g.walpha.bias.is_none() && g.wbeta.bias.is_none() => g,
+            _ => return,
+        };
+        let hc = self.hc.as_ref().unwrap();
+        let default_v = 32768usize;
+        let l0_vocab = std::env::var("RAD_L0_TABLE_VOCAB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(default_v)
+            .min(self.cfg.vocab_size);
+        if l0_vocab < 256 {
+            return;
+        }
+        let n_qkv = gdn.wqkv.n_out;
+        let n_z = gdn.wgate.n_out;
+        let n_a = gdn.walpha.n_out;
+        let n_b = gdn.wbeta.n_out;
+        let hc_mult = hc.hc_mult;
+        let stride = n_qkv + n_z + n_a + n_b + hc_mult;
+        let bytes = l0_vocab * stride * 2;
+        let tbl = match dev_alloc(bytes) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let s = self.stream;
+        let chunk = self.max_batch.min(64).max(1);
+        let mut h_toks = vec![0i32; chunk];
+        let mut off = 0usize;
+        while off < l0_vocab {
+            let cb = (l0_vocab - off).min(chunk);
+            for i in 0..cb {
+                h_toks[i] = (off + i) as i32;
+            }
+            if unsafe {
+                rad_hip::hipMemcpyAsync(
+                    self.d_toks.ptr,
+                    h_toks.as_ptr() as *const core::ffi::c_void,
+                    cb * 4,
+                    rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                    s,
+                )
+            } != rad_hip::HIP_SUCCESS
+            {
+                return;
+            }
+            if self.embed_tokens_into_dev(self.d_toks.ptr as *const i32, self.cur.ptr as *mut f32, cb).is_err() {
+                return;
+            }
+            let hc = self.hc.as_ref().unwrap();
+            if hc.init_from_embd(s, &self.cur, cb).is_err() {
+                return;
+            }
+            if hc.pre_sublayer(s, 0, false, &self.norm_buf, self.xq_buf.ptr, cb, self.cfg.rms_eps, self.cfg.norm_weight_offset, true).is_err() {
+                return;
+            }
+            let gdn = match &self.layers[0].attn { StdAttn::Gdn(g) => g, _ => return };
+            let rc = unsafe {
+                q4hc::rad_mtl_gdn_in4_q4_f16(
+                    s,
+                    gdn.wqkv.w.ptr as *const u8,
+                    gdn.wgate.w.ptr as *const u8,
+                    gdn.walpha.w.ptr as *const f32,
+                    gdn.wbeta.w.ptr as *const f32,
+                    self.xq_buf.ptr,
+                    self.norm_buf.ptr as *const f32,
+                    self.bcx_buf.ptr as *mut f32,
+                    self.gdn_z_buf.ptr as *mut f32,
+                    self.gdn_alpha_buf.ptr as *mut f32,
+                    self.gdn_beta_buf.ptr as *mut f32,
+                    n_qkv as i32,
+                    n_z as i32,
+                    n_a as i32,
+                    n_b as i32,
+                    gdn.wqkv.n_in as i32,
+                    cb as i32,
+                )
+            };
+            if rc != 0 {
+                return;
+            }
+            unsafe {
+                q4hc::rad_mtl_qwen4_l0_pack_f16(
+                    s,
+                    self.bcx_buf.ptr as *const f32,
+                    self.gdn_z_buf.ptr as *const f32,
+                    self.gdn_alpha_buf.ptr as *const f32,
+                    self.gdn_beta_buf.ptr as *const f32,
+                    hc.inject_g_buf.ptr as *const f32,
+                    tbl.ptr,
+                    n_qkv as i32,
+                    n_z as i32,
+                    n_a as i32,
+                    n_b as i32,
+                    hc_mult as i32,
+                    off as i32,
+                    cb as i32,
+                );
+            }
+            off += cb;
+        }
+        unsafe { rad_hip::hipStreamSynchronize(s); }
+        if let Some(ref mut hc) = self.hc {
+            hc.l0_table = Some((tbl, l0_vocab));
+        }
     }
 
     pub(super) fn mark_slot_dirty(&mut self, seq: usize) {
@@ -1665,7 +1785,7 @@ impl StandardLlm {
                 }
             }
         }
-        let max_gu_b = if cfg!(target_os = "macos") { 1024 } else { 128 };
+        let max_gu_b = if cfg!(target_os = "macos") { 16384 } else { 128 };
         let min_gu_b = if mlp.w_gate.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
         if b >= min_gu_b
             && b <= max_gu_b
@@ -1911,6 +2031,8 @@ impl StandardLlm {
         };
 
         let n_embd = self.cfg.n_embd as i32;
+        #[cfg(target_os = "macos")]
+        let had_embed_patches = !self.pending_embed_patches.is_empty();
         if let Some(toks) = tokens {
             if let Some(ref he) = self.host_embd {
                 he.lookup_batch_to_dev(s, toks, &mut self.cur)?;
@@ -2078,7 +2200,7 @@ impl StandardLlm {
         }
         let skip_tail = if self.skip_last_layer_tail == 0
             && AUTO_SKIP_LAST_TAIL.load(std::sync::atomic::Ordering::Relaxed)
-            && b >= 64
+            && b >= 4
             && self.has_lm_head
         {
             1
@@ -2092,7 +2214,8 @@ impl StandardLlm {
         let mut hc_next_pre_attn_done = false;
         let mut hc_bf16_on = false;
         let use_block_input_tap = self.use_hc_block_input_tap();
-        let allow_hc_bf16 = b >= 64 && self.tp_world <= 1 && self.looped.is_none() && (use_block_input_tap || (capture_layers.is_none() && self.prefill_cap.is_none())) && allreduce.is_none() && (2..self.layers.len()).all(|k| self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(self.layer_offset + k).is_none()));
+        let min_hc_bf16_b = if cfg!(target_os = "macos") { 17 } else { 64 };
+        let allow_hc_bf16 = b >= min_hc_bf16_b && self.tp_world <= 1 && self.looped.is_none() && (use_block_input_tap || (capture_layers.is_none() && self.prefill_cap.is_none())) && allreduce.is_none() && (2..self.layers.len()).all(|k| self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(self.layer_offset + k).is_none()));
         if let Some(ref hc) = self.hc { hc.clear_prefill_bf16(s); }
         let visits = self.build_visit_schedule();
         for &(li, pass) in &visits {
@@ -2151,7 +2274,7 @@ impl StandardLlm {
                         && gqa.wk.fmt == LinearFormat::Q4_0
                         && gqa.wv.fmt == LinearFormat::Q4_0
                         && gqa.attn_gate.as_ref().map_or(true, |ag| ag.fmt == LinearFormat::Q4_0));
-                let attn_fuse_q8 = if b == 1 && attn_needs_q8 && !attn_rot_in && self.hc.is_none() && self.dsv41_mhc.is_none() && (n_embd & 31) == 0 { 1 } else { 0 };
+                let attn_fuse_q8 = if (b == 1 || cfg!(target_os = "macos")) && attn_needs_q8 && !attn_rot_in && self.hc.is_none() && self.dsv41_mhc.is_none() && (n_embd & 31) == 0 { 1 } else { 0 };
                 let delta_ptr = if has_pending_res { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
                 let post_ptr = if has_pending_res { pending_post_ffn } else { std::ptr::null() };
                 #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -2167,7 +2290,50 @@ impl StandardLlm {
                     }
                 }
                 let mut hc_attn_q8_ready = false;
-                if let Some(ref dsv_mhc) = self.dsv41_mhc {
+                #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                let mut l0_table_hit = false;
+                #[cfg(target_os = "macos")]
+                if li == 0
+                    && pass == 0
+                    && !self.graph_capturing
+                    && !had_embed_patches
+                    && b <= 64
+                    && capture_layers.is_none()
+                    && self.prefill_cap.is_none()
+                    && !self.anchor_tap_layers.contains(&0)
+                    && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li).is_none())
+                {
+                    if let (Some(toks), Some(ref hc), StdAttn::Gdn(gdn)) = (tokens, &self.hc, &layer.attn) {
+                        if let Some((ref tbl, vocab)) = &hc.l0_table {
+                        if toks.len() == b && toks.iter().all(|&t| t >= 0 && (t as usize) < *vocab) {
+                            let rc = unsafe {
+                                q4hc::rad_mtl_qwen4_l0_gather_f16(
+                                    s,
+                                    tbl.ptr,
+                                    self.d_toks.ptr as *const i32,
+                                    self.bcx_buf.ptr as *mut f32,
+                                    self.gdn_z_buf.ptr as *mut f32,
+                                    self.gdn_alpha_buf.ptr as *mut f32,
+                                    self.gdn_beta_buf.ptr as *mut f32,
+                                    hc.inject_g_buf.ptr as *mut f32,
+                                    gdn.wqkv.n_out as i32,
+                                    gdn.wgate.n_out as i32,
+                                    gdn.walpha.n_out as i32,
+                                    gdn.wbeta.n_out as i32,
+                                    hc.hc_mult as i32,
+                                    b as i32,
+                                )
+                            };
+                            if rc == 0 {
+                                l0_table_hit = true;
+                                hc_attn_q8_ready = true;
+                            }
+                        }
+                        }
+                    }
+                }
+                if l0_table_hit {
+                } else if let Some(ref dsv_mhc) = self.dsv41_mhc {
                     dsv_mhc.pre_attn(s, li, &layer.attn_norm, &self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps)?;
                 } else if let Some(ref hc) = self.hc {
                     #[cfg(target_os = "macos")]
@@ -2276,6 +2442,52 @@ impl StandardLlm {
                         }
                     }
                     StdAttn::Gdn(gdn) => {
+                        if !l0_table_hit {
+                        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                        let mut gdn_in4_done = false;
+                        #[cfg(target_os = "macos")]
+                        if b >= 1
+                            && b <= 64
+                            && !gdn.rot_in
+                            && gdn.wqkv.fmt == LinearFormat::Q4_0
+                            && gdn.wgate.fmt == LinearFormat::Q4_0
+                            && gdn.walpha.fmt == LinearFormat::F32
+                            && gdn.wbeta.fmt == LinearFormat::F32
+                            && gdn.wqkv.bias.is_none()
+                            && gdn.wgate.bias.is_none()
+                            && gdn.walpha.bias.is_none()
+                            && gdn.wbeta.bias.is_none()
+                            && gdn.wqkv.n_in == gdn.walpha.n_in
+                        {
+                            gdn_in4_done = unsafe {
+                                q4hc::rad_mtl_gdn_in4_q4_f16(
+                                    s,
+                                    gdn.wqkv.w.ptr as *const u8,
+                                    gdn.wgate.w.ptr as *const u8,
+                                    gdn.walpha.w.ptr as *const f32,
+                                    gdn.wbeta.w.ptr as *const f32,
+                                    self.xq_buf.ptr,
+                                    self.norm_buf.ptr as *const f32,
+                                    self.bcx_buf.ptr as *mut f32,
+                                    self.gdn_z_buf.ptr as *mut f32,
+                                    self.gdn_alpha_buf.ptr as *mut f32,
+                                    self.gdn_beta_buf.ptr as *mut f32,
+                                    gdn.wqkv.n_out as i32,
+                                    gdn.wgate.n_out as i32,
+                                    gdn.walpha.n_out as i32,
+                                    gdn.wbeta.n_out as i32,
+                                    gdn.wqkv.n_in as i32,
+                                    b as i32,
+                                ) == 0
+                            };
+                        }
+                        if !gdn_in4_done {
+                        #[cfg(target_os = "macos")]
+                        let gdn_conc = b >= 512;
+                        #[cfg(target_os = "macos")]
+                        if gdn_conc {
+                            unsafe { q4hc::rad_mtl_concurrent_enter(s); }
+                        }
                         if b == 1
                             && gdn.wqkv.fmt == LinearFormat::Q2_0
                             && gdn.wgate.fmt == LinearFormat::Q2_0
@@ -2312,11 +2524,19 @@ impl StandardLlm {
                                 }
                                 gdn.wqkv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.bcx_buf.ptr as *mut f32, b)?;
                                 #[cfg(target_os = "macos")]
+                                if gdn_conc {
+                                    unsafe { q4hc::rad_mtl_next_no_barrier(s); }
+                                }
+                                #[cfg(target_os = "macos")]
                                 if b >= 512 && !gdn.rot_o && gdn.n_v_heads == 32 && gdn.head_dim == 128 {
                                     unsafe { ops_ext::rad_mtl_expect_f16_out(self.gdn_z_buf.ptr); }
                                 }
                                 gdn.wgate.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.gdn_z_buf.ptr as *mut f32, b)?;
                             }
+                        }
+                        #[cfg(target_os = "macos")]
+                        if gdn_conc {
+                            unsafe { q4hc::rad_mtl_next_no_barrier(s); }
                         }
                         let pair_done = if gdn.walpha.fmt == LinearFormat::F32 && gdn.wbeta.fmt == LinearFormat::F32 && gdn.walpha.bias.is_none() && gdn.wbeta.bias.is_none() && (gdn.walpha.n_in & 3) == 0 {
                             if b == 1 {
@@ -2329,6 +2549,12 @@ impl StandardLlm {
                             gdn.walpha.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.gdn_alpha_buf.ptr as *mut f32, b)?;
                             gdn.wbeta.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.gdn_beta_buf.ptr as *mut f32, b)?;
                         }
+                        #[cfg(target_os = "macos")]
+                        if gdn_conc {
+                            unsafe { q4hc::rad_mtl_concurrent_leave(s); }
+                        }
+                        }
+                        }
                         let conv_dim = (gdn.n_k_heads * gdn.head_dim * 2 + gdn.n_v_heads * gdn.head_dim) as i32;
                         let c_st = self.conv_states[li]
                             .as_ref()
@@ -2338,6 +2564,42 @@ impl StandardLlm {
                             .as_ref()
                             .ok_or_else(|| anyhow::anyhow!("missing gdn ssm state for layer {li}"))?
                             .ptr as *mut f32;
+                        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+                        let mut gdn_b1_fused_q8 = false;
+                        #[cfg(target_os = "macos")]
+                        if b == 1
+                            && !gdn.rot_o
+                            && gdn.head_dim == 128
+                            && gdn.d_conv == 4
+                            && matches!(gdn.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                        {
+                            let gdn_eps = if self.cfg.arch_name.contains("qwen4") { -self.cfg.rms_eps } else { self.cfg.rms_eps };
+                            let nk_arg = if gdn.v_grouped { -(gdn.n_k_heads as i32) } else { gdn.n_k_heads as i32 };
+                            gdn_b1_fused_q8 = unsafe {
+                                q4hc::rad_mtl_gdn_conv_recur_norm_gate_q8_b1(
+                                    s,
+                                    self.bcx_buf.ptr as *const f32,
+                                    gdn.conv_w.ptr as *const f32,
+                                    c_st,
+                                    self.gdn_z_buf.ptr as *const f32,
+                                    self.gdn_alpha_buf.ptr as *const f32,
+                                    self.gdn_beta_buf.ptr as *const f32,
+                                    gdn.ssm_a.ptr as *const f32,
+                                    gdn.ssm_dt.ptr as *const f32,
+                                    gdn.ssm_norm.ptr as *const f32,
+                                    s_st,
+                                    self.attn_out.ptr as *mut f32,
+                                    self.xq_buf.ptr,
+                                    nk_arg,
+                                    gdn.n_v_heads as i32,
+                                    gdn.head_dim as i32,
+                                    gdn_eps,
+                                ) == 0
+                            };
+                        }
+                        if gdn_b1_fused_q8 {
+                            gdn.wo.matmul_prequant(s, self.xq_buf.ptr, self.attn_out.ptr as *const f32, self.proj_out.ptr as *mut f32, 1)?;
+                        } else {
                         let d_conv_arg = if cfg!(target_os = "macos") && kv_pos0 == 0 && gdn.d_conv == 4 && b >= 32 {
                             -4i32
                         } else {
@@ -2386,6 +2648,7 @@ impl StandardLlm {
                             unsafe { ops_ext::rad_mtl_expect_f16_out(self.proj_out.ptr); }
                         }
                         gdn.wo.matmul(s, wo_in, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+                        }
                     }
                     StdAttn::Gqa(gqa) => {
                         let cap_after_last = capture_layers.as_ref().map_or(false, |c| c.iter().any(|(idx, _)| *idx == global_li + 1))
@@ -2597,6 +2860,12 @@ impl StandardLlm {
                         } else {
                             self.q_buf.ptr as *mut f32
                         };
+                        #[cfg(target_os = "macos")]
+                        let qsa_conc = b >= 17 && use_mask == 0 && layer_swa == 0 && self.qsa.is_some();
+                        #[cfg(target_os = "macos")]
+                        if qsa_conc {
+                            unsafe { q4hc::rad_mtl_concurrent_enter(s); }
+                        }
                         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
                         let mut attn_gate_done = false;
                         #[cfg(target_os = "macos")]
@@ -2724,9 +2993,27 @@ impl StandardLlm {
                                     gqa.wk.matmul(s, attn_x_ptr, self.xq_buf.ptr, self.k_buf.ptr as *mut f32, b)?;
                                     gqa.wv.matmul(s, attn_x_ptr, self.xq_buf.ptr, self.v_buf.ptr as *mut f32, b)?;
                                 } else {
+                                    #[cfg(target_os = "macos")]
+                                    let qkv_conc = b >= 65;
+                                    #[cfg(target_os = "macos")]
+                                    if qkv_conc {
+                                        unsafe { q4hc::rad_mtl_concurrent_enter(s); }
+                                    }
                                     gqa.wq.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, q_proj_dst, b)?;
+                                    #[cfg(target_os = "macos")]
+                                    if qkv_conc {
+                                        unsafe { q4hc::rad_mtl_next_no_barrier(s); }
+                                    }
                                     gqa.wk.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.k_buf.ptr as *mut f32, b)?;
+                                    #[cfg(target_os = "macos")]
+                                    if qkv_conc {
+                                        unsafe { q4hc::rad_mtl_next_no_barrier(s); }
+                                    }
                                     gqa.wv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.v_buf.ptr as *mut f32, b)?;
+                                    #[cfg(target_os = "macos")]
+                                    if qkv_conc {
+                                        unsafe { q4hc::rad_mtl_concurrent_leave(s); }
+                                    }
                                 }
                             }
                         }
@@ -2762,6 +3049,10 @@ impl StandardLlm {
                         let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                         let qsa_ready = if use_mask == 0 && layer_swa == 0 {
                             if let Some(ref qsa) = self.qsa {
+                                #[cfg(target_os = "macos")]
+                                if qsa_conc {
+                                    unsafe { q4hc::rad_mtl_next_no_barrier(s); }
+                                }
                                 let short_qsa = !(is_decode && self.graph_capturing) && (kv_pos0 + b <= qsa.top_k_blocks * qsa.kpool);
                                 if short_qsa {
                                     qsa.run_prep_k_only(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset)?;
@@ -2772,6 +3063,10 @@ impl StandardLlm {
                                 }
                             } else { false }
                         } else { false };
+                        #[cfg(target_os = "macos")]
+                        if qsa_conc {
+                            unsafe { q4hc::rad_mtl_concurrent_leave(s); }
+                        }
                         let mut wo_q8_ready = false;
                         self.run_kv_store_and_attn(
                             s,
@@ -2972,7 +3267,7 @@ impl StandardLlm {
                         && mlp.w_up.lora.is_empty()
                         && (mlp.w_gate.n_out & 31) == 0
                         && (mlp.w_gate.n_in & 63) == 0);
-                let ffn_fuse_q8 = if b == 1 && ffn_needs_q8 && !ffn_rot_in && (n_embd & 31) == 0 { 1 } else { 0 };
+                let ffn_fuse_q8 = if (b == 1 || (cfg!(target_os = "macos") && self.hc.is_none() && self.dsv41_mhc.is_none())) && ffn_needs_q8 && !ffn_rot_in && (n_embd & 31) == 0 { 1 } else { 0 };
                 #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
                 let mut ffn_rot_done = false;
                 #[cfg(target_os = "macos")]
@@ -3263,19 +3558,47 @@ impl StandardLlm {
                     if defer_moe_red {
                         unsafe { ops_ext::rad_llm_moe_defer_reduce(self.moe_accum.ptr as *const f32, 1); }
                     }
-                    let (routed_done, mut sh_done) = q4hc::try_ane_moe_shared_overlap(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, &self.moe_accum, &self.proj_out, b, act_i, ffn_q8_ready, self.hadamard.is_some())?;
+                    #[cfg(target_os = "macos")]
+                    let moe_sh_conc = b >= 17 && moe.shared.is_some() && moe.gguf_iq_types.is_none() && moe.ssd_stream.is_none() && unsafe { ops_ext::rad_mtl_is_compact_nax() == 0 };
+                    #[cfg(target_os = "macos")]
+                    if moe_sh_conc {
+                        unsafe { q4hc::rad_mtl_concurrent_enter(s); }
+                    }
+                    #[cfg(target_os = "macos")]
+                    let defer_sh_after_routed = moe_sh_conc && b >= 256;
+                    #[cfg(not(target_os = "macos"))]
+                    let defer_sh_after_routed = false;
+                    let (routed_done, mut sh_done) = if defer_sh_after_routed {
+                        (false, false)
+                    } else {
+                        q4hc::try_ane_moe_shared_overlap(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, &self.moe_accum, &self.proj_out, b, act_i, ffn_q8_ready, self.hadamard.is_some())?
+                    };
                     if !routed_done {
+                        #[cfg(target_os = "macos")]
+                        if moe_sh_conc && sh_done {
+                            unsafe { q4hc::rad_mtl_next_no_barrier(s); }
+                        }
                         if b <= 128 && pf_topk_ov.is_none() && moe.shared.is_some() {
                             sh_done = q4hc::run_stacked_moe_routed_with_shared(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_routed, &self.act_buf, &self.proj_out, b, act_i, ffn_q8_ready, pf_topk_ov)?;
                         } else {
                             q4hc::run_stacked_moe_routed_topk(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_routed, b, act_i, ffn_q8_ready, pf_topk_ov)?;
                         }
                     }
+                    if defer_sh_after_routed && !sh_done {
+                        #[cfg(target_os = "macos")]
+                        unsafe { q4hc::rad_mtl_next_no_barrier(s); }
+                        let (_, sd) = q4hc::try_ane_moe_shared_overlap(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, &self.moe_accum, &self.proj_out, b, act_i, ffn_q8_ready, self.hadamard.is_some())?;
+                        sh_done = sd;
+                    }
                     if defer_moe_red {
                         unsafe { ops_ext::rad_llm_moe_defer_reduce(std::ptr::null(), 0); }
                     }
                     if let Some(ref sh) = moe.shared {
                         if !sh_done {
+                            #[cfg(target_os = "macos")]
+                            if moe_sh_conc {
+                                unsafe { q4hc::rad_mtl_next_no_barrier(s); }
+                            }
                             if !ffn_q8_ready
                                 && (moe.gguf_iq_types.is_some() || moe.ssd_stream.is_some())
                                 && matches!(sh.w_gate.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
@@ -3285,6 +3608,10 @@ impl StandardLlm {
                                 }
                             }
                             Self::run_dense_mlp_on(s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i)?;
+                        }
+                        #[cfg(target_os = "macos")]
+                        if moe_sh_conc {
+                            unsafe { q4hc::rad_mtl_concurrent_leave(s); }
                         }
                         if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
                             if allreduce.is_none() && self.tp_world <= 1 && self.layers[li].post_ffn_norm.is_none() {

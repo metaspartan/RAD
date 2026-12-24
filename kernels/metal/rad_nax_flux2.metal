@@ -237,13 +237,16 @@ kernel void mtl_nax_gemm_q4_0_tp_f16_b32(
     device half* Xh [[buffer(1)]],
     device float* Y [[buffer(2)]],
     constant GemmParams& p [[buffer(3)]],
-    uint tgid [[threadgroup_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]]
 ) {
     int n_sub = int(sg >> 1);
     int ks = int(sg & 1);
-    int n_tile = int(tgid) * 2 + n_sub;
+    int n_tile = int(tgid.x) * 2 + n_sub;
+    int m0 = int(tgid.y) * 32;
+    if (m0 >= p.B) return;
+    int nb = min(32, p.B - m0);
     int row_base = n_tile * 32;
     int nblk = p.k >> 5;
     ulong tile_bytes = ulong(nblk) * 576ul;
@@ -286,7 +289,7 @@ kernel void mtl_nax_gemm_q4_0_tp_f16_b32(
                     ct_b[pb + 0] = lo.x; ct_b[pb + 1] = lo.y; ct_b[pb + 2] = lo.z; ct_b[pb + 3] = lo.w;
                     ct_b[16 + pb + 0] = hi.x; ct_b[16 + pb + 1] = hi.y; ct_b[16 + pb + 2] = hi.z; ct_b[16 + pb + 3] = hi.w;
                 }
-                auto sA = tA.slice(b * 32, 0);
+                auto sA = tA.slice(b * 32, m0);
                 op.run(sA, ct_b, acc);
                 wv = wv_next;
                 dw = dw_next;
@@ -298,8 +301,8 @@ kernel void mtl_nax_gemm_q4_0_tp_f16_b32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (row_base + int(lane) < p.n) {
         int b0 = n_sub * 2;
-        for (int lm = ks; lm < p.B; lm += 2) {
-            Y[ulong(lm) * ulong(p.n) + ulong(row_base + int(lane))] = sm_p[b0][lm * 32 + int(lane)] + sm_p[b0 + 1][lm * 32 + int(lane)];
+        for (int lm = ks; lm < nb; lm += 2) {
+            Y[ulong(m0 + lm) * ulong(p.n) + ulong(row_base + int(lane))] = sm_p[b0][lm * 32 + int(lane)] + sm_p[b0 + 1][lm * 32 + int(lane)];
         }
     }
 }

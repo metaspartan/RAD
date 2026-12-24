@@ -8,6 +8,79 @@ use crate::weights::{dev_alloc, GpuLinear, LinearFormat, WeightSource};
 
 #[cfg(target_os = "macos")]
 extern "C" {
+    pub(crate) fn rad_mtl_concurrent_enter(stream: HipStream);
+    pub(crate) fn rad_mtl_concurrent_leave(stream: HipStream);
+    pub(crate) fn rad_mtl_next_no_barrier(stream: HipStream);
+    pub(crate) fn rad_mtl_qwen4_l0_pack_f16(
+        stream: HipStream,
+        qkv: *const f32,
+        z: *const f32,
+        alpha: *const f32,
+        beta: *const f32,
+        ig: *const f32,
+        table: *mut core::ffi::c_void,
+        n_qkv: i32,
+        n_z: i32,
+        n_a: i32,
+        n_b: i32,
+        hc_mult: i32,
+        row_off: i32,
+        b: i32,
+    ) -> i32;
+    pub(crate) fn rad_mtl_qwen4_l0_gather_f16(
+        stream: HipStream,
+        table: *const core::ffi::c_void,
+        d_toks: *const i32,
+        qkv: *mut f32,
+        z: *mut f32,
+        alpha: *mut f32,
+        beta: *mut f32,
+        ig: *mut f32,
+        n_qkv: i32,
+        n_z: i32,
+        n_a: i32,
+        n_b: i32,
+        hc_mult: i32,
+        b: i32,
+    ) -> i32;
+    pub(crate) fn rad_mtl_gdn_in4_q4_f16(
+        stream: HipStream,
+        wqkv: *const u8,
+        wz: *const u8,
+        walpha: *const f32,
+        wbeta: *const f32,
+        xq: *const core::ffi::c_void,
+        x_f32: *const f32,
+        yqkv: *mut f32,
+        yz: *mut f32,
+        yalpha: *mut f32,
+        ybeta: *mut f32,
+        n_qkv: i32,
+        n_z: i32,
+        n_alpha: i32,
+        n_beta: i32,
+        k: i32,
+        b: i32,
+    ) -> i32;
+    pub fn rad_mtl_gdn_conv_recur_norm_gate_q8_b1(
+        stream: HipStream,
+        qkv_raw: *const f32,
+        conv_w: *const f32,
+        conv_state: *mut f32,
+        z: *const f32,
+        alpha: *const f32,
+        beta: *const f32,
+        ssm_a: *const f32,
+        ssm_dt: *const f32,
+        ssm_norm: *const f32,
+        ssm_state: *mut f32,
+        out: *mut f32,
+        q8_out: *mut core::ffi::c_void,
+        n_k_heads: i32,
+        n_v_heads: i32,
+        head_dim: i32,
+        eps: f32,
+    ) -> i32;
     fn rad_mtl_shared_mlp_i8(
         stream: HipStream,
         w_gate: *const u8,
@@ -313,6 +386,8 @@ pub struct HcState {
     pub low_act_buf: DevBuf,
     pub inject_g_buf: DevBuf,
     pub mix_buf: DevBuf,
+    #[cfg(target_os = "macos")]
+    pub l0_table: Option<(DevBuf, usize)>,
 }
 
 impl HcState {
@@ -454,6 +529,8 @@ impl HcState {
             low_act_buf: dev_alloc(max_batch * low_rank * 4)?,
             inject_g_buf: dev_alloc(max_batch * hc_mult * 4)?,
             mix_buf: dev_alloc(max_batch * hc_dim * 4)?,
+            #[cfg(target_os = "macos")]
+            l0_table: None,
         }))
     }
 
@@ -601,6 +678,8 @@ impl HcState {
             low_act_buf: dev_alloc(max_batch * low_rank * 4)?,
             inject_g_buf: dev_alloc(max_batch * hc_mult * 4)?,
             mix_buf: dev_alloc(max_batch * hc_dim * 4)?,
+            #[cfg(target_os = "macos")]
+            l0_table: None,
         }))
     }
 
@@ -743,7 +822,8 @@ impl HcState {
     }
 
     pub fn sync_prefill_bf16(&self, s: HipStream, b: usize, li: usize, n_layers: usize, allow: bool, active: &mut bool) {
-        let want = allow && b >= 64 && self.hc_mult == 4 && n_layers > 2 && li >= 1 && li + 1 < n_layers;
+        let min_b = if cfg!(target_os = "macos") { 17 } else { 64 };
+        let want = allow && b >= min_b && self.hc_mult == 4 && n_layers > 2 && li >= 1 && li + 1 < n_layers;
         if want && !*active {
             if unsafe { ops_ext::rad_llm_hc_streams_bf16(s, self.streams.ptr as *mut f32, (b * self.hc_mult * self.n_embd) as i32, 1) } == 0 {
                 *active = true;
@@ -827,7 +907,8 @@ impl HcState {
             let dn_q = matches!(sub.down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.n_embd & 31) == 0;
             let up_q = matches!(sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (sub.low_rank & 31) == 0;
             let out_q = write_q8_out && (self.n_embd & 31) == 0;
-            if b >= 32
+            let min_ring_b = if cfg!(target_os = "macos") { 17 } else { 32 };
+            if b >= min_ring_b
                 && sub.fused_inject
                 && dn_q
                 && up_q
@@ -1038,7 +1119,8 @@ impl HcState {
                 return true;
             }
         }
-        if b < 32 {
+        let min_ring_b = if cfg!(target_os = "macos") { 17 } else { 32 };
+        if b < min_ring_b {
             return false;
         }
         unsafe {

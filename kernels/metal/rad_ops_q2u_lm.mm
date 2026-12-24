@@ -1380,7 +1380,9 @@ extern "C" int rad_llm_lm_head_screen_sample_seeded(
             const int* draft_chunk = d_draft_toks ? (d_draft_toks + off) : nullptr;
             Q2uTpScreenHost sp{n_eff, k_dim, n_tiles, cb};
             const void* sbufs[6] = {w_use, xh_chunk, g_mtl_cand_scores, g_mtl_cand_ids, g_mtl_tile_max, g_mtl_tile_sum};
-            if (cb <= 16) {
+            if (cb >= 2 && cb <= 4) {
+                rad_mtl_dispatch(s, "mtl_nax_q2u_tp_screen_b4", (uint32_t)n_tiles, 1, 1, 128, 1, 1, sbufs, 6, &sp, sizeof(sp));
+            } else if (cb <= 16) {
                 rad_mtl_dispatch(s, "mtl_nax_q2u_tp_screen_b16", (uint32_t)((n_tiles + 1) / 2), 1, 1, 128, 1, 1, sbufs, 6, &sp, sizeof(sp));
             } else {
                 rad_mtl_dispatch(s, "mtl_nax_q2u_tp_screen_b64", (uint32_t)((n_tiles + 3) / 4), (uint32_t)((cb + 31) / 32), 1, 128, 1, 1, sbufs, 6, &sp, sizeof(sp));

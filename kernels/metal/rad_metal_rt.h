@@ -17,6 +17,9 @@ extern "C" {
 void rad_mtl_init(void);
 void rad_mtl_sync(hipStream_t stream);
 void rad_mtl_flush_async(hipStream_t stream);
+void rad_mtl_concurrent_enter(hipStream_t stream);
+void rad_mtl_concurrent_leave(hipStream_t stream);
+void rad_mtl_next_no_barrier(hipStream_t stream);
 void rad_mtl_dispatch(
     hipStream_t stream,
     const char* kernel_name,
@@ -88,6 +91,7 @@ size_t rad_mtl_max_working_set_bytes(void);
 int rad_mtl_is_compact_nax(void);
 int rad_mtl_stream_idle(hipStream_t stream);
 uint64_t rad_mtl_get_gen(void);
+void rad_mtl_force_barrier(hipStream_t stream);
 
 #ifdef __cplusplus
 }

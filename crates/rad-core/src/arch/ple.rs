@@ -98,6 +98,98 @@ extern "C" {
 }
 
 #[cfg(not(target_os = "macos"))]
+type PleRocmRegFn = unsafe extern "C" fn(
+    *const core::ffi::c_void,
+    usize,
+    *mut *mut core::ffi::c_void,
+    *mut *mut core::ffi::c_void,
+) -> i32;
+
+#[cfg(not(target_os = "macos"))]
+type PleRocmUnregFn = unsafe extern "C" fn(*mut core::ffi::c_void);
+
+#[cfg(not(target_os = "macos"))]
+type PleRocmGatherGgufFn = unsafe extern "C" fn(
+    HipStream,
+    *const i32,
+    *const i32,
+    *const u64,
+    *const u64,
+    *const u64,
+    *const core::ffi::c_void,
+    *mut f32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    u64,
+    u64,
+) -> i32;
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy)]
+struct PleRocmSyms {
+    reg: PleRocmRegFn,
+    unreg: PleRocmUnregFn,
+    gather_gguf: PleRocmGatherGgufFn,
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn lookup_ple_rocm_syms() -> Option<PleRocmSyms> {
+    extern "C" {
+        fn dlsym(handle: *mut core::ffi::c_void, symbol: *const i8) -> *mut core::ffi::c_void;
+    }
+    let p_reg = dlsym(core::ptr::null_mut(), b"rad_rocm_ple_register_host\0".as_ptr() as *const i8);
+    let p_unreg = dlsym(core::ptr::null_mut(), b"rad_rocm_ple_unregister_host\0".as_ptr() as *const i8);
+    let p_g = dlsym(core::ptr::null_mut(), b"rad_rocm_ple_ngram_gather_gguf\0".as_ptr() as *const i8);
+    if p_reg.is_null() || p_unreg.is_null() || p_g.is_null() {
+        return None;
+    }
+    Some(PleRocmSyms {
+        reg: core::mem::transmute::<*mut core::ffi::c_void, PleRocmRegFn>(p_reg),
+        unreg: core::mem::transmute::<*mut core::ffi::c_void, PleRocmUnregFn>(p_unreg),
+        gather_gguf: core::mem::transmute::<*mut core::ffi::c_void, PleRocmGatherGgufFn>(p_g),
+    })
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn lookup_ple_rocm_syms() -> Option<PleRocmSyms> {
+    extern "system" {
+        fn GetModuleHandleA(name: *const u8) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *const core::ffi::c_void;
+    }
+    let h = GetModuleHandleA(b"rad_ops.dll\0".as_ptr());
+    if h.is_null() {
+        return None;
+    }
+    let p_reg = GetProcAddress(h, b"rad_rocm_ple_register_host\0".as_ptr());
+    let p_unreg = GetProcAddress(h, b"rad_rocm_ple_unregister_host\0".as_ptr());
+    let p_g = GetProcAddress(h, b"rad_rocm_ple_ngram_gather_gguf\0".as_ptr());
+    if p_reg.is_null() || p_unreg.is_null() || p_g.is_null() {
+        return None;
+    }
+    Some(PleRocmSyms {
+        reg: core::mem::transmute::<*const core::ffi::c_void, PleRocmRegFn>(p_reg),
+        unreg: core::mem::transmute::<*const core::ffi::c_void, PleRocmUnregFn>(p_unreg),
+        gather_gguf: core::mem::transmute::<*const core::ffi::c_void, PleRocmGatherGgufFn>(p_g),
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+unsafe fn lookup_ple_rocm_syms() -> Option<PleRocmSyms> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn get_ple_rocm_syms() -> Option<PleRocmSyms> {
+    static SYMS: std::sync::OnceLock<Option<PleRocmSyms>> = std::sync::OnceLock::new();
+    *SYMS.get_or_init(|| unsafe { lookup_ple_rocm_syms() })
+}
+
+#[cfg(not(target_os = "macos"))]
 type PleMixFn = unsafe extern "C" fn(
     HipStream,
     *const f32,
@@ -876,9 +968,120 @@ fn try_init_gpu_ple_mtl(
     })
 }
 
+#[cfg(not(target_os = "macos"))]
+struct GpuPleRocm {
+    reg_ptr: *mut core::ffi::c_void,
+    table_dev: *mut core::ffi::c_void,
+    ggml_type: i32,
+    table_rows: u64,
+    row_bytes: u64,
+    d_tokens: DevBuf,
+    d_prev: DevBuf,
+    d_mult: DevBuf,
+    d_voc: DevBuf,
+    d_offs: DevBuf,
+    syms: PleRocmSyms,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for GpuPleRocm {
+    fn drop(&mut self) {
+        if !self.reg_ptr.is_null() {
+            unsafe {
+                (self.syms.unreg)(self.reg_ptr);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn try_init_gpu_ple_rocm(
+    table: &PleTable,
+    multipliers: &[u64],
+    head_vocab_sizes: &[u64],
+    head_offsets: &[u64],
+    max_batch: usize,
+    n_prev: usize,
+) -> Option<GpuPleRocm> {
+    if std::env::var("RAD_PLE_GPU").map(|v| v == "0").unwrap_or(false) {
+        return None;
+    }
+    let syms = get_ple_rocm_syms()?;
+    let (mmap_ptr, reg_len, ggml_type, table_rows, row_bytes) = match table {
+        PleTable::Gguf { mmap, table_off, table_rows, table_ggml_type, row_bytes } => {
+            if !matches!(*table_ggml_type, 0 | 1 | 2 | 8 | 20 | 30) {
+                return None;
+            }
+            let len = (*table_rows).saturating_mul(*row_bytes);
+            if len == 0 || *table_off >= mmap.len() || *table_off + len > mmap.len() {
+                return None;
+            }
+            let p = unsafe { mmap.as_ptr().add(*table_off) as *const core::ffi::c_void };
+            (p, len, *table_ggml_type as i32, *table_rows as u64, *row_bytes as u64)
+        }
+        _ => return None,
+    };
+    let mut reg_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut table_dev: *mut core::ffi::c_void = core::ptr::null_mut();
+    let rc = unsafe { (syms.reg)(mmap_ptr, reg_len, &mut reg_ptr, &mut table_dev) };
+    if rc != 0 || reg_ptr.is_null() || table_dev.is_null() {
+        return None;
+    }
+    let cleanup = |rp: *mut core::ffi::c_void| {
+        if !rp.is_null() {
+            unsafe { (syms.unreg)(rp); }
+        }
+    };
+    let d_tokens = match dev_alloc((max_batch.max(64)) * 4) {
+        Ok(b) => b,
+        Err(_) => { cleanup(reg_ptr); return None; }
+    };
+    let d_prev = match dev_alloc((n_prev.max(8)) * 4) {
+        Ok(b) => b,
+        Err(_) => { cleanup(reg_ptr); return None; }
+    };
+    let mut d_mult = match dev_alloc((multipliers.len().max(4)) * 8) {
+        Ok(b) => b,
+        Err(_) => { cleanup(reg_ptr); return None; }
+    };
+    let mut d_voc = match dev_alloc((head_vocab_sizes.len().max(4)) * 8) {
+        Ok(b) => b,
+        Err(_) => { cleanup(reg_ptr); return None; }
+    };
+    let mut d_offs = match dev_alloc((head_offsets.len().max(4)) * 8) {
+        Ok(b) => b,
+        Err(_) => { cleanup(reg_ptr); return None; }
+    };
+    let rm = unsafe { core::slice::from_raw_parts(multipliers.as_ptr() as *const u8, multipliers.len() * 8) };
+    let rv = unsafe { core::slice::from_raw_parts(head_vocab_sizes.as_ptr() as *const u8, head_vocab_sizes.len() * 8) };
+    let ro = unsafe { core::slice::from_raw_parts(head_offsets.as_ptr() as *const u8, head_offsets.len() * 8) };
+    if dev_copy_from(&mut d_mult, rm, None).is_err()
+        || dev_copy_from(&mut d_voc, rv, None).is_err()
+        || dev_copy_from(&mut d_offs, ro, None).is_err()
+    {
+        cleanup(reg_ptr);
+        return None;
+    }
+    Some(GpuPleRocm {
+        reg_ptr,
+        table_dev,
+        ggml_type,
+        table_rows,
+        row_bytes,
+        d_tokens,
+        d_prev,
+        d_mult,
+        d_voc,
+        d_offs,
+        syms,
+    })
+}
+
 pub struct PleState {
     #[cfg(target_os = "macos")]
     gpu_ple: Option<GpuPleMtl>,
+    #[cfg(not(target_os = "macos"))]
+    gpu_ple_rocm: Option<GpuPleRocm>,
     table: PleTable,
     pub head_dim: usize,
     pub ngram_size: usize,
@@ -901,6 +1104,8 @@ pub struct PleState {
     raw_row_bytes: usize,
     raw_tok_bytes: usize,
     use_raw_iq4nl: bool,
+    #[allow(dead_code)]
+    prefaulted: bool,
     pub layers: Vec<PleLayer>,
     d_ple_emb: DevBuf,
     d_ple_raw: Option<DevBuf>,
@@ -1041,9 +1246,13 @@ impl PleState {
         let n_prev = ngram_size - 1;
         #[cfg(target_os = "macos")]
         let gpu_ple = try_init_gpu_ple_mtl(&table, &multipliers, &head_vocab_sizes, &head_offsets, max_batch, n_prev);
+        #[cfg(not(target_os = "macos"))]
+        let gpu_ple_rocm = try_init_gpu_ple_rocm(&table, &multipliers, &head_vocab_sizes, &head_offsets, max_batch, n_prev);
         Ok(Some(Self {
             #[cfg(target_os = "macos")]
             gpu_ple,
+            #[cfg(not(target_os = "macos"))]
+            gpu_ple_rocm,
             table,
             head_dim,
             ngram_size,
@@ -1066,6 +1275,7 @@ impl PleState {
             raw_row_bytes: 0,
             raw_tok_bytes: 0,
             use_raw_iq4nl: false,
+            prefaulted: false,
             layers,
             d_ple_emb: dev_alloc(max_batch * ple_embed_dim * 4)?,
             d_ple_raw: None,
@@ -1107,6 +1317,7 @@ impl PleState {
         let use_ssd_ple = !crate::weights::ssd_stream::ssd_stream_disabled()
             && (crate::weights::ssd_stream::ssd_stream_enabled()
                 || table_bytes > (sys_ram * 85 / 100));
+        let mut prefaulted = false;
         let table = if use_ssd_ple {
             eprintln!(
                 "rad: PLE n-gram table streaming directly from SSD ({:.2} GB on disk, {:.1} GB RAM, bounded LRU row cache)",
@@ -1127,6 +1338,7 @@ impl PleState {
             let t_mm = PleTable::Gguf { mmap, table_off, table_rows, table_ggml_type, row_bytes };
             if table_bytes <= (sys_ram * 40 / 100) {
                 t_mm.prefault();
+                prefaulted = true;
             } else {
                 #[cfg(unix)]
                 t_mm.advise_random_all();
@@ -1196,13 +1408,19 @@ impl PleState {
             && (ple_embed_dim & 31) == 0
             && matches!(table, PleTable::Gguf { table_ggml_type: 20, row_bytes, .. } if row_bytes == raw_row_bytes)
             && layers.iter().all(|l| matches!(l.key_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && matches!(l.value_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0));
-        let host_raw = if use_raw_iq4nl { vec![0u8; max_batch * raw_tok_bytes] } else { Vec::new() };
-        let d_ple_raw = if use_raw_iq4nl { Some(dev_alloc(max_batch * raw_tok_bytes)?) } else { None };
         #[cfg(target_os = "macos")]
         let gpu_ple = try_init_gpu_ple_mtl(&table, &multipliers, &head_vocab_sizes, &head_offsets, max_batch, n_prev);
+        #[cfg(not(target_os = "macos"))]
+        let gpu_ple_rocm = try_init_gpu_ple_rocm(&table, &multipliers, &head_vocab_sizes, &head_offsets, max_batch, n_prev);
+        #[cfg(not(target_os = "macos"))]
+        let use_raw_iq4nl = use_raw_iq4nl && gpu_ple_rocm.is_none();
+        let host_raw = if use_raw_iq4nl { vec![0u8; max_batch * raw_tok_bytes] } else { Vec::new() };
+        let d_ple_raw = if use_raw_iq4nl { Some(dev_alloc(max_batch * raw_tok_bytes)?) } else { None };
         Ok(Some(Self {
             #[cfg(target_os = "macos")]
             gpu_ple,
+            #[cfg(not(target_os = "macos"))]
+            gpu_ple_rocm,
             table,
             head_dim,
             ngram_size,
@@ -1225,6 +1443,7 @@ impl PleState {
             raw_row_bytes,
             raw_tok_bytes,
             use_raw_iq4nl,
+            prefaulted,
             layers,
             d_ple_emb: dev_alloc(max_batch * ple_embed_dim * 4)?,
             d_ple_raw,
@@ -1705,9 +1924,13 @@ impl PleState {
         let n_prev = ngram_size - 1;
         #[cfg(target_os = "macos")]
         let gpu_ple = try_init_gpu_ple_mtl(&table, &multipliers, &head_vocab_sizes, &head_offsets, max_batch, n_prev);
+        #[cfg(not(target_os = "macos"))]
+        let gpu_ple_rocm = try_init_gpu_ple_rocm(&table, &multipliers, &head_vocab_sizes, &head_offsets, max_batch, n_prev);
         Ok(Some(Self {
             #[cfg(target_os = "macos")]
             gpu_ple,
+            #[cfg(not(target_os = "macos"))]
+            gpu_ple_rocm,
             table,
             head_dim,
             ngram_size,
@@ -1730,6 +1953,7 @@ impl PleState {
             raw_row_bytes: 0,
             raw_tok_bytes: 0,
             use_raw_iq4nl: false,
+            prefaulted: false,
             layers,
             d_ple_emb: dev_alloc(max_batch * ple_embed_dim * 4)?,
             d_ple_raw: None,
@@ -1945,9 +2169,53 @@ impl PleState {
                 }
             }
         }
+        #[cfg(not(target_os = "macos"))]
+        if !self.use_raw_iq4nl {
+            if let Some(ref mut gp) = self.gpu_ple_rocm {
+                if b * 4 <= gp.d_tokens.len && n_prev * 4 <= gp.d_prev.len {
+                    let tok_raw = unsafe { core::slice::from_raw_parts(tokens.as_ptr() as *const u8, b * 4) };
+                    let prev_raw = unsafe { core::slice::from_raw_parts(self.prev_tokens.as_ptr() as *const u8, n_prev * 4) };
+                    dev_copy_from(&mut gp.d_tokens, tok_raw, Some(s))?;
+                    dev_copy_from(&mut gp.d_prev, prev_raw, Some(s))?;
+                    let rc = unsafe {
+                        (gp.syms.gather_gguf)(
+                            s,
+                            gp.d_tokens.ptr as *const i32,
+                            gp.d_prev.ptr as *const i32,
+                            gp.d_mult.ptr as *const u64,
+                            gp.d_voc.ptr as *const u64,
+                            gp.d_offs.ptr as *const u64,
+                            gp.table_dev,
+                            self.d_ple_emb.ptr as *mut f32,
+                            b as i32,
+                            self.ngram_size as i32,
+                            self.heads_per_ngram as i32,
+                            self.n_heads as i32,
+                            self.head_dim as i32,
+                            self.eos_token_id,
+                            gp.ggml_type,
+                            gp.table_rows,
+                            gp.row_bytes,
+                        )
+                    };
+                    if rc == 0 {
+                        if advance_prev {
+                            if b >= n_prev {
+                                self.prev_tokens.copy_from_slice(&tokens[b - n_prev..b]);
+                            } else {
+                                self.prev_tokens.rotate_left(b);
+                                let keep = n_prev - b;
+                                self.prev_tokens[keep..].copy_from_slice(tokens);
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let prev_snap = self.prev_tokens.clone();
         #[cfg(unix)]
-        if b >= 4 && b <= 256 && !matches!(self.table, PleTable::GgufStream(_)) {
+        if !self.prefaulted && b >= 4 && b <= 256 && !matches!(self.table, PleTable::GgufStream(_)) {
             let mut pf_rows = Vec::with_capacity(b * self.n_heads);
             let mut ctx = vec![self.eos_token_id; self.ngram_size];
             for i in 0..b {

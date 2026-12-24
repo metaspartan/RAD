@@ -66,10 +66,47 @@ static __device__ __forceinline__ float tqf4_decode(uint32_t w0, uint32_t w1, ui
     return TQF4_C[idx];
 }
 
-static __device__ __forceinline__ int tqf_eff_splits(int span, int n_splits) {
+static __device__ __forceinline__ void tqf_split_params(
+    int start_all, int end_all, int n_splits, int& s_base, int& chunk, int& eff_splits
+) {
+    int span = end_all - start_all;
+    if (span <= 0) {
+        s_base = start_all;
+        chunk = 64;
+        eff_splits = 1;
+        return;
+    }
+    int b64 = start_all & ~63;
+    if (n_splits >= 16 && end_all - b64 <= 1024) {
+        s_base = b64;
+        chunk = 64;
+        int es = (end_all - b64 + 63) >> 6;
+        eff_splits = (es > n_splits) ? n_splits : ((es < 1) ? 1 : es);
+        return;
+    }
+    int b128 = start_all & ~127;
+    if (n_splits >= 16 && end_all - b128 <= 2048) {
+        s_base = b128;
+        chunk = 128;
+        int es = (end_all - b128 + 127) >> 7;
+        eff_splits = (es > n_splits) ? n_splits : ((es < 1) ? 1 : es);
+        return;
+    }
+    int b256 = start_all & ~255;
+    if (n_splits >= 16 && end_all - b256 <= 4096) {
+        s_base = b256;
+        chunk = 256;
+        int es = (end_all - b256 + 255) >> 8;
+        eff_splits = (es > n_splits) ? n_splits : ((es < 1) ? 1 : es);
+        return;
+    }
     int es = (span >= 8192) ? n_splits
         : (span >= 2048 ? 32 : (span >= 512 ? 16 : (span >= 128 ? 8 : 4)));
-    return es < n_splits ? es : n_splits;
+    if (es > n_splits) es = n_splits;
+    if (es < 1) es = 1;
+    s_base = start_all;
+    eff_splits = es;
+    chunk = (span + es - 1) / es;
 }
 
 template <int BITS>
@@ -101,11 +138,10 @@ __global__ void rad_rocm_gqa_decode_tq_wmma128_dh256_k(
 
     int end_all = pos0 + b_cnt;
     int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
-    int span = end_all - start_all;
-    int eff_splits = tqf_eff_splits(span, n_splits);
+    int s_base, chunk, eff_splits;
+    tqf_split_params(start_all, end_all, n_splits, s_base, chunk, eff_splits);
     if (sp >= eff_splits) return;
-    int chunk = (span + eff_splits - 1) / eff_splits;
-    int s_beg = start_all + sp * chunk;
+    int s_beg = s_base + sp * chunk;
     int s_end = min(end_all, s_beg + chunk);
 
     if (s_beg >= s_end) {
@@ -319,10 +355,11 @@ __global__ void rad_rocm_gqa_decode_tq_wmma128_dh256_k(
             float alpha = (m_q > -1e29f) ? (need_rescale ? exp2f(m_q - m_new) : 1.0f) : 0.0f;
             wmma_h8_v p_reg;
             float local_sum = 0.0f;
+            float p_thr = m_new - 18.0f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 int tk = half * 8 + i;
-                float p = (((vneed >> tk) & 1u) && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
+                float p = (((vneed >> tk) & 1u) && sc_arr[i] >= p_thr && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
                 p_reg[i] = (_Float16)p;
                 local_sum += p;
             }
@@ -392,8 +429,8 @@ __global__ void rad_rocm_gqa_decode_tq_multi_wmma128_dh256_k(
 
     int end_all = d_kv_pos[u] + 1;
     int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
-    int span = end_all - start_all;
-    int eff_splits = tqf_eff_splits(span, n_splits);
+    int s_base, chunk, eff_splits;
+    tqf_split_params(start_all, end_all, n_splits, s_base, chunk, eff_splits);
     if (sp >= eff_splits) {
         if (vq && wid == 0 && half == 0) {
             size_t sidx = ((size_t)u * n_head + h_q) * (size_t)n_splits + (size_t)sp;
@@ -402,8 +439,7 @@ __global__ void rad_rocm_gqa_decode_tq_multi_wmma128_dh256_k(
         }
         return;
     }
-    int chunk = (span + eff_splits - 1) / eff_splits;
-    int s_beg = start_all + sp * chunk;
+    int s_beg = s_base + sp * chunk;
     int s_end = min(end_all, s_beg + chunk);
     if (s_beg >= s_end) {
         if (vq && wid == 0 && half == 0) {
@@ -612,10 +648,11 @@ __global__ void rad_rocm_gqa_decode_tq_multi_wmma128_dh256_k(
             float alpha = (m_q > -1e29f) ? (need_rescale ? exp2f(m_q - m_new) : 1.0f) : 0.0f;
             wmma_h8_v p_reg;
             float local_sum = 0.0f;
+            float p_thr = m_new - 18.0f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 int tk = half * 8 + i;
-                float p = (((vneed >> tk) & 1u) && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
+                float p = (((vneed >> tk) & 1u) && sc_arr[i] >= p_thr && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
                 p_reg[i] = (_Float16)p;
                 local_sum += p;
             }
@@ -669,7 +706,10 @@ __global__ void rad_rocm_gqa_tq_multi_splitk_reduce_dh256_k(
     int lane = tid & 31;
     int end_all = d_kv_pos[u] + 1;
     int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
-    int eff_splits = tqf_eff_splits(end_all - start_all, n_splits);
+    int s_base, chunk, eff_splits;
+    tqf_split_params(start_all, end_all, n_splits, s_base, chunk, eff_splits);
+    (void)s_base;
+    (void)chunk;
     size_t base = ((size_t)u * n_head + h) * (size_t)n_splits;
     __shared__ float sm_m[4];
     __shared__ float sm_l[4];
@@ -723,8 +763,9 @@ extern "C" int rad_rocm_gqa_decode_tq_splitk_dh256(
     int swa_window, float softcap, int bits, int n_splits
 ) {
     int gqa = n_head / n_head_kv;
-    if (gqa < 1 || gqa * b > 16) return 1;
-    dim3 gs(n_head_kv, 1, n_splits);
+    if (gqa < 1 || b < 1 || b > 16) return 1;
+    int ny = (gqa * b + 15) / 16;
+    dim3 gs(n_head_kv, ny, n_splits);
     if (bits == 3) {
         rad_rocm_gqa_decode_tq_wmma128_dh256_k<3><<<gs, 128, 0, s>>>(
             q, k_tq, v_tq, sk_m, sk_l, sk_o, pos0, d_pos0, b, n_head, n_head_kv, swa_window, softcap, n_splits);

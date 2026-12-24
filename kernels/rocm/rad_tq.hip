@@ -523,10 +523,47 @@ static __device__ __forceinline__ float tq4_decode_bits(uint32_t w0, uint32_t w1
     return neg ? -mag : mag;
 }
 
-static __device__ __forceinline__ int tq_eff_splits(int span, int n_splits) {
+static __device__ __forceinline__ void tq_split_params(
+    int start_all, int end_all, int n_splits, int& s_base, int& chunk, int& eff_splits
+) {
+    int span = end_all - start_all;
+    if (span <= 0) {
+        s_base = start_all;
+        chunk = 64;
+        eff_splits = 1;
+        return;
+    }
+    int b64 = start_all & ~63;
+    if (n_splits >= 16 && end_all - b64 <= 1024) {
+        s_base = b64;
+        chunk = 64;
+        int es = (end_all - b64 + 63) >> 6;
+        eff_splits = (es > n_splits) ? n_splits : ((es < 1) ? 1 : es);
+        return;
+    }
+    int b128 = start_all & ~127;
+    if (n_splits >= 16 && end_all - b128 <= 2048) {
+        s_base = b128;
+        chunk = 128;
+        int es = (end_all - b128 + 127) >> 7;
+        eff_splits = (es > n_splits) ? n_splits : ((es < 1) ? 1 : es);
+        return;
+    }
+    int b256 = start_all & ~255;
+    if (n_splits >= 16 && end_all - b256 <= 4096) {
+        s_base = b256;
+        chunk = 256;
+        int es = (end_all - b256 + 255) >> 8;
+        eff_splits = (es > n_splits) ? n_splits : ((es < 1) ? 1 : es);
+        return;
+    }
     int es = (span >= 8192) ? n_splits
         : (span >= 2048 ? 32 : (span >= 512 ? 16 : (span >= 128 ? 8 : 4)));
-    return es < n_splits ? es : n_splits;
+    if (es > n_splits) es = n_splits;
+    if (es < 1) es = 1;
+    s_base = start_all;
+    eff_splits = es;
+    chunk = (span + es - 1) / es;
 }
 
 template <int DL, int BITS>
@@ -555,11 +592,10 @@ __global__ void rad_llm_gqa_batch_tq_splitk_k(
     int h = active ? (kh * gqa + (qi % gqa)) : 0;
     int end_all = pos0 + b_cnt;
     int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
-    int span = end_all - start_all;
-    int eff_splits = tq_eff_splits(span, n_splits);
+    int s_base, chunk, eff_splits;
+    tq_split_params(start_all, end_all, n_splits, s_base, chunk, eff_splits);
     if (sp >= eff_splits) return;
-    int chunk = (span + eff_splits - 1) / eff_splits;
-    int s_beg = start_all + sp * chunk;
+    int s_beg = s_base + sp * chunk;
     int s_end = min(end_all, s_beg + chunk);
     if (s_beg >= s_end) {
         if (active && lane == 0) {
@@ -720,7 +756,10 @@ __global__ void rad_llm_gqa_tq_splitk_reduce_k(
     if (d_pos0 != nullptr) pos0 = d_pos0[0];
     int end_all = pos0 + b_cnt;
     int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
-    int eff_splits = tq_eff_splits(end_all - start_all, n_splits);
+    int s_base, chunk, eff_splits;
+    tq_split_params(start_all, end_all, n_splits, s_base, chunk, eff_splits);
+    (void)s_base;
+    (void)chunk;
     int h = blockIdx.x;
     int t = blockIdx.y;
     int tid = threadIdx.x;
@@ -840,7 +879,7 @@ int rad_llm_gqa_decode_tq(
     rad_rocm_invalidate_xi8(out);
     int ring_mask = rad_rocm_kv_ring_mask(k_tq);
     int eff_len = (swa_window > 0 && seq_len > swa_window) ? swa_window : seq_len;
-    if (eff_len >= 256 && n_head >= n_head_kv && (n_head % n_head_kv) == 0 && (dh == 64 || dh == 128 || dh == 256)) {
+    if (eff_len >= 1 && n_head >= n_head_kv && (n_head % n_head_kv) == 0 && (dh == 64 || dh == 128 || dh == 256)) {
         return rad_llm_gqa_batch_tq(s, q, k_tq, v_tq, nullptr, out, seq_len - 1, 1, n_head, n_head_kv, dh, swa_window, softcap, bits, 0);
     }
     if (bits == 3) {
@@ -1106,10 +1145,11 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh128_k(
                 float alpha = (m_q > -1e29f) ? (need_rescale ? exp2f(m_q - m_new) : 1.0f) : 0.0f;
                 wmma_h8_v p_reg;
                 float local_sum = 0.0f;
+                float p_thr = m_new - 18.0f;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     int tk = half * 8 + i;
-                    float p = (((vneed >> tk) & 1u) && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
+                    float p = (((vneed >> tk) & 1u) && sc_arr[i] >= p_thr && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
                     p_reg[i] = (_Float16)p;
                     local_sum += p;
                 }
@@ -1426,10 +1466,11 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh256_k(
                 float alpha = (m_q > -1e29f) ? (need_rescale ? exp2f(m_q - m_new) : 1.0f) : 0.0f;
                 wmma_h8_v p_reg;
                 float local_sum = 0.0f;
+                float p_thr = m_new - 18.0f;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     int tk = half * 8 + i;
-                    float p = (((vneed >> tk) & 1u) && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
+                    float p = (((vneed >> tk) & 1u) && sc_arr[i] >= p_thr && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
                     p_reg[i] = (_Float16)p;
                     local_sum += p;
                 }
@@ -1521,11 +1562,10 @@ __global__ __launch_bounds__(128, 4) void rad_llm_gqa_batch_tq_splitk_wmma_dh256
 
     int end_all = pos0 + b_cnt;
     int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
-    int span = end_all - start_all;
-    int eff_splits = tq_eff_splits(span, n_splits);
+    int s_base, chunk, eff_splits;
+    tq_split_params(start_all, end_all, n_splits, s_base, chunk, eff_splits);
     if (sp >= eff_splits) return;
-    int chunk = (span + eff_splits - 1) / eff_splits;
-    int s_beg = start_all + sp * chunk;
+    int s_beg = s_base + sp * chunk;
     int s_end = min(end_all, s_beg + chunk);
 
     if (s_beg >= s_end) {
@@ -1793,10 +1833,11 @@ __global__ __launch_bounds__(128, 4) void rad_llm_gqa_batch_tq_splitk_wmma_dh256
                 float alpha = (m_q > -1e29f) ? (need_rescale ? exp2f(m_q - m_new) : 1.0f) : 0.0f;
                 wmma_h8_v p_reg;
                 float local_sum = 0.0f;
+                float p_thr = m_new - 18.0f;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     int tk = half * 8 + i;
-                    float p = (((vneed >> tk) & 1u) && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
+                    float p = (((vneed >> tk) & 1u) && sc_arr[i] >= p_thr && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
                     p_reg[i] = (_Float16)p;
                     local_sum += p;
                 }
@@ -1864,11 +1905,10 @@ __global__ void rad_llm_gqa_batch_tq_splitk_wmma_dh128_k(
     int total_q = gqa * b_cnt;
     int end_all = pos0 + b_cnt;
     int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
-    int span = end_all - start_all;
-    int eff_splits = tq_eff_splits(span, n_splits);
+    int s_base, chunk, eff_splits;
+    tq_split_params(start_all, end_all, n_splits, s_base, chunk, eff_splits);
     if (sp >= eff_splits) return;
-    int chunk = (span + eff_splits - 1) / eff_splits;
-    int s_beg = start_all + sp * chunk;
+    int s_beg = s_base + sp * chunk;
     int s_end = min(end_all, s_beg + chunk);
 
     int q_idx = qi_base + wid * 16 + col;
@@ -2130,10 +2170,11 @@ __global__ void rad_llm_gqa_batch_tq_splitk_wmma_dh128_k(
                 float alpha = (m_q > -1e29f) ? (need_rescale ? exp2f(m_q - m_new) : 1.0f) : 0.0f;
                 wmma_h8_v p_reg;
                 float local_sum = 0.0f;
+                float p_thr = m_new - 18.0f;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     int tk = half * 8 + i;
-                    float p = (((vneed >> tk) & 1u) && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
+                    float p = (((vneed >> tk) & 1u) && sc_arr[i] >= p_thr && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
                     p_reg[i] = (_Float16)p;
                     local_sum += p;
                 }
@@ -2478,7 +2519,7 @@ int rad_llm_gqa_batch_tq(
             }
         }
     }
-    if (is_tree == 0 && (b >= 64 || (dh == 128 && b >= 8 && end_all >= 256)) && (ring_mask != 0 || end_all <= 131072) && (dh == 64 || dh == 128 || dh == 256)) {
+    if (is_tree == 0 && b >= 64 && (ring_mask != 0 || end_all <= 131072) && (dh == 64 || dh == 128 || dh == 256)) {
         size_t dq_tokens = ring_mask ? (size_t)(ring_mask + 1) : (size_t)end_all;
         size_t need_elems = dq_tokens * (size_t)n_head_kv * (size_t)dh;
         hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
@@ -2522,8 +2563,8 @@ int rad_llm_gqa_batch_tq(
     }
     int span = pos0 + b;
     if (swa_window > 0 && span > swa_window) span = swa_window;
-    if (span >= 256 && b <= 32 && (dh == 64 || dh == 128 || dh == 256)) {
-        int n_splits = (span >= 65536 && b <= 2) ? 256 : ((span >= 16384 && b <= 8) ? 128 : ((span >= 8192 && b <= 16) ? 64 : (span >= 2048 ? 32 : (span >= 512 ? 16 : 8))));
+    if (((span >= 1 && (dh == 128 || dh == 256)) || (span >= 256 && dh == 64)) && b <= 32) {
+        int n_splits = (span >= 65536 && b <= 2) ? 256 : ((span >= 16384 && b <= 8) ? 128 : ((span >= 4096 && b <= 16) ? 64 : (b <= 16 ? 32 : 16)));
         size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
         size_t need_o = need_ml * (size_t)dh;
         hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
@@ -2531,7 +2572,7 @@ int rad_llm_gqa_batch_tq(
         if (!capturing) ensure_tq_splitk(s, need_ml, need_o);
         if (g_tq_sk_cap_ml >= need_ml && g_tq_sk_cap_o >= need_o && g_tq_sk_m && g_tq_sk_l && g_tq_sk_o) {
             if (dh == 256) {
-                if (ring_mask == 0 && is_tree == 0 && b <= 2 && gqa <= 8 && rad_rocm_gqa_decode_tq_splitk_dh256(s, q, k_tq, v_tq, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, swa_window, softcap, bits, n_splits) == 0) {
+                if (ring_mask == 0 && is_tree == 0 && b <= 16 && rad_rocm_gqa_decode_tq_splitk_dh256(s, q, k_tq, v_tq, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, swa_window, softcap, bits, n_splits) == 0) {
                     rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, pos0, nullptr, b, swa_window, n_head, dh, n_splits);
                     return 0;
                 }
@@ -2545,7 +2586,7 @@ int rad_llm_gqa_batch_tq(
                 rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, pos0, nullptr, b, swa_window, n_head, dh, n_splits);
                 return 0;
             }
-            if (dh == 128 && gqa * b >= 16) {
+            if (dh == 128) {
                 int ny = (gqa * b + 63) / 64;
                 dim3 gs(n_head_kv, ny, n_splits);
                 if (bits == 3) {
@@ -2611,7 +2652,7 @@ int rad_llm_gqa_batch_tq_dpos(
     rad_rocm_invalidate_xi8(out);
     int ring_mask = rad_rocm_kv_ring_mask(k_tq);
     int gqa = n_head / n_head_kv;
-    int n_splits = (b == 1) ? 64 : ((b <= 8) ? 16 : 8);
+    int n_splits = (b == 1) ? 64 : ((b <= 16) ? 32 : 16);
     size_t max_ml = (size_t)1024 * (size_t)n_head;
     size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
     size_t alloc_ml = (need_ml > max_ml) ? need_ml : max_ml;
@@ -2623,7 +2664,7 @@ int rad_llm_gqa_batch_tq_dpos(
         return -1;
     }
     if (dh == 256) {
-        if (ring_mask == 0 && is_tree == 0 && b <= 2 && gqa <= 8 && rad_rocm_gqa_decode_tq_splitk_dh256(s, q, k_tq, v_tq, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, swa_window, softcap, bits, n_splits) == 0) {
+        if (ring_mask == 0 && is_tree == 0 && b <= 16 && rad_rocm_gqa_decode_tq_splitk_dh256(s, q, k_tq, v_tq, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, swa_window, softcap, bits, n_splits) == 0) {
             rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, 0, d_pos0, b, swa_window, n_head, dh, n_splits);
             return 0;
         }
@@ -2637,7 +2678,7 @@ int rad_llm_gqa_batch_tq_dpos(
         rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, 0, d_pos0, b, swa_window, n_head, dh, n_splits);
         return 0;
     }
-    if (dh == 128 && gqa * b >= 16) {
+    if (dh == 128) {
         int ny = (gqa * b + 63) / 64;
         dim3 gs(n_head_kv, ny, n_splits);
         if (bits == 3) {
@@ -3015,11 +3056,10 @@ __global__ __launch_bounds__(256, 2) void rad_llm_gqa_batch_tq_splitk_wmma_dh256
 
     int end_all = pos0 + b_cnt;
     int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
-    int span = end_all - start_all;
-    int eff_splits = tq_eff_splits(span, n_splits);
+    int s_base, chunk, eff_splits;
+    tq_split_params(start_all, end_all, n_splits, s_base, chunk, eff_splits);
     if (sp >= eff_splits) return;
-    int chunk = (span + eff_splits - 1) / eff_splits;
-    int s_beg = start_all + sp * chunk;
+    int s_beg = s_base + sp * chunk;
     int s_end = min(end_all, s_beg + chunk);
 
     if (s_beg >= s_end) {
@@ -3270,10 +3310,11 @@ __global__ __launch_bounds__(256, 2) void rad_llm_gqa_batch_tq_splitk_wmma_dh256
                 float alpha = (m_q > -1e29f) ? (need_rescale ? exp2f(m_q - m_new) : 1.0f) : 0.0f;
                 wmma_h8_v p_reg;
                 float local_sum = 0.0f;
+                float p_thr = m_new - 18.0f;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     int tk = half * 8 + i;
-                    float p = (((vneed >> tk) & 1u) && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
+                    float p = (((vneed >> tk) & 1u) && sc_arr[i] >= p_thr && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
                     p_reg[i] = (_Float16)p;
                     local_sum += p;
                 }
@@ -3333,7 +3374,10 @@ __global__ void rad_llm_gqa_tq_splitk_reduce_multi_k(
     int pos0 = use_dpos ? d_kv_pos[uoff] : args.pos0[u];
     int end_all = pos0 + b_cnt;
     int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
-    int eff_splits = tq_eff_splits(end_all - start_all, n_splits);
+    int s_base, chunk, eff_splits;
+    tq_split_params(start_all, end_all, n_splits, s_base, chunk, eff_splits);
+    (void)s_base;
+    (void)chunk;
     int tid = threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;

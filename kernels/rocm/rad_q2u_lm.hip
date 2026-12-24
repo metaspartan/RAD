@@ -3210,6 +3210,301 @@ extern "C" int rad_llm_copy_u32(void* s_v, void* dst, const void* src, int n_u32
 }
 
 template<int MAX_T>
+__global__ __launch_bounds__(512, 3) void hip_gdn_fused_conv_recur_1v_128_k(
+    const float* __restrict__ prev_qkv_raw, const float* __restrict__ prev_qkv_conv,
+    const float* __restrict__ prev_alpha, const float* __restrict__ prev_beta,
+    const int* __restrict__ d_prev_offs, const int* __restrict__ d_prev_accs,
+    const float* __restrict__ qkv_raw, const float* __restrict__ conv_w, float* __restrict__ qkv_conv,
+    const float* __restrict__ z, const float* __restrict__ alpha, const float* __restrict__ beta,
+    const float* __restrict__ ssm_a, const float* __restrict__ ssm_dt, const float* __restrict__ ssm_norm,
+    HipGdnMultiArgs16 args, float* __restrict__ out, void* __restrict__ out_q8,
+    int n_k_heads, int n_v_heads, int n_users, float eps, int state_f16)
+{
+    int u = blockIdx.x, hv = blockIdx.y;
+    int nk = n_k_heads < 0 ? -n_k_heads : n_k_heads;
+    if (u >= n_users || hv >= n_v_heads) return;
+    int ku = args.d_len ? args.d_len[u] : args.len[u];
+    if (ku <= 0) return;
+    int v_per_k = n_v_heads / nk;
+    int hk = (n_k_heads < 0) ? (hv / v_per_k) : (hv % nk);
+    bool is_first_v = (n_k_heads < 0) ? ((hv % v_per_k) == 0) : (hv < nk);
+    int tid = threadIdx.x, sg = tid >> 5, lane = tid & 31, row0 = sg * 8;
+    int q_dim = nk * 128, v_dim = n_v_heads * 128, conv_dim = q_dim * 2 + v_dim;
+    int cd4 = conv_dim >> 2;
+    int uoff = args.d_off ? args.d_off[u] : args.off[u];
+    int p_acc = (prev_qkv_raw && d_prev_accs) ? d_prev_accs[u] : 0;
+    float* ssm_state = args.d_ssm ? args.d_ssm[u] : args.ssm[u];
+    float4* cs4 = reinterpret_cast<float4*>(args.d_conv ? args.d_conv[u] : args.conv[u]);
+    const float4* qr4 = reinterpret_cast<const float4*>(qkv_raw + (size_t)uoff * (size_t)conv_dim);
+    float4* qo4 = qkv_conv ? reinterpret_cast<float4*>(qkv_conv + (size_t)uoff * (size_t)conv_dim) : nullptr;
+    float aeps = fabsf(eps);
+    int use_sig = (eps < 0.0f) ? 1 : 0;
+
+    __shared__ float4 sm_q[MAX_T][32];
+    __shared__ float4 sm_k[MAX_T][32];
+    __shared__ float4 sm_v[MAX_T][32];
+    __shared__ union {
+        float y[MAX_T][128];
+        float4 pk[MAX_T][32];
+    } sm_yp;
+    __shared__ float sm_sc[MAX_T][3];
+
+    if (sg < 3) {
+        int c4_base = (sg == 0) ? (hk * 32)
+            : ((sg == 1) ? ((nk + hk) * 32) : ((2 * nk + hv) * 32));
+        bool do_write = (sg == 2) || is_first_v;
+        int c4 = c4_base + lane;
+        float4 h0 = cs4[(size_t)0 * cd4 + c4];
+        float4 h1 = cs4[(size_t)1 * cd4 + c4];
+        float4 h2 = cs4[(size_t)2 * cd4 + c4];
+        if (p_acc > 0) {
+            const float4* pqr4 = reinterpret_cast<const float4*>(prev_qkv_raw + (size_t)d_prev_offs[u] * (size_t)conv_dim);
+            int t_beg = (p_acc > 3) ? (p_acc - 3) : 0;
+            for (int t = t_beg; t < p_acc; ++t) {
+                float4 x = pqr4[(size_t)t * cd4 + c4];
+                h0 = h1; h1 = h2; h2 = x;
+            }
+            if (do_write) {
+                cs4[(size_t)0 * cd4 + c4] = h0;
+                cs4[(size_t)1 * cd4 + c4] = h1;
+                cs4[(size_t)2 * cd4 + c4] = h2;
+            }
+        }
+        const float4* cw4 = reinterpret_cast<const float4*>(conv_w) + (size_t)c4 * 4u;
+        float4 wa = cw4[0], wb = cw4[1], wc = cw4[2], wd = cw4[3];
+        float4 w0 = make_float4(wa.x, wb.x, wc.x, wd.x);
+        float4 w1 = make_float4(wa.y, wb.y, wc.y, wd.y);
+        float4 w2 = make_float4(wa.z, wb.z, wc.z, wd.z);
+        float4 w3 = make_float4(wa.w, wb.w, wc.w, wd.w);
+        for (int t = 0; t < ku; ++t) {
+            float4 x = qr4[(size_t)t * cd4 + c4];
+            float a0 = fmaf(h0.x, w0.x, fmaf(h1.x, w1.x, fmaf(h2.x, w2.x, x.x * w3.x)));
+            float a1 = fmaf(h0.y, w0.y, fmaf(h1.y, w1.y, fmaf(h2.y, w2.y, x.y * w3.y)));
+            float a2 = fmaf(h0.z, w0.z, fmaf(h1.z, w1.z, fmaf(h2.z, w2.z, x.z * w3.z)));
+            float a3 = fmaf(h0.w, w0.w, fmaf(h1.w, w1.w, fmaf(h2.w, w2.w, x.w * w3.w)));
+            float4 sv = make_float4(
+                a0 / (1.0f + __expf(-a0)),
+                a1 / (1.0f + __expf(-a1)),
+                a2 / (1.0f + __expf(-a2)),
+                a3 / (1.0f + __expf(-a3)));
+            if (qo4 && do_write) qo4[(size_t)t * cd4 + c4] = sv;
+            if (t < MAX_T) {
+                if (sg == 0) {
+                    float inv_q = rsqrtf(s_warp_sum32(sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w) + aeps) * 0.08838834764831845f;
+                    sm_q[t][lane] = make_float4(sv.x * inv_q, sv.y * inv_q, sv.z * inv_q, sv.w * inv_q);
+                } else if (sg == 1) {
+                    float inv_k = rsqrtf(s_warp_sum32(sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w) + aeps);
+                    sm_k[t][lane] = make_float4(sv.x * inv_k, sv.y * inv_k, sv.z * inv_k, sv.w * inv_k);
+                } else {
+                    sm_v[t][lane] = sv;
+                }
+            }
+            h0 = h1; h1 = h2; h2 = x;
+        }
+    }
+
+    float sa = ssm_a[hv], dt_b = ssm_dt[hv];
+    size_t h_off = (size_t)hv * 16384u;
+    float4 sr[8];
+    if (state_f16) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sr[i] = hip_load4_f16(ssm_state, h_off + (size_t)(row0 + i) * 128u, lane);
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sr[i] = reinterpret_cast<const float4*>(ssm_state + h_off + (size_t)(row0 + i) * 128u)[lane];
+    }
+
+    int p_acc_ssm = (prev_qkv_conv && d_prev_accs) ? d_prev_accs[u] : 0;
+    if (p_acc_ssm > 0) {
+        int p_off = d_prev_offs[u];
+        const float* pqkv = prev_qkv_conv + (size_t)p_off * (size_t)conv_dim;
+        const float* pa_u = prev_alpha + (size_t)p_off * (size_t)n_v_heads;
+        const float* pb_u = prev_beta + (size_t)p_off * (size_t)n_v_heads;
+        for (int p0 = 0; p0 < p_acc_ssm; p0 += MAX_T) {
+            int pblk = min(MAX_T, p_acc_ssm - p0);
+            if (sg < pblk) {
+                int t = p0 + sg;
+                const float* qt = pqkv + (size_t)t * (size_t)conv_dim;
+                float4 kv = reinterpret_cast<const float4*>(qt + (size_t)q_dim + (size_t)hk * 128u)[lane];
+                float inv_k = rsqrtf(s_warp_sum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + aeps);
+                sm_yp.pk[sg][lane] = make_float4(kv.x * inv_k, kv.y * inv_k, kv.z * inv_k, kv.w * inv_k);
+                if (lane == 0) {
+                    float a_in = pa_u[(size_t)t * n_v_heads + hv] + dt_b;
+                    float sp = (a_in > 20.0f) ? a_in : __logf(1.0f + __expf(a_in));
+                    sm_sc[sg][0] = __expf(sa * sp);
+                    sm_sc[sg][1] = 1.0f / (1.0f + __expf(-pb_u[(size_t)t * n_v_heads + hv]));
+                }
+            }
+            __syncthreads();
+            for (int j = 0; j < pblk; ++j) {
+                const float* qt = pqkv + (size_t)(p0 + j) * (size_t)conv_dim;
+                float4 kv = sm_yp.pk[j][lane]; float decay = sm_sc[j][0], bv = sm_sc[j][1];
+                const float4* vh4 = reinterpret_cast<const float4*>(qt + (size_t)(q_dim * 2) + (size_t)hv * 128u + row0);
+                {
+                    float4 vh0 = vh4[0];
+                    float d0, d1, d2, d3;
+                    sr[0].x *= decay; sr[0].y *= decay; sr[0].z *= decay; sr[0].w *= decay;
+                    d0 = fmaf(sr[0].x, kv.x, fmaf(sr[0].y, kv.y, fmaf(sr[0].z, kv.z, sr[0].w * kv.w)));
+                    sr[1].x *= decay; sr[1].y *= decay; sr[1].z *= decay; sr[1].w *= decay;
+                    d1 = fmaf(sr[1].x, kv.x, fmaf(sr[1].y, kv.y, fmaf(sr[1].z, kv.z, sr[1].w * kv.w)));
+                    sr[2].x *= decay; sr[2].y *= decay; sr[2].z *= decay; sr[2].w *= decay;
+                    d2 = fmaf(sr[2].x, kv.x, fmaf(sr[2].y, kv.y, fmaf(sr[2].z, kv.z, sr[2].w * kv.w)));
+                    sr[3].x *= decay; sr[3].y *= decay; sr[3].z *= decay; sr[3].w *= decay;
+                    d3 = fmaf(sr[3].x, kv.x, fmaf(sr[3].y, kv.y, fmaf(sr[3].z, kv.z, sr[3].w * kv.w)));
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        d0 += __shfl_xor(d0, off, 32); d1 += __shfl_xor(d1, off, 32);
+                        d2 += __shfl_xor(d2, off, 32); d3 += __shfl_xor(d3, off, 32);
+                    }
+                    d0 = (vh0.x - d0) * bv; d1 = (vh0.y - d1) * bv; d2 = (vh0.z - d2) * bv; d3 = (vh0.w - d3) * bv;
+                    sr[0].x = fmaf(kv.x, d0, sr[0].x); sr[0].y = fmaf(kv.y, d0, sr[0].y); sr[0].z = fmaf(kv.z, d0, sr[0].z); sr[0].w = fmaf(kv.w, d0, sr[0].w);
+                    sr[1].x = fmaf(kv.x, d1, sr[1].x); sr[1].y = fmaf(kv.y, d1, sr[1].y); sr[1].z = fmaf(kv.z, d1, sr[1].z); sr[1].w = fmaf(kv.w, d1, sr[1].w);
+                    sr[2].x = fmaf(kv.x, d2, sr[2].x); sr[2].y = fmaf(kv.y, d2, sr[2].y); sr[2].z = fmaf(kv.z, d2, sr[2].z); sr[2].w = fmaf(kv.w, d2, sr[2].w);
+                    sr[3].x = fmaf(kv.x, d3, sr[3].x); sr[3].y = fmaf(kv.y, d3, sr[3].y); sr[3].z = fmaf(kv.z, d3, sr[3].z); sr[3].w = fmaf(kv.w, d3, sr[3].w);
+                }
+                {
+                    float4 vh1 = vh4[1];
+                    float d0, d1, d2, d3;
+                    sr[4].x *= decay; sr[4].y *= decay; sr[4].z *= decay; sr[4].w *= decay;
+                    d0 = fmaf(sr[4].x, kv.x, fmaf(sr[4].y, kv.y, fmaf(sr[4].z, kv.z, sr[4].w * kv.w)));
+                    sr[5].x *= decay; sr[5].y *= decay; sr[5].z *= decay; sr[5].w *= decay;
+                    d1 = fmaf(sr[5].x, kv.x, fmaf(sr[5].y, kv.y, fmaf(sr[5].z, kv.z, sr[5].w * kv.w)));
+                    sr[6].x *= decay; sr[6].y *= decay; sr[6].z *= decay; sr[6].w *= decay;
+                    d2 = fmaf(sr[6].x, kv.x, fmaf(sr[6].y, kv.y, fmaf(sr[6].z, kv.z, sr[6].w * kv.w)));
+                    sr[7].x *= decay; sr[7].y *= decay; sr[7].z *= decay; sr[7].w *= decay;
+                    d3 = fmaf(sr[7].x, kv.x, fmaf(sr[7].y, kv.y, fmaf(sr[7].z, kv.z, sr[7].w * kv.w)));
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        d0 += __shfl_xor(d0, off, 32); d1 += __shfl_xor(d1, off, 32);
+                        d2 += __shfl_xor(d2, off, 32); d3 += __shfl_xor(d3, off, 32);
+                    }
+                    d0 = (vh1.x - d0) * bv; d1 = (vh1.y - d1) * bv; d2 = (vh1.z - d2) * bv; d3 = (vh1.w - d3) * bv;
+                    sr[4].x = fmaf(kv.x, d0, sr[4].x); sr[4].y = fmaf(kv.y, d0, sr[4].y); sr[4].z = fmaf(kv.z, d0, sr[4].z); sr[4].w = fmaf(kv.w, d0, sr[4].w);
+                    sr[5].x = fmaf(kv.x, d1, sr[5].x); sr[5].y = fmaf(kv.y, d1, sr[5].y); sr[5].z = fmaf(kv.z, d1, sr[5].z); sr[5].w = fmaf(kv.w, d1, sr[5].w);
+                    sr[6].x = fmaf(kv.x, d2, sr[6].x); sr[6].y = fmaf(kv.y, d2, sr[6].y); sr[6].z = fmaf(kv.z, d2, sr[6].z); sr[6].w = fmaf(kv.w, d2, sr[6].w);
+                    sr[7].x = fmaf(kv.x, d3, sr[7].x); sr[7].y = fmaf(kv.y, d3, sr[7].y); sr[7].z = fmaf(kv.z, d3, sr[7].z); sr[7].w = fmaf(kv.w, d3, sr[7].w);
+                }
+            }
+            if (p0 + MAX_T < p_acc_ssm) __syncthreads();
+        }
+        if (state_f16) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) hip_store4_f16(ssm_state, h_off + (size_t)(row0 + i) * 128u, lane, sr[i]);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) reinterpret_cast<float4*>(ssm_state + h_off + (size_t)(row0 + i) * 128u)[lane] = sr[i];
+        }
+    }
+    __syncthreads();
+
+    for (int t0 = 0; t0 < ku; t0 += MAX_T) {
+        int tblk = min(MAX_T, ku - t0);
+        if (t0 > 0) {
+            __syncthreads();
+            if (sg < tblk) {
+                int t = uoff + t0 + sg;
+                const float* qt = qkv_conv + (size_t)t * (size_t)conv_dim;
+                float4 qv = reinterpret_cast<const float4*>(qt + (size_t)hk * 128u)[lane];
+                float inv_q = rsqrtf(s_warp_sum32(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w) + aeps) * 0.08838834764831845f;
+                float4 qn = make_float4(qv.x * inv_q, qv.y * inv_q, qv.z * inv_q, qv.w * inv_q);
+                sm_q[sg][lane] = qn;
+                float4 kv = reinterpret_cast<const float4*>(qt + (size_t)q_dim + (size_t)hk * 128u)[lane];
+                float inv_k = rsqrtf(s_warp_sum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + aeps);
+                float4 kn = make_float4(kv.x * inv_k, kv.y * inv_k, kv.z * inv_k, kv.w * inv_k);
+                sm_k[sg][lane] = kn;
+                float kq = s_warp_sum32(fmaf(qn.x, kn.x, fmaf(qn.y, kn.y, fmaf(qn.z, kn.z, qn.w * kn.w))));
+                if (lane == 0) sm_sc[sg][2] = kq;
+            }
+        } else {
+            if (sg < tblk) {
+                float4 qn = sm_q[sg][lane], kn = sm_k[sg][lane];
+                float kq = s_warp_sum32(fmaf(qn.x, kn.x, fmaf(qn.y, kn.y, fmaf(qn.z, kn.z, qn.w * kn.w))));
+                if (lane == 0) sm_sc[sg][2] = kq;
+            }
+        }
+        if (sg < tblk && lane == 0) {
+            int t = uoff + t0 + sg;
+            float a_in = alpha[(size_t)t * n_v_heads + hv] + dt_b;
+            float sp = (a_in > 20.0f) ? a_in : __logf(1.0f + __expf(a_in));
+            sm_sc[sg][0] = __expf(sa * sp);
+            sm_sc[sg][1] = 1.0f / (1.0f + __expf(-beta[(size_t)t * n_v_heads + hv]));
+        }
+        __syncthreads();
+        for (int j = 0; j < tblk; ++j) {
+            float4 qv = sm_q[j][lane], kv = sm_k[j][lane];
+            float decay = sm_sc[j][0], bv = sm_sc[j][1], kq = sm_sc[j][2];
+            bool need_up = (t0 + j + 1 < ku);
+            float4 vy0, vy1;
+            if (t0 == 0) {
+                vy0 = sm_v[j][sg * 2 + 0];
+                vy1 = sm_v[j][sg * 2 + 1];
+            } else {
+                const float* qt = qkv_conv + (size_t)(uoff + t0 + j) * (size_t)conv_dim;
+                const float4* vh4 = reinterpret_cast<const float4*>(qt + (size_t)(q_dim * 2) + (size_t)hv * 128u + row0);
+                vy0 = vh4[0];
+                vy1 = vh4[1];
+            }
+            auto step4 = [&](int r_i, float4 vy) {
+                sr[r_i].x *= decay; sr[r_i].y *= decay; sr[r_i].z *= decay; sr[r_i].w *= decay;
+                sr[r_i + 1].x *= decay; sr[r_i + 1].y *= decay; sr[r_i + 1].z *= decay; sr[r_i + 1].w *= decay;
+                sr[r_i + 2].x *= decay; sr[r_i + 2].y *= decay; sr[r_i + 2].z *= decay; sr[r_i + 2].w *= decay;
+                sr[r_i + 3].x *= decay; sr[r_i + 3].y *= decay; sr[r_i + 3].z *= decay; sr[r_i + 3].w *= decay;
+                float a0 = fmaf(sr[r_i].x, kv.x, fmaf(sr[r_i].y, kv.y, fmaf(sr[r_i].z, kv.z, sr[r_i].w * kv.w)));
+                float a1 = fmaf(sr[r_i + 1].x, kv.x, fmaf(sr[r_i + 1].y, kv.y, fmaf(sr[r_i + 1].z, kv.z, sr[r_i + 1].w * kv.w)));
+                float a2 = fmaf(sr[r_i + 2].x, kv.x, fmaf(sr[r_i + 2].y, kv.y, fmaf(sr[r_i + 2].z, kv.z, sr[r_i + 2].w * kv.w)));
+                float a3 = fmaf(sr[r_i + 3].x, kv.x, fmaf(sr[r_i + 3].y, kv.y, fmaf(sr[r_i + 3].z, kv.z, sr[r_i + 3].w * kv.w)));
+                float b0 = fmaf(sr[r_i].x, qv.x, fmaf(sr[r_i].y, qv.y, fmaf(sr[r_i].z, qv.z, sr[r_i].w * qv.w)));
+                float b1 = fmaf(sr[r_i + 1].x, qv.x, fmaf(sr[r_i + 1].y, qv.y, fmaf(sr[r_i + 1].z, qv.z, sr[r_i + 1].w * qv.w)));
+                float b2 = fmaf(sr[r_i + 2].x, qv.x, fmaf(sr[r_i + 2].y, qv.y, fmaf(sr[r_i + 2].z, qv.z, sr[r_i + 2].w * qv.w)));
+                float b3 = fmaf(sr[r_i + 3].x, qv.x, fmaf(sr[r_i + 3].y, qv.y, fmaf(sr[r_i + 3].z, qv.z, sr[r_i + 3].w * qv.w)));
+#pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) {
+                    a0 += __shfl_xor(a0, sh, 32); a1 += __shfl_xor(a1, sh, 32);
+                    a2 += __shfl_xor(a2, sh, 32); a3 += __shfl_xor(a3, sh, 32);
+                    b0 += __shfl_xor(b0, sh, 32); b1 += __shfl_xor(b1, sh, 32);
+                    b2 += __shfl_xor(b2, sh, 32); b3 += __shfl_xor(b3, sh, 32);
+                }
+                float d0 = (vy.x - a0) * bv, d1 = (vy.y - a1) * bv;
+                float d2 = (vy.z - a2) * bv, d3 = (vy.w - a3) * bv;
+                if (lane == 0) {
+                    sm_yp.y[j][row0 + r_i] = fmaf(d0, kq, b0);
+                    sm_yp.y[j][row0 + r_i + 1] = fmaf(d1, kq, b1);
+                    sm_yp.y[j][row0 + r_i + 2] = fmaf(d2, kq, b2);
+                    sm_yp.y[j][row0 + r_i + 3] = fmaf(d3, kq, b3);
+                }
+                if (need_up) {
+                    sr[r_i].x = fmaf(kv.x, d0, sr[r_i].x); sr[r_i].y = fmaf(kv.y, d0, sr[r_i].y); sr[r_i].z = fmaf(kv.z, d0, sr[r_i].z); sr[r_i].w = fmaf(kv.w, d0, sr[r_i].w);
+                    sr[r_i + 1].x = fmaf(kv.x, d1, sr[r_i + 1].x); sr[r_i + 1].y = fmaf(kv.y, d1, sr[r_i + 1].y); sr[r_i + 1].z = fmaf(kv.z, d1, sr[r_i + 1].z); sr[r_i + 1].w = fmaf(kv.w, d1, sr[r_i + 1].w);
+                    sr[r_i + 2].x = fmaf(kv.x, d2, sr[r_i + 2].x); sr[r_i + 2].y = fmaf(kv.y, d2, sr[r_i + 2].y); sr[r_i + 2].z = fmaf(kv.z, d2, sr[r_i + 2].z); sr[r_i + 2].w = fmaf(kv.w, d2, sr[r_i + 2].w);
+                    sr[r_i + 3].x = fmaf(kv.x, d3, sr[r_i + 3].x); sr[r_i + 3].y = fmaf(kv.y, d3, sr[r_i + 3].y); sr[r_i + 3].z = fmaf(kv.z, d3, sr[r_i + 3].z); sr[r_i + 3].w = fmaf(kv.w, d3, sr[r_i + 3].w);
+                }
+            };
+            step4(0, vy0);
+            step4(4, vy1);
+        }
+        __syncthreads();
+        if (sg < tblk) {
+            size_t base = ((size_t)(uoff + t0 + sg) * n_v_heads + hv) * 128u;
+            float4 yo = reinterpret_cast<const float4*>(sm_yp.y[sg])[lane];
+            float inv = rsqrtf(s_warp_sum32(yo.x * yo.x + yo.y * yo.y + yo.z * yo.z + yo.w * yo.w) * (1.0f / 128.0f) + aeps);
+            float4 wv_norm = reinterpret_cast<const float4*>(ssm_norm)[lane];
+            float4 zv = reinterpret_cast<const float4*>(z + base)[lane];
+            float4 ov = make_float4(
+                yo.x * inv * wv_norm.x * (use_sig ? (1.0f / (1.0f + __expf(-zv.x))) : (zv.x / (1.0f + __expf(-zv.x)))),
+                yo.y * inv * wv_norm.y * (use_sig ? (1.0f / (1.0f + __expf(-zv.y))) : (zv.y / (1.0f + __expf(-zv.y)))),
+                yo.z * inv * wv_norm.z * (use_sig ? (1.0f / (1.0f + __expf(-zv.z))) : (zv.z / (1.0f + __expf(-zv.z)))),
+                yo.w * inv * wv_norm.w * (use_sig ? (1.0f / (1.0f + __expf(-zv.w))) : (zv.w / (1.0f + __expf(-zv.w)))));
+            if (out_q8) {
+                size_t blk_idx = ((size_t)(uoff + t0 + sg) * (size_t)n_v_heads + (size_t)hv) * 4u + (size_t)(lane >> 3);
+                hip_store_q8_1_lane8(out_q8, blk_idx, ov, lane);
+            } else {
+                reinterpret_cast<float4*>(out + base)[lane] = ov;
+            }
+        }
+    }
+}
+
+template<int MAX_T>
 __global__ __launch_bounds__(512, 4) void hip_gdn_recur_chain_multi_roll_128_k(
     const float* __restrict__ prev_qkv_conv, const float* __restrict__ prev_alpha, const float* __restrict__ prev_beta,
     const int* __restrict__ d_prev_offs, const int* __restrict__ d_prev_accs,
@@ -3875,6 +4170,31 @@ extern "C" int rad_llm_gdn_recur_chain_multi_roll_q8(
         }
         const int* po = d_prev_offs ? (d_prev_offs + u0) : nullptr;
         const int* pa = d_prev_accs ? (d_prev_accs + u0) : nullptr;
+        static int gdn_fuse_max_u = -1;
+        if (gdn_fuse_max_u < 0) {
+            const char* ev = getenv("RAD_GDN_FUSE_MAX_U");
+            gdn_fuse_max_u = (ev && ev[0]) ? atoi(ev) : 1;
+        }
+        int nk = n_k_heads < 0 ? -n_k_heads : n_k_heads;
+        if (gdn_fuse_max_u > 0 && cnt <= gdn_fuse_max_u && d_conv == 4 && (conv_dim & 3) == 0 && nk > 0 && (n_v_heads % nk) == 0) {
+            if (max_l <= 4) {
+                hip_gdn_fused_conv_recur_1v_128_k<4><<<dim3(cnt, n_v_heads), dim3(512), 0, s>>>(
+                    prev_qkv_raw, prev_qkv_conv, prev_alpha, prev_beta, po, pa,
+                    qkv_raw, conv_w, qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm,
+                    args, out, out_q8, n_k_heads, n_v_heads, cnt, eps, sf16);
+            } else if (max_l <= 6) {
+                hip_gdn_fused_conv_recur_1v_128_k<6><<<dim3(cnt, n_v_heads), dim3(512), 0, s>>>(
+                    prev_qkv_raw, prev_qkv_conv, prev_alpha, prev_beta, po, pa,
+                    qkv_raw, conv_w, qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm,
+                    args, out, out_q8, n_k_heads, n_v_heads, cnt, eps, sf16);
+            } else {
+                hip_gdn_fused_conv_recur_1v_128_k<8><<<dim3(cnt, n_v_heads), dim3(512), 0, s>>>(
+                    prev_qkv_raw, prev_qkv_conv, prev_alpha, prev_beta, po, pa,
+                    qkv_raw, conv_w, qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm,
+                    args, out, out_q8, n_k_heads, n_v_heads, cnt, eps, sf16);
+            }
+            continue;
+        }
         if (d_conv == 4 && (conv_dim & 3) == 0) {
             int cd4 = conv_dim >> 2;
             hip_gdn_conv_silu_chain_multi_roll_v4_k<<<dim3((cd4 + 255) / 256, cnt), dim3(256), 0, s>>>(
