@@ -6,7 +6,20 @@ if (-not $CudaPath -or -not (Test-Path (Join-Path $CudaPath "bin\nvcc.exe"))) {
     $Found = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*" -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName "bin\nvcc.exe") } | Sort-Object Name -Descending | Select-Object -First 1
     $CudaPath = if ($Found) { $Found.FullName } else { "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" }
 }
-$ArchSpec = if ($env:RAD_CUDA_ARCH) { $env:RAD_CUDA_ARCH } else { "80,86,89,90,100,120" }
+$ArchSpec = if ($env:RAD_CUDA_ARCH -and $env:RAD_CUDA_ARCH -ne "auto") { $env:RAD_CUDA_ARCH } else { "" }
+if (-not $ArchSpec) {
+    $Caps = & nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>$null
+    $Detected = @()
+    foreach ($line in $Caps) {
+        $c = ($line -replace '[\s\.]', '')
+        if ($c -match '^\d+$' -and [int]$c -ge 80 -and ($Detected -notcontains $c)) {
+            $Detected += $c
+        }
+    }
+    $ArchSpec = if ($Detected.Count -gt 0) { ($Detected -join ",") } else { "80,86,89,90,100,120" }
+} elseif ($ArchSpec -eq "all") {
+    $ArchSpec = "80,86,89,90,100,120"
+}
 $Nvcc = Join-Path $CudaPath "bin\nvcc.exe"
 $OutDll = Join-Path $ScriptDir "rad_ops.dll"
 $ObjDir = Join-Path ([System.IO.Path]::GetTempPath()) ("rad_cuda_win_" + [Guid]::NewGuid().ToString("N"))
@@ -59,7 +72,7 @@ try {
     foreach ($src in $Srcs) {
         $obj = Join-Path $ObjDir ($src -replace '\.cu$', '.obj')
         $Objs += $obj
-        $args = @("-O3") + $ArchFlags + @("--use_fast_math", "-Xcompiler", "/MD", "-I$ScriptDir", "-c", (Join-Path $ScriptDir $src), "-o", $obj)
+        $args = @("-O3", "-allow-unsupported-compiler") + $ArchFlags + @("--use_fast_math", "-Xcompiler", "/MD", "-I$ScriptDir", "-c", (Join-Path $ScriptDir $src), "-o", $obj)
         $p = Start-Process -FilePath $Nvcc -ArgumentList $args -NoNewWindow -PassThru
         $null = $p.Handle
         $Procs += $p
@@ -72,7 +85,7 @@ try {
     $CublasLib = Join-Path $CudaPath "lib\x64\cublas.lib"
     $CublasLtLib = Join-Path $CudaPath "lib\x64\cublasLt.lib"
     $CudartLib = Join-Path $CudaPath "lib\x64\cudart.lib"
-    $LinkArgs = @("-O3") + $ArchFlags + @("--shared", "-Xcompiler", "/MD") + $Objs + @(
+    $LinkArgs = @("-O3", "-allow-unsupported-compiler") + $ArchFlags + @("--shared", "-Xcompiler", "/MD") + $Objs + @(
         $CublasLib,
         $CublasLtLib,
         $CudartLib,
