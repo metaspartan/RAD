@@ -294,9 +294,18 @@ fn find_windows_rocm_bin() -> Option<PathBuf> {
 fn find_windows_vcvars64() -> Option<PathBuf> {
     let vswhere = Path::new(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
     if vswhere.is_file() {
-        if let Ok(path) = run_cmd_capture(
-            None,
-            &vswhere.to_string_lossy(),
+        let queries: [&[&str]; 2] = [
+            &[
+                "-version",
+                "[17.0,18.0)",
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ],
             &[
                 "-latest",
                 "-products",
@@ -306,15 +315,18 @@ fn find_windows_vcvars64() -> Option<PathBuf> {
                 "-property",
                 "installationPath",
             ],
-        ) {
-            let p = PathBuf::from(path.trim()).join("VC").join("Auxiliary").join("Build").join("vcvars64.bat");
-            if p.is_file() {
-                return Some(p);
+        ];
+        for args in queries {
+            if let Ok(path) = run_cmd_capture(None, &vswhere.to_string_lossy(), args) {
+                let p = PathBuf::from(path.trim()).join("VC").join("Auxiliary").join("Build").join("vcvars64.bat");
+                if p.is_file() {
+                    return Some(p);
+                }
             }
         }
     }
-    for yr in ["2025", "2022", "2019"] {
-        for ed in ["BuildTools", "Community", "Professional", "Enterprise"] {
+    for yr in ["2022", "2019", "2025"] {
+        for ed in ["Community", "BuildTools", "Professional", "Enterprise"] {
             let p = PathBuf::from(format!(
                 r"C:\Program Files\Microsoft Visual Studio\{yr}\{ed}\VC\Auxiliary\Build\vcvars64.bat"
             ));

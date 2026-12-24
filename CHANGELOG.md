@@ -2,6 +2,13 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.98.2]
+
+### Fixed
+- **Windows CUDA Kernel Auto-Rebuild & VS 2022 Toolchain Selection (`crates/rad-http/src/updater.rs`, `kernels/cuda/build_rad_ops.ps1`)**:
+  - Updated `find_windows_vcvars64()` to prefer Visual Studio 2022 (`[17.0,18.0)`) before VS 2026+ so CUDA 12.x `cudafe++` never crashes when both VS 2022 and VS 2026 BuildTools are installed side-by-side.
+  - Added `-allow-unsupported-compiler` and local GPU compute-capability auto-detection (`nvidia-smi`) to `kernels/cuda/build_rad_ops.ps1` (preserving explicit `RAD_CUDA_ARCH` for multi-arch release builds).
+
 ## [v0.98.1]
 
 ### Fixed
