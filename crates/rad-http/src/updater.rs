@@ -884,6 +884,9 @@ impl UpdateManager {
                         .env("PATH", path_env);
                     self.run_cmd_streaming(cmd, "kernels/cuda/build.sh", 54)?;
                 }
+                if out_lib.is_file() {
+                    let _ = atomic_copy_file(&out_lib, &rel_dir.join("librad_cuda_ops.so"));
+                }
                 return Ok(());
             }
 
@@ -1203,7 +1206,13 @@ impl UpdateManager {
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
-                        script.push_str(&format!("export LD_LIBRARY_PATH={rd_s}:${{LD_LIBRARY_PATH:-}}; "));
+                        let kcuda = rd.parent().and_then(|p| p.parent()).map(|r| r.join("kernels").join("cuda"));
+                        let extra = if let Some(ref kc) = kcuda {
+                            format!("{}:/opt/rocm/lib:/usr/local/cuda/lib64", shell_escape(&kc.to_string_lossy()))
+                        } else {
+                            "/opt/rocm/lib:/usr/local/cuda/lib64".to_string()
+                        };
+                        script.push_str(&format!("export LD_LIBRARY_PATH={rd_s}:{extra}:${{LD_LIBRARY_PATH:-}}; "));
                     }
                 }
                 script.push_str("exec ");
