@@ -2,6 +2,13 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.98.3]
+
+### Fixed
+- **Windows & Linux Web UI Auto-Restart Reliability (`crates/rad-http/src/updater.rs`)**:
+  - Fixed Windows `trigger_restart()` silently failing `CreateProcessW` with `ERROR_INVALID_PARAMETER (87)` due to mutually exclusive `CREATE_NO_WINDOW | DETACHED_PROCESS` flags; now uses valid `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` (with `CREATE_BREAKAWAY_FROM_JOB` fallback), omits empty `-ArgumentList` for PowerShell 5.1 compatibility, and quotes arguments containing spaces.
+  - Added `/opt/rocm/lib`, `/usr/local/cuda/lib64`, and `<repo>/kernels/cuda` to `LD_LIBRARY_PATH` on Unix restarts and atomic `librad_cuda_ops.so` placement alongside `rad-dsv41`.
+
 ## [v0.98.2]
 
 ### Fixed

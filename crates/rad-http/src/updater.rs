@@ -449,6 +449,41 @@ fn ps_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+#[cfg(windows)]
+fn ps_start_process_arg(s: &str) -> String {
+    if s.is_empty() || s.contains([' ', '\t', '"']) {
+        let escaped = s.replace('"', "\\\"");
+        ps_single_quote(&format!("\"{escaped}\""))
+    } else {
+        ps_single_quote(s)
+    }
+}
+
+#[cfg(windows)]
+fn spawn_windows_detached_ps(script: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let enc = encode_ps_utf16_b64(script);
+    let flag_sets = [
+        0x08000000u32 | 0x00000200u32 | 0x01000000u32,
+        0x08000000u32 | 0x00000200u32,
+        0x08000000u32,
+    ];
+    let mut last_err = String::new();
+    for flags in flag_sets {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", &enc])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags);
+        match cmd.spawn() {
+            Ok(_) => return Ok(()),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
 impl UpdateManager {
     pub fn new(current_version: impl Into<String>, binary_package: impl Into<String>, binary_name: impl Into<String>) -> Arc<Self> {
         let repo_dir = detect_repo_dir();
@@ -1235,31 +1270,27 @@ impl UpdateManager {
             }
             #[cfg(windows)]
             {
-                use std::os::windows::process::CommandExt;
                 let exe_q = ps_single_quote(&exe.to_string_lossy());
                 let wd_q = cwd
                     .as_ref()
                     .map(|d| ps_single_quote(&d.to_string_lossy()))
                     .unwrap_or_else(|| ps_single_quote("."));
-                let args_ps = if args.is_empty() {
-                    "@()".to_string()
+                let start_cmd = if args.is_empty() {
+                    format!("Start-Process -FilePath {exe_q} -WorkingDirectory {wd_q} -WindowStyle Hidden")
                 } else {
-                    let items: Vec<String> = args.iter().map(|a| ps_single_quote(a)).collect();
-                    format!("@({})", items.join(", "))
+                    let items: Vec<String> = args.iter().map(|a| ps_start_process_arg(a)).collect();
+                    format!(
+                        "Start-Process -FilePath {exe_q} -ArgumentList @({}) -WorkingDirectory {wd_q} -WindowStyle Hidden",
+                        items.join(", ")
+                    )
                 };
                 let ps = format!(
-                    "Wait-Process -Id {cur_pid} -Timeout 15 -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 700; Start-Process -FilePath {exe_q} -ArgumentList {args_ps} -WorkingDirectory {wd_q} -WindowStyle Hidden"
+                    "Wait-Process -Id {cur_pid} -Timeout 15 -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 700; {start_cmd}"
                 );
-                let enc = encode_ps_utf16_b64(&ps);
-                let mut cmd = Command::new("powershell.exe");
-                cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", &enc])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(0x08000000 | 0x00000008);
-                let _ = cmd.spawn();
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                std::process::exit(0);
+                if spawn_windows_detached_ps(&ps).is_ok() {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    std::process::exit(0);
+                }
             }
         });
 
@@ -1291,11 +1322,19 @@ mod tests {
 
     #[test]
     fn updater_initializes_and_snapshots() {
-        let mgr = UpdateManager::new("0.98.0", "rad-serve", "rad");
+        let mgr = UpdateManager::new("0.98.3", "rad-serve", "rad");
         let snap = mgr.snapshot_json();
-        assert_eq!(snap["info"]["current_version"], "0.98.0");
+        assert_eq!(snap["info"]["current_version"], "0.98.3");
         assert_eq!(snap["info"]["repo"], "metaspartan/RAD");
         assert_eq!(snap["job"]["status"], "idle");
         assert_eq!(snap["running"], false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_detached_restart_spawns_cleanly() {
+        assert!(spawn_windows_detached_ps("exit 0").is_ok());
+        assert_eq!(ps_start_process_arg("--port"), "'--port'");
+        assert_eq!(ps_start_process_arg("C:\\My Models\\a.gguf"), "'\"C:\\My Models\\a.gguf\"'");
     }
 }
