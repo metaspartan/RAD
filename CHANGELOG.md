@@ -2,6 +2,14 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.98.1]
+
+### Fixed
+- **Web UI GitHub "Pull & Rebuild" & Fleet Remote Updater (`crates/rad-http/src/updater.rs`, `crates/rad-serve/assets/ui/app.js`)**:
+  - **Windows Binary/DLL Lock Fix**: Automatically stages running `<bin>.exe -> .exe.old` and `rad_ops.dll -> .dll.old` before rebuilding (eliminating `Access is denied (os error 5)`), restores `.old` on build error, auto-loads Visual Studio `vcvars64.bat` via `vswhere.exe` for Windows CUDA kernel builds, and performs a detached PID-waiting PowerShell restart so ports and GPU VRAM release cleanly before rebind.
+  - **Cross-Platform Backend Kernel Rebuilds & `rad-dsv41` Support**: Automatically rebuilds and atomically installs `Metal` (`kernels/metal/build.sh`), `ROCm` (`kernels/rocm/build.sh` / `build_win.ps1`), `CUDA` (`kernels/cuda/build_rad_ops.sh` / `build_rad_ops.ps1`), and `rad-dsv41` (`kernels/cuda/build.sh` + `--manifest-path crates/rad-dsv41/Cargo.toml --target-dir <repo>/target`), including on retry after a partial pull.
+  - **Immutable Running Commit, Live Log Streaming & UI Auto-Reconnect**: Tracks the startup running commit separately from disk `HEAD`, fetches `https://github.com/metaspartan/RAD.git main` cleanly across `main`/`master`/detached HEADs, streams kernel & Cargo logs live into the Web UI with 1.5s polling, and automatically reloads the UI once the restarted server comes back online.
+
 ## [v0.98.0]
 
 ### Added & Improved

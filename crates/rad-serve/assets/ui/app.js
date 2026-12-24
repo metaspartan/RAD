@@ -2520,7 +2520,7 @@
       }
     }
     if ($('updPhaseText')) {
-      $('updPhaseText').textContent = job.phase || 'Ready';
+      $('updPhaseText').textContent = (job.status === 'error' && job.error) ? ('Error: ' + job.error) : (job.phase || 'Ready');
     }
     if ($('updProgressBar')) {
       $('updProgressBar').style.width = Math.min(100, Math.max(0, Number(job.progress_pct || 0))) + '%';
@@ -2530,14 +2530,56 @@
     }
     if ($('btnRestartUpdate')) {
       $('btnRestartUpdate').classList.toggle('hidden', job.status !== 'ready_to_restart' && job.status !== 'done');
+      if (job.status === 'ready_to_restart' || job.status === 'done') $('btnRestartUpdate').disabled = false;
     }
-    if ($('updLogOut') && Array.isArray(job.logs) && job.logs.length > 0) {
-      const txt = job.logs.join('\n');
-      if ($('updLogOut').textContent !== txt) {
-        $('updLogOut').textContent = txt;
-        $('updLogOut').scrollTop = $('updLogOut').scrollHeight;
+    if ($('updLogOut') && Array.isArray(job.logs)) {
+      if (job.logs.length > 0) {
+        const txt = job.logs.join('\n');
+        if ($('updLogOut').textContent !== txt) {
+          $('updLogOut').textContent = txt;
+          $('updLogOut').scrollTop = $('updLogOut').scrollHeight;
+        }
       }
     }
+    if (upd.running || job.status === 'pulling' || job.status === 'building') {
+      ensureUpdatePoll(false);
+    } else if (job.status === 'restarting') {
+      ensureUpdatePoll(true);
+    } else {
+      stopUpdatePoll();
+    }
+  }
+
+  let updatePollTimer = null;
+  let updatePollWaitRestart = false;
+  let updateRestartSeenDown = false;
+  function stopUpdatePoll() {
+    if (updatePollTimer) {
+      clearInterval(updatePollTimer);
+      updatePollTimer = null;
+    }
+    updatePollWaitRestart = false;
+    updateRestartSeenDown = false;
+  }
+  function ensureUpdatePoll(waitingRestart) {
+    updatePollWaitRestart = !!waitingRestart;
+    if (updatePollTimer) return;
+    updatePollTimer = setInterval(async () => {
+      try {
+        const res = await apiFetch('/api/ui/update/status');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (updatePollWaitRestart && updateRestartSeenDown) {
+          stopUpdatePoll();
+          showToast('RAD restarted on updated build');
+          window.location.reload();
+          return;
+        }
+        if (data.update) renderUpdate(data.update);
+      } catch (_) {
+        if (updatePollWaitRestart) updateRestartSeenDown = true;
+      }
+    }, 1500);
   }
 
   function applySnapshot(snap) {
@@ -3874,6 +3916,7 @@
         const btn = $('btnApplyUpdate');
         btn.disabled = true;
         try {
+          if ($('updLogOut')) $('updLogOut').textContent = 'Starting update job...';
           const auto_restart = $('updAutoRestart') ? $('updAutoRestart').checked : true;
           const force_reset = $('updForceReset') ? $('updForceReset').checked : false;
           const res = await apiFetch('/api/ui/update/apply', {
@@ -3884,6 +3927,7 @@
           const data = await res.json();
           if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
           if (data.update) renderUpdate(data.update);
+          ensureUpdatePoll(false);
           showToast('Started GitHub pull & release build');
         } catch (err) {
           showToast('Update failed: ' + err.message, 'err');
