@@ -60,6 +60,8 @@ void rad_mtl_dispatch_indirect(
     size_t params_size
 );
 void rad_mtl_fill_gpu_addrs(const void* const* ptrs, uint64_t* out_addrs, int count);
+int rad_mtl_register_nocopy(const void* ptr, size_t len);
+void rad_mtl_unregister_nocopy(const void* ptr);
 void rad_mtl_dispatch_res(
     hipStream_t stream,
     const char* kernel_name,

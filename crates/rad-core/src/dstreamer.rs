@@ -620,6 +620,8 @@ pub struct DStreamerDrafter {
     suffix: SuffixIndex,
     use_suffix: bool,
     copy_mode_active: bool,
+    suffix_ramp_stage: usize,
+    last_suffix_draft_len: usize,
     adapter_graphs: HashMap<(usize, usize), CapturedGraph>,
     adapter_graph_warmed: HashMap<(usize, usize), bool>,
     adapter_graph_failed: HashMap<(usize, usize), bool>,
@@ -1342,6 +1344,8 @@ impl DStreamerDrafter {
             suffix: SuffixIndex::new(),
             use_suffix,
             copy_mode_active: false,
+            suffix_ramp_stage: 0,
+            last_suffix_draft_len: 0,
             adapter_graphs: HashMap::new(),
             adapter_graph_warmed: HashMap::new(),
             adapter_graph_failed: HashMap::new(),
@@ -1922,6 +1926,8 @@ impl DStreamerDrafter {
             suffix: SuffixIndex::new(),
             use_suffix,
             copy_mode_active: false,
+            suffix_ramp_stage: 0,
+            last_suffix_draft_len: 0,
             adapter_graphs: HashMap::new(),
             adapter_graph_warmed: HashMap::new(),
             adapter_graph_failed: HashMap::new(),
@@ -2274,6 +2280,8 @@ impl DStreamerDrafter {
     pub fn reset_suffix(&mut self) {
         self.suffix.reset();
         self.copy_mode_active = false;
+        self.suffix_ramp_stage = 0;
+        self.last_suffix_draft_len = 0;
         self.reset_ring_seq(0);
     }
 
@@ -3194,6 +3202,8 @@ impl DStreamerDrafter {
     pub fn index_prompt(&mut self, prompt: &[i32], first_tok: i32) {
         self.suffix.reset();
         self.copy_mode_active = false;
+        self.suffix_ramp_stage = 0;
+        self.last_suffix_draft_len = 0;
         self.suffix.index_prompt(prompt);
         self.suffix.push(first_tok);
     }
@@ -3202,11 +3212,38 @@ impl DStreamerDrafter {
         self.suffix.extend(toks);
     }
 
+    fn adaptive_suffix_cap(&self, max_len: usize) -> usize {
+        const BUCKETS: [usize; 6] = [16, 32, 48, 64, 96, 128];
+        let stage = if self.copy_mode_active {
+            self.suffix_ramp_stage.min(5)
+        } else {
+            self.suffix_ramp_stage.min(0)
+        };
+        (BUCKETS[stage].saturating_sub(1)).min(max_len)
+    }
+
+    fn update_suffix_ramp(&mut self, num_accepted: usize) {
+        let proposed = self.last_suffix_draft_len;
+        self.last_suffix_draft_len = 0;
+        if proposed == 0 {
+            return;
+        }
+        if num_accepted * 10 >= proposed * 6 && num_accepted >= 10 {
+            self.suffix_ramp_stage = (self.suffix_ramp_stage + 1).min(5);
+        } else if num_accepted == 0 {
+            self.suffix_ramp_stage = 0;
+        } else if num_accepted * 10 < proposed * 4 || num_accepted <= 4 {
+            self.suffix_ramp_stage = 0;
+        } else {
+            self.suffix_ramp_stage = self.suffix_ramp_stage.saturating_sub(1);
+        }
+    }
+
     pub fn propose_suffix(&mut self, anchor_tok: i32, max_len: usize, min_suf: usize) -> Option<UBTreeProposal> {
         if !self.use_suffix {
             return None;
         }
-        let cap = max_len.clamp(1, 63);
+        let cap = self.adaptive_suffix_cap(max_len.clamp(1, 127));
         if self.copy_mode_active {
             if let Some((mlen, is_fwd, mut suf)) = self.suffix.match_local_prompt(cap, true, 12) {
                 if suf.len() >= min_suf.max(2) && mlen >= 2 {
@@ -3220,6 +3257,7 @@ impl DStreamerDrafter {
                     if suf.len() > lim {
                         suf.truncate(lim);
                     }
+                    self.last_suffix_draft_len = suf.len();
                     let n = 1 + suf.len();
                     let mut tokens = Vec::with_capacity(n);
                     tokens.push(anchor_tok);
@@ -3262,6 +3300,7 @@ impl DStreamerDrafter {
         if suf.len() > lim {
             suf.truncate(lim);
         }
+        self.last_suffix_draft_len = suf.len();
         let n = 1 + suf.len();
         let mut tokens = Vec::with_capacity(n);
         tokens.push(anchor_tok);
@@ -3284,7 +3323,7 @@ impl DStreamerDrafter {
         }
         let cap = max_len.clamp(1, 159);
         if self.df2_selector.is_some() {
-            if let Some(sp) = self.propose_suffix(anchor_tok, cap.min(63), if self.copy_mode_active { 2 } else { 4 }) {
+            if let Some(sp) = self.propose_suffix(anchor_tok, cap.min(127), if self.copy_mode_active { 2 } else { 4 }) {
                 return Some(sp);
             }
             let mut draft = self.suffix.propose_adaptive(corpus, stats, cap, 4, 0.20, 2.2)?;
@@ -3311,7 +3350,7 @@ impl DStreamerDrafter {
         }
         let strong_neural = self.cfg.tap_ring_window > 0 || self.cfg.window_size >= 8;
         if strong_neural {
-            if let Some(sp) = self.propose_suffix(anchor_tok, cap.min(63), 2) {
+            if let Some(sp) = self.propose_suffix(anchor_tok, cap.min(127), 2) {
                 return Some(sp);
             }
             let mut draft = self.suffix.propose_adaptive(corpus, stats, cap, 4, 0.20, 2.2)?;
@@ -3408,7 +3447,8 @@ impl DStreamerDrafter {
             return;
         }
         let is_linear = prop.parents.iter().enumerate().all(|(i, &p)| p == i as i32 - 1);
-        let max_add = max_total.saturating_sub(cur_n).min(avail_ctx.saturating_sub(cur_n + 1));
+        let max_add_raw = max_total.saturating_sub(cur_n).min(avail_ctx.saturating_sub(cur_n + 1));
+        let max_add = self.adaptive_suffix_cap(max_add_raw);
         if max_add < 2 {
             return;
         }
@@ -3571,6 +3611,7 @@ impl DStreamerDrafter {
         if num_accepted >= 6 {
             self.copy_mode_active = true;
         }
+        self.update_suffix_ramp(num_accepted);
         self.suffix.observe_prompt_verdict(num_accepted);
         self.suffix.observe_verdict(stats, num_accepted);
     }
@@ -5828,7 +5869,7 @@ impl DStreamerDrafter {
         let avail = target.slot_max_ctx(seq).saturating_sub(target.seq_pos(seq) + 1).max(1);
         let max_nodes = tree_budget.min(avail).min(63);
         if seq == 0 {
-            let max_lin = if target.has_gdn() && cfg!(target_os = "macos") { 48 } else { 160 };
+            let max_lin = if target.has_gdn() && cfg!(target_os = "macos") { 128 } else { 160 };
             let suf_cap = max_lin.min(avail).saturating_sub(1);
             let min_suf = if self.df2_selector.is_some() && !self.copy_mode_active { 6 } else { 2 };
             if suf_cap >= min_suf {
@@ -7912,6 +7953,14 @@ impl DStreamerDrafter {
         }
         target.commit_ubtree_async(&path)?;
         self.inject_ring_accepted_dev(0, target, &path, pos0)?;
+        if self.last_suffix_draft_len > 0 {
+            let acc_d = path.len().saturating_sub(1);
+            if acc_d >= 6 {
+                self.copy_mode_active = true;
+            }
+            self.update_suffix_ramp(acc_d);
+            self.suffix.observe_prompt_verdict(acc_d);
+        }
         self.observe_tokens(&accepted[1..]);
         self.observe_tokens(&[next_pending]);
         Ok(DStreamerVerifyResult {

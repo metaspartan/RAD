@@ -795,6 +795,209 @@ __global__ __launch_bounds__(256, 4) void rad_q2u_screen_wmma_b17_32_k(
     }
 }
 
+template <bool NEED_CONF>
+__global__ __launch_bounds__(256, 2) void rad_q2u_screen_wmma_b33_64_k(
+    const uint4* __restrict__ q2_q,
+    const __half* __restrict__ q2_d,
+    const int32_t* __restrict__ xq128,
+    const float* __restrict__ xd128,
+    const float* __restrict__ x15_128,
+    float* __restrict__ cand_scores,
+    int* __restrict__ cand_ids,
+    float* __restrict__ tile_max,
+    float* __restrict__ tile_sum,
+    int n_eff, int k_chunks, int n_tiles, int nt)
+{
+    int nb = (int)blockIdx.x;
+    if (nb * 128 >= n_eff) return;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int col = lane & 15;
+    int half = lane >> 4;
+    float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc2[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc3[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    size_t nb_chunk_base = (size_t)nb * (size_t)k_chunks;
+    __shared__ union {
+        struct {
+            float xd[64][49];
+            float x15[64][49];
+        } s;
+        float sc[16][129];
+    } sm;
+    bool use_sm_scale = (k_chunks <= 48);
+    if (use_sm_scale) {
+        int tot_s = nt * k_chunks;
+        for (int idx = tid; idx < tot_s; idx += 256) {
+            int t_i = idx / k_chunks;
+            int k_i = idx - t_i * k_chunks;
+            sm.s.xd[t_i][k_i] = xd128[idx];
+            sm.s.x15[t_i][k_i] = x15_128[idx];
+        }
+        __syncthreads();
+    }
+
+#if RAD_ROCM_IS_GFX11
+    int src_a = rad_gfx11_src_a(col);
+    const int32_t* xq_rows[4];
+    xq_rows[0] = xq128 + (size_t)src_a * (size_t)k_chunks * 32u;
+    xq_rows[1] = xq128 + (size_t)((16 + src_a < nt) ? (16 + src_a) : 0) * (size_t)k_chunks * 32u;
+    xq_rows[2] = xq128 + (size_t)((32 + src_a < nt) ? (32 + src_a) : 0) * (size_t)k_chunks * 32u;
+    xq_rows[3] = xq128 + (size_t)((48 + src_a < nt) ? (48 + src_a) : 0) * (size_t)k_chunks * 32u;
+    const uint4* q_ptr_lo = q2_q + (nb_chunk_base * 8u + (size_t)wid) * 32u + col;
+    const uint4* q_ptr_hi = q_ptr_lo + 16;
+    const __half* d_ptr = q2_d + nb_chunk_base * 128u + (size_t)wid * 16u + col;
+    uint4 qv_lo_cur = q_ptr_lo[0];
+    uint4 qv_hi_cur = q_ptr_hi[0];
+    __half dh_cur = d_ptr[0];
+    for (int kb = 0; kb < k_chunks; ++kb) {
+        uint4 qv_lo_nxt = (kb + 1 < k_chunks) ? q_ptr_lo[(size_t)(kb + 1) * 256u] : make_uint4(0u, 0u, 0u, 0u);
+        uint4 qv_hi_nxt = (kb + 1 < k_chunks) ? q_ptr_hi[(size_t)(kb + 1) * 256u] : make_uint4(0u, 0u, 0u, 0u);
+        __half dh_nxt = (kb + 1 < k_chunks) ? d_ptr[(size_t)(kb + 1) * 128u] : __float2half(0.0f);
+        uint32_t pl0 = qv_lo_cur.x, pl1 = qv_lo_cur.y, pl2 = qv_lo_cur.z, pl3 = qv_lo_cur.w;
+        uint32_t ph0 = qv_hi_cur.x, ph1 = qv_hi_cur.y, ph2 = qv_hi_cur.z, ph3 = qv_hi_cur.w;
+        float dw = __half2float(dh_cur);
+        for (int p = 0; p < 4; ++p) {
+            if (p * 16 >= nt) break;
+            const int32_t* xk = xq_rows[p] + (size_t)kb * 32u;
+            wmma_i8_v ci = {0, 0, 0, 0, 0, 0, 0, 0};
+            { wmma_i4_v bf = {(int32_t)(pl0 & 0x03030303u), (int32_t)(pl1 & 0x03030303u), (int32_t)(ph0 & 0x03030303u), (int32_t)(ph1 & 0x03030303u)}; ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(wmma_i4_v{xk[0], xk[1], xk[2], xk[3]}, bf, ci); }
+            { wmma_i4_v bf = {(int32_t)((pl0 >> 2) & 0x03030303u), (int32_t)((pl1 >> 2) & 0x03030303u), (int32_t)((ph0 >> 2) & 0x03030303u), (int32_t)((ph1 >> 2) & 0x03030303u)}; ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(wmma_i4_v{xk[4], xk[5], xk[6], xk[7]}, bf, ci); }
+            { wmma_i4_v bf = {(int32_t)((pl0 >> 4) & 0x03030303u), (int32_t)((pl1 >> 4) & 0x03030303u), (int32_t)((ph0 >> 4) & 0x03030303u), (int32_t)((ph1 >> 4) & 0x03030303u)}; ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(wmma_i4_v{xk[8], xk[9], xk[10], xk[11]}, bf, ci); }
+            { wmma_i4_v bf = {(int32_t)((pl0 >> 6) & 0x03030303u), (int32_t)((pl1 >> 6) & 0x03030303u), (int32_t)((ph0 >> 6) & 0x03030303u), (int32_t)((ph1 >> 6) & 0x03030303u)}; ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(wmma_i4_v{xk[12], xk[13], xk[14], xk[15]}, bf, ci); }
+            { wmma_i4_v bf = {(int32_t)(pl2 & 0x03030303u), (int32_t)(pl3 & 0x03030303u), (int32_t)(ph2 & 0x03030303u), (int32_t)(ph3 & 0x03030303u)}; ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(wmma_i4_v{xk[16], xk[17], xk[18], xk[19]}, bf, ci); }
+            { wmma_i4_v bf = {(int32_t)((pl2 >> 2) & 0x03030303u), (int32_t)((pl3 >> 2) & 0x03030303u), (int32_t)((ph2 >> 2) & 0x03030303u), (int32_t)((ph3 >> 2) & 0x03030303u)}; ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(wmma_i4_v{xk[20], xk[21], xk[22], xk[23]}, bf, ci); }
+            { wmma_i4_v bf = {(int32_t)((pl2 >> 4) & 0x03030303u), (int32_t)((pl3 >> 4) & 0x03030303u), (int32_t)((ph2 >> 4) & 0x03030303u), (int32_t)((ph3 >> 4) & 0x03030303u)}; ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(wmma_i4_v{xk[24], xk[25], xk[26], xk[27]}, bf, ci); }
+            { wmma_i4_v bf = {(int32_t)((pl2 >> 6) & 0x03030303u), (int32_t)((pl3 >> 6) & 0x03030303u), (int32_t)((ph2 >> 6) & 0x03030303u), (int32_t)((ph3 >> 6) & 0x03030303u)}; ci = rad_wmma_i32_16x16x16_iu8_gfx11<true, false>(wmma_i4_v{xk[28], xk[29], xk[30], xk[31]}, bf, ci); }
+            float* accp = (p == 0) ? acc0 : ((p == 1) ? acc1 : ((p == 2) ? acc2 : acc3));
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int lt = p * 16 + half * 8 + i;
+                if (lt < nt) {
+                    size_t sid = (size_t)lt * (size_t)k_chunks + (size_t)kb;
+                    accp[i] = fmaf(dw * xd128[sid], (float)ci[i] - x15_128[sid], accp[i]);
+                }
+            }
+        }
+        qv_lo_cur = qv_lo_nxt;
+        qv_hi_cur = qv_hi_nxt;
+        dh_cur = dh_nxt;
+    }
+#else
+    const int2* xq_row0 = reinterpret_cast<const int2*>(xq128 + (size_t)col * (size_t)k_chunks * 32u) + half;
+    const int2* xq_row1 = reinterpret_cast<const int2*>(xq128 + (size_t)((16 + col < nt) ? (16 + col) : 0) * (size_t)k_chunks * 32u) + half;
+    const int2* xq_row2 = reinterpret_cast<const int2*>(xq128 + (size_t)((32 + col < nt) ? (32 + col) : 0) * (size_t)k_chunks * 32u) + half;
+    const int2* xq_row3 = reinterpret_cast<const int2*>(xq128 + (size_t)((48 + col < nt) ? (48 + col) : 0) * (size_t)k_chunks * 32u) + half;
+    const uint4* q_ptr = q2_q + (nb_chunk_base * 8u + (size_t)wid) * 32u + lane;
+    const __half* d_ptr = q2_d + nb_chunk_base * 128u + (size_t)wid * 16u + col;
+    uint4 qv_cur = q_ptr[0];
+    __half dh_cur = d_ptr[0];
+    bool has3 = (nt > 48);
+#pragma unroll 1
+    for (int kb = 0; kb < k_chunks; ++kb) {
+        uint4 qv_nxt = (kb + 1 < k_chunks) ? q_ptr[(size_t)(kb + 1) * 256u] : make_uint4(0u, 0u, 0u, 0u);
+        __half dh_nxt = (kb + 1 < k_chunks) ? d_ptr[(size_t)(kb + 1) * 128u] : __float2half(0.0f);
+        uint32_t pa[2] = {qv_cur.x, qv_cur.z};
+        uint32_t pb[2] = {qv_cur.y, qv_cur.w};
+        float dw = __half2float(dh_cur);
+        auto run_chunk = [&](const int2* xk, float* accp, int t_off) {
+            wmma_i8_v ci = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+            for (int s = 0; s < 2; ++s) {
+                uint32_t q0 = pa[s], q1 = pb[s];
+                int o = s * 8;
+                { int2 v = xk[o + 0]; ci = rad_wmma_i32_16x16x16_iu8(true, (wmma_i2_v{v.x, v.y}), false, (wmma_i2_v{(int32_t)(q0 & 0x03030303u), (int32_t)(q1 & 0x03030303u)}), ci, false); }
+                { int2 v = xk[o + 2]; ci = rad_wmma_i32_16x16x16_iu8(true, (wmma_i2_v{v.x, v.y}), false, (wmma_i2_v{(int32_t)((q0 >> 2) & 0x03030303u), (int32_t)((q1 >> 2) & 0x03030303u)}), ci, false); }
+                { int2 v = xk[o + 4]; ci = rad_wmma_i32_16x16x16_iu8(true, (wmma_i2_v{v.x, v.y}), false, (wmma_i2_v{(int32_t)((q0 >> 4) & 0x03030303u), (int32_t)((q1 >> 4) & 0x03030303u)}), ci, false); }
+                { int2 v = xk[o + 6]; ci = rad_wmma_i32_16x16x16_iu8(true, (wmma_i2_v{v.x, v.y}), false, (wmma_i2_v{(int32_t)((q0 >> 6) & 0x03030303u), (int32_t)((q1 >> 6) & 0x03030303u)}), ci, false); }
+            }
+            if (use_sm_scale) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int lt = t_off + half * 8 + i;
+                    if (lt < nt) accp[i] = fmaf(dw * sm.s.xd[lt][kb], (float)ci[i] - sm.s.x15[lt][kb], accp[i]);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int lt = t_off + half * 8 + i;
+                    if (lt < nt) {
+                        size_t sid = (size_t)lt * (size_t)k_chunks + (size_t)kb;
+                        accp[i] = fmaf(dw * xd128[sid], (float)ci[i] - x15_128[sid], accp[i]);
+                    }
+                }
+            }
+        };
+        run_chunk(xq_row0 + (size_t)kb * 16u, acc0, 0);
+        run_chunk(xq_row1 + (size_t)kb * 16u, acc1, 16);
+        run_chunk(xq_row2 + (size_t)kb * 16u, acc2, 32);
+        if (has3) run_chunk(xq_row3 + (size_t)kb * 16u, acc3, 48);
+        qv_cur = qv_nxt;
+        dh_cur = dh_nxt;
+    }
+#endif
+
+    if (use_sm_scale) __syncthreads();
+    for (int p = 0; p < 4; ++p) {
+        int m_base = p * 16;
+        int m_cnt = min(16, nt - m_base);
+        if (m_cnt <= 0) break;
+        const float* accp = (p == 0) ? acc0 : ((p == 1) ? acc1 : ((p == 2) ? acc2 : acc3));
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int lt = half * 8 + i;
+            if (lt < m_cnt) sm.sc[lt][wid * 16 + col] = accp[i];
+        }
+        __syncthreads();
+        int total_tasks = m_cnt * 4;
+        for (int idx = wid; idx < total_tasks; idx += 8) {
+            int lm = idx >> 2;
+            int m = m_base + lm;
+            int sub_t = idx & 3;
+            int tile = nb * 4 + sub_t;
+            if (tile >= n_tiles) continue;
+            int row_base = tile * 32;
+            int r = row_base + lane;
+            bool valid = (r < n_eff);
+            float v = valid ? sm.sc[lm][sub_t * 32 + lane] : -1e30f;
+            float tmax = q2u_warp_max32(v);
+            float tsum = 0.0f;
+            if constexpr (NEED_CONF) {
+                tsum = s_warp_sum32(valid ? expf(v - tmax) : 0.0f);
+            }
+            float v1 = tmax;
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+            uint64_t m1 = (__ballot(valid && v == v1) >> (tid & 32)) & 0xFFFFFFFFULL;
+#else
+            uint64_t m1 = (uint64_t)__ballot(valid && v == v1) & 0xFFFFFFFFULL;
+#endif
+            int i1 = (m1 != 0ULL) ? (__ffsll((long long)m1) - 1) : 0;
+            float v_rem = (valid && lane != i1) ? v : -1e30f;
+            float v2 = q2u_warp_max32(v_rem);
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+            uint64_t m2 = (__ballot(valid && lane != i1 && v_rem == v2) >> (tid & 32)) & 0xFFFFFFFFULL;
+#else
+            uint64_t m2 = (uint64_t)__ballot(valid && lane != i1 && v_rem == v2) & 0xFFFFFFFFULL;
+#endif
+            int i2 = (m2 != 0ULL) ? (__ffsll((long long)m2) - 1) : i1;
+            if (lane == 0) {
+                size_t base = ((size_t)m * (size_t)n_tiles + (size_t)tile) * 2u;
+                cand_scores[base + 0] = v1;
+                cand_ids[base + 0] = row_base + i1;
+                cand_scores[base + 1] = v2;
+                cand_ids[base + 1] = row_base + i2;
+                tile_max[(size_t)m * (size_t)n_tiles + (size_t)tile] = tmax;
+                if constexpr (NEED_CONF) {
+                    tile_sum[(size_t)m * (size_t)n_tiles + (size_t)tile] = tsum;
+                }
+            }
+        }
+        if (p < 3) __syncthreads();
+    }
+}
+
 __global__ void rad_q2u_gather_subset_k(
     const uint8_t* __restrict__ q2_full,
     const int* __restrict__ sub_ids,
@@ -2430,13 +2633,13 @@ extern "C" int rad_llm_lm_head_screen_sample(
     if (!enabled || w_fmt != 8 || n_vocab < 65536 || (k_dim & 31) != 0 || b < 0 || b > 1024) {
         return 1;
     }
-    if (b > 64) {
+    if (b > 128) {
         if (use_subset == -1 || !xq) return 1;
         int nblk_c = k_dim >> 5;
         int os = (top_k == -16) ? 16 : 1;
         const q8_1_blk* xq_base = reinterpret_cast<const q8_1_blk*>(xq);
-        for (int off = 0; off < b; off += 64) {
-            int cur = (b - off > 64) ? 64 : (b - off);
+        for (int off = 0; off < b; off += 128) {
+            int cur = (b - off > 128) ? 128 : (b - off);
             uint64_t cseed = seed ^ ((uint64_t)off * 0x9e3779b97f4a7c15ULL);
             int rc = rad_llm_lm_head_screen_sample(
                 s, w_exact, w_fmt,
@@ -2454,8 +2657,8 @@ extern "C" int rad_llm_lm_head_screen_sample(
         RocmQ2uCacheEntry* e = q2u_get_entry(s, w_exact, n_vocab, k_dim);
         if (!e || (!e->q2_full && !(e->q2_wmma_q && e->q2_wmma_d))) return 1;
         size_t full_tiles = (size_t)((n_vocab + 31) / 32);
-        size_t need_x = (size_t)64u * (size_t)((k_dim + 127) >> 7);
-        return q2u_ensure_scratch(s, (size_t)64u * full_tiles, need_x) ? 0 : 1;
+        size_t need_x = (size_t)128u * (size_t)((k_dim + 127) >> 7);
+        return q2u_ensure_scratch(s, (size_t)128u * full_tiles, need_x) ? 0 : 1;
     }
     if (!xq) return 1;
     if (use_subset == -1) {
@@ -2488,9 +2691,9 @@ extern "C" int rad_llm_lm_head_screen_sample(
     }
     int n_tiles = (n_eff + 31) / 32;
     size_t full_tiles = (size_t)((n_vocab + 31) / 32);
-    size_t need_tiles = (size_t)64u * full_tiles;
+    size_t need_tiles = (size_t)128u * full_tiles;
     if ((size_t)b * (size_t)n_tiles > need_tiles) need_tiles = (size_t)b * (size_t)n_tiles;
-    size_t need_x = (size_t)max(64, b) * (size_t)((k_dim + 127) >> 7);
+    size_t need_x = (size_t)max(128, b) * (size_t)((k_dim + 127) >> 7);
     RocmQ2uScratch* sc = q2u_ensure_scratch(s, need_tiles, need_x);
     if (!sc) return 1;
 
@@ -2505,7 +2708,7 @@ extern "C" int rad_llm_lm_head_screen_sample(
     const __half* wmma_d_use = (sub_ids == nullptr && n_eff == n_vocab)
         ? e->q2_wmma_d
         : ((sub_ids != nullptr && n_eff <= e->wmma_sub_cap) ? e->q2_wmma_sub_d : nullptr);
-    if (b >= 1 && b <= 64 && (k_dim & 127) == 0 && x_f32 != nullptr && wmma_q_use != nullptr && wmma_d_use != nullptr) {
+    if (b >= 1 && b <= 128 && (k_dim & 127) == 0 && x_f32 != nullptr && wmma_q_use != nullptr && wmma_d_use != nullptr) {
         int k_chunks = k_dim >> 7;
         int n_nb = (n_eff + 127) >> 7;
         rad_q2u_quant_x128_k<<<dim3(k_chunks, b), dim3(32), 0, s>>>(x_f32, sc->xq128, sc->xd128, sc->x15_128, k_dim, b);

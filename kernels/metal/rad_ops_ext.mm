@@ -1806,15 +1806,53 @@ int rad_llm_elem_gate_mul(hipStream_t s, float* attn_out, const float* gate, int
     return 0;
 }
 
+struct PendingGdnConvExt {
+    int valid;
+    const float* qkv_raw;
+    const float* conv_w;
+    float* conv_state;
+    float* qkv_out;
+    int conv_dim;
+    int d_conv;
+    int b;
+    int is_f16;
+    int init_zero;
+};
+
+static PendingGdnConvExt g_pending_gdn_conv = {};
+
+static void flush_pending_gdn_conv(hipStream_t s) {
+    if (!g_pending_gdn_conv.valid) return;
+    PendingGdnConvExt c = g_pending_gdn_conv;
+    g_pending_gdn_conv.valid = 0;
+    RadLlmGdnConvParamsExt p{c.conv_dim, c.d_conv, c.b};
+    const void* b1[4] = {c.qkv_raw, c.conv_w, c.conv_state, c.qkv_out};
+    rad_mtl_dispatch(s, c.is_f16 ? "mtl_rad_llm_gdn_conv_silu_d4_tile16_f16" : "mtl_rad_llm_gdn_conv_silu_d4_tile16", cdiv(c.conv_dim, 256), cdiv(c.b, 16), 1, 256, 1, 1, b1, 4, &p, sizeof(p));
+    const void* b2[2] = {c.qkv_raw, c.conv_state};
+    rad_mtl_dispatch(s, c.is_f16 ? "mtl_rad_llm_gdn_conv_state_upd_f16" : "mtl_rad_llm_gdn_conv_state_upd", cdiv(c.conv_dim, 256), 1, 1, 256, 1, 1, b2, 2, &p, sizeof(p));
+}
+
 int rad_llm_gdn_conv_silu(hipStream_t s, const float* qkv, const float* conv_w, float* conv_state, float* qkv_out, int conv_dim, int d_conv, int b) {
+    flush_pending_gdn_conv(s);
+    int init_zero = (d_conv == -4) ? 1 : 0;
+    int eff_d_conv = init_zero ? 4 : d_conv;
     int is_f16 = rad_mtl_consume_f16_out(qkv);
-    RadLlmGdnConvParamsExt p{conv_dim, d_conv, b};
+    static int fused_pf = -1;
+    if (fused_pf < 0) {
+        const char* ev = getenv("RAD_GDN_FUSED_PREFILL");
+        fused_pf = (ev && ev[0] == '0') ? 0 : 1;
+    }
+    if (fused_pf && rad_mtl_has_nax() && eff_d_conv == 4 && b >= 32 && (conv_dim & 127) == 0) {
+        g_pending_gdn_conv = {1, qkv, conv_w, conv_state, qkv_out, conv_dim, eff_d_conv, b, is_f16, init_zero};
+        return 0;
+    }
+    RadLlmGdnConvParamsExt p{conv_dim, eff_d_conv, b};
     const void* b1[4] = {qkv, conv_w, conv_state, qkv_out};
     if (b == 1) {
         rad_mtl_dispatch(s, "mtl_rad_llm_gdn_conv_silu_b1", cdiv(conv_dim, 256), 1, 1, 256, 1, 1, b1, 4, &p, sizeof(p));
         return 0;
     }
-    if (d_conv == 4 && b >= 32) {
+    if (eff_d_conv == 4 && b >= 32) {
         rad_mtl_dispatch(s, is_f16 ? "mtl_rad_llm_gdn_conv_silu_d4_tile16_f16" : "mtl_rad_llm_gdn_conv_silu_d4_tile16", cdiv(conv_dim, 256), cdiv(b, 16), 1, 256, 1, 1, b1, 4, &p, sizeof(p));
     } else {
         rad_mtl_dispatch(s, "mtl_rad_llm_gdn_conv_silu", cdiv(conv_dim, 256), (uint32_t)b, 1, 256, 1, 1, b1, 4, &p, sizeof(p));
@@ -1828,6 +1866,7 @@ static void* g_gdn_wy_buf = nullptr;
 static size_t g_gdn_wy_cap = 0;
 
 extern int rad_mtl_try_gdn_chunk32(hipStream_t s, const float* qkv_conv, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps);
+extern int rad_mtl_try_gdn_chunk32_ex(hipStream_t s, const float* qkv_conv, const float* qkv_raw, const float* conv_w, float* conv_state, int qkv_is_f16, int init_zero, int want_out_f16, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps);
 
 static inline int mtl_gdn_state_f16() {
     static int v = -1;
@@ -1841,6 +1880,7 @@ static inline int mtl_gdn_state_f16() {
 int rad_llm_gdn_recur_norm_gate(hipStream_t s, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, int n_k_heads, int n_v_heads, int head_dim, int b, float eps) {
     int hd_arg = (head_dim == 128 && mtl_gdn_state_f16()) ? -128 : head_dim;
     if (b == 1 && head_dim == 128) {
+        flush_pending_gdn_conv(s);
         RadLlmGdnRecurParamsExt pf{n_k_heads, n_v_heads, hd_arg, 1, eps};
         const void* bf[9] = {qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_state, out};
         rad_mtl_dispatch(s, "mtl_llm_gdn_recur_norm_gate_b1_128", (uint32_t)n_v_heads, 1, 1, 512, 1, 1, bf, 9, &pf, sizeof(pf));
@@ -1850,7 +1890,33 @@ int rad_llm_gdn_recur_norm_gate(hipStream_t s, const float* qkv_conv, const floa
     RadLlmGdnRecurParamsExt pr_qk{nk, n_v_heads, head_dim, b, fabsf(eps)};
     RadLlmGdnRecurParamsExt pr{n_k_heads, n_v_heads, hd_arg, b, fabsf(eps)};
     RadLlmGdnRecurParamsExt p{nk, n_v_heads, head_dim, b, eps};
-    if (rad_mtl_try_gdn_chunk32(s, qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, eps)) {
+    int want_pre_i8 = (rad_mtl_has_nax() && b >= 512 && n_v_heads == 32 && head_dim == 128 && rad_mtl_has_tp_q4()) ? 1 : 0;
+    void* xi8 = nullptr;
+    void* sx = nullptr;
+    int pre_i8_ok = want_pre_i8 ? rad_mtl_alloc_pre_i8(out, 4096, b, &xi8, &sx) : 0;
+    int out_is_f16 = 0;
+    int chunk_rc = 0;
+    if (g_pending_gdn_conv.valid && g_pending_gdn_conv.qkv_out == qkv_conv && g_pending_gdn_conv.b == b && head_dim == 128 && g_pending_gdn_conv.conv_dim == (nk * 2 + n_v_heads) * 128) {
+        PendingGdnConvExt pc = g_pending_gdn_conv;
+        g_pending_gdn_conv.valid = 0;
+        chunk_rc = rad_mtl_try_gdn_chunk32_ex(s, qkv_conv, pc.qkv_raw, pc.conv_w, pc.conv_state, pc.is_f16, pc.init_zero, pre_i8_ok, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, eps);
+        if (chunk_rc > 0) {
+            if ((chunk_rc & 4) == 0) {
+                RadLlmGdnConvParamsExt cp{pc.conv_dim, pc.d_conv, pc.b};
+                const void* b_upd[2] = {pc.qkv_raw, pc.conv_state};
+                rad_mtl_dispatch(s, pc.is_f16 ? "mtl_rad_llm_gdn_conv_state_upd_f16" : "mtl_rad_llm_gdn_conv_state_upd", cdiv(pc.conv_dim, 256), 1, 1, 256, 1, 1, b_upd, 2, &cp, sizeof(cp));
+            }
+            if ((chunk_rc & 2) != 0) out_is_f16 = 1;
+        } else {
+            g_pending_gdn_conv = pc;
+            flush_pending_gdn_conv(s);
+        }
+    } else {
+        flush_pending_gdn_conv(s);
+        chunk_rc = rad_mtl_try_gdn_chunk32_ex(s, qkv_conv, nullptr, nullptr, nullptr, 0, 0, pre_i8_ok, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, eps);
+        if ((chunk_rc & 2) != 0) out_is_f16 = 1;
+    }
+    if (chunk_rc > 0) {
     } else if (b >= 16 && head_dim == 128) {
         size_t need = (size_t)b * (size_t)n_v_heads * 8u;
         void* dec_bv = grow_vae_buf(g_gdn_wy_buf, g_gdn_wy_cap, need);
@@ -1866,14 +1932,13 @@ int rad_llm_gdn_recur_norm_gate(hipStream_t s, const float* qkv_conv, const floa
         rad_mtl_dispatch(s, "mtl_rad_llm_gdn_recur", cdiv(head_dim, 32), (uint32_t)n_v_heads, 1, 128, 1, 1, b1, 7, &pr, sizeof(pr));
     }
     int z_f16 = rad_mtl_consume_f16_out(z);
-    if (rad_mtl_has_nax() && b >= 512 && n_v_heads == 32 && head_dim == 128 && rad_mtl_has_tp_q4()) {
-        void* xi8 = nullptr;
-        void* sx = nullptr;
-        if (rad_mtl_alloc_pre_i8(out, 4096, b, &xi8, &sx)) {
-            const void* bi[5] = {out, z, ssm_norm, xi8, sx};
-            rad_mtl_dispatch(s, z_f16 ? "mtl_rad_llm_gdn_norm_gate_i8_zf16" : "mtl_rad_llm_gdn_norm_gate_i8", (uint32_t)b, 1, 1, 256, 1, 1, bi, 5, &p, sizeof(p));
-            return 0;
-        }
+    if (pre_i8_ok) {
+        const void* bi[5] = {out, z, ssm_norm, xi8, sx};
+        const char* kname = out_is_f16
+            ? (z_f16 ? "mtl_rad_llm_gdn_norm_gate_i8_ozf16" : "mtl_rad_llm_gdn_norm_gate_i8_of16")
+            : (z_f16 ? "mtl_rad_llm_gdn_norm_gate_i8_zf16" : "mtl_rad_llm_gdn_norm_gate_i8");
+        rad_mtl_dispatch(s, kname, (uint32_t)b, 1, 1, 256, 1, 1, bi, 5, &p, sizeof(p));
+        return 0;
     }
     const void* b2[3] = {out, z, ssm_norm};
     rad_mtl_dispatch(s, "mtl_rad_llm_gdn_norm_gate", (uint32_t)n_v_heads, (uint32_t)b, 1, 32, 1, 1, b2, 3, &p, sizeof(p));
@@ -1886,6 +1951,7 @@ struct RadLlmGdnNormFwhtParamsExt { int n_k_heads; int n_v_heads; int B; int rep
 struct RadLlmElemGateFwhtParamsExt { int n; int B; int has_signs; };
 
 int rad_llm_gdn_recur_norm_gate_fwht(hipStream_t s, const float* qkv_conv, const float* z, const float* alpha, const float* beta, const float* ssm_a, const float* ssm_dt, const float* ssm_norm, float* ssm_state, float* out, const float* signs, float* rot_out, int n_k_heads, int n_v_heads, int head_dim, int b, int rep, float eps) {
+    flush_pending_gdn_conv(s);
     RadLlmGdnRecurParamsExt p{n_k_heads, n_v_heads, head_dim, b, eps};
     if (rad_mtl_try_gdn_chunk32(s, qkv_conv, alpha, beta, ssm_a, ssm_dt, ssm_state, out, n_k_heads, n_v_heads, head_dim, b, eps)) {
     } else if (b >= 16 && head_dim == 128) {

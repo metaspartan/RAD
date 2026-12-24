@@ -22,6 +22,25 @@ extern "C" {
         hc_mult: i32,
         strength: f32,
     ) -> i32;
+    fn rad_llm_mtp_fuse_fc_hc(
+        stream: HipStream,
+        emb_f32: *const f32,
+        hid_f32: *const f32,
+        norm_emb_w: *const f32,
+        norm_hid_w: *const f32,
+        w_fe: *const u8,
+        w_fh: *const u8,
+        xq_emb: *mut core::ffi::c_void,
+        xq_hid: *mut core::ffi::c_void,
+        streams_out: *mut f32,
+        n_embd: i32,
+        hc_mult: i32,
+        b: i32,
+        w_fmt: i32,
+        grouped_hnorm: i32,
+        eps: f32,
+        norm_offset: f32,
+    ) -> i32;
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -88,6 +107,68 @@ unsafe fn call_mtp_anchor_residual(
         let _ = (stream, last_target, target_mix, head_mix, out_res, n_embd, hc_mult, strength);
         1
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn call_mtp_fuse_fc_hc(
+    stream: HipStream,
+    emb_f32: *const f32,
+    hid_f32: *const f32,
+    norm_emb_w: *const f32,
+    norm_hid_w: *const f32,
+    w_fe: *const u8,
+    w_fh: *const u8,
+    xq_emb: *mut core::ffi::c_void,
+    xq_hid: *mut core::ffi::c_void,
+    streams_out: *mut f32,
+    n_embd: i32,
+    hc_mult: i32,
+    b: i32,
+    w_fmt: i32,
+    grouped_hnorm: i32,
+    eps: f32,
+    norm_offset: f32,
+) -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        rad_llm_mtp_fuse_fc_hc(
+            stream,
+            emb_f32,
+            hid_f32,
+            norm_emb_w,
+            norm_hid_w,
+            w_fe,
+            w_fh,
+            xq_emb,
+            xq_hid,
+            streams_out,
+            n_embd,
+            hc_mult,
+            b,
+            w_fmt,
+            grouped_hnorm,
+            eps,
+            norm_offset,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (
+            stream, emb_f32, hid_f32, norm_emb_w, norm_hid_w, w_fe, w_fh, xq_emb, xq_hid,
+            streams_out, n_embd, hc_mult, b, w_fmt, grouped_hnorm, eps, norm_offset,
+        );
+        1
+    }
+}
+
+fn mtp_wide_copy_enabled() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var("RAD_MTP_WIDE_COPY").map(|v| v != "0").unwrap_or(true))
+}
+
+fn mtp_fuse_inputs_enabled() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var("RAD_MTP_FUSE_INPUTS").map(|v| v != "0").unwrap_or(true))
 }
 
 fn mtp_next_state_strength() -> f32 {
@@ -224,6 +305,9 @@ pub struct QwenMtpDrafter {
     deferred_last_pos: usize,
     last_used_short_copy: bool,
     draft_vocab: Option<MtpDraftVocab>,
+    draft_vocab_tier: u8,
+    copy_window_stage: usize,
+    last_copy_draft_len: std::cell::Cell<usize>,
     policy: AdaptiveMtpPolicy,
     suffix: SuffixIndex,
     stream: HipStream,
@@ -265,7 +349,7 @@ impl QwenMtpDrafter {
         let q_dim = n_head * dh;
         let kv_dim = n_head_kv * dh;
         let max_ctx = target.max_ctx;
-        let max_batch = target.max_batch.min(512).max(64);
+        let max_batch = target.max_batch.min(512).max(128);
         let hc = HcState::try_load_mtp(&src, &target.cfg, lin_fmt, max_batch)?;
         let qsa_prefix = if is_gguf_nextn { p_gguf.clone() } else { "mtp.layers.0".to_string() };
         let qsa = QsaState::try_new_single(&src, &target.cfg, is_gguf_nextn, &qsa_prefix, max_ctx, max_batch)?;
@@ -556,7 +640,7 @@ impl QwenMtpDrafter {
         let default_depth = std::env::var("RAD_MTP_DEPTH")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(if hc.is_some() { 2 } else { 4 })
+            .unwrap_or(if hc.is_some() { 3 } else { 4 })
             .clamp(1, 12);
         let use_q4_lm = prefer_q4
             && !target.can_screen_lm_head(1)
@@ -566,7 +650,11 @@ impl QwenMtpDrafter {
         } else {
             None
         };
-        let default_fr = if target.cfg.vocab_size >= 131072 { 49152usize } else { 0usize };
+        let default_fr = if target.cfg.vocab_size >= 131072 {
+            if hc.is_some() { 32768usize } else { 49152usize }
+        } else {
+            0usize
+        };
         let fr_vocab_limit = std::env::var("RAD_MTP_FR_VOCAB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -576,7 +664,16 @@ impl QwenMtpDrafter {
         } else {
             0
         };
-        let draft_vocab = MtpDraftVocab::try_new(target)?;
+        let env_prefix_set = std::env::var("RAD_MTP_DRAFT_PREFIX").is_ok();
+        let (draft_vocab, draft_vocab_tier) = if !env_prefix_set
+            && hc.is_some()
+            && target.cfg.vocab_size >= 131072
+            && std::env::var("RAD_MTP_DRAFT_SUBSET").map(|v| v != "0").unwrap_or(true)
+        {
+            (MtpDraftVocab::try_new_with_prefix(target, 32_768)?, 0u8)
+        } else {
+            (MtpDraftVocab::try_new(target)?, 2u8)
+        };
         let policy = AdaptiveMtpPolicy::new(hc.is_some(), target.can_screen_lm_head(1));
 
         Ok(Self {
@@ -649,6 +746,9 @@ impl QwenMtpDrafter {
             deferred_last_pos: 0,
             last_used_short_copy: false,
             draft_vocab,
+            draft_vocab_tier,
+            copy_window_stage: 0,
+            last_copy_draft_len: std::cell::Cell::new(0),
             policy,
             suffix: SuffixIndex::new(),
             stream: target.stream_handle(),
@@ -671,6 +771,8 @@ impl QwenMtpDrafter {
         self.deferred_last_tok = 0;
         self.deferred_last_pos = 0;
         self.last_used_short_copy = false;
+        self.copy_window_stage = 0;
+        self.last_copy_draft_len.set(0);
         if let Some(ref mut dv) = self.draft_vocab {
             dv.reset_dynamic();
         }
@@ -680,7 +782,16 @@ impl QwenMtpDrafter {
 
     fn note_vocab_tokens(&mut self, toks: &[i32]) {
         if let Some(ref mut dv) = self.draft_vocab {
+            let before = dv.packed_len();
             dv.observe(toks);
+            if self.draft_vocab_tier == 0 {
+                for &t in toks {
+                    if t >= 32_768 && (t as usize) < 248_000 {
+                        self.fr_oor_count += 1;
+                    }
+                }
+                let _ = before;
+            }
             return;
         }
         let lim = self.active_draft_vocab;
@@ -707,15 +818,29 @@ impl QwenMtpDrafter {
         self.suffix.extend(toks);
     }
 
+    fn wide_copy_draft_cap(&self, max_len: usize) -> usize {
+        if !mtp_wide_copy_enabled() {
+            return max_len.min(12);
+        }
+        const WINDOWS: [usize; 4] = [23, 63, 103, 127];
+        WINDOWS[self.copy_window_stage.min(3)].min(max_len)
+    }
+
     pub fn propose_suffix(&self, max_len: usize) -> Option<Vec<i32>> {
         if mtp_no_suffix() {
             return None;
         }
-        let cap = if self.hc.is_some() { max_len.min(12) } else { max_len };
+        let cap = if self.hc.is_some() {
+            self.wide_copy_draft_cap(max_len)
+        } else {
+            max_len.min(127)
+        };
         if self.hc.is_some() && !mtp_short_direct() && !self.suffix.has_long_copy_streak(12) {
             return None;
         }
-        self.suffix.propose(cap)
+        let toks = self.suffix.propose(cap)?;
+        self.last_copy_draft_len.set(toks.len());
+        Some(toks)
     }
 
     pub fn propose_suffix_adaptive(
@@ -727,9 +852,14 @@ impl QwenMtpDrafter {
         if mtp_no_suffix() {
             return None;
         }
-        let cap = if self.hc.is_some() { max_len.min(12) } else { max_len.min(15) };
+        let cap = if self.hc.is_some() {
+            self.wide_copy_draft_cap(max_len)
+        } else {
+            max_len.min(127)
+        };
         let min_match = if self.hc.is_some() && !mtp_short_direct() { 12 } else { 3 };
         let draft = self.suffix.propose_adaptive(corpus, stats, cap, min_match, 0.18, 1.8)?;
+        self.last_copy_draft_len.set(draft.tokens.len());
         Some(draft.tokens)
     }
 
@@ -793,56 +923,93 @@ impl QwenMtpDrafter {
         if let Some(ref hc) = self.hc {
             let fe = self.fc_emb.as_ref().ok_or_else(|| anyhow::anyhow!("missing mtp fc_emb"))?;
             let fh = self.fc_hid.as_ref().ok_or_else(|| anyhow::anyhow!("missing mtp fc_hid"))?;
-            unsafe {
-                ops_ext::rad_llm_rmsnorm(
-                    s,
-                    self.emb_buf.ptr as *const f32,
-                    self.pre_fc_norm_emb.ptr as *const f32,
-                    self.norm_buf.ptr as *mut f32,
-                    n_embd_i,
-                    b as i32,
-                    self.eps,
-                    self.norm_offset,
-                );
-            }
-            fe.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
-            unsafe {
-                if mtp_grouped_hnorm() {
-                    ops_ext::rad_llm_hc_group_rmsnorm(
+            let w_fmt = match (fe.fmt, fh.fmt) {
+                (LinearFormat::Q4_0, LinearFormat::Q4_0) => 2i32,
+                (LinearFormat::Q8_0, LinearFormat::Q8_0) => 8i32,
+                _ => 0i32,
+            };
+            let nblk = self.n_embd >> 5;
+            let fused_ok = w_fmt != 0
+                && mtp_fuse_inputs_enabled()
+                && b <= 16
+                && hc.hc_mult == 4
+                && (self.n_embd & 31) == 0
+                && fe.bias.is_none()
+                && fh.bias.is_none()
+                && self.concat_buf.len >= b * hc.hc_mult * nblk * 40
+                && unsafe {
+                    call_mtp_fuse_fc_hc(
                         s,
+                        self.emb_buf.ptr as *const f32,
                         hid_ptr,
+                        self.pre_fc_norm_emb.ptr as *const f32,
                         self.pre_fc_norm_hid.ptr as *const f32,
-                        hc.norm_buf.ptr as *mut f32,
+                        fe.w.ptr as *const u8,
+                        fh.w.ptr as *const u8,
+                        self.xq_buf.ptr,
+                        self.concat_buf.ptr,
+                        hc.streams.ptr as *mut f32,
                         n_embd_i,
                         hc.hc_mult as i32,
                         b as i32,
+                        w_fmt,
+                        if mtp_grouped_hnorm() { 1 } else { 0 },
                         self.eps,
-                    );
-                } else {
+                        self.norm_offset,
+                    ) == 0
+                };
+            if !fused_ok {
+                unsafe {
                     ops_ext::rad_llm_rmsnorm(
                         s,
-                        hid_ptr,
-                        self.pre_fc_norm_hid.ptr as *const f32,
-                        hc.norm_buf.ptr as *mut f32,
-                        self.hid_dim as i32,
+                        self.emb_buf.ptr as *const f32,
+                        self.pre_fc_norm_emb.ptr as *const f32,
+                        self.norm_buf.ptr as *mut f32,
+                        n_embd_i,
                         b as i32,
                         self.eps,
-                        0.0,
+                        self.norm_offset,
                     );
                 }
-            }
-            fh.matmul(s, hc.norm_buf.ptr as *const f32, self.xq_buf.ptr, hc.streams.ptr as *mut f32, b * hc.hc_mult)?;
-            unsafe {
-                ops_ext::rad_llm_hc_inject(
-                    s,
-                    hc.streams.ptr as *mut f32,
-                    hc.norm_buf.ptr as *const f32,
-                    self.proj_out.ptr as *const f32,
-                    std::ptr::null(),
-                    n_embd_i,
-                    hc.hc_mult as i32,
-                    b as i32,
-                );
+                fe.matmul(s, self.norm_buf.ptr as *const f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b)?;
+                unsafe {
+                    if mtp_grouped_hnorm() {
+                        ops_ext::rad_llm_hc_group_rmsnorm(
+                            s,
+                            hid_ptr,
+                            self.pre_fc_norm_hid.ptr as *const f32,
+                            hc.norm_buf.ptr as *mut f32,
+                            n_embd_i,
+                            hc.hc_mult as i32,
+                            b as i32,
+                            self.eps,
+                        );
+                    } else {
+                        ops_ext::rad_llm_rmsnorm(
+                            s,
+                            hid_ptr,
+                            self.pre_fc_norm_hid.ptr as *const f32,
+                            hc.norm_buf.ptr as *mut f32,
+                            self.hid_dim as i32,
+                            b as i32,
+                            self.eps,
+                            0.0,
+                        );
+                    }
+                }
+                fh.matmul(s, hc.norm_buf.ptr as *const f32, self.xq_buf.ptr, hc.streams.ptr as *mut f32, b * hc.hc_mult)?;
+                unsafe {
+                    ops_ext::rad_llm_hc_inject(
+                        s,
+                        hc.streams.ptr as *mut f32,
+                        hc.norm_buf.ptr as *const f32,
+                        self.proj_out.ptr as *const f32,
+                        std::ptr::null(),
+                        n_embd_i,
+                        hc.hc_mult as i32,
+                        b as i32,
+                    );
+                }
             }
             let attn_q8 = hc.pre_sublayer(s, 0, false, &self.norm_buf, self.xq_buf.ptr, b, self.eps, 0.0, true)?;
             if !attn_q8 {
@@ -1829,14 +1996,33 @@ impl QwenMtpDrafter {
         let can_sync_graph = can_graph && (self.kv_tq_bits > 0 || accepted_next_toks.len() == 1);
         let mut fresh_hc = false;
         if !accepted_next_toks.is_empty() {
+            let acc_drafts = accepted_next_toks.len().saturating_sub(1);
+            let prev_copy_len = self.last_copy_draft_len.replace(0);
+            if prev_copy_len > 0 {
+                if acc_drafts * 10 >= prev_copy_len * 6 && acc_drafts >= 12 {
+                    self.copy_window_stage = (self.copy_window_stage + 1).min(3);
+                } else if acc_drafts < 8 {
+                    self.copy_window_stage = 0;
+                } else {
+                    self.copy_window_stage = self.copy_window_stage.saturating_sub(1);
+                }
+            }
             if self.last_used_short_copy {
-                self.suffix.observe_short_verdict(accepted_next_toks.len().saturating_sub(1));
+                self.suffix.observe_short_verdict(acc_drafts);
                 self.last_used_short_copy = false;
             } else {
                 self.suffix.note_round_without_short_copy();
             }
             self.policy.observe_outcome(accepted_next_toks.len());
             self.note_vocab_tokens(accepted_next_toks);
+            if self.draft_vocab_tier == 0 && self.fr_oor_count >= 256 {
+                if let Ok(Some(mut dv_new)) = MtpDraftVocab::try_new_with_prefix(target, 49_152) {
+                    dv_new.observe(self.suffix.tokens());
+                    self.draft_vocab = Some(dv_new);
+                    self.draft_vocab_tier = 1;
+                    self.fr_oor_count = 0;
+                }
+            }
             let b = accepted_next_toks.len();
             let last_target_ptr = unsafe { d_accepted_hiddens.add((b - 1) * hid_dim) };
             if self.hc.is_some() && !d_accepted_hiddens.is_null() {
@@ -2116,19 +2302,23 @@ impl QwenMtpDrafter {
             return Ok(drafts);
         }
         if !mtp_no_suffix() && !drafts.is_empty() {
-            let copy_cap = (self.max_ctx - self.mtp_pos).min(12).min(self.max_batch);
-            if copy_cap > drafts.len() {
-                if let Some(realigned) = self.suffix.propose_realigned(drafts[0], copy_cap) {
+            let rem_ctx = self.max_ctx - self.mtp_pos;
+            let realign_cap = self.wide_copy_draft_cap(rem_ctx).min(self.max_batch);
+            let short_cap = rem_ctx.min(23).min(self.max_batch);
+            if realign_cap > drafts.len() {
+                if let Some(realigned) = self.suffix.propose_realigned(drafts[0], realign_cap) {
                     if realigned.len() > drafts.len() {
+                        self.last_copy_draft_len.set(realigned.len());
                         return Ok(realigned);
                     }
                 }
-                if self.hc.is_some() && !mtp_short_direct() {
-                    if let Some((_mlen, short_toks)) = self.suffix.propose_short_with_head(drafts[0], copy_cap) {
-                        if short_toks.len() > drafts.len() {
-                            self.last_used_short_copy = true;
-                            return Ok(short_toks);
-                        }
+            }
+            if short_cap > drafts.len() && self.hc.is_some() && !mtp_short_direct() {
+                if let Some((_mlen, short_toks)) = self.suffix.propose_short_with_head(drafts[0], short_cap) {
+                    if short_toks.len() > drafts.len() {
+                        self.last_used_short_copy = true;
+                        self.last_copy_draft_len.set(short_toks.len());
+                        return Ok(short_toks);
                     }
                 }
             }

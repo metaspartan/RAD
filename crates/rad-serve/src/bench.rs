@@ -15,6 +15,324 @@ pub(crate) fn mean_std(vals: &[f64]) -> (f64, f64) {
     (m, v.sqrt())
 }
 
+fn find_yukon_golden_path(opts: &CliOpts) -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    for i in 0..args.len() {
+        if args[i] == "--yukon-golden" {
+            if let Some(p) = args.get(i + 1) {
+                if !p.is_empty() {
+                    return Some(p.clone());
+                }
+            }
+        } else if let Some(rest) = args[i].strip_prefix("--yukon-golden=") {
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    if let Ok(p) = std::env::var("RAD_YUKON_GOLDEN") {
+        let t = p.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(ref p) = opts.prompt {
+        if p.ends_with(".golden.json") && Path::new(p).is_file() {
+            return Some(p.clone());
+        }
+    }
+    None
+}
+
+struct YukonGoldenCase {
+    name: String,
+    prompt_tokens: Vec<i32>,
+    expected_tokens: Vec<i32>,
+}
+
+fn load_yukon_golden_cases(path: &str) -> anyhow::Result<Vec<YukonGoldenCase>> {
+    let raw = std::fs::read_to_string(path)?;
+    let val: serde_json::Value = serde_json::from_str(&raw)?;
+    let mut out = Vec::new();
+    let parse_case = |obj: &serde_json::Value, idx: usize| -> anyhow::Result<YukonGoldenCase> {
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("case_{idx}"));
+        let p_arr = obj
+            .get("prompt_tokens")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow::anyhow!("missing prompt_tokens in {path}"))?;
+        let e_arr = obj
+            .get("expected_tokens")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow::anyhow!("missing expected_tokens in {path}"))?;
+        let prompt_tokens: Vec<i32> = p_arr
+            .iter()
+            .map(|v| v.as_i64().unwrap_or(0) as i32)
+            .collect();
+        let expected_tokens: Vec<i32> = e_arr
+            .iter()
+            .map(|v| v.as_i64().unwrap_or(0) as i32)
+            .collect();
+        Ok(YukonGoldenCase { name, prompt_tokens, expected_tokens })
+    };
+    if let Some(arr) = val.get("cases").and_then(|v| v.as_array()) {
+        for (i, item) in arr.iter().enumerate() {
+            out.push(parse_case(item, i)?);
+        }
+    } else {
+        out.push(parse_case(&val, 0)?);
+    }
+    Ok(out)
+}
+
+fn run_yukon_golden_bench(
+    path: &str,
+    opts: &CliOpts,
+    engine: &mut rad_core::StandardLlm,
+    ds_drafter: &mut Option<DStreamerDrafter>,
+    mtp: &mut Option<QwenMtpDrafter>,
+    spec_mode: &str,
+) -> anyhow::Result<()> {
+    let cases = load_yukon_golden_cases(path)?;
+    if cases.is_empty() {
+        anyhow::bail!("no cases found in {path}");
+    }
+    let max_steps_env = std::env::var("RAD_YUKON_STEPS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok());
+    println!("Yukon Golden Mode: {} ({} case(s), spec={spec_mode})", path, cases.len());
+    println!("| Case | Stage | Speed | Parity / Details |");
+    println!("| --- | --- | --- | --- |");
+
+    for case in &cases {
+        let pids = &case.prompt_tokens;
+        let expected = &case.expected_tokens;
+        let full_target = max_steps_env.unwrap_or(expected.len()).min(expected.len()).max(1);
+        let mut stages: Vec<usize> = Vec::new();
+        if full_target > 128 {
+            stages.push(128);
+        }
+        stages.push(full_target);
+
+        engine.reset();
+        let _ = engine.prefill(pids)?;
+        let mut pp_runs = Vec::new();
+        for _ in 0..3 {
+            engine.reset();
+            let tp = Instant::now();
+            let _ = engine.prefill(pids)?;
+            pp_runs.push(pids.len() as f64 / tp.elapsed().as_secs_f64());
+        }
+        let (pp_tps, pp_sd) = mean_std(&pp_runs);
+        println!(
+            "| {} | pp{} | {:.1} ± {:.1} tok/s | {:.2} ms (3 warm runs) |",
+            case.name,
+            pids.len(),
+            pp_tps,
+            pp_sd,
+            (pids.len() as f64 / pp_tps.max(1e-6)) * 1000.0
+        );
+
+        for &target_n in &stages {
+            let mut got: Vec<i32> = Vec::with_capacity(target_n);
+            let mut rounds = 0usize;
+            let dec_s: f64;
+            if let Some(ref mut md) = mtp {
+                let depth = if opts.mtp_depth >= 1 { opts.mtp_depth } else { md.default_depth };
+                engine.reset();
+                let (mut ct, d_hid0) = engine.prefill_for_mtp(pids)?;
+                md.prefill_from_target(engine, pids, ct, &d_hid0)?;
+                let td = Instant::now();
+                while got.len() < target_n {
+                    let rem = target_n - got.len();
+                    let avail = engine.max_ctx.saturating_sub(engine.pos + 1);
+                    let cap = rem.saturating_sub(1).min(avail).min(127);
+                    let drafts = if cap >= 2 {
+                        if let Some(suf) = md.propose_suffix(cap) {
+                            suf
+                        } else {
+                            let mut d = md.sync_and_draft_chain(engine, &[], std::ptr::null(), md.mtp_pos, depth.min(cap), None)?;
+                            if d.len() > cap {
+                                d.truncate(cap);
+                            }
+                            d
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    if drafts.is_empty() {
+                        got.push(ct);
+                        rounds += 1;
+                        if got.len() >= target_n || engine.is_eos(ct) {
+                            break;
+                        }
+                        ct = engine.step(ct)?;
+                        continue;
+                    }
+                    let mut chain = Vec::with_capacity(1 + drafts.len());
+                    chain.push(ct);
+                    chain.extend_from_slice(&drafts);
+                    let pos0 = engine.pos;
+                    let preds = engine.verify_mtp_chain(&chain, None)?;
+                    let mut n_acc = 1usize;
+                    for j in 0..drafts.len() {
+                        if preds[j] == drafts[j] && !engine.is_eos(preds[j]) {
+                            n_acc += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    for j in 0..n_acc {
+                        if got.len() < target_n {
+                            got.push(chain[j]);
+                        }
+                    }
+                    let last_pred = preds[n_acc - 1];
+                    let path: Vec<i32> = (0..n_acc as i32).collect();
+                    engine.commit_ubtree_async(&path)?;
+                    let mut next_toks = Vec::with_capacity(n_acc);
+                    for j in 0..(n_acc - 1) {
+                        next_toks.push(drafts[j]);
+                    }
+                    next_toks.push(last_pred);
+                    md.observe_tokens(&next_toks);
+                    let h_ptr = engine.last_hidden_dev_ptr();
+                    md.sync_and_draft_chain(engine, &next_toks, h_ptr, pos0, 0, None)?;
+                    ct = last_pred;
+                    rounds += 1;
+                    if got.len() >= target_n || engine.is_eos(ct) {
+                        break;
+                    }
+                }
+                engine.sync_stream();
+                dec_s = td.elapsed().as_secs_f64();
+            } else if let Some(ref mut ds) = ds_drafter {
+                let win_k = if opts.dstreamer_window >= 2 { opts.dstreamer_window } else { ds.window_size() };
+                engine.reset();
+                ds.reset_suffix();
+                let (mut ct, p_feats, p_start) = engine.prefill_tail_capture_seq(0, pids, ds.tap_ring_window())?;
+                if ds.has_tap_ring() {
+                    ds.inject_ring_taps_seq(0, engine, &p_feats, p_start, pids.len() - p_start)?;
+                }
+                ds.index_prompt(pids, ct);
+                let td = Instant::now();
+                while got.len() < target_n {
+                    let remain = target_n - got.len();
+                    let res = ds.verify_and_commit_single(engine, ct, None, Some(win_k.min(remain).max(1)))?;
+                    for &tk in &res.accepted_tokens {
+                        got.push(tk);
+                        if got.len() >= target_n || engine.is_eos(tk) {
+                            break;
+                        }
+                    }
+                    ct = res.next_pending;
+                    rounds += 1;
+                    if engine.is_eos(ct) {
+                        break;
+                    }
+                }
+                engine.sync_stream();
+                dec_s = td.elapsed().as_secs_f64();
+            } else if spec_mode == "suffix" {
+                engine.reset();
+                let mut ct = engine.prefill(pids)?;
+                let mut si = SuffixIndex::new();
+                si.index_prompt(pids);
+                si.push(ct);
+                let td = Instant::now();
+                while got.len() < target_n {
+                    let rem = target_n - got.len();
+                    let avail = engine.max_ctx.saturating_sub(engine.pos + 1);
+                    let cap = rem.saturating_sub(1).min(avail).min(127);
+                    if cap >= 2 {
+                        if let Some(drafts) = si.propose(cap) {
+                            let mut chain = Vec::with_capacity(1 + drafts.len());
+                            chain.push(ct);
+                            chain.extend_from_slice(&drafts);
+                            let preds = engine.verify_mtp_chain(&chain, None)?;
+                            let mut n_acc = 1usize;
+                            for j in 0..drafts.len() {
+                                if preds[j] == drafts[j] && !engine.is_eos(preds[j]) {
+                                    n_acc += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            for j in 0..n_acc {
+                                if got.len() < target_n {
+                                    got.push(chain[j]);
+                                }
+                            }
+                            let last_pred = preds[n_acc - 1];
+                            let path: Vec<i32> = (0..n_acc as i32).collect();
+                            engine.commit_ubtree_async(&path)?;
+                            engine.sync_stream();
+                            for j in 0..(n_acc - 1) {
+                                si.push(drafts[j]);
+                            }
+                            si.push(last_pred);
+                            ct = last_pred;
+                            rounds += 1;
+                            if engine.is_eos(ct) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    got.push(ct);
+                    rounds += 1;
+                    if got.len() >= target_n || engine.is_eos(ct) {
+                        break;
+                    }
+                    ct = engine.step(ct)?;
+                    si.push(ct);
+                }
+                dec_s = td.elapsed().as_secs_f64();
+            } else {
+                engine.reset();
+                let mut ct = engine.prefill(pids)?;
+                let td = Instant::now();
+                while got.len() < target_n {
+                    got.push(ct);
+                    rounds += 1;
+                    if got.len() >= target_n || engine.is_eos(ct) {
+                        break;
+                    }
+                    ct = engine.step(ct)?;
+                }
+                dec_s = td.elapsed().as_secs_f64();
+            }
+            let cmp_n = got.len().min(expected.len());
+            let mut matched = 0usize;
+            while matched < cmp_n && got[matched] == expected[matched] {
+                matched += 1;
+            }
+            let dec_tps = got.len() as f64 / dec_s.max(1e-9);
+            let avg_e = got.len() as f64 / rounds.max(1) as f64;
+            let mismatch_info = if matched < cmp_n {
+                format!(" first_diff@{}: got={} exp={}", matched, got[matched], expected[matched])
+            } else {
+                String::new()
+            };
+            println!(
+                "| {} | decode@{} | {:.1} tok/s | parity={}/{} emit={:.2} rounds={}{} |",
+                case.name,
+                got.len(),
+                dec_tps,
+                matched,
+                cmp_n,
+                avg_e,
+                rounds,
+                mismatch_info
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow::Result<()> {
     println!("RAD StandardLlm Benchmark Suite (v{}, arch={:?})", env!("CARGO_PKG_VERSION"), arch);
     let t0 = Instant::now();
@@ -88,6 +406,10 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
     };
     println!("Loaded {} in {:.2}s (spec={spec_mode}, kv={kv_desc}, ctx={})", engine.cfg.arch_name, load_s, opts.ctx);
     println!();
+
+    if let Some(golden_path) = find_yukon_golden_path(opts) {
+        return run_yukon_golden_bench(&golden_path, opts, &mut engine, &mut ds_drafter, &mut mtp, spec_mode);
+    }
 
     let short_p = format_prompt_for_arch(
         arch,
@@ -257,7 +579,7 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                 if engine.cfg.n_expert == 0 && engine.cfg.n_embd >= 4096 {
                     32
                 } else {
-                    48
+                    128
                 }
             } else {
                 160
@@ -266,7 +588,7 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(default_max_lin)
-                .clamp(8, if cfg!(target_os = "macos") { 64 } else { 160 });
+                .clamp(8, if cfg!(target_os = "macos") { 128 } else { 160 });
             let t1 = Instant::now();
             while gen < 160 {
                 if engine.is_eos(ct) { break; }
@@ -611,7 +933,8 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
                     seed = seed.wrapping_add(17);
                     (t, k, p, mp, seed)
                 });
-                let drafts = if let Some(suf) = md.propose_suffix(depth.max(16)) {
+                let suf_cap = engine.max_ctx.saturating_sub(engine.pos + 1).min(127);
+                let drafts = if let Some(suf) = md.propose_suffix(depth.max(suf_cap)) {
                     suf
                 } else {
                     md.sync_and_draft_chain(&mut engine, &[], std::ptr::null(), md.mtp_pos, depth, step_s)?
@@ -684,7 +1007,8 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
         si.index_prompt(&pids);
         si.push(ct);
         while sf_toks.len() < ar_toks.len() {
-            if let Some(drafts) = si.propose(15) {
+            let cap = engine.max_ctx.saturating_sub(engine.pos + 1).min(127);
+            if let Some(drafts) = si.propose(cap) {
                 let mut chain = Vec::with_capacity(1 + drafts.len());
                 chain.push(ct);
                 chain.extend_from_slice(&drafts);
@@ -745,7 +1069,8 @@ fn run_bench_standard(opts: &CliOpts, tok_path: &str, arch: ArchKind) -> anyhow:
             let t1 = Instant::now();
             while gen < 160 {
                 if engine.is_eos(ct) { break; }
-                if let Some(drafts) = si.propose(15) {
+                let cap = engine.max_ctx.saturating_sub(engine.pos + 1).min(127);
+                if let Some(drafts) = si.propose(cap) {
                     let mut chain = Vec::with_capacity(1 + drafts.len());
                     chain.push(ct);
                     chain.extend_from_slice(&drafts);

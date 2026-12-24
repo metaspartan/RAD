@@ -500,7 +500,7 @@ extern "C" void rad_mtl_set_xf16_from_f32(hipStream_t s, const float* x, const v
 extern "C" void* rad_mtl_ensure_xf16_for_xq(hipStream_t s, const void* xq, int k, int b) {
     if (!rad_mtl_has_nax() || b < 2 || (k & 31) != 0) return nullptr;
     Xf16Slot* slot = find_xf16_slot_entry(xq);
-    if (slot != nullptr && slot->xh != nullptr && !slot->i8_valid) return slot->xh;
+    if (slot != nullptr && slot->xh != nullptr && slot->xh_valid != 0) return slot->xh;
     const float* xf32 = find_xf32_slot(xq);
     if (xf32 == nullptr) return nullptr;
     rad_mtl_set_xf16_from_f32(s, xf32, xq, k, b);
@@ -896,8 +896,27 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
                         rad_mtl_dispatch(s, "mtl_nax_q4_0_tp_dequant_i8", cdiv(n, 32), 1, 1, 128, 1, 1, qwbufs, 3, &p, sizeof(p));
                     }
                     const void* ibufs[5] = {wi8, xi8_p, y, sw, sx_p};
-                    if (want_f16_out && (n & 127) == 0 && n >= 512 && n <= 1024 && b >= 512 && b <= 768) {
-                        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv(n, 128), cdiv(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
+                    static int env_g128 = -1;
+                    if (env_g128 < 0) {
+                        const char* e = getenv("RAD_GEMM_128");
+                        env_g128 = (e && e[0] == '0') ? 0 : 1;
+                    }
+                    static int env_w8 = -1;
+                    if (env_w8 < 0) {
+                        const char* e = getenv("RAD_GEMM_W8");
+                        env_w8 = (e && e[0] == '0') ? 0 : 1;
+                    }
+                    if (want_f16_out && (n & 63) == 0 && n <= 512 && b <= 768) {
+                        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_32x64_2sg_dyn_f16", cdiv(n, 64), cdiv(b, 32), 1, 64, 1, 1, ibufs, 5, &p, sizeof(p));
+                        rad_mtl_mark_f16_out(y);
+                    } else if (want_f16_out && (n & 127) == 0 && n <= 2048 && b <= 768) {
+                        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_32x128_4sg_dyn_f16", cdiv(n, 128), cdiv(b, 32), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
+                        rad_mtl_mark_f16_out(y);
+                    } else if (want_f16_out && (n & 127) == 0 && n <= 8192 && b <= 768) {
+                        rad_mtl_dispatch(s, env_w8 ? "mtl_nax_gemm_i8_64x128_4sg_w8_f16" : "mtl_nax_gemm_i8_64x128_4sg_dyn_f16", cdiv(n, 128), cdiv(b, 64), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
+                        rad_mtl_mark_f16_out(y);
+                    } else if (want_f16_out && env_g128 && (n & 127) == 0 && n >= 2048 && b >= 1024 && (n <= 32768 || g_flux_i8_mode > 0)) {
+                        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_nt_f16", 16, cdiv((int)(cdiv(n, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
                         rad_mtl_mark_f16_out(y);
                     } else if (want_f16_out && (n & 255) == 0 && n >= 512 && b >= 512 && (n <= 32768 || g_flux_i8_mode > 0)) {
                         uint32_t gx = (n >= 4096) ? cdiv(n, 256) : cdiv(b, 64), gy = (n >= 4096) ? cdiv(b, 64) : cdiv(n, 256);
@@ -910,6 +929,12 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
                     } else if (!g_flux_f16_out_disable && g_flux_i8_mode > 0 && n >= 16384 && b >= 256 && (k & 127) == 0) {
                         g_flux_f16_tag = y;
                         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x64_f16", 16, cdiv((int)(cdiv(n, 64) * cdiv(b, 128)), 16), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
+                    } else if ((n & 63) == 0 && n <= 512 && b >= 256 && b <= 768) {
+                        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_32x64_2sg_dyn", cdiv(n, 64), cdiv(b, 32), 1, 64, 1, 1, ibufs, 5, &p, sizeof(p));
+                    } else if ((n & 127) == 0 && n <= 2048 && b >= 256 && b <= 768) {
+                        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_32x128_4sg_dyn", cdiv(n, 128), cdiv(b, 32), 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
+                    } else if (env_g128 && (n & 127) == 0 && n >= 2048 && b >= 1024 && (n <= 32768 || g_flux_i8_mode > 0)) {
+                        rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_nt", 16, cdiv((int)(cdiv(n, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, ibufs, 5, &p, sizeof(p));
                     } else if ((n & 127) == 0 && b >= 256 && (n <= 32768 || g_flux_i8_mode > 0)) {
                         uint32_t gx = (n >= 4096) ? cdiv(n, 128) : cdiv(b, 64), gy = (n >= 4096) ? cdiv(b, 64) : cdiv(n, 128);
                         rad_mtl_dispatch(s, "mtl_nax_gemm_i8_64x128_4sg_dyn", gx, gy, 1, 128, 1, 1, ibufs, 5, &p, sizeof(p));
@@ -2248,5 +2273,76 @@ void rad_bridge_cache_clear() {
     }
     rad_mtl_clear_q8_direct_i8();
     for (void* p : to_free) hipFree(p);
+}
+
+static void* g_sh_act_i8 = nullptr;
+static size_t g_sh_act_i8_cap = 0;
+static void* g_sh_act_sx = nullptr;
+static size_t g_sh_act_sx_cap = 0;
+
+int rad_mtl_shared_mlp_i8(
+    hipStream_t s,
+    const uint8_t* w_gate,
+    const uint8_t* w_up,
+    const uint8_t* w_down,
+    const void* xq,
+    float* sh_out,
+    int n_embd,
+    int n_ff,
+    int b
+) {
+    if (!rad_mtl_has_nax() || !prefill_i8_enabled() || b < 256 || n_ff != 512 || (n_embd & 127) != 0) return 1;
+    if (g_tp_q4.count(w_gate) == 0 || g_tp_q4.count(w_up) == 0 || g_tp_q4.count(w_down) == 0) return 1;
+    Xf16Slot* slot = find_xf16_slot_entry(xq);
+    if (!slot || !slot->xh) return 1;
+    void* xi8 = nullptr;
+    void* sx = nullptr;
+    ensure_slot_i8(s, slot, slot->xh, n_embd, b, xi8, sx);
+    if (!xi8 || !sx) return 1;
+    void* wg_i8 = nullptr; void* swg = nullptr;
+    void* wu_i8 = nullptr; void* swu = nullptr;
+    void* wd_i8 = nullptr; void* swd = nullptr;
+    if (!get_cached_q4_i8(s, w_gate, n_ff, n_embd, wg_i8, swg)) return 1;
+    if (!get_cached_q4_i8(s, w_up, n_ff, n_embd, wu_i8, swu)) return 1;
+    if (!get_cached_q4_i8(s, w_down, n_embd, n_ff, wd_i8, swd)) return 1;
+    size_t b_pad = (size_t)((b + 127) & ~127);
+    void* ai8 = grow_buf(g_sh_act_i8, g_sh_act_i8_cap, b_pad * (size_t)n_ff);
+    void* asx = grow_buf(g_sh_act_sx, g_sh_act_sx_cap, b_pad * 4u);
+    if (!ai8 || !asx) return 1;
+    GemmParams p_gu{n_ff, n_embd, b, 1.0f};
+    const void* gubufs[8] = {wg_i8, swg, wu_i8, swu, xi8, sx, ai8, asx};
+    static int sh_gu_bm32 = -1;
+    if (sh_gu_bm32 < 0) {
+        const char* e = getenv("RAD_SH_GU_BM32");
+        sh_gu_bm32 = (e && e[0] == '0') ? 0 : 1;
+    }
+    if (sh_gu_bm32 && b >= 1024) {
+        rad_mtl_dispatch(s, "mtl_nax_sh_gu_silu_i8_32x512", cdiv(b, 32), 1, 1, 256, 1, 1, gubufs, 8, &p_gu, sizeof(p_gu));
+    } else {
+        rad_mtl_dispatch(s, "mtl_nax_sh_gu_silu_i8_16x512", cdiv(b, 16), 1, 1, 256, 1, 1, gubufs, 8, &p_gu, sizeof(p_gu));
+    }
+    rad_mtl_clear_f16_out(sh_out);
+    GemmParams p_dn{n_embd, n_ff, b, 1.0f};
+    const void* dnbufs[5] = {wd_i8, ai8, sh_out, swd, asx};
+    static int sh_dn_f16 = -1;
+    if (sh_dn_f16 < 0) {
+        const char* e = getenv("RAD_SH_DN_F16");
+        sh_dn_f16 = (e && e[0] == '0') ? 0 : 1;
+    }
+    if (sh_dn_f16 && (n_embd & 127) == 0) {
+        if (b <= 768) {
+            rad_mtl_dispatch(s, "mtl_nax_gemm_i8_32x128_4sg_dyn_f16", cdiv(n_embd, 128), cdiv(b, 32), 1, 128, 1, 1, dnbufs, 5, &p_dn, sizeof(p_dn));
+        } else {
+            rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_nt_f16", 16, cdiv((int)(cdiv(n_embd, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, dnbufs, 5, &p_dn, sizeof(p_dn));
+        }
+        rad_mtl_mark_f16_out(sh_out);
+    } else {
+        if (b <= 768) {
+            rad_mtl_dispatch(s, "mtl_nax_gemm_i8_32x128_4sg_dyn", cdiv(n_embd, 128), cdiv(b, 32), 1, 128, 1, 1, dnbufs, 5, &p_dn, sizeof(p_dn));
+        } else {
+            rad_mtl_dispatch(s, "mtl_nax_gemm_i8_128x128_8sg_nt", 16, cdiv((int)(cdiv(n_embd, 128) * cdiv(b, 128)), 16), 1, 256, 1, 1, dnbufs, 5, &p_dn, sizeof(p_dn));
+        }
+    }
+    return 0;
 }
 }

@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -79,7 +80,19 @@ static id<MTLBuffer> g_dummy_buf = nil;
 static id<MTLBuffer> g_stage_buf = nil;
 static std::mutex g_stage_mtx;
 static size_t g_stage_off = 0;
-static constexpr size_t kStageBufSize = 2u * 1024u * 1024u;
+static constexpr size_t kStageBufSize = 16u * 1024u * 1024u;
+
+static inline uint32_t rad_mtl_cb_max_ops() {
+    static uint32_t cb_max_ops = 0u;
+    if (cb_max_ops == 0u) {
+        const char* ev = getenv("RAD_MTL_CB_MAX_OPS");
+        long v = ev ? strtol(ev, nullptr, 10) : 26L;
+        if (v < 16L) v = 16L;
+        if (v > 8192L) v = 8192L;
+        cb_max_ops = (uint32_t)v;
+    }
+    return cb_max_ops;
+}
 static int g_apple_family = 0;
 static int g_gpu_cores = 0;
 static int g_has_metal4 = 0;
@@ -91,6 +104,7 @@ static std::mutex g_streams_mtx;
 static std::vector<RadMtlStream*> g_streams;
 static std::mutex g_alloc_mtx;
 static std::map<uintptr_t, BufEntry> g_allocs;
+static std::unordered_map<uintptr_t, int> g_nocopy_refs;
 static std::atomic<uint64_t> g_alloc_gen{1};
 static std::mutex g_pso_mtx;
 static std::unordered_map<std::string, id<MTLComputePipelineState>> g_psos;
@@ -541,15 +555,7 @@ static void encode_op(RadMtlStream* st, const MtlOp& op) {
         e.first += 1;
         e.second += ms;
     } else if (!st->capturing) {
-        static uint32_t cb_max_ops = 0u;
-        if (cb_max_ops == 0u) {
-            const char* ev = getenv("RAD_MTL_CB_MAX_OPS");
-            long v = ev ? strtol(ev, nullptr, 10) : 512L;
-            if (v < 64L) v = 64L;
-            if (v > 8192L) v = 8192L;
-            cb_max_ops = (uint32_t)v;
-        }
-        if (++st->op_count >= cb_max_ops) {
+        if (++st->op_count >= rad_mtl_cb_max_ops()) {
             end_all_enc(st);
             id<MTLCommandBuffer> cb = st->cmd;
             st->cmd = nil;
@@ -680,9 +686,11 @@ void rad_mtl_dispatch_res(
         if (rb) rlist[nr++] = rb;
     }
     std::lock_guard<std::recursive_mutex> slk(st->mtx);
+    bool force_read_use = (res_write == 2);
+    bool is_write = (res_write == 1);
     bool skip_read_use = false;
     if (@available(macOS 15.0, *)) {
-        if (g_res_set != nil && !res_write && g_res_all_covered) {
+        if (g_res_set != nil && !is_write && !force_read_use && g_res_all_covered) {
             skip_read_use = true;
         }
     }
@@ -709,7 +717,7 @@ void rad_mtl_dispatch_res(
         op.tg_mem_bytes = 0;
         op.ind_buf = nil;
         op.ind_off = 0;
-        op.res_write = res_write;
+        op.res_write = is_write ? 1 : 0;
         if (nr > 0 && !skip_read_use) {
             op.res_bufs.reserve((size_t)cap_r);
             for (int i = 0; i < cap_r; ++i) {
@@ -742,9 +750,9 @@ void rad_mtl_dispatch_res(
         st->last_pso = pso;
     }
     if (nr > 0 && !skip_read_use) {
-        MTLResourceUsage u = res_write ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
+        MTLResourceUsage u = is_write ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
         [st->enc useResources:rlist count:(NSUInteger)nr usage:u];
-        if (res_write) {
+        if (is_write) {
             [st->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
     }
@@ -756,7 +764,7 @@ void rad_mtl_dispatch_res(
     }
     [st->enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
             threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
-    if (res_write) {
+    if (is_write) {
         [st->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
     if (g_profile == 1) {
@@ -774,7 +782,7 @@ void rad_mtl_dispatch_res(
             e.first += 1;
             e.second += ms;
         }
-    } else if (!st->capturing && ++st->op_count >= 2048u) {
+    } else if (!st->capturing && ++st->op_count >= rad_mtl_cb_max_ops()) {
         @autoreleasepool {
             end_all_enc(st);
             id<MTLCommandBuffer> cb = st->cmd;
@@ -831,7 +839,7 @@ void rad_mtl_dispatch_tgmem(
         }
         [st->enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
                 threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
-        if (++st->op_count >= 2048u) {
+        if (++st->op_count >= rad_mtl_cb_max_ops()) {
             @autoreleasepool {
                 end_all_enc(st);
                 id<MTLCommandBuffer> cb = st->cmd;
@@ -885,6 +893,63 @@ void rad_mtl_dispatch_indirect(
     if (tx == 0 || ty == 0 || tz == 0 || !indirect_buf) return;
     g_dispatch_gen.fetch_add(1, std::memory_order_relaxed);
     rad_mtl_init();
+    RadMtlStream* st = get_stream(stream);
+    __unsafe_unretained id<MTLComputePipelineState> pso = nil;
+    get_pso_fast(kernel_name, pso);
+    __unsafe_unretained id<MTLBuffer> rbufs[24];
+    NSUInteger roffs[24];
+    for (int i = 0; i < n_bufs; ++i) {
+        resolve_ptr_fast(bufs[i], rbufs[i], roffs[i]);
+    }
+    __unsafe_unretained id<MTLBuffer> ind_b = nil;
+    NSUInteger ind_base = 0;
+    resolve_ptr_fast(indirect_buf, ind_b, ind_base);
+    NSUInteger ind_off = ind_base + (NSUInteger)indirect_offset;
+    std::lock_guard<std::recursive_mutex> slk(st->mtx);
+    if (!st->capturing && g_profile != 1) {
+        static int ind_barrier = -1;
+        if (ind_barrier < 0) {
+            const char* e = getenv("RAD_MTL_IND_BARRIER");
+            ind_barrier = (e && e[0] == '1') ? 1 : 0;
+        }
+        if (st->last_ind_buf != ind_b) {
+            if (ind_barrier && st->enc && !st->blit_enc) {
+                [st->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            } else {
+                end_compute_enc(st);
+            }
+        }
+        if (st->blit_enc || !st->enc) {
+            @autoreleasepool { ensure_compute_enc(st); }
+        }
+        st->last_ind_buf = ind_b;
+        if (st->last_pso != pso) {
+            [st->enc setComputePipelineState:pso];
+            st->last_pso = pso;
+        }
+        if (n_bufs > 0) {
+            [st->enc setBuffers:rbufs offsets:roffs withRange:NSMakeRange(0, (NSUInteger)n_bufs)];
+        }
+        if (params && params_size > 0) {
+            [st->enc setBytes:params length:params_size atIndex:(NSUInteger)n_bufs];
+        }
+        [st->enc dispatchThreadgroupsWithIndirectBuffer:ind_b
+                                   indirectBufferOffset:ind_off
+                                  threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+        if (++st->op_count >= rad_mtl_cb_max_ops()) {
+            @autoreleasepool {
+                end_all_enc(st);
+                id<MTLCommandBuffer> cb = st->cmd;
+                st->cmd = nil;
+                st->op_count = 0;
+                if (cb) {
+                    st->last_committed = cb;
+                    [cb commit];
+                }
+            }
+        }
+        return;
+    }
     MtlOp op;
     op.kind = 0;
     op.name = kernel_name;
@@ -903,8 +968,6 @@ void rad_mtl_dispatch_indirect(
     NSUInteger base_off = 0;
     resolve_ptr(indirect_buf, op.ind_buf, base_off);
     op.ind_off = base_off + (NSUInteger)indirect_offset;
-    RadMtlStream* st = get_stream(stream);
-    std::lock_guard<std::recursive_mutex> slk(st->mtx);
     if (st->capturing && st->cap_graph) {
         st->cap_graph->ops.push_back(op);
         return;
@@ -1067,6 +1130,92 @@ int rad_mtl_mps_f16_gemm(hipStream_t stream, const void* w_f16, const void* x_f1
 
 extern "C" {
 
+int rad_mtl_register_nocopy(const void* ptr, size_t len) {
+    if (!ptr || len == 0) return -1;
+    rad_mtl_init();
+    size_t ps = (size_t)getpagesize();
+    if (ps == 0) ps = 16384u;
+    uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
+    uintptr_t p_base = raw & ~(uintptr_t)(ps - 1u);
+    uintptr_t p_end = (raw + len + ps - 1u) & ~(uintptr_t)(ps - 1u);
+    size_t p_len = (size_t)(p_end - p_base);
+    {
+        std::lock_guard<std::mutex> lk(g_alloc_mtx);
+        auto it = g_allocs.lower_bound(raw + 1u);
+        if (it != g_allocs.end() && it->second.base <= p_base && (it->second.base + it->second.len) >= p_end) {
+            g_nocopy_refs[it->second.base] += 1;
+            return 0;
+        }
+    }
+    @autoreleasepool {
+        id<MTLBuffer> buf = [g_dev newBufferWithBytesNoCopy:reinterpret_cast<void*>(p_base)
+                                                     length:(NSUInteger)p_len
+                                                    options:MTLResourceStorageModeShared
+                                                deallocator:nil];
+        if (!buf) return -1;
+        if (@available(macOS 15.0, *)) {
+            if (g_res_set != nil) {
+                std::lock_guard<std::mutex> rlk(g_res_mtx);
+                if (g_res_bytes + p_len <= g_res_limit) {
+                    [(id<MTLResidencySet>)g_res_set addAllocation:buf];
+                    g_res_bytes += p_len;
+                    g_res_dirty = true;
+                } else {
+                    g_res_all_covered = false;
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lk(g_alloc_mtx);
+        auto it = g_allocs.lower_bound(p_base + 1u);
+        if (it != g_allocs.end() && it->second.base <= p_base && (it->second.base + it->second.len) >= p_end) {
+            if (@available(macOS 15.0, *)) {
+                if (g_res_set != nil) {
+                    std::lock_guard<std::mutex> rlk(g_res_mtx);
+                    [(id<MTLResidencySet>)g_res_set removeAllocation:buf];
+                    if (g_res_bytes >= p_len) g_res_bytes -= p_len;
+                    else g_res_bytes = 0;
+                    g_res_dirty = true;
+                }
+            }
+            g_nocopy_refs[it->second.base] += 1;
+            return 0;
+        }
+        g_allocs.emplace(p_base + p_len, BufEntry{p_base, p_len, buf});
+        g_nocopy_refs[p_base] = 1;
+        g_alloc_gen.fetch_add(1, std::memory_order_release);
+        return 0;
+    }
+}
+
+void rad_mtl_unregister_nocopy(const void* ptr) {
+    if (!ptr) return;
+    size_t ps = (size_t)getpagesize();
+    if (ps == 0) ps = 16384u;
+    uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
+    uintptr_t p_base = raw & ~(uintptr_t)(ps - 1u);
+    sync_all_streams();
+    std::lock_guard<std::mutex> lk(g_alloc_mtx);
+    auto it = g_allocs.lower_bound(p_base + 1u);
+    if (it != g_allocs.end() && it->second.base == p_base) {
+        auto rit = g_nocopy_refs.find(p_base);
+        if (rit != g_nocopy_refs.end()) {
+            if (--rit->second > 0) return;
+            g_nocopy_refs.erase(rit);
+        }
+        if (@available(macOS 15.0, *)) {
+            if (g_res_set != nil) {
+                std::lock_guard<std::mutex> rlk(g_res_mtx);
+                [(id<MTLResidencySet>)g_res_set removeAllocation:it->second.buf];
+                if (g_res_bytes >= it->second.len) g_res_bytes -= it->second.len;
+                else g_res_bytes = 0;
+                g_res_dirty = true;
+            }
+        }
+        g_allocs.erase(it);
+        g_alloc_gen.fetch_add(1, std::memory_order_release);
+    }
+}
+
 int hipMalloc(void** ptr, size_t size) {
     rad_mtl_init();
     size_t alloc_sz = size < 64 ? 64 : ((size + 15) & ~(size_t)15);
@@ -1147,7 +1296,7 @@ int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind, hipStream_
     }
     rad_mtl_init();
     RadMtlStream* st = get_stream(stream);
-    if (kind == 1 && size <= 65536) {
+    if (kind == 1 && size <= 1048576u) {
         id<MTLBuffer> dst_buf = nil;
         NSUInteger dst_off = 0;
         if (try_resolve_ptr(dst, dst_buf, dst_off)) {

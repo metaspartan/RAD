@@ -8,6 +8,43 @@ use crate::weights::{dev_alloc, GpuLinear, LinearFormat, WeightSource};
 
 #[cfg(target_os = "macos")]
 extern "C" {
+    fn rad_mtl_shared_mlp_i8(
+        stream: HipStream,
+        w_gate: *const u8,
+        w_up: *const u8,
+        w_down: *const u8,
+        xq: *const core::ffi::c_void,
+        sh_out: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        b: i32,
+    ) -> i32;
+    fn rad_mtl_hc_ring_prefill(
+        stream: HipStream,
+        mode: i32,
+        norm_in: *const f32,
+        gate_w: *const f32,
+        delta_or_sh: *const f32,
+        moe_accum: *const f32,
+        streams: *mut f32,
+        inject_g: *mut f32,
+        w_norm: *const f32,
+        w_down: *const u8,
+        down_is_q8: i32,
+        down_n_out: i32,
+        low_rank: i32,
+        w_up: *const u8,
+        up_is_q8: i32,
+        norm_buf: *mut f32,
+        mix_buf: *mut core::ffi::c_void,
+        dst: *mut f32,
+        q8_out: *mut core::ffi::c_void,
+        n_embd: i32,
+        hc_mult: i32,
+        b: i32,
+        eps: f32,
+        skip_f32_dst: i32,
+    ) -> i32;
     fn rad_mtl_hc_fold_post_attn_q4_b14(
         stream: HipStream,
         streams: *mut f32,
@@ -801,30 +838,62 @@ impl HcState {
                 && sub.up.bias.is_none()
             {
                 let rc = unsafe {
-                    ops_ext::rad_llm_hc_ring_prefill(
-                        s,
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        delta.ptr as *const f32,
-                        std::ptr::null(),
-                        self.streams.ptr as *mut f32,
-                        self.inject_g_buf.ptr as *mut f32,
-                        sub.norm.ptr as *const f32,
-                        sub.down.w.ptr as *const u8,
-                        if sub.down.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
-                        sub.down.n_out as i32,
-                        sub.low_rank as i32,
-                        sub.up.w.ptr as *const u8,
-                        if sub.up.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
-                        norm_out.ptr as *mut f32,
-                        xq_ptr,
-                        self.n_embd as i32,
-                        self.hc_mult as i32,
-                        b as i32,
-                        rms_eps,
-                        if skip_f32_dst { 1 } else { 0 },
-                    )
+                    #[cfg(target_os = "macos")]
+                    {
+                        rad_mtl_hc_ring_prefill(
+                            s,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            delta.ptr as *const f32,
+                            std::ptr::null(),
+                            self.streams.ptr as *mut f32,
+                            self.inject_g_buf.ptr as *mut f32,
+                            sub.norm.ptr as *const f32,
+                            sub.down.w.ptr as *const u8,
+                            if sub.down.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
+                            sub.down.n_out as i32,
+                            sub.low_rank as i32,
+                            sub.up.w.ptr as *const u8,
+                            if sub.up.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
+                            self.norm_buf.ptr as *mut f32,
+                            self.mix_buf.ptr,
+                            norm_out.ptr as *mut f32,
+                            xq_ptr,
+                            self.n_embd as i32,
+                            self.hc_mult as i32,
+                            b as i32,
+                            rms_eps,
+                            if skip_f32_dst { 1 } else { 0 },
+                        )
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        ops_ext::rad_llm_hc_ring_prefill(
+                            s,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            delta.ptr as *const f32,
+                            std::ptr::null(),
+                            self.streams.ptr as *mut f32,
+                            self.inject_g_buf.ptr as *mut f32,
+                            sub.norm.ptr as *const f32,
+                            sub.down.w.ptr as *const u8,
+                            if sub.down.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
+                            sub.down.n_out as i32,
+                            sub.low_rank as i32,
+                            sub.up.w.ptr as *const u8,
+                            if sub.up.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
+                            norm_out.ptr as *mut f32,
+                            xq_ptr,
+                            self.n_embd as i32,
+                            self.hc_mult as i32,
+                            b as i32,
+                            rms_eps,
+                            if skip_f32_dst { 1 } else { 0 },
+                        )
+                    }
                 };
                 if rc == 0 {
                     return Ok(true);
@@ -973,30 +1042,62 @@ impl HcState {
             return false;
         }
         unsafe {
-            ops_ext::rad_llm_hc_ring_prefill(
-                s,
-                1,
-                norm_buf.ptr as *const f32,
-                gate_w.ptr as *const f32,
-                sh_out.ptr as *const f32,
-                moe_accum.ptr as *const f32,
-                self.streams.ptr as *mut f32,
-                self.inject_g_buf.ptr as *mut f32,
-                next_sub.norm.ptr as *const f32,
-                next_sub.down.w.ptr as *const u8,
-                if next_sub.down.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
-                next_sub.down.n_out as i32,
-                next_sub.low_rank as i32,
-                next_sub.up.w.ptr as *const u8,
-                if next_sub.up.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
-                norm_buf.ptr as *mut f32,
-                xq_ptr,
-                self.n_embd as i32,
-                self.hc_mult as i32,
-                b as i32,
-                rms_eps,
-                if skip_f32_dst { 1 } else { 0 },
-            ) == 0
+            #[cfg(target_os = "macos")]
+            {
+                rad_mtl_hc_ring_prefill(
+                    s,
+                    1,
+                    norm_buf.ptr as *const f32,
+                    gate_w.ptr as *const f32,
+                    sh_out.ptr as *const f32,
+                    moe_accum.ptr as *const f32,
+                    self.streams.ptr as *mut f32,
+                    self.inject_g_buf.ptr as *mut f32,
+                    next_sub.norm.ptr as *const f32,
+                    next_sub.down.w.ptr as *const u8,
+                    if next_sub.down.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
+                    next_sub.down.n_out as i32,
+                    next_sub.low_rank as i32,
+                    next_sub.up.w.ptr as *const u8,
+                    if next_sub.up.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
+                    self.norm_buf.ptr as *mut f32,
+                    self.mix_buf.ptr,
+                    norm_buf.ptr as *mut f32,
+                    xq_ptr,
+                    self.n_embd as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                    rms_eps,
+                    if skip_f32_dst { 1 } else { 0 },
+                ) == 0
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                ops_ext::rad_llm_hc_ring_prefill(
+                    s,
+                    1,
+                    norm_buf.ptr as *const f32,
+                    gate_w.ptr as *const f32,
+                    sh_out.ptr as *const f32,
+                    moe_accum.ptr as *const f32,
+                    self.streams.ptr as *mut f32,
+                    self.inject_g_buf.ptr as *mut f32,
+                    next_sub.norm.ptr as *const f32,
+                    next_sub.down.w.ptr as *const u8,
+                    if next_sub.down.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
+                    next_sub.down.n_out as i32,
+                    next_sub.low_rank as i32,
+                    next_sub.up.w.ptr as *const u8,
+                    if next_sub.up.fmt == LinearFormat::Q8_0 { 1 } else { 0 },
+                    norm_buf.ptr as *mut f32,
+                    xq_ptr,
+                    self.n_embd as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                    rms_eps,
+                    if skip_f32_dst { 1 } else { 0 },
+                ) == 0
+            }
         }
     }
 
@@ -2348,7 +2449,7 @@ fn run_stacked_moe_routed_ex(
                 let sh = moe.shared.as_ref()?;
                 let max_sh_b = if cfg!(target_os = "macos") { 16 } else { 191 };
                 #[cfg(target_os = "macos")]
-                if !mtl_moe_sh_enabled() {
+                if !mtl_moe_sh_enabled() || std::env::var("RAD_MTL_MOE_GRP_SH").map(|v| v != "1").unwrap_or(true) {
                     return None;
                 }
                 if b >= 2
@@ -2703,7 +2804,46 @@ pub fn try_ane_moe_shared_overlap(
             .unwrap_or(compact_nax)
     });
     let min_b = if compact_nax { 128 } else { 256 };
-    if !en || b < min_b || has_hadamard || act_i != 0 {
+    if !en {
+        static FUSED_SH_I8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let sh_en = *FUSED_SH_I8.get_or_init(|| {
+            std::env::var("RAD_FUSED_SH_I8").map(|v| v != "0").unwrap_or(true)
+        });
+        if sh_en && xq_ready && b >= 256 && !has_hadamard && act_i == 0 {
+            if let Some(ref sh) = moe.shared {
+                if sh.w_gate.bias.is_none()
+                    && sh.w_up.bias.is_none()
+                    && sh.w_down.bias.is_none()
+                    && sh.w_gate.fmt == LinearFormat::Q4_0
+                    && sh.w_up.fmt == LinearFormat::Q4_0
+                    && sh.w_down.fmt == LinearFormat::Q4_0
+                    && sh.w_gate.n_out == 512
+                    && sh.w_up.n_out == 512
+                    && sh.w_down.n_in == 512
+                    && sh.w_down.n_out == cfg.n_embd
+                {
+                    let rc = unsafe {
+                        rad_mtl_shared_mlp_i8(
+                            s,
+                            sh.w_gate.w.ptr as *const u8,
+                            sh.w_up.w.ptr as *const u8,
+                            sh.w_down.w.ptr as *const u8,
+                            xq_buf.ptr,
+                            proj_out.ptr as *mut f32,
+                            cfg.n_embd as i32,
+                            512,
+                            b as i32,
+                        )
+                    };
+                    if rc == 0 {
+                        return Ok((false, true));
+                    }
+                }
+            }
+        }
+        return Ok((false, false));
+    }
+    if b < min_b || has_hadamard || act_i != 0 {
         return Ok((false, false));
     }
     let Some(ref sh) = moe.shared else {

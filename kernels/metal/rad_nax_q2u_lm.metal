@@ -29,6 +29,10 @@ struct Q2uF16RescoreParams {
     float top_p;
     float min_p;
     ulong seed;
+    int has_row_err;
+    int has_draft_toks;
+    int vocab_n;
+    int pad;
 };
 
 inline int nax_q2u_level(float w, float sh) {
@@ -36,7 +40,7 @@ inline int nax_q2u_level(float w, float sh) {
     return lv < 0 ? 0 : (lv > 3 ? 3 : lv);
 }
 
-inline void nax_q2u_pack_one_blk(const device uchar* bp, thread uchar lv[32], thread half& out_d) {
+inline void nax_q2u_pack_one_blk(const device uchar* bp, thread uchar lv[32], thread half& out_d, thread float& out_err_sq) {
     ushort dh_bits = ushort(bp[0]) | (ushort(bp[1]) << 8);
     float d8 = float(as_type<half>(dh_bits));
     float w[32];
@@ -82,12 +86,22 @@ inline void nax_q2u_pack_one_blk(const device uchar* bp, thread uchar lv[32], th
         hs = half(sh * sqrt(ww / wr));
     }
     out_d = hs;
+    half md = hs * half(-1.5h);
+    float esq = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        float deq = float(fma(half(lv[i]), hs, md));
+        float diff = w[i] - deq;
+        esq = fma(diff, diff, esq);
+    }
+    out_err_sq = esq;
 }
 
 kernel void mtl_nax_q8_0_to_q2u_tp(
     const device uchar* src [[buffer(0)]],
     device uchar* dst [[buffer(1)]],
-    constant Q2uTpPackParams& p [[buffer(2)]],
+    device float* row_err [[buffer(2)]],
+    constant Q2uTpPackParams& p [[buffer(3)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tpg [[threads_per_threadgroup]]
@@ -100,6 +114,8 @@ kernel void mtl_nax_q8_0_to_q2u_tp(
     ulong tile_bytes = ulong(nblk) * 320ul;
     device uchar* tbase = dst + ulong(n_tile) * tile_bytes;
     int total = nblk * 16;
+    float err0 = 0.0f;
+    float err1 = 0.0f;
     for (int idx = int(tid); idx < total; idx += int(tpg)) {
         int b = idx >> 4;
         int pair = (idx >> 3) & 1;
@@ -110,13 +126,17 @@ kernel void mtl_nax_q8_0_to_q2u_tp(
         uchar lv1[32];
         half d0 = 0.0h;
         half d1 = 0.0h;
+        float e0 = 0.0f;
+        float e1 = 0.0f;
         if (r0 < p.n) {
-            nax_q2u_pack_one_blk(src + ulong(r0) * src_rb + ulong(b) * 34ul, lv0, d0);
+            nax_q2u_pack_one_blk(src + ulong(r0) * src_rb + ulong(b) * 34ul, lv0, d0, e0);
+            err0 += e0;
         } else {
             for (int i = 0; i < 32; ++i) lv0[i] = 0;
         }
         if (r1 < p.n) {
-            nax_q2u_pack_one_blk(src + ulong(r1) * src_rb + ulong(b) * 34ul, lv1, d1);
+            nax_q2u_pack_one_blk(src + ulong(r1) * src_rb + ulong(b) * 34ul, lv1, d1, e1);
+            err1 += e1;
         } else {
             for (int i = 0; i < 32; ++i) lv1[i] = 0;
         }
@@ -138,6 +158,25 @@ kernel void mtl_nax_q8_0_to_q2u_tp(
             }
             uint ln = nax_tp_lane_of(cx, cy);
             qp[ln * 2u + uint(pair)] = w;
+        }
+    }
+    threadgroup float sm_err[8][32];
+    int grp = int(tid >> 4);
+    int l16 = int(tid & 15u);
+    int pair_f = (l16 >> 3) & 1;
+    int cy_f = l16 & 7;
+    sm_err[grp][pair_f * 16 + cy_f] = err0;
+    sm_err[grp][pair_f * 16 + cy_f + 8] = err1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float tot_e = 0.0f;
+        for (int g = 0; g < 8; ++g) tot_e += sm_err[g][tid];
+        int r = row_base + int(tid);
+        float er = (r < p.n) ? (sqrt(tot_e) * 1.01f + 1e-4f) : 0.0f;
+        if (r < p.n) row_err[r] = er;
+        float tmax = simd_max(er);
+        if (tid == 0u) {
+            atomic_fetch_max_explicit(reinterpret_cast<device atomic_uint*>(&row_err[p.n]), as_type<uint>(tmax), memory_order_relaxed);
         }
     }
 }
@@ -689,7 +728,9 @@ kernel void mtl_nax_q2u_rescore_exact_f16(
     const device int* sub_ids [[buffer(6)]],
     device int* tok_out [[buffer(7)]],
     device float* conf_out [[buffer(8)]],
-    constant Q2uF16RescoreParams& p [[buffer(9)]],
+    const device float* row_err [[buffer(9)]],
+    const device int* draft_toks [[buffer(10)]],
+    constant Q2uF16RescoreParams& p [[buffer(11)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
@@ -700,7 +741,12 @@ kernel void mtl_nax_q2u_rescore_exact_f16(
     threadgroup float sm_red[8];
     threadgroup int sm_wid[8];
     threadgroup float sm_gmax;
+    threadgroup int sm_gmax_ti;
     threadgroup float sm_gsum;
+    threadgroup float sm_xnorm;
+    threadgroup float sm_seed_bar;
+    threadgroup int sm_seed_id;
+    threadgroup int sm_seed2_id;
     threadgroup atomic_uint sm_hist[256];
     threadgroup int sm_cut_bin;
     threadgroup atomic_uint sm_cnt;
@@ -710,39 +756,215 @@ kernel void mtl_nax_q2u_rescore_exact_f16(
     const device float* tm_p = tile_max + ulong(m) * ulong(p.n_tiles);
     const device float* ts_p = tile_sum + ulong(m) * ulong(p.n_tiles);
     float lmax = -1e30f;
+    int lti = 0;
     for (int ti = int(tid); ti < p.n_tiles; ti += 256) {
-        lmax = max(lmax, tm_p[ti]);
+        float tv = tm_p[ti];
+        if (tv > lmax) {
+            lmax = tv;
+            lti = ti;
+        }
     }
-    lmax = simd_max(lmax);
-    if (lane == 0) sm_red[wid] = lmax;
+    #pragma unroll
+    for (ushort off = 16; off > 0; off >>= 1) {
+        float ov = simd_shuffle_xor(lmax, off);
+        int oi = simd_shuffle_xor(lti, off);
+        if (ov > lmax || (ov == lmax && oi < lti)) {
+            lmax = ov;
+            lti = oi;
+        }
+    }
+    if (lane == 0) {
+        sm_red[wid] = lmax;
+        sm_wid[wid] = lti;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (wid == 0) {
         float v = (lane < 8) ? sm_red[lane] : -1e30f;
-        v = simd_max(v);
-        if (lane == 0) sm_gmax = v;
+        int vi = (lane < 8) ? sm_wid[lane] : 0;
+        #pragma unroll
+        for (ushort off = 4; off > 0; off >>= 1) {
+            float ov = simd_shuffle_xor(v, off);
+            int oi = simd_shuffle_xor(vi, off);
+            if (ov > v || (ov == v && oi < vi)) {
+                v = ov;
+                vi = oi;
+            }
+        }
+        if (lane == 0) {
+            sm_gmax = v;
+            sm_gmax_ti = vi;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float gmax = sm_gmax;
 
-    float lsum = 0.0f;
-    for (int ti = int(tid); ti < p.n_tiles; ti += 256) {
-        lsum += ts_p[ti] * exp(tm_p[ti] - gmax);
+    if (p.has_conf != 0) {
+        float lsum = 0.0f;
+        for (int ti = int(tid); ti < p.n_tiles; ti += 256) {
+            lsum += ts_p[ti] * exp(tm_p[ti] - gmax);
+        }
+        lsum = simd_sum(lsum);
+        if (lane == 0) sm_red[wid] = lsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (wid == 0) {
+            float v = (lane < 8) ? sm_red[lane] : 0.0f;
+            v = simd_sum(v);
+            if (lane == 0) sm_gsum = v;
+        }
+    } else if (tid == 0) {
+        sm_gsum = 1.0f;
     }
-    lsum = simd_sum(lsum);
-    if (lane == 0) sm_red[wid] = lsum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (wid == 0) {
-        float v = (lane < 8) ? sm_red[lane] : 0.0f;
-        v = simd_sum(v);
-        if (lane == 0) sm_gsum = v;
-    }
-    atomic_store_explicit(&sm_hist[tid], 0u, memory_order_relaxed);
-    if (tid == 0) atomic_store_explicit(&sm_cnt, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int n_cands_in = p.n_tiles * 2;
     const device float* cs_p = cand_scores + ulong(m) * ulong(n_cands_in);
     const device int* ci_p = cand_ids + ulong(m) * ulong(n_cands_in);
+    ulong q8_rb = ulong(p.nblk) * 34ul;
+    const device half4* xrow = reinterpret_cast<const device half4*>(Xh + ulong(m) * ulong(p.nblk) * 32ul);
+
+    bool use_exact_bar = (p.has_row_err != 0 && p.temp <= 1e-5f && p.top_k != -16);
+    if (use_exact_bar) {
+        int top_rid = ci_p[sm_gmax_ti * 2];
+        int seed1 = p.has_sub_ids ? sub_ids[top_rid] : top_rid;
+        int seed2 = -1;
+        if (p.has_draft_toks != 0) {
+            int dt = draft_toks[m];
+            if (dt >= 0 && dt < p.vocab_n && dt != seed1) seed2 = dt;
+        }
+        float xsq = 0.0f;
+        int n_h4 = p.nblk * 8;
+        for (int j = int(tid); j < n_h4; j += 256) {
+            float4 xv = float4(xrow[j]);
+            xsq += dot(xv, xv);
+        }
+        xsq = simd_sum(xsq);
+        if (lane == 0) sm_red[wid] = xsq;
+        float s1_val = -1e30f;
+        float s2_val = -1e30f;
+        if (wid == 0) {
+            const device uchar* rp1 = w_exact_q8 + ulong(seed1) * q8_rb;
+            float acc = 0.0f;
+            for (int bi = lane; bi < p.nblk; bi += 32) {
+                acc += nax_q2u_dot_exact_q8_f16_blk(rp1 + ulong(bi) * 34ul, xrow + ulong(bi) * 8ul);
+            }
+            s1_val = simd_sum(acc);
+        } else if (wid == 1 && seed2 >= 0) {
+            const device uchar* rp2 = w_exact_q8 + ulong(seed2) * q8_rb;
+            float acc = 0.0f;
+            for (int bi = lane; bi < p.nblk; bi += 32) {
+                acc += nax_q2u_dot_exact_q8_f16_blk(rp2 + ulong(bi) * 34ul, xrow + ulong(bi) * 8ul);
+            }
+            s2_val = simd_sum(acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (wid == 0 && lane == 0) {
+            float tot_xsq = 0.0f;
+            for (int w = 0; w < 8; ++w) tot_xsq += sm_red[w];
+            sm_xnorm = sqrt(tot_xsq);
+            sm_seed_bar = s1_val;
+            sm_seed_id = seed1;
+            sm_seed2_id = seed2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (wid == 1 && lane == 0 && seed2 >= 0) {
+            if (s2_val > sm_seed_bar || (s2_val == sm_seed_bar && seed2 < sm_seed_id)) {
+                sm_seed_bar = s2_val;
+                sm_seed_id = seed2;
+            }
+        }
+        if (tid == 0) atomic_store_explicit(&sm_cnt, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float x_norm = sm_xnorm;
+        float best_bar = sm_seed_bar;
+        int best_id = sm_seed_id;
+        int skip1 = seed1;
+        int skip2 = sm_seed2_id;
+        float max_eb = row_err[p.vocab_n] * x_norm;
+        float fast_cut = best_bar - max_eb;
+
+        for (int i = int(tid); i < n_cands_in; i += 256) {
+            float sc = cs_p[i];
+            if (sc < fast_cut || sc <= -1e20f) continue;
+            int rid = ci_p[i];
+            int gid = p.has_sub_ids ? sub_ids[rid] : rid;
+            if (gid == skip1 || gid == skip2) continue;
+            if (sc + row_err[gid] * x_norm < best_bar) continue;
+            uint dst = atomic_fetch_add_explicit(&sm_cnt, 1u, memory_order_relaxed);
+            if (dst < 512u) sm_cands[dst] = gid;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int n_surv = int(atomic_load_explicit(&sm_cnt, memory_order_relaxed));
+        if (n_surv == 0) {
+            if (tid == 0) {
+                tok_out[m] = best_id;
+                if (p.has_conf) {
+                    float fv = (p.softcap > 0.0f) ? (p.softcap * tanh(best_bar / p.softcap)) : best_bar;
+                    float pr = exp(fv - gmax) / max(sm_gsum, 1e-12f);
+                    conf_out[m] = clamp(pr, 0.0f, 1.0f);
+                }
+            }
+            return;
+        }
+        if (n_surv <= p.target_m && n_surv <= 512) {
+            for (int ci = wid; ci < n_surv; ci += 8) {
+                int row = sm_cands[ci];
+                const device uchar* rp = w_exact_q8 + ulong(row) * q8_rb;
+                float acc = 0.0f;
+                for (int bi = lane; bi < p.nblk; bi += 32) {
+                    acc += nax_q2u_dot_exact_q8_f16_blk(rp + ulong(bi) * 34ul, xrow + ulong(bi) * 8ul);
+                }
+                float val = simd_sum(acc);
+                if (lane == 0) sm_exact[ci] = val;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float bval = best_bar;
+            int bid = best_id;
+            for (int ci = int(tid); ci < n_surv; ci += 256) {
+                float v = sm_exact[ci];
+                int rid = sm_cands[ci];
+                if (v > bval || (v == bval && rid < bid)) {
+                    bval = v;
+                    bid = rid;
+                }
+            }
+            #pragma unroll
+            for (ushort off = 16; off > 0; off >>= 1) {
+                float ov = simd_shuffle_xor(bval, off);
+                int oi = simd_shuffle_xor(bid, off);
+                if (ov > bval || (ov == bval && oi < bid)) {
+                    bval = ov;
+                    bid = oi;
+                }
+            }
+            if (lane == 0) {
+                sm_red[wid] = bval;
+                sm_wid[wid] = bid;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float fv = sm_red[0];
+                int fi = sm_wid[0];
+                for (int w = 1; w < 8; ++w) {
+                    if (sm_red[w] > fv || (sm_red[w] == fv && sm_wid[w] < fi)) {
+                        fv = sm_red[w];
+                        fi = sm_wid[w];
+                    }
+                }
+                tok_out[m] = fi;
+                if (p.has_conf) {
+                    float fvc = (p.softcap > 0.0f) ? (p.softcap * tanh(fv / p.softcap)) : fv;
+                    float pr = exp(fvc - gmax) / max(sm_gsum, 1e-12f);
+                    conf_out[m] = clamp(pr, 0.0f, 1.0f);
+                }
+            }
+            return;
+        }
+    }
+
+    atomic_store_explicit(&sm_hist[tid], 0u, memory_order_relaxed);
+    if (tid == 0) atomic_store_explicit(&sm_cnt, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     for (int i = int(tid); i < n_cands_in; i += 256) {
         float sc = cs_p[i];
         int bin = (sc > -1e20f) ? int((gmax - sc) * 8.0f) : 255;
@@ -809,8 +1031,6 @@ kernel void mtl_nax_q2u_rescore_exact_f16(
         return;
     }
 
-    ulong q8_rb = ulong(p.nblk) * 34ul;
-    const device half4* xrow = reinterpret_cast<const device half4*>(Xh + ulong(m) * ulong(p.nblk) * 32ul);
     for (int ci = wid; ci < n_cand; ci += 8) {
         int row = sm_cands[ci];
         const device uchar* rp = w_exact_q8 + ulong(row) * q8_rb;

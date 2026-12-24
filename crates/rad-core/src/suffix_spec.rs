@@ -755,6 +755,10 @@ impl SuffixIndex {
         }
     }
 
+    pub fn match_local_with_len(&self, max_len: usize) -> Option<(usize, Vec<i32>)> {
+        self.match_local(max_len)
+    }
+
     pub fn observe_short_verdict(&mut self, accepted: usize) {
         if accepted == 0 {
             self.short_misses += 1;
