@@ -29,7 +29,7 @@ impl MtpDraftVocab {
 
     pub fn try_new_with_prefix(target: &StandardLlm, prefix_req: usize) -> Result<Option<Self>> {
         let vocab_size = target.cfg.vocab_size;
-        if vocab_size != 248_320 || !target.can_screen_lm_head(1) {
+        if vocab_size < 65_536 || !target.can_screen_lm_head(1) {
             return Ok(None);
         }
         let prefix_len = prefix_req.min(vocab_size);
@@ -39,17 +39,19 @@ impl MtpDraftVocab {
             in_subset[tid] = 1;
             ids.push(tid as i32);
         }
-        for (bi, &byte) in QWEN4_DRAFT_BITS.iter().enumerate() {
-            if byte == 0 {
-                continue;
-            }
-            let base = bi * 8;
-            for bit in 0..8 {
-                if (byte & (1u8 << bit)) != 0 {
-                    let tid = base + bit;
-                    if tid < vocab_size && in_subset[tid] == 0 {
-                        in_subset[tid] = 1;
-                        ids.push(tid as i32);
+        if vocab_size == 248_320 {
+            for (bi, &byte) in QWEN4_DRAFT_BITS.iter().enumerate() {
+                if byte == 0 {
+                    continue;
+                }
+                let base = bi * 8;
+                for bit in 0..8 {
+                    if (byte & (1u8 << bit)) != 0 {
+                        let tid = base + bit;
+                        if tid < vocab_size && in_subset[tid] == 0 {
+                            in_subset[tid] = 1;
+                            ids.push(tid as i32);
+                        }
                     }
                 }
             }

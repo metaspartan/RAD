@@ -10,6 +10,52 @@ inline uint2 nax_f16_walk16(uint at, uint gx, uint gy) {
     return uint2(i / h, blk * S + i % h);
 }
 
+inline uint2 nax_f16_band2(uint at, uint gx, uint gy) {
+    uint band_tiles = 2u * gy;
+    uint first = (at / band_tiles) * 2u;
+    uint width = min(2u, gx - first);
+    uint j = at - first * gy;
+    return uint2(first + (j % width), j / width);
+}
+
+static inline float qwen4_nax_lane_sum4(float a0, float a1, float a2, float a3, uint lane) {
+    bool o1 = (lane & 1u) != 0u;
+    float s01 = (o1 ? a1 : a0) + simd_shuffle_xor(o1 ? a0 : a1, 1u);
+    float s23 = (o1 ? a3 : a2) + simd_shuffle_xor(o1 ? a2 : a3, 1u);
+    bool o2 = (lane & 2u) != 0u;
+    float s = (o2 ? s23 : s01) + simd_shuffle_xor(o2 ? s01 : s23, 2u);
+    s += simd_shuffle_xor(s, 4u);
+    s += simd_shuffle_xor(s, 8u);
+    s += simd_shuffle_xor(s, 16u);
+    return s;
+}
+
+static inline float qwen4_nax_lane_sum8(float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7, uint lane) {
+    bool o1 = (lane & 1u) != 0u;
+    float s01 = (o1 ? a1 : a0) + simd_shuffle_xor(o1 ? a0 : a1, 1u);
+    float s23 = (o1 ? a3 : a2) + simd_shuffle_xor(o1 ? a2 : a3, 1u);
+    float s45 = (o1 ? a5 : a4) + simd_shuffle_xor(o1 ? a4 : a5, 1u);
+    float s67 = (o1 ? a7 : a6) + simd_shuffle_xor(o1 ? a6 : a7, 1u);
+    bool o2 = (lane & 2u) != 0u;
+    float s03 = (o2 ? s23 : s01) + simd_shuffle_xor(o2 ? s01 : s23, 2u);
+    float s47 = (o2 ? s67 : s45) + simd_shuffle_xor(o2 ? s45 : s67, 2u);
+    bool o4 = (lane & 4u) != 0u;
+    float s = (o4 ? s47 : s03) + simd_shuffle_xor(o4 ? s03 : s47, 4u);
+    s += simd_shuffle_xor(s, 8u);
+    s += simd_shuffle_xor(s, 16u);
+    return s;
+}
+
+static inline float4 q4_magic_nib_f4(uint w) {
+    uint4 u = uint4(w & 0xFu, (w >> 8) & 0xFu, (w >> 16) & 0xFu, (w >> 24) & 0xFu);
+    return as_type<float4>(u | 0x4B000000u) - 8388616.0f;
+}
+
+static inline half4 q4_magic_nib_h4(uint w) {
+    ushort4 u = ushort4(ushort(w & 0xFu), ushort((w >> 8) & 0xFu), ushort((w >> 16) & 0xFu), ushort((w >> 24) & 0xFu));
+    return as_type<half4>(u | ushort4(0x6400u)) - half4(1024.0h);
+}
+
 kernel void mtl_nax_f32_to_f16(
     const device float* src [[buffer(0)]],
     device half* dst [[buffer(1)]],
@@ -120,8 +166,13 @@ kernel void mtl_nax_gemm_f16_pf64(
     constant GemmParams& p [[buffer(3)]],
     uint2 tgid [[threadgroup_position_in_grid]]
 ) {
-    int n0 = int(tgid.x) * 64;
-    int m0 = int(tgid.y) * 64;
+    uint gx = uint((p.n + 63) >> 6);
+    uint gy = uint((p.B + 63) >> 6);
+    uint at = tgid.y * gx + tgid.x;
+    if (at >= gx * gy) return;
+    uint2 tile = nax_f16_band2(at, gx, gy);
+    int n0 = int(tile.x) * 64;
+    int m0 = int(tile.y) * 64;
     if (m0 >= p.B || n0 >= p.n) return;
     tensor<device half, dextents<int, 2>, tensor_inline> tA(X, dextents<int, 2>(p.k, p.B));
     tensor<device half, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.k, p.n));
@@ -155,8 +206,13 @@ kernel void mtl_nax_gemm_f16_pf32(
     constant GemmParams& p [[buffer(3)]],
     uint2 tgid [[threadgroup_position_in_grid]]
 ) {
-    int n0 = int(tgid.x) * 32;
-    int m0 = int(tgid.y) * 32;
+    uint gx = uint((p.n + 31) >> 5);
+    uint gy = uint((p.B + 31) >> 5);
+    uint at = tgid.y * gx + tgid.x;
+    if (at >= gx * gy) return;
+    uint2 tile = nax_f16_band2(at, gx, gy);
+    int n0 = int(tile.x) * 32;
+    int m0 = int(tile.y) * 32;
     if (m0 >= p.B || n0 >= p.n) return;
     tensor<device half, dextents<int, 2>, tensor_inline> tA(X, dextents<int, 2>(p.k, p.B));
     tensor<device half, dextents<int, 2>, tensor_inline> tB(W, dextents<int, 2>(p.k, p.n));
@@ -196,7 +252,7 @@ kernel void mtl_nax_gemm_q4_0_f16(
     uint gy = uint((p.B + 63) / 64);
     uint at = tgid.y * 16u + tgid.x;
     if (at >= gx * gy) return;
-    uint2 tile = nax_f16_walk16(at, gx, gy);
+    uint2 tile = nax_f16_band2(at, gx, gy);
 
     int m0 = int(tile.y) * 64 + int(sg >> 1) * 32;
     int n0 = int(tile.x) * 64 + int(sg & 1) * 32;
@@ -1599,7 +1655,7 @@ kernel void mtl_nax_gemm_q4_0_tp_f16_pf(
     uint gy = uint((p.B + 63) >> 6);
     uint at = tgid.y * 16u + tgid.x;
     if (at >= gx * gy) return;
-    uint2 tile = nax_f16_walk16(at, gx, gy);
+    uint2 tile = nax_f16_band2(at, gx, gy);
     int m_sg = int(sg >> 1);
     int n_sg = int(sg & 1);
     int m0 = int(tile.y) * 64 + m_sg * 32;
@@ -1733,7 +1789,7 @@ kernel void mtl_nax_gemm_f16_pf64_w(
     uint gy = uint((p.B + 63) >> 6);
     uint at = tgid.y * 16u + tgid.x;
     if (at >= gx * gy) return;
-    uint2 tile = nax_f16_walk16(at, gx, gy);
+    uint2 tile = nax_f16_band2(at, gx, gy);
     int n0 = int(tile.x) * 64;
     int m0 = int(tile.y) * 64;
     if (m0 >= p.B || n0 >= p.n) return;
@@ -1773,7 +1829,7 @@ kernel void mtl_nax_gemm_f16_pf128x64(
     uint gy = uint((p.B + 127) >> 7);
     uint at = tgid.y * 16u + tgid.x;
     if (at >= gx * gy) return;
-    uint2 tile = nax_f16_walk16(at, gx, gy);
+    uint2 tile = nax_f16_band2(at, gx, gy);
     int n0 = int(tile.x) * 64;
     int m0 = int(tile.y) * 128;
     if (m0 >= p.B || n0 >= p.n) return;
@@ -1825,7 +1881,7 @@ kernel void mtl_nax_gemm_q2_soa_pf128x64(
     uint gy = uint((p.B + 127) >> 7);
     uint at = tgid.y * 16u + tgid.x;
     if (at >= gx * gy) return;
-    uint2 tile = nax_f16_walk16(at, gx, gy);
+    uint2 tile = nax_f16_band2(at, gx, gy);
     int n0 = int(tile.x) * 64;
     int m0 = int(tile.y) * 128;
     if (m0 >= p.B || n0 >= p.n) return;
@@ -1897,7 +1953,7 @@ kernel void mtl_nax_gemm_q2_soa_pf64x64(
     uint gy = uint((p.B + 63) >> 6);
     uint at = tgid.y * 16u + tgid.x;
     if (at >= gx * gy) return;
-    uint2 tile = nax_f16_walk16(at, gx, gy);
+    uint2 tile = nax_f16_band2(at, gx, gy);
     int n0 = int(tile.x) * 64;
     int m0 = int(tile.y) * 64;
     if (m0 >= p.B || n0 >= p.n) return;

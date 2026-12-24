@@ -8,6 +8,7 @@
 static constexpr float GQA256_LOG2E = 1.4426950408889634f;
 
 extern "C" void rad_rocm_invalidate_xi8(const void* xq);
+extern "C" int rad_rocm_kv_ring_mask(const void* ptr);
 
 static __device__ __forceinline__ void gqa_store_q8_1_warp32(void* out_q8, size_t blk_idx, float val, int lane) {
     float amax = fabsf(val);
@@ -46,7 +47,7 @@ __global__ void rad_rocm_gqa_prefill_dh256_gqa_wmma_k(
     const __half* __restrict__ vc,
     const int* __restrict__ d_mask,
     float* __restrict__ out,
-    int pos0, int b_cnt, int n_head, int n_head_kv, int swa_window, float softcap, int use_mask
+    int pos0, int b_cnt, int n_head, int n_head_kv, int swa_window, float softcap, int use_mask, int ring_mask
 ) {
     int gqa = n_head / n_head_kv;
     int qtok_per_blk = 64 / gqa;
@@ -68,14 +69,16 @@ __global__ void rad_rocm_gqa_prefill_dh256_gqa_wmma_k(
     int h_local = qi_local % gqa;
     int q_idx = t_blk + t_local;
     int h = kh * gqa + h_local;
-    bool vq = (q_idx < b_cnt);
-    bool warp_active = ((t_blk + (qw * 16) / gqa) < b_cnt);
+    bool vq = (t_local < qtok_per_blk) && (q_idx < b_cnt);
+    bool warp_active = ((qw * 16) < qtok_per_blk * gqa) && ((t_blk + (qw * 16) / gqa) < b_cnt);
     int q_pos = pos0 + q_idx;
     int win_lo_q = (swa_window > 0 && q_pos + 1 > swa_window) ? (q_pos + 1 - swa_window) : 0;
 
     int min_q_pos = pos0 + t_blk;
     int max_q_pos = pos0 + min(t_blk + qtok_per_blk - 1, b_cnt - 1);
-    int k_start = (swa_window > 0 && min_q_pos + 1 > swa_window) ? ((min_q_pos + 1 - swa_window) & ~15) : 0;
+    int k_start = (swa_window > 0 && min_q_pos + 1 > swa_window)
+        ? (ring_mask ? (min_q_pos + 1 - swa_window) : ((min_q_pos + 1 - swa_window) & ~15))
+        : 0;
     int k_end = max_q_pos + 1;
 
     int stride_q = n_head * 256;
@@ -127,8 +130,10 @@ __global__ void rad_rocm_gqa_prefill_dh256_gqa_wmma_k(
     uint4 pk1 = make_uint4(0u, 0u, 0u, 0u);
     if (k_start < k_end) {
         int n0 = min(16, k_end - k_start);
-        if (load_tk0 < n0) pk0 = *reinterpret_cast<const uint4*>(kc_f + (size_t)(k_start + load_tk0) * stride_kv + (size_t)kh * 256u + load_d8);
-        if (load_tk1 < n0) pk1 = *reinterpret_cast<const uint4*>(kc_f + (size_t)(k_start + load_tk1) * stride_kv + (size_t)kh * 256u + load_d8);
+        int s0 = ring_mask ? ((k_start + load_tk0) & ring_mask) : (k_start + load_tk0);
+        int s1 = ring_mask ? ((k_start + load_tk1) & ring_mask) : (k_start + load_tk1);
+        if (load_tk0 < n0) pk0 = *reinterpret_cast<const uint4*>(kc_f + (size_t)s0 * stride_kv + (size_t)kh * 256u + load_d8);
+        if (load_tk1 < n0) pk1 = *reinterpret_cast<const uint4*>(kc_f + (size_t)s1 * stride_kv + (size_t)kh * 256u + load_d8);
     }
 
     for (int k_base = k_start; k_base < k_end; k_base += 16) {
@@ -140,8 +145,10 @@ __global__ void rad_rocm_gqa_prefill_dh256_gqa_wmma_k(
         int nxt_base = k_base + 16;
         if (nxt_base < k_end) {
             int n_nxt = min(16, k_end - nxt_base);
-            pk0 = (load_tk0 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(nxt_base + load_tk0) * stride_kv + (size_t)kh * 256u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
-            pk1 = (load_tk1 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(nxt_base + load_tk1) * stride_kv + (size_t)kh * 256u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
+            int s0 = ring_mask ? ((nxt_base + load_tk0) & ring_mask) : (nxt_base + load_tk0);
+            int s1 = ring_mask ? ((nxt_base + load_tk1) & ring_mask) : (nxt_base + load_tk1);
+            pk0 = (load_tk0 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)s0 * stride_kv + (size_t)kh * 256u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
+            pk1 = (load_tk1 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)s1 * stride_kv + (size_t)kh * 256u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
         }
 
         wmma_f8_v s_v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -184,7 +191,8 @@ __global__ void rad_rocm_gqa_prefill_dh256_gqa_wmma_k(
         if (!__syncthreads_or(lane_need)) continue;
 
         if (load_tk0 < n_kv) {
-            uint4 vv0 = *reinterpret_cast<const uint4*>(vc_f + (size_t)(k_base + load_tk0) * stride_kv + (size_t)kh * 256u + load_d8);
+            int s0 = ring_mask ? ((k_base + load_tk0) & ring_mask) : (k_base + load_tk0);
+            uint4 vv0 = *reinterpret_cast<const uint4*>(vc_f + (size_t)s0 * stride_kv + (size_t)kh * 256u + load_d8);
             const _Float16* vp0 = reinterpret_cast<const _Float16*>(&vv0);
 #pragma unroll
             for (int j = 0; j < 8; ++j) sm_vt[load_d8 + j][load_tk0] = vp0[j];
@@ -193,7 +201,8 @@ __global__ void rad_rocm_gqa_prefill_dh256_gqa_wmma_k(
             for (int j = 0; j < 8; ++j) sm_vt[load_d8 + j][load_tk0] = (_Float16)0.0f;
         }
         if (load_tk1 < n_kv) {
-            uint4 vv1 = *reinterpret_cast<const uint4*>(vc_f + (size_t)(k_base + load_tk1) * stride_kv + (size_t)kh * 256u + load_d8);
+            int s1 = ring_mask ? ((k_base + load_tk1) & ring_mask) : (k_base + load_tk1);
+            uint4 vv1 = *reinterpret_cast<const uint4*>(vc_f + (size_t)s1 * stride_kv + (size_t)kh * 256u + load_d8);
             const _Float16* vp1 = reinterpret_cast<const _Float16*>(&vv1);
 #pragma unroll
             for (int j = 0; j < 8; ++j) sm_vt[load_d8 + j][load_tk1] = vp1[j];
@@ -262,7 +271,7 @@ __global__ void rad_rocm_gqa_prefill_dh256_gqa_fp8_wmma_k(
     const __half* __restrict__ vc,
     const int* __restrict__ d_mask,
     float* __restrict__ out,
-    int pos0, int b_cnt, int n_head, int n_head_kv, int swa_window, float softcap, int use_mask
+    int pos0, int b_cnt, int n_head, int n_head_kv, int swa_window, float softcap, int use_mask, int ring_mask
 ) {
 #if RAD_ROCM_IS_GFX12
     int gqa = n_head / n_head_kv;
@@ -285,14 +294,16 @@ __global__ void rad_rocm_gqa_prefill_dh256_gqa_fp8_wmma_k(
     int h_local = qi_local % gqa;
     int q_idx = t_blk + t_local;
     int h = kh * gqa + h_local;
-    bool vq = (q_idx < b_cnt);
-    bool warp_active = ((t_blk + (qw * 16) / gqa) < b_cnt);
+    bool vq = (t_local < qtok_per_blk) && (q_idx < b_cnt);
+    bool warp_active = ((qw * 16) < qtok_per_blk * gqa) && ((t_blk + (qw * 16) / gqa) < b_cnt);
     int q_pos = pos0 + q_idx;
     int win_lo_q = (swa_window > 0 && q_pos + 1 > swa_window) ? (q_pos + 1 - swa_window) : 0;
 
     int min_q_pos = pos0 + t_blk;
     int max_q_pos = pos0 + min(t_blk + qtok_per_blk - 1, b_cnt - 1);
-    int k_start = (swa_window > 0 && min_q_pos + 1 > swa_window) ? ((min_q_pos + 1 - swa_window) & ~15) : 0;
+    int k_start = (swa_window > 0 && min_q_pos + 1 > swa_window)
+        ? (ring_mask ? (min_q_pos + 1 - swa_window) : ((min_q_pos + 1 - swa_window) & ~15))
+        : 0;
     int k_end = max_q_pos + 1;
 
     int stride_q = n_head * 256;
@@ -336,7 +347,8 @@ __global__ void rad_rocm_gqa_prefill_dh256_gqa_fp8_wmma_k(
     uint4 pk = make_uint4(0u, 0u, 0u, 0u);
     if (k_start < k_end) {
         int n0 = min(16, k_end - k_start);
-        if (load_tk < n0) pk = *reinterpret_cast<const uint4*>(kc_f + (size_t)(k_start + load_tk) * stride_kv + (size_t)kh * 256u + load_d8);
+        int s0 = ring_mask ? ((k_start + load_tk) & ring_mask) : (k_start + load_tk);
+        if (load_tk < n0) pk = *reinterpret_cast<const uint4*>(kc_f + (size_t)s0 * stride_kv + (size_t)kh * 256u + load_d8);
     }
 
     for (int k_base = k_start; k_base < k_end; k_base += 16) {
@@ -351,7 +363,8 @@ __global__ void rad_rocm_gqa_prefill_dh256_gqa_fp8_wmma_k(
         int nxt_base = k_base + 16;
         if (nxt_base < k_end) {
             int n_nxt = min(16, k_end - nxt_base);
-            pk = (load_tk < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(nxt_base + load_tk) * stride_kv + (size_t)kh * 256u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
+            int sn = ring_mask ? ((nxt_base + load_tk) & ring_mask) : (nxt_base + load_tk);
+            pk = (load_tk < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)sn * stride_kv + (size_t)kh * 256u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
         }
 
         wmma_f8_v s_v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -394,7 +407,8 @@ __global__ void rad_rocm_gqa_prefill_dh256_gqa_fp8_wmma_k(
         if (!__syncthreads_or(lane_need)) continue;
 
         if (load_tk < n_kv) {
-            uint4 vv = *reinterpret_cast<const uint4*>(vc_f + (size_t)(k_base + load_tk) * stride_kv + (size_t)kh * 256u + load_d8);
+            int sv = ring_mask ? ((k_base + load_tk) & ring_mask) : (k_base + load_tk);
+            uint4 vv = *reinterpret_cast<const uint4*>(vc_f + (size_t)sv * stride_kv + (size_t)kh * 256u + load_d8);
             const _Float16* vp = reinterpret_cast<const _Float16*>(&vv);
             uint32_t p0 = (uint32_t)rad_pack4_fp8((float)vp[0], (float)vp[1], (float)vp[2], (float)vp[3]);
             uint32_t p1 = (uint32_t)rad_pack4_fp8((float)vp[4], (float)vp[5], (float)vp[6], (float)vp[7]);
@@ -468,7 +482,7 @@ __global__ void rad_rocm_gqa_decode_fp16_wmma128_dh256_k(
     float* __restrict__ sk_m,
     float* __restrict__ sk_l,
     float* __restrict__ sk_o,
-    int n_head, int n_head_kv, int max_ctx, int swa_window, float softcap, int n_splits
+    int n_head, int n_head_kv, int max_ctx, int swa_window, float softcap, int n_splits, int ring_mask
 ) {
     int kh = blockIdx.x;
     int sp = blockIdx.y;
@@ -483,7 +497,7 @@ __global__ void rad_rocm_gqa_decode_fp16_wmma128_dh256_k(
 
     int seq_len = d_pos ? (d_pos[0] + 1) : seq_len_arg;
     if (seq_len < 1) seq_len = 1;
-    if (seq_len > max_ctx) seq_len = max_ctx;
+    if (ring_mask == 0 && seq_len > max_ctx) seq_len = max_ctx;
     int k_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
     int span = seq_len - k_start;
     int eff_splits = gqa256_eff_splits(span, n_splits);
@@ -573,10 +587,10 @@ __global__ void rad_rocm_gqa_decode_fp16_wmma128_dh256_k(
     {
         int n0 = min(16, s_end - s_beg);
         int t0 = wid, t1 = wid + 4, t2 = wid + 8, t3 = wid + 12;
-        if (t0 < n0) pk0 = *reinterpret_cast<const uint4*>(kc_f + (size_t)(s_beg + t0) * stride_kv + (size_t)kh * 256u + d8);
-        if (t1 < n0) pk1 = *reinterpret_cast<const uint4*>(kc_f + (size_t)(s_beg + t1) * stride_kv + (size_t)kh * 256u + d8);
-        if (t2 < n0) pk2 = *reinterpret_cast<const uint4*>(kc_f + (size_t)(s_beg + t2) * stride_kv + (size_t)kh * 256u + d8);
-        if (t3 < n0) pk3 = *reinterpret_cast<const uint4*>(kc_f + (size_t)(s_beg + t3) * stride_kv + (size_t)kh * 256u + d8);
+        if (t0 < n0) { int s0 = ring_mask ? ((s_beg + t0) & ring_mask) : (s_beg + t0); pk0 = *reinterpret_cast<const uint4*>(kc_f + (size_t)s0 * stride_kv + (size_t)kh * 256u + d8); }
+        if (t1 < n0) { int s1 = ring_mask ? ((s_beg + t1) & ring_mask) : (s_beg + t1); pk1 = *reinterpret_cast<const uint4*>(kc_f + (size_t)s1 * stride_kv + (size_t)kh * 256u + d8); }
+        if (t2 < n0) { int s2 = ring_mask ? ((s_beg + t2) & ring_mask) : (s_beg + t2); pk2 = *reinterpret_cast<const uint4*>(kc_f + (size_t)s2 * stride_kv + (size_t)kh * 256u + d8); }
+        if (t3 < n0) { int s3 = ring_mask ? ((s_beg + t3) & ring_mask) : (s_beg + t3); pk3 = *reinterpret_cast<const uint4*>(kc_f + (size_t)s3 * stride_kv + (size_t)kh * 256u + d8); }
     }
 
     for (int k_base = s_beg; k_base < s_end; k_base += 16) {
@@ -591,10 +605,10 @@ __global__ void rad_rocm_gqa_decode_fp16_wmma128_dh256_k(
         if (nxt_base < s_end) {
             int n_nxt = min(16, s_end - nxt_base);
             int t0 = wid, t1 = wid + 4, t2 = wid + 8, t3 = wid + 12;
-            pk0 = (t0 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(nxt_base + t0) * stride_kv + (size_t)kh * 256u + d8) : make_uint4(0u, 0u, 0u, 0u);
-            pk1 = (t1 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(nxt_base + t1) * stride_kv + (size_t)kh * 256u + d8) : make_uint4(0u, 0u, 0u, 0u);
-            pk2 = (t2 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(nxt_base + t2) * stride_kv + (size_t)kh * 256u + d8) : make_uint4(0u, 0u, 0u, 0u);
-            pk3 = (t3 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(nxt_base + t3) * stride_kv + (size_t)kh * 256u + d8) : make_uint4(0u, 0u, 0u, 0u);
+            pk0 = (t0 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((nxt_base + t0) & ring_mask) : (nxt_base + t0)) * stride_kv + (size_t)kh * 256u + d8) : make_uint4(0u, 0u, 0u, 0u);
+            pk1 = (t1 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((nxt_base + t1) & ring_mask) : (nxt_base + t1)) * stride_kv + (size_t)kh * 256u + d8) : make_uint4(0u, 0u, 0u, 0u);
+            pk2 = (t2 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((nxt_base + t2) & ring_mask) : (nxt_base + t2)) * stride_kv + (size_t)kh * 256u + d8) : make_uint4(0u, 0u, 0u, 0u);
+            pk3 = (t3 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((nxt_base + t3) & ring_mask) : (nxt_base + t3)) * stride_kv + (size_t)kh * 256u + d8) : make_uint4(0u, 0u, 0u, 0u);
         }
 
         wmma_f8_v s_v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -645,7 +659,8 @@ __global__ void rad_rocm_gqa_decode_fp16_wmma128_dh256_k(
             for (int sub = 0; sub < 4; ++sub) {
                 int tk = wid + sub * 4;
                 if (tk < n_kv && ((vneed >> tk) & 1u)) {
-                    uint4 vv = *reinterpret_cast<const uint4*>(vc_f + (size_t)(k_base + tk) * stride_kv + (size_t)kh * 256u + d8);
+                    int sv = ring_mask ? ((k_base + tk) & ring_mask) : (k_base + tk);
+                    uint4 vv = *reinterpret_cast<const uint4*>(vc_f + (size_t)sv * stride_kv + (size_t)kh * 256u + d8);
                     const _Float16* vp = reinterpret_cast<const _Float16*>(&vv);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) sm_kv.vt[d8 + j][tk] = vp[j];
@@ -716,14 +731,14 @@ __global__ void rad_rocm_gqa_decode_fp16_reduce_dh256_k(
     const float* __restrict__ sk_o,
     float* __restrict__ O,
     const int* __restrict__ d_pos,
-    int seq_len_arg, int max_ctx, int swa_window, int n_head, int n_splits
+    int seq_len_arg, int max_ctx, int swa_window, int n_head, int n_splits, int ring_mask
 ) {
     int h = blockIdx.x;
     int tid = threadIdx.x;
     if (h >= n_head || tid >= 256) return;
     int seq_len = d_pos ? (d_pos[0] + 1) : seq_len_arg;
     if (seq_len < 1) seq_len = 1;
-    if (seq_len > max_ctx) seq_len = max_ctx;
+    if (ring_mask == 0 && seq_len > max_ctx) seq_len = max_ctx;
     int k_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
     int eff_splits = gqa256_eff_splits(seq_len - k_start, n_splits);
 
@@ -769,7 +784,7 @@ __global__ void rad_rocm_gqa_tree_splitk_dh256_fast_k(
     float* __restrict__ sk_o,
     const int* __restrict__ d_pos0,
     int pos0_imm, int b_cnt, int n_head, int n_head_kv,
-    int swa_window, float softcap, int n_splits
+    int swa_window, float softcap, int n_splits, int ring_mask
 ) {
     int kh = blockIdx.x;
     int qblk = blockIdx.y * 64;
@@ -878,8 +893,8 @@ __global__ void rad_rocm_gqa_tree_splitk_dh256_fast_k(
     uint4 pk1 = make_uint4(0u, 0u, 0u, 0u);
     {
         int n0 = min(16, s_end - s_beg);
-        if (load_tk0 < n0) pk0 = *reinterpret_cast<const uint4*>(kc_f + (size_t)(s_beg + load_tk0) * stride_kv + (size_t)kh * 256u + load_d8);
-        if (load_tk1 < n0) pk1 = *reinterpret_cast<const uint4*>(kc_f + (size_t)(s_beg + load_tk1) * stride_kv + (size_t)kh * 256u + load_d8);
+        if (load_tk0 < n0) pk0 = *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((s_beg + load_tk0) & ring_mask) : (s_beg + load_tk0)) * stride_kv + (size_t)kh * 256u + load_d8);
+        if (load_tk1 < n0) pk1 = *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((s_beg + load_tk1) & ring_mask) : (s_beg + load_tk1)) * stride_kv + (size_t)kh * 256u + load_d8);
     }
 
     for (int k_base = s_beg; k_base < s_end; k_base += 16) {
@@ -891,8 +906,8 @@ __global__ void rad_rocm_gqa_tree_splitk_dh256_fast_k(
         int nxt_base = k_base + 16;
         if (nxt_base < s_end) {
             int n_nxt = min(16, s_end - nxt_base);
-            pk0 = (load_tk0 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(nxt_base + load_tk0) * stride_kv + (size_t)kh * 256u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
-            pk1 = (load_tk1 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(nxt_base + load_tk1) * stride_kv + (size_t)kh * 256u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
+            pk0 = (load_tk0 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((nxt_base + load_tk0) & ring_mask) : (nxt_base + load_tk0)) * stride_kv + (size_t)kh * 256u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
+            pk1 = (load_tk1 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((nxt_base + load_tk1) & ring_mask) : (nxt_base + load_tk1)) * stride_kv + (size_t)kh * 256u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
         }
 
         wmma_f8_v s_v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -959,7 +974,7 @@ __global__ void rad_rocm_gqa_tree_splitk_dh256_fast_k(
         if (vneed == 0u) continue;
 
         if (load_tk0 < n_kv && ((vneed >> load_tk0) & 1u)) {
-            uint4 vv0 = *reinterpret_cast<const uint4*>(vc_f + (size_t)(k_base + load_tk0) * stride_kv + (size_t)kh * 256u + load_d8);
+            uint4 vv0 = *reinterpret_cast<const uint4*>(vc_f + (size_t)(ring_mask ? ((k_base + load_tk0) & ring_mask) : (k_base + load_tk0)) * stride_kv + (size_t)kh * 256u + load_d8);
             const _Float16* vp0 = reinterpret_cast<const _Float16*>(&vv0);
 #pragma unroll
             for (int j = 0; j < 8; ++j) sm_vt[load_d8 + j][load_tk0] = vp0[j];
@@ -968,7 +983,7 @@ __global__ void rad_rocm_gqa_tree_splitk_dh256_fast_k(
             for (int j = 0; j < 8; ++j) sm_vt[load_d8 + j][load_tk0] = (_Float16)0.0f;
         }
         if (load_tk1 < n_kv && ((vneed >> load_tk1) & 1u)) {
-            uint4 vv1 = *reinterpret_cast<const uint4*>(vc_f + (size_t)(k_base + load_tk1) * stride_kv + (size_t)kh * 256u + load_d8);
+            uint4 vv1 = *reinterpret_cast<const uint4*>(vc_f + (size_t)(ring_mask ? ((k_base + load_tk1) & ring_mask) : (k_base + load_tk1)) * stride_kv + (size_t)kh * 256u + load_d8);
             const _Float16* vp1 = reinterpret_cast<const _Float16*>(&vv1);
 #pragma unroll
             for (int j = 0; j < 8; ++j) sm_vt[load_d8 + j][load_tk1] = vp1[j];
@@ -1090,28 +1105,38 @@ __global__ void rad_rocm_gqa_tree_splitk_reduce_dh256_k(
     }
 }
 
-extern "C" int rad_rocm_gqa_prefill_dh256_fast(
+extern "C" int rad_rocm_gqa_prefill_dh256_fast_ring(
     hipStream_t s, const float* q, const __half* kc, const __half* vc,
     const int* d_mask, float* out, int pos0, int b_cnt, int n_head, int n_head_kv,
-    int swa_window, float softcap, int use_mask
+    int swa_window, float softcap, int use_mask, int ring_mask
 ) {
     if (n_head_kv <= 0 || (n_head % n_head_kv) != 0) return 1;
     int gqa = n_head / n_head_kv;
-    if (gqa != 2 && gqa != 4 && gqa != 8) return 1;
+    if (gqa < 1 || gqa > 32) return 1;
 #if defined(RAD_GFX12)
     if (b_cnt >= 16) {
         int qtok_fp8 = 128 / gqa;
         dim3 gr_fp8(n_head_kv, (b_cnt + qtok_fp8 - 1) / qtok_fp8);
         rad_rocm_gqa_prefill_dh256_gqa_fp8_wmma_k<<<gr_fp8, dim3(512), 0, s>>>(
-            q, kc, vc, d_mask, out, pos0, b_cnt, n_head, n_head_kv, swa_window, softcap, use_mask);
+            q, kc, vc, d_mask, out, pos0, b_cnt, n_head, n_head_kv, swa_window, softcap, use_mask, ring_mask);
         return 0;
     }
 #endif
     int qtok_per_blk = 64 / gqa;
     dim3 gr(n_head_kv, (b_cnt + qtok_per_blk - 1) / qtok_per_blk);
     rad_rocm_gqa_prefill_dh256_gqa_wmma_k<<<gr, dim3(256), 0, s>>>(
-        q, kc, vc, d_mask, out, pos0, b_cnt, n_head, n_head_kv, swa_window, softcap, use_mask);
+        q, kc, vc, d_mask, out, pos0, b_cnt, n_head, n_head_kv, swa_window, softcap, use_mask, ring_mask);
     return 0;
+}
+
+extern "C" int rad_rocm_gqa_prefill_dh256_fast(
+    hipStream_t s, const float* q, const __half* kc, const __half* vc,
+    const int* d_mask, float* out, int pos0, int b_cnt, int n_head, int n_head_kv,
+    int swa_window, float softcap, int use_mask
+) {
+    return rad_rocm_gqa_prefill_dh256_fast_ring(
+        s, q, kc, vc, d_mask, out, pos0, b_cnt, n_head, n_head_kv,
+        swa_window, softcap, use_mask, rad_rocm_kv_ring_mask(kc));
 }
 
 extern "C" int rad_rocm_gqa_decode_fp16_fast_dh256(
@@ -1122,11 +1147,12 @@ extern "C" int rad_rocm_gqa_decode_fp16_fast_dh256(
 ) {
     int gqa = (n_head_kv > 0) ? (n_head / n_head_kv) : 99;
     if (gqa < 1 || gqa > 16 || n_splits < 1 || n_splits > 256) return 1;
+    int ring_mask = rad_rocm_kv_ring_mask(kc);
     rad_rocm_gqa_decode_fp16_wmma128_dh256_k<<<dim3(n_head_kv, n_splits), dim3(128), 0, s>>>(
         q, kc, vc, d_pos, seq_len_arg, sk_m, sk_l, sk_o,
-        n_head, n_head_kv, max_ctx, swa_window, softcap, n_splits);
+        n_head, n_head_kv, max_ctx, swa_window, softcap, n_splits, ring_mask);
     rad_rocm_gqa_decode_fp16_reduce_dh256_k<<<dim3(n_head), dim3(256), 0, s>>>(
-        sk_m, sk_l, sk_o, out, d_pos, seq_len_arg, max_ctx, swa_window, n_head, n_splits);
+        sk_m, sk_l, sk_o, out, d_pos, seq_len_arg, max_ctx, swa_window, n_head, n_splits, ring_mask);
     return 0;
 }
 
@@ -1141,10 +1167,11 @@ extern "C" int rad_rocm_gqa_tree_splitk_dh256_fast(
     int gqa = n_head / n_head_kv;
     if (gqa < 1 || ns < 1 || ns > 256) return 1;
     if (want_q8) rad_rocm_invalidate_xi8(out);
+    int ring_mask = rad_rocm_kv_ring_mask(kc);
     int n_qblk = (gqa * b_cnt + 63) / 64;
     rad_rocm_gqa_tree_splitk_dh256_fast_k<<<dim3(n_head_kv, n_qblk, ns), dim3(256), 0, s>>>(
         q, kc, vc, d_tree_anc, sk_m, sk_l, sk_o,
-        d_pos0, pos0_imm, b_cnt, n_head, n_head_kv, swa_window, softcap, ns);
+        d_pos0, pos0_imm, b_cnt, n_head, n_head_kv, swa_window, softcap, ns, ring_mask);
     rad_rocm_gqa_tree_splitk_reduce_dh256_k<<<dim3(n_head, b_cnt), dim3(256), 0, s>>>(
         sk_m, sk_l, sk_o, out, d_pos0, pos0_imm, b_cnt, swa_window, n_head, n_splits);
     return 0;
@@ -1161,7 +1188,7 @@ __global__ void rad_rocm_gqa_tree_splitk_dh128_fast_k(
     float* __restrict__ sk_o,
     const int* __restrict__ d_pos0,
     int pos0_imm, int b_cnt, int n_head, int n_head_kv,
-    int swa_window, float softcap, int n_splits
+    int swa_window, float softcap, int n_splits, int ring_mask
 ) {
     int kh = blockIdx.x;
     int qblk = blockIdx.y * 64;
@@ -1266,8 +1293,8 @@ __global__ void rad_rocm_gqa_tree_splitk_dh128_fast_k(
     uint4 pk1 = make_uint4(0u, 0u, 0u, 0u);
     {
         int n0 = min(16, s_end - s_beg);
-        if (load_tk0 < n0) pk0 = *reinterpret_cast<const uint4*>(kc_f + (size_t)(s_beg + load_tk0) * stride_kv + (size_t)kh * 128u + load_d8);
-        if (load_tk1 < n0) pk1 = *reinterpret_cast<const uint4*>(kc_f + (size_t)(s_beg + load_tk1) * stride_kv + (size_t)kh * 128u + load_d8);
+        if (load_tk0 < n0) pk0 = *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((s_beg + load_tk0) & ring_mask) : (s_beg + load_tk0)) * stride_kv + (size_t)kh * 128u + load_d8);
+        if (load_tk1 < n0) pk1 = *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((s_beg + load_tk1) & ring_mask) : (s_beg + load_tk1)) * stride_kv + (size_t)kh * 128u + load_d8);
     }
 
     for (int k_base = s_beg; k_base < s_end; k_base += 16) {
@@ -1280,8 +1307,8 @@ __global__ void rad_rocm_gqa_tree_splitk_dh128_fast_k(
         int nxt_base = k_base + 16;
         if (nxt_base < s_end) {
             int n_nxt = min(16, s_end - nxt_base);
-            pk0 = (load_tk0 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(nxt_base + load_tk0) * stride_kv + (size_t)kh * 128u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
-            pk1 = (load_tk1 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(nxt_base + load_tk1) * stride_kv + (size_t)kh * 128u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
+            pk0 = (load_tk0 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((nxt_base + load_tk0) & ring_mask) : (nxt_base + load_tk0)) * stride_kv + (size_t)kh * 128u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
+            pk1 = (load_tk1 < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((nxt_base + load_tk1) & ring_mask) : (nxt_base + load_tk1)) * stride_kv + (size_t)kh * 128u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
         }
 
         wmma_f8_v s_v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -1344,7 +1371,7 @@ __global__ void rad_rocm_gqa_tree_splitk_dh128_fast_k(
         if (vneed == 0u) continue;
 
         if (load_tk0 < n_kv && ((vneed >> load_tk0) & 1u)) {
-            uint4 vv0 = *reinterpret_cast<const uint4*>(vc_f + (size_t)(k_base + load_tk0) * stride_kv + (size_t)kh * 128u + load_d8);
+            uint4 vv0 = *reinterpret_cast<const uint4*>(vc_f + (size_t)(ring_mask ? ((k_base + load_tk0) & ring_mask) : (k_base + load_tk0)) * stride_kv + (size_t)kh * 128u + load_d8);
             const _Float16* vp0 = reinterpret_cast<const _Float16*>(&vv0);
 #pragma unroll
             for (int j = 0; j < 8; ++j) sm_vt[load_d8 + j][load_tk0] = vp0[j];
@@ -1353,7 +1380,7 @@ __global__ void rad_rocm_gqa_tree_splitk_dh128_fast_k(
             for (int j = 0; j < 8; ++j) sm_vt[load_d8 + j][load_tk0] = (_Float16)0.0f;
         }
         if (load_tk1 < n_kv && ((vneed >> load_tk1) & 1u)) {
-            uint4 vv1 = *reinterpret_cast<const uint4*>(vc_f + (size_t)(k_base + load_tk1) * stride_kv + (size_t)kh * 128u + load_d8);
+            uint4 vv1 = *reinterpret_cast<const uint4*>(vc_f + (size_t)(ring_mask ? ((k_base + load_tk1) & ring_mask) : (k_base + load_tk1)) * stride_kv + (size_t)kh * 128u + load_d8);
             const _Float16* vp1 = reinterpret_cast<const _Float16*>(&vv1);
 #pragma unroll
             for (int j = 0; j < 8; ++j) sm_vt[load_d8 + j][load_tk1] = vp1[j];
@@ -1486,10 +1513,11 @@ extern "C" int rad_rocm_gqa_tree_splitk_dh128_fast(
     int gqa = n_head / n_head_kv;
     if (gqa < 1 || ns < 1 || ns > 128) return 1;
     if (want_q8) rad_rocm_invalidate_xi8(out);
+    int ring_mask = rad_rocm_kv_ring_mask(kc);
     int n_qblk = (gqa * b_cnt + 63) / 64;
     rad_rocm_gqa_tree_splitk_dh128_fast_k<<<dim3(n_head_kv, n_qblk, ns), dim3(128), 0, s>>>(
         q, kc, vc, d_tree_anc, sk_m, sk_l, sk_o,
-        d_pos0, pos0_imm, b_cnt, n_head, n_head_kv, swa_window, softcap, ns);
+        d_pos0, pos0_imm, b_cnt, n_head, n_head_kv, swa_window, softcap, ns, ring_mask);
     rad_rocm_gqa_tree_splitk_reduce_dh128_k<<<dim3(n_head, b_cnt), dim3(128), 0, s>>>(
         sk_m, sk_l, sk_o, out, d_pos0, pos0_imm, b_cnt, swa_window, n_head, n_splits);
     return 0;
@@ -1502,7 +1530,7 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_wmma_k(
     const __half* __restrict__ vc,
     const int* __restrict__ d_mask,
     float* __restrict__ out,
-    int pos0, int b_cnt, int n_head, int n_head_kv, int swa_window, float softcap, int use_mask
+    int pos0, int b_cnt, int n_head, int n_head_kv, int swa_window, float softcap, int use_mask, int ring_mask
 ) {
     int gqa = n_head / n_head_kv;
     int qtok_per_blk = 128 / gqa;
@@ -1521,14 +1549,16 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_wmma_k(
     int h_local = qi_local % gqa;
     int q_idx = t_blk + t_local;
     int h = kh * gqa + h_local;
-    bool vq = (q_idx < b_cnt);
-    bool warp_active = ((t_blk + (qw * 16) / gqa) < b_cnt);
+    bool vq = (t_local < qtok_per_blk) && (q_idx < b_cnt);
+    bool warp_active = ((qw * 16) < qtok_per_blk * gqa) && ((t_blk + (qw * 16) / gqa) < b_cnt);
     int q_pos = pos0 + q_idx;
     int win_lo_q = (swa_window > 0 && q_pos + 1 > swa_window) ? (q_pos + 1 - swa_window) : 0;
 
     int min_q_pos = pos0 + t_blk;
     int max_q_pos = pos0 + min(t_blk + qtok_per_blk - 1, b_cnt - 1);
-    int k_start = (swa_window > 0 && min_q_pos + 1 > swa_window) ? ((min_q_pos + 1 - swa_window) & ~15) : 0;
+    int k_start = (swa_window > 0 && min_q_pos + 1 > swa_window)
+        ? (ring_mask ? (min_q_pos + 1 - swa_window) : ((min_q_pos + 1 - swa_window) & ~15))
+        : 0;
     int k_end = max_q_pos + 1;
 
     int stride_q = n_head * 128;
@@ -1598,7 +1628,7 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_wmma_k(
     uint4 pk = make_uint4(0u, 0u, 0u, 0u);
     if (k_start < k_end) {
         int n0 = min(16, k_end - k_start);
-        if (load_tk < n0) pk = *reinterpret_cast<const uint4*>(kc_f + (size_t)(k_start + load_tk) * stride_kv + (size_t)kh * 128u + load_d8);
+        if (load_tk < n0) pk = *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((k_start + load_tk) & ring_mask) : (k_start + load_tk)) * stride_kv + (size_t)kh * 128u + load_d8);
     }
 
     for (int k_base = k_start; k_base < k_end; k_base += 16) {
@@ -1609,7 +1639,7 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_wmma_k(
         int nxt_base = k_base + 16;
         if (nxt_base < k_end) {
             int n_nxt = min(16, k_end - nxt_base);
-            pk = (load_tk < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(nxt_base + load_tk) * stride_kv + (size_t)kh * 128u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
+            pk = (load_tk < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((nxt_base + load_tk) & ring_mask) : (nxt_base + load_tk)) * stride_kv + (size_t)kh * 128u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
         }
 
         wmma_f8_v s_v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -1654,7 +1684,7 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_wmma_k(
         if (!__syncthreads_or(lane_need)) continue;
 
         if (load_tk < n_kv) {
-            uint4 vv = *reinterpret_cast<const uint4*>(vc_f + (size_t)(k_base + load_tk) * stride_kv + (size_t)kh * 128u + load_d8);
+            uint4 vv = *reinterpret_cast<const uint4*>(vc_f + (size_t)(ring_mask ? ((k_base + load_tk) & ring_mask) : (k_base + load_tk)) * stride_kv + (size_t)kh * 128u + load_d8);
             const _Float16* vp = reinterpret_cast<const _Float16*>(&vv);
 #pragma unroll
             for (int j = 0; j < 8; ++j) sm_vt[load_d8 + j][load_tk] = vp[j];
@@ -1723,7 +1753,7 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_fp8_wmma_k(
     const __half* __restrict__ vc,
     const int* __restrict__ d_mask,
     float* __restrict__ out,
-    int pos0, int b_cnt, int n_head, int n_head_kv, int swa_window, float softcap, int use_mask
+    int pos0, int b_cnt, int n_head, int n_head_kv, int swa_window, float softcap, int use_mask, int ring_mask
 ) {
 #if RAD_ROCM_IS_GFX12
     int gqa = n_head / n_head_kv;
@@ -1743,14 +1773,16 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_fp8_wmma_k(
     int h_local = qi_local % gqa;
     int q_idx = t_blk + t_local;
     int h = kh * gqa + h_local;
-    bool vq = (q_idx < b_cnt);
-    bool warp_active = ((t_blk + (qw * 16) / gqa) < b_cnt);
+    bool vq = (t_local < qtok_per_blk) && (q_idx < b_cnt);
+    bool warp_active = ((qw * 16) < qtok_per_blk * gqa) && ((t_blk + (qw * 16) / gqa) < b_cnt);
     int q_pos = pos0 + q_idx;
     int win_lo_q = (swa_window > 0 && q_pos + 1 > swa_window) ? (q_pos + 1 - swa_window) : 0;
 
     int min_q_pos = pos0 + t_blk;
     int max_q_pos = pos0 + min(t_blk + qtok_per_blk - 1, b_cnt - 1);
-    int k_start = (swa_window > 0 && min_q_pos + 1 > swa_window) ? ((min_q_pos + 1 - swa_window) & ~15) : 0;
+    int k_start = (swa_window > 0 && min_q_pos + 1 > swa_window)
+        ? (ring_mask ? (min_q_pos + 1 - swa_window) : ((min_q_pos + 1 - swa_window) & ~15))
+        : 0;
     int k_end = max_q_pos + 1;
 
     int stride_q = n_head * 128;
@@ -1792,7 +1824,7 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_fp8_wmma_k(
     uint4 pk = make_uint4(0u, 0u, 0u, 0u);
     if (k_start < k_end) {
         int n0 = min(16, k_end - k_start);
-        if (load_tk < n0) pk = *reinterpret_cast<const uint4*>(kc_f + (size_t)(k_start + load_tk) * stride_kv + (size_t)kh * 128u + load_d8);
+        if (load_tk < n0) pk = *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((k_start + load_tk) & ring_mask) : (k_start + load_tk)) * stride_kv + (size_t)kh * 128u + load_d8);
     }
 
     for (int k_base = k_start; k_base < k_end; k_base += 16) {
@@ -1807,7 +1839,7 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_fp8_wmma_k(
         int nxt_base = k_base + 16;
         if (nxt_base < k_end) {
             int n_nxt = min(16, k_end - nxt_base);
-            pk = (load_tk < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(nxt_base + load_tk) * stride_kv + (size_t)kh * 128u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
+            pk = (load_tk < n_nxt) ? *reinterpret_cast<const uint4*>(kc_f + (size_t)(ring_mask ? ((nxt_base + load_tk) & ring_mask) : (nxt_base + load_tk)) * stride_kv + (size_t)kh * 128u + load_d8) : make_uint4(0u, 0u, 0u, 0u);
         }
 
         wmma_f8_v s_v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -1847,7 +1879,7 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_fp8_wmma_k(
         if (!__syncthreads_or(lane_need)) continue;
 
         if (load_tk < n_kv) {
-            uint4 vv = *reinterpret_cast<const uint4*>(vc_f + (size_t)(k_base + load_tk) * stride_kv + (size_t)kh * 128u + load_d8);
+            uint4 vv = *reinterpret_cast<const uint4*>(vc_f + (size_t)(ring_mask ? ((k_base + load_tk) & ring_mask) : (k_base + load_tk)) * stride_kv + (size_t)kh * 128u + load_d8);
             const _Float16* vp = reinterpret_cast<const _Float16*>(&vv);
             uint32_t p0 = (uint32_t)rad_pack4_fp8((float)vp[0], (float)vp[1], (float)vp[2], (float)vp[3]);
             uint32_t p1 = (uint32_t)rad_pack4_fp8((float)vp[4], (float)vp[5], (float)vp[6], (float)vp[7]);
@@ -1911,14 +1943,14 @@ __global__ void rad_rocm_gqa_prefill_dh128_gqa_fp8_wmma_k(
 }
 #endif
 
-extern "C" int rad_rocm_gqa_prefill_dh128_fast(
+extern "C" int rad_rocm_gqa_prefill_dh128_fast_ring(
     hipStream_t s, const float* q, const __half* kc, const __half* vc,
     const int* d_mask, float* out, int pos0, int b_cnt, int n_head, int n_head_kv,
-    int swa_window, float softcap, int use_mask
+    int swa_window, float softcap, int use_mask, int ring_mask
 ) {
     if (n_head_kv <= 0 || (n_head % n_head_kv) != 0) return 1;
     int gqa = n_head / n_head_kv;
-    if (gqa != 2 && gqa != 4 && gqa != 8 && gqa != 16) return 1;
+    if (gqa < 1 || gqa > 64) return 1;
     int qtok_per_blk = 128 / gqa;
     dim3 gr(n_head_kv, (b_cnt + qtok_per_blk - 1) / qtok_per_blk);
 #if defined(RAD_GFX12)
@@ -1929,11 +1961,21 @@ extern "C" int rad_rocm_gqa_prefill_dh128_fast(
     }
     if (use_fp8 && b_cnt >= 16) {
         rad_rocm_gqa_prefill_dh128_gqa_fp8_wmma_k<<<gr, dim3(256), 0, s>>>(
-            q, kc, vc, d_mask, out, pos0, b_cnt, n_head, n_head_kv, swa_window, softcap, use_mask);
+            q, kc, vc, d_mask, out, pos0, b_cnt, n_head, n_head_kv, swa_window, softcap, use_mask, ring_mask);
         return 0;
     }
 #endif
     rad_rocm_gqa_prefill_dh128_gqa_wmma_k<<<gr, dim3(256), 0, s>>>(
-        q, kc, vc, d_mask, out, pos0, b_cnt, n_head, n_head_kv, swa_window, softcap, use_mask);
+        q, kc, vc, d_mask, out, pos0, b_cnt, n_head, n_head_kv, swa_window, softcap, use_mask, ring_mask);
     return 0;
+}
+
+extern "C" int rad_rocm_gqa_prefill_dh128_fast(
+    hipStream_t s, const float* q, const __half* kc, const __half* vc,
+    const int* d_mask, float* out, int pos0, int b_cnt, int n_head, int n_head_kv,
+    int swa_window, float softcap, int use_mask
+) {
+    return rad_rocm_gqa_prefill_dh128_fast_ring(
+        s, q, kc, vc, d_mask, out, pos0, b_cnt, n_head, n_head_kv,
+        swa_window, softcap, use_mask, rad_rocm_kv_ring_mask(kc));
 }

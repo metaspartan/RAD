@@ -2,9 +2,250 @@ use anyhow::Result;
 use rad_hip::{DevBuf, HipStream};
 use crate::arch::config::LlmConfig;
 use crate::arch::ops_ext;
-use crate::arch::standard::DenseMlp;
+use crate::arch::standard::{DenseMlp, StandardLlm};
 use crate::ops;
 use crate::weights::{dev_alloc, GpuLinear, LinearFormat, WeightSource};
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn rad_mtl_hc_fold_post_attn_q4_b14(
+        stream: HipStream,
+        streams: *mut f32,
+        delta: *const f32,
+        inject_g: *mut f32,
+        norm_w: *const f32,
+        w_down: *const u8,
+        w_up: *const u8,
+        norm_buf: *mut f32,
+        low_q: *mut core::ffi::c_void,
+        out: *mut f32,
+        xq_out: *mut core::ffi::c_void,
+        n_embd: i32,
+        low_rank: i32,
+        down_n_out: i32,
+        hc_mult: i32,
+        b: i32,
+        eps: f32,
+        write_q8: i32,
+    ) -> i32;
+    fn rad_mtl_hc_fold_shared_moe_next_q4_b14(
+        stream: HipStream,
+        x_norm: *const f32,
+        gate_w: *const f32,
+        sh_out: *const f32,
+        moe_accum: *const f32,
+        streams: *mut f32,
+        inject_g: *mut f32,
+        norm_w: *const f32,
+        w_down: *const u8,
+        w_up: *const u8,
+        norm_buf: *mut f32,
+        low_q: *mut core::ffi::c_void,
+        out: *mut f32,
+        xq_out: *mut core::ffi::c_void,
+        n_embd: i32,
+        low_rank: i32,
+        down_n_out: i32,
+        hc_mult: i32,
+        b: i32,
+        eps: f32,
+        write_q8: i32,
+    ) -> i32;
+    fn rad_mtl_moe_gu_act_grouped_sh_q4_0(
+        stream: HipStream,
+        w_gate_exps: *const u8,
+        w_up_exps: *const u8,
+        xq: *const core::ffi::c_void,
+        d_act_exps: *const i32,
+        d_exp_offsets: *const i32,
+        d_exp_pairs: *const i32,
+        d_n_act: *const i32,
+        act_q8: *mut core::ffi::c_void,
+        n_ff: i32,
+        n_embd: i32,
+        topk: i32,
+        n_expert: i32,
+        total_pairs: i32,
+        act_kind: i32,
+        sh_w_gate: *const u8,
+        sh_w_up: *const u8,
+        sh_act_q8: *mut core::ffi::c_void,
+        b: i32,
+    ) -> i32;
+    fn rad_mtl_moe_dn_grouped_sh_q4_0(
+        stream: HipStream,
+        w_down_exps: *const u8,
+        act_q8: *const core::ffi::c_void,
+        d_wtop: *const f32,
+        d_act_exps: *const i32,
+        d_exp_offsets: *const i32,
+        d_exp_pairs: *const i32,
+        d_n_act: *const i32,
+        out_f32: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        topk: i32,
+        n_expert: i32,
+        total_pairs: i32,
+        sh_w_down: *const u8,
+        sh_act_q8: *const core::ffi::c_void,
+        sh_out_f32: *mut f32,
+        b: i32,
+    ) -> i32;
+    fn rad_mtl_moe_gu_act_b1_sh_q4_0(
+        stream: HipStream,
+        w_gate_exps: *const u8,
+        w_up_exps: *const u8,
+        xq: *const core::ffi::c_void,
+        d_itop: *const i32,
+        act_q8: *mut core::ffi::c_void,
+        n_ff: i32,
+        n_embd: i32,
+        topk: i32,
+        act_kind: i32,
+        sh_w_gate: *const u8,
+        sh_w_up: *const u8,
+        sh_act_q8: *mut core::ffi::c_void,
+    ) -> i32;
+    fn rad_mtl_moe_dn_b1_sh_q4_0(
+        stream: HipStream,
+        w_down_exps: *const u8,
+        act_q8: *const core::ffi::c_void,
+        d_itop: *const i32,
+        d_wtop: *const f32,
+        out_f32: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        topk: i32,
+        sh_w_down: *const u8,
+        sh_act_q8: *const core::ffi::c_void,
+        sh_out_f32: *mut f32,
+    ) -> i32;
+}
+
+#[cfg(not(target_os = "macos"))]
+type MoeB1ShGuFn = unsafe extern "C" fn(
+    HipStream,
+    *const u8,
+    *const u8,
+    *const core::ffi::c_void,
+    *const i32,
+    *mut core::ffi::c_void,
+    i32,
+    i32,
+    i32,
+    i32,
+    *const u8,
+    *const u8,
+    *mut core::ffi::c_void,
+) -> i32;
+
+#[cfg(not(target_os = "macos"))]
+type MoeB1ShDnFn = unsafe extern "C" fn(
+    HipStream,
+    *const u8,
+    *const core::ffi::c_void,
+    *const i32,
+    *const f32,
+    *mut f32,
+    i32,
+    i32,
+    i32,
+    *const u8,
+    *const core::ffi::c_void,
+    *mut f32,
+) -> i32;
+
+#[cfg(target_os = "linux")]
+unsafe fn lookup_dyn_sym(name: &[u8]) -> *const core::ffi::c_void {
+    extern "C" {
+        fn dlsym(handle: *mut core::ffi::c_void, symbol: *const i8) -> *mut core::ffi::c_void;
+    }
+    dlsym(core::ptr::null_mut(), name.as_ptr() as *const i8) as *const core::ffi::c_void
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn lookup_dyn_sym(name: &[u8]) -> *const core::ffi::c_void {
+    extern "system" {
+        fn GetModuleHandleA(name: *const u8) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *const core::ffi::c_void;
+    }
+    let h = GetModuleHandleA(b"rad_ops.dll\0".as_ptr());
+    if h.is_null() {
+        core::ptr::null()
+    } else {
+        GetProcAddress(h, name.as_ptr())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn call_rocm_moe_gu_act_b1_sh_q4_0(
+    stream: HipStream,
+    w_gate_exps: *const u8,
+    w_up_exps: *const u8,
+    xq: *const core::ffi::c_void,
+    d_itop: *const i32,
+    act_q8: *mut core::ffi::c_void,
+    n_ff: i32,
+    n_embd: i32,
+    topk: i32,
+    act_kind: i32,
+    sh_w_gate: *const u8,
+    sh_w_up: *const u8,
+    sh_act_q8: *mut core::ffi::c_void,
+) -> i32 {
+    static FN_PTR: std::sync::OnceLock<Option<MoeB1ShGuFn>> = std::sync::OnceLock::new();
+    let f = *FN_PTR.get_or_init(|| {
+        let p = lookup_dyn_sym(b"rad_rocm_moe_gu_act_b1_sh_q4_0\0");
+        if p.is_null() { None } else { Some(core::mem::transmute::<*const core::ffi::c_void, MoeB1ShGuFn>(p)) }
+    });
+    if let Some(func) = f {
+        func(stream, w_gate_exps, w_up_exps, xq, d_itop, act_q8, n_ff, n_embd, topk, act_kind, sh_w_gate, sh_w_up, sh_act_q8)
+    } else {
+        1
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn call_rocm_moe_dn_b1_sh_q4_0(
+    stream: HipStream,
+    w_down_exps: *const u8,
+    act_q8: *const core::ffi::c_void,
+    d_itop: *const i32,
+    d_wtop: *const f32,
+    out_f32: *mut f32,
+    n_embd: i32,
+    n_ff: i32,
+    topk: i32,
+    sh_w_down: *const u8,
+    sh_act_q8: *const core::ffi::c_void,
+    sh_out_f32: *mut f32,
+) -> i32 {
+    static FN_PTR: std::sync::OnceLock<Option<MoeB1ShDnFn>> = std::sync::OnceLock::new();
+    let f = *FN_PTR.get_or_init(|| {
+        let p = lookup_dyn_sym(b"rad_rocm_moe_dn_b1_sh_q4_0\0");
+        if p.is_null() { None } else { Some(core::mem::transmute::<*const core::ffi::c_void, MoeB1ShDnFn>(p)) }
+    });
+    if let Some(func) = f {
+        func(stream, w_down_exps, act_q8, d_itop, d_wtop, out_f32, n_embd, n_ff, topk, sh_w_down, sh_act_q8, sh_out_f32)
+    } else {
+        1
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mtl_hc_fold_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| std::env::var("RAD_NO_HC_FOLD").map(|v| v != "1").unwrap_or(true))
+}
+
+#[cfg(target_os = "macos")]
+fn mtl_moe_sh_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| std::env::var("RAD_NO_MTL_MOE_SH").map(|v| v != "1").unwrap_or(true))
+}
 
 pub struct HcSubLayer {
     pub norm: DevBuf,
@@ -589,6 +830,47 @@ impl HcState {
                     return Ok(true);
                 }
             }
+            #[cfg(target_os = "macos")]
+            if mtl_hc_fold_enabled()
+                && b >= 1
+                && b <= 4
+                && sub.fused_inject
+                && dn_q
+                && up_q
+                && self.hc_mult == 4
+                && self.n_embd == 2048
+                && sub.down.fmt == LinearFormat::Q4_0
+                && sub.up.fmt == LinearFormat::Q4_0
+                && sub.down.bias.is_none()
+                && sub.up.bias.is_none()
+            {
+                let wq = if out_q { if skip_f32_dst { 2 } else { 1 } } else { 0 };
+                let rc = unsafe {
+                    rad_mtl_hc_fold_post_attn_q4_b14(
+                        s,
+                        self.streams.ptr as *mut f32,
+                        delta.ptr as *const f32,
+                        self.inject_g_buf.ptr as *mut f32,
+                        sub.norm.ptr as *const f32,
+                        sub.down.w.ptr as *const u8,
+                        sub.up.w.ptr as *const u8,
+                        self.norm_buf.ptr as *mut f32,
+                        self.mix_buf.ptr,
+                        norm_out.ptr as *mut f32,
+                        xq_ptr,
+                        self.n_embd as i32,
+                        sub.low_rank as i32,
+                        sub.down.n_out as i32,
+                        self.hc_mult as i32,
+                        b as i32,
+                        rms_eps,
+                        wq,
+                    )
+                };
+                if rc == 0 {
+                    return Ok(out_q);
+                }
+            }
             unsafe {
                 ops_ext::rad_llm_hc_inject_group_rmsnorm_q8(
                     s,
@@ -641,13 +923,53 @@ impl HcState {
         write_q8_out: bool,
         skip_f32_dst: bool,
     ) -> bool {
-        if li + 1 >= self.layers.len() || b < 32 || !self.layers[li].ffn.fused_inject || self.hc_mult != 4 || self.n_embd != 2048 || !write_q8_out {
+        if li + 1 >= self.layers.len() || !self.layers[li].ffn.fused_inject || self.hc_mult != 4 || self.n_embd != 2048 || !write_q8_out {
             return false;
         }
         let next_sub = &self.layers[li + 1].attn;
         let dn_q = matches!(next_sub.down.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
         let up_q = matches!(next_sub.up.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0);
-        if !next_sub.fused_inject || !dn_q || !up_q || next_sub.down.bias.is_none() == false || next_sub.up.bias.is_none() == false {
+        if !next_sub.fused_inject || !dn_q || !up_q || next_sub.down.bias.is_some() || next_sub.up.bias.is_some() {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if b >= 1
+            && b <= 4
+            && mtl_hc_fold_enabled()
+            && next_sub.down.fmt == LinearFormat::Q4_0
+            && next_sub.up.fmt == LinearFormat::Q4_0
+        {
+            let wq = if skip_f32_dst { 2 } else { 1 };
+            let rc = unsafe {
+                rad_mtl_hc_fold_shared_moe_next_q4_b14(
+                    s,
+                    norm_buf.ptr as *const f32,
+                    gate_w.ptr as *const f32,
+                    sh_out.ptr as *const f32,
+                    moe_accum.ptr as *const f32,
+                    self.streams.ptr as *mut f32,
+                    self.inject_g_buf.ptr as *mut f32,
+                    next_sub.norm.ptr as *const f32,
+                    next_sub.down.w.ptr as *const u8,
+                    next_sub.up.w.ptr as *const u8,
+                    self.norm_buf.ptr as *mut f32,
+                    self.mix_buf.ptr,
+                    norm_buf.ptr as *mut f32,
+                    xq_ptr,
+                    self.n_embd as i32,
+                    next_sub.low_rank as i32,
+                    next_sub.down.n_out as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                    rms_eps,
+                    wq,
+                )
+            };
+            if rc == 0 {
+                return true;
+            }
+        }
+        if b < 32 {
             return false;
         }
         unsafe {
@@ -815,7 +1137,8 @@ impl HcState {
             let low_q_ptr = self.mix_buf.ptr;
             let max_hc_b = if cfg!(target_os = "macos") { 16384 } else { 128 };
             let mut dn_fused = false;
-            if dn_q && up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && od.fmt == LinearFormat::Q4_0 && ou.fmt == LinearFormat::Q4_0 && od.bias.is_none() && ou.bias.is_none() {
+            if dn_q && up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && matches!(od.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && matches!(ou.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && od.bias.is_none() && ou.bias.is_none() {
+                let hm_arg = if od.fmt == LinearFormat::Q8_0 { -(self.hc_mult as i32) } else { self.hc_mult as i32 };
                 dn_fused = unsafe {
                     ops_ext::rad_llm_hc_down_silu_inject_q4(
                         s,
@@ -826,7 +1149,7 @@ impl HcState {
                         od.n_out as i32,
                         od.n_out as i32,
                         od.n_in as i32,
-                        self.hc_mult as i32,
+                        hm_arg,
                         b as i32,
                         0,
                     ) == 0
@@ -841,7 +1164,7 @@ impl HcState {
                 } else {
                     od.matmul(s, self.norm_buf.ptr as *const f32, xq_ptr, self.low_buf.ptr as *mut f32, b)?;
                 }
-                if up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && ou.fmt == LinearFormat::Q4_0 && ou.bias.is_none() {
+                if up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && matches!(ou.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && ou.bias.is_none() {
                     up_in_q = low_q_ptr;
                 }
                 unsafe {
@@ -860,7 +1183,8 @@ impl HcState {
                 }
             }
             let mut up_fused = false;
-            if up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && ou.fmt == LinearFormat::Q4_0 && ou.bias.is_none() {
+            if up_q && b >= 1 && b <= max_hc_b && self.hc_mult <= 4 && matches!(ou.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && ou.bias.is_none() {
+                let hm_arg = if ou.fmt == LinearFormat::Q8_0 { -(self.hc_mult as i32) } else { self.hc_mult as i32 };
                 up_fused = unsafe {
                     ops_ext::rad_llm_hc_up_collapse_q4(
                         s,
@@ -871,7 +1195,7 @@ impl HcState {
                         xq_ptr,
                         self.n_embd as i32,
                         od.n_out as i32,
-                        self.hc_mult as i32,
+                        hm_arg,
                         b as i32,
                         if out_q { 1 } else { 0 },
                     ) == 0
@@ -914,6 +1238,152 @@ impl HcState {
         }
         Ok(out_q)
     }
+}
+
+pub(crate) fn target_mix_residual(
+    target: &StandardLlm,
+    s: HipStream,
+    src_res: *const f32,
+    dst_mix: &DevBuf,
+    xq_ptr: *mut std::ffi::c_void,
+    scratch_hc: &HcState,
+    rms_eps: f32,
+) -> Result<bool> {
+    let Some(ref thc) = target.hc else {
+        return Ok(false);
+    };
+    if thc.n_embd != scratch_hc.n_embd || thc.hc_mult != scratch_hc.hc_mult {
+        return Ok(false);
+    }
+    if let (Some(on), Some(od), Some(ou)) = (&thc.out_norm, &thc.out_down, &thc.out_up) {
+        if od.n_out * 4 > scratch_hc.low_buf.len || thc.hc_dim * 4 > scratch_hc.mix_buf.len {
+            return Ok(false);
+        }
+        let dn_q = matches!(od.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (thc.n_embd & 31) == 0;
+        let up_q = matches!(ou.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (od.n_out & 31) == 0;
+        unsafe {
+            ops_ext::rad_llm_hc_group_rmsnorm_q8(
+                s,
+                src_res,
+                on.ptr as *const f32,
+                scratch_hc.norm_buf.ptr as *mut f32,
+                xq_ptr,
+                thc.n_embd as i32,
+                thc.hc_mult as i32,
+                1,
+                rms_eps,
+                if dn_q { 1 } else { 0 },
+            );
+        }
+        let low_q_ptr = scratch_hc.mix_buf.ptr;
+        let mut dn_fused = false;
+        if dn_q
+            && up_q
+            && thc.hc_mult <= 4
+            && matches!(od.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+            && matches!(ou.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+            && od.bias.is_none()
+            && ou.bias.is_none()
+        {
+            let hm_arg = if od.fmt == LinearFormat::Q8_0 { -(thc.hc_mult as i32) } else { thc.hc_mult as i32 };
+            dn_fused = unsafe {
+                ops_ext::rad_llm_hc_down_silu_inject_q4(
+                    s,
+                    od.w.ptr as *const u8,
+                    xq_ptr,
+                    low_q_ptr,
+                    std::ptr::null_mut(),
+                    od.n_out as i32,
+                    od.n_out as i32,
+                    od.n_in as i32,
+                    hm_arg,
+                    1,
+                    0,
+                ) == 0
+            };
+        }
+        let mut up_in_q = xq_ptr;
+        if dn_fused {
+            up_in_q = low_q_ptr;
+        } else {
+            if dn_q {
+                od.matmul_prequant(s, xq_ptr, scratch_hc.norm_buf.ptr as *const f32, scratch_hc.low_buf.ptr as *mut f32, 1)?;
+            } else {
+                od.matmul(s, scratch_hc.norm_buf.ptr as *const f32, xq_ptr, scratch_hc.low_buf.ptr as *mut f32, 1)?;
+            }
+            if up_q && thc.hc_mult <= 4 && matches!(ou.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && ou.bias.is_none() {
+                up_in_q = low_q_ptr;
+            }
+            unsafe {
+                ops_ext::rad_llm_hc_scale_silu_inject_q8(
+                    s,
+                    scratch_hc.low_buf.ptr as *const f32,
+                    scratch_hc.low_act_buf.ptr as *mut f32,
+                    std::ptr::null_mut(),
+                    up_in_q,
+                    od.n_out as i32,
+                    od.n_out as i32,
+                    thc.hc_mult as i32,
+                    1,
+                    if up_q { 1 } else { 0 },
+                );
+            }
+        }
+        let mut up_fused = false;
+        if up_q && thc.hc_mult <= 4 && matches!(ou.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && ou.bias.is_none() {
+            let hm_arg = if ou.fmt == LinearFormat::Q8_0 { -(thc.hc_mult as i32) } else { thc.hc_mult as i32 };
+            up_fused = unsafe {
+                ops_ext::rad_llm_hc_up_collapse_q4(
+                    s,
+                    ou.w.ptr as *const u8,
+                    up_in_q,
+                    scratch_hc.norm_buf.ptr as *const f32,
+                    dst_mix.ptr as *mut f32,
+                    xq_ptr,
+                    thc.n_embd as i32,
+                    od.n_out as i32,
+                    hm_arg,
+                    1,
+                    0,
+                ) == 0
+            };
+        }
+        if !up_fused {
+            if can_prequant_up_into_mix(up_q, up_in_q, scratch_hc.mix_buf.ptr) {
+                ou.matmul_prequant(s, up_in_q, scratch_hc.low_act_buf.ptr as *const f32, scratch_hc.mix_buf.ptr as *mut f32, 1)?;
+            } else {
+                ou.matmul(s, scratch_hc.low_act_buf.ptr as *const f32, xq_ptr, scratch_hc.mix_buf.ptr as *mut f32, 1)?;
+            }
+            unsafe {
+                ops_ext::rad_llm_hc_mean_collapse_q8(
+                    s,
+                    scratch_hc.norm_buf.ptr as *const f32,
+                    scratch_hc.mix_buf.ptr as *const f32,
+                    dst_mix.ptr as *mut f32,
+                    xq_ptr,
+                    thc.n_embd as i32,
+                    thc.hc_mult as i32,
+                    1,
+                    0,
+                );
+            }
+        }
+    } else {
+        unsafe {
+            ops_ext::rad_llm_hc_mean_collapse_q8(
+                s,
+                src_res,
+                std::ptr::null(),
+                dst_mix.ptr as *mut f32,
+                xq_ptr,
+                thc.n_embd as i32,
+                thc.hc_mult as i32,
+                1,
+                0,
+            );
+        }
+    }
+    Ok(true)
 }
 
 pub struct StackedMoeFfn {
@@ -1876,9 +2346,13 @@ fn run_stacked_moe_routed_ex(
             }
             let try_sh = fused_sh_bufs.and_then(|(sh_act, sh_out)| {
                 let sh = moe.shared.as_ref()?;
-                if !cfg!(target_os = "macos")
-                    && b >= 2
-                    && b <= 191
+                let max_sh_b = if cfg!(target_os = "macos") { 16 } else { 191 };
+                #[cfg(target_os = "macos")]
+                if !mtl_moe_sh_enabled() {
+                    return None;
+                }
+                if b >= 2
+                    && b <= max_sh_b
                     && act_i != 4
                     && !sh.rot_down
                     && sh.w_gate.fmt == LinearFormat::Q4_0
@@ -1903,7 +2377,8 @@ fn run_stacked_moe_routed_ex(
             let mut gu_done = false;
             let mut dn_done = false;
             if let Some((sh, sh_act, sh_out)) = try_sh {
-                if ops_ext::rad_llm_moe_gu_act_grouped_sh_q4_0(
+                #[cfg(target_os = "macos")]
+                let gu_rc = rad_mtl_moe_gu_act_grouped_sh_q4_0(
                     s,
                     moe.w_gate_exps.ptr as *const u8,
                     moe.w_up_exps.ptr as *const u8,
@@ -1923,10 +2398,33 @@ fn run_stacked_moe_routed_ex(
                     sh.w_up.w.ptr as *const u8,
                     sh_act.ptr,
                     b as i32,
-                ) == 0
-                {
+                );
+                #[cfg(not(target_os = "macos"))]
+                let gu_rc = ops_ext::rad_llm_moe_gu_act_grouped_sh_q4_0(
+                    s,
+                    moe.w_gate_exps.ptr as *const u8,
+                    moe.w_up_exps.ptr as *const u8,
+                    xq_buf.ptr,
+                    sc.d_act_exps.ptr as *const i32,
+                    sc.d_exp_offsets.ptr as *const i32,
+                    sc.d_exp_pairs.ptr as *const i32,
+                    sc.d_n_act.ptr as *const i32,
+                    sc.d_act_q8.ptr,
+                    moe.n_ff_exp as i32,
+                    n_embd,
+                    topk,
+                    moe.n_expert as i32,
+                    total_pairs,
+                    act_i,
+                    sh.w_gate.w.ptr as *const u8,
+                    sh.w_up.w.ptr as *const u8,
+                    sh_act.ptr,
+                    b as i32,
+                );
+                if gu_rc == 0 {
                     gu_done = true;
-                    if ops_ext::rad_llm_moe_dn_grouped_sh_q4_0(
+                    #[cfg(target_os = "macos")]
+                    let dn_rc = rad_mtl_moe_dn_grouped_sh_q4_0(
                         s,
                         moe.w_down_exps.ptr as *const u8,
                         sc.d_act_q8.ptr,
@@ -1945,8 +2443,29 @@ fn run_stacked_moe_routed_ex(
                         sh_act.ptr,
                         sh_out.ptr as *mut f32,
                         b as i32,
-                    ) == 0
-                    {
+                    );
+                    #[cfg(not(target_os = "macos"))]
+                    let dn_rc = ops_ext::rad_llm_moe_dn_grouped_sh_q4_0(
+                        s,
+                        moe.w_down_exps.ptr as *const u8,
+                        sc.d_act_q8.ptr,
+                        sc.d_wtop.ptr as *const f32,
+                        sc.d_act_exps.ptr as *const i32,
+                        sc.d_exp_offsets.ptr as *const i32,
+                        sc.d_exp_pairs.ptr as *const i32,
+                        sc.d_n_act.ptr as *const i32,
+                        out_buf.ptr as *mut f32,
+                        n_embd,
+                        moe.n_ff_exp as i32,
+                        topk,
+                        moe.n_expert as i32,
+                        total_pairs,
+                        sh.w_down.w.ptr as *const u8,
+                        sh_act.ptr,
+                        sh_out.ptr as *mut f32,
+                        b as i32,
+                    );
+                    if dn_rc == 0 {
                         dn_done = true;
                         sh_fused_done = true;
                     }
@@ -1990,31 +2509,136 @@ fn run_stacked_moe_routed_ex(
                 );
             }
         } else {
-            ops_ext::rad_llm_moe_gu_act_q4_0(
-                s,
-                moe.w_gate_exps.ptr as *const u8,
-                moe.w_up_exps.ptr as *const u8,
-                xq_buf.ptr,
-                sc.d_itop.ptr as *const i32,
-                sc.d_act_q8.ptr,
-                moe.n_ff_exp as i32,
-                n_embd,
-                topk,
-                b as i32,
-                act_i,
-            );
-            ops_ext::rad_llm_moe_dn_q4_0(
-                s,
-                moe.w_down_exps.ptr as *const u8,
-                sc.d_act_q8.ptr,
-                sc.d_itop.ptr as *const i32,
-                sc.d_wtop.ptr as *const f32,
-                out_buf.ptr as *mut f32,
-                n_embd,
-                moe.n_ff_exp as i32,
-                topk,
-                b as i32,
-            );
+            let mut b1_gu_done = false;
+            let mut b1_dn_done = false;
+            if b == 1 {
+                let try_b1_sh = fused_sh_bufs.and_then(|(sh_act, sh_out)| {
+                    let sh = moe.shared.as_ref()?;
+                    #[cfg(target_os = "macos")]
+                    if !mtl_moe_sh_enabled() {
+                        return None;
+                    }
+                    if act_i != 4
+                        && !sh.rot_down
+                        && sh.w_gate.fmt == LinearFormat::Q4_0
+                        && sh.w_up.fmt == LinearFormat::Q4_0
+                        && sh.w_down.fmt == LinearFormat::Q4_0
+                        && sh.w_gate.bias.is_none()
+                        && sh.w_up.bias.is_none()
+                        && sh.w_down.bias.is_none()
+                        && sh.w_gate.n_out == moe.n_ff_exp
+                        && sh.w_up.n_out == moe.n_ff_exp
+                        && sh.w_down.n_out == cfg.n_embd
+                        && sh.w_down.n_in == moe.n_ff_exp
+                        && sh_act.len >= (moe.n_ff_exp / 32) * 40
+                        && sh_out.len >= cfg.n_embd * 4
+                    {
+                        Some((sh, sh_act, sh_out))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((sh, sh_act, sh_out)) = try_b1_sh {
+                    #[cfg(target_os = "macos")]
+                    let gu_rc = rad_mtl_moe_gu_act_b1_sh_q4_0(
+                        s,
+                        moe.w_gate_exps.ptr as *const u8,
+                        moe.w_up_exps.ptr as *const u8,
+                        xq_buf.ptr,
+                        sc.d_itop.ptr as *const i32,
+                        sc.d_act_q8.ptr,
+                        moe.n_ff_exp as i32,
+                        n_embd,
+                        topk,
+                        act_i,
+                        sh.w_gate.w.ptr as *const u8,
+                        sh.w_up.w.ptr as *const u8,
+                        sh_act.ptr,
+                    );
+                    #[cfg(not(target_os = "macos"))]
+                    let gu_rc = call_rocm_moe_gu_act_b1_sh_q4_0(
+                        s,
+                        moe.w_gate_exps.ptr as *const u8,
+                        moe.w_up_exps.ptr as *const u8,
+                        xq_buf.ptr,
+                        sc.d_itop.ptr as *const i32,
+                        sc.d_act_q8.ptr,
+                        moe.n_ff_exp as i32,
+                        n_embd,
+                        topk,
+                        act_i,
+                        sh.w_gate.w.ptr as *const u8,
+                        sh.w_up.w.ptr as *const u8,
+                        sh_act.ptr,
+                    );
+                    if gu_rc == 0 {
+                        b1_gu_done = true;
+                        #[cfg(target_os = "macos")]
+                        let dn_rc = rad_mtl_moe_dn_b1_sh_q4_0(
+                            s,
+                            moe.w_down_exps.ptr as *const u8,
+                            sc.d_act_q8.ptr,
+                            sc.d_itop.ptr as *const i32,
+                            sc.d_wtop.ptr as *const f32,
+                            out_buf.ptr as *mut f32,
+                            n_embd,
+                            moe.n_ff_exp as i32,
+                            topk,
+                            sh.w_down.w.ptr as *const u8,
+                            sh_act.ptr,
+                            sh_out.ptr as *mut f32,
+                        );
+                        #[cfg(not(target_os = "macos"))]
+                        let dn_rc = call_rocm_moe_dn_b1_sh_q4_0(
+                            s,
+                            moe.w_down_exps.ptr as *const u8,
+                            sc.d_act_q8.ptr,
+                            sc.d_itop.ptr as *const i32,
+                            sc.d_wtop.ptr as *const f32,
+                            out_buf.ptr as *mut f32,
+                            n_embd,
+                            moe.n_ff_exp as i32,
+                            topk,
+                            sh.w_down.w.ptr as *const u8,
+                            sh_act.ptr,
+                            sh_out.ptr as *mut f32,
+                        );
+                        if dn_rc == 0 {
+                            b1_dn_done = true;
+                            sh_fused_done = true;
+                        }
+                    }
+                }
+            }
+            if !b1_gu_done {
+                ops_ext::rad_llm_moe_gu_act_q4_0(
+                    s,
+                    moe.w_gate_exps.ptr as *const u8,
+                    moe.w_up_exps.ptr as *const u8,
+                    xq_buf.ptr,
+                    sc.d_itop.ptr as *const i32,
+                    sc.d_act_q8.ptr,
+                    moe.n_ff_exp as i32,
+                    n_embd,
+                    topk,
+                    b as i32,
+                    act_i,
+                );
+            }
+            if !b1_dn_done {
+                ops_ext::rad_llm_moe_dn_q4_0(
+                    s,
+                    moe.w_down_exps.ptr as *const u8,
+                    sc.d_act_q8.ptr,
+                    sc.d_itop.ptr as *const i32,
+                    sc.d_wtop.ptr as *const f32,
+                    out_buf.ptr as *mut f32,
+                    n_embd,
+                    moe.n_ff_exp as i32,
+                    topk,
+                    b as i32,
+                );
+            }
         }
         return Ok(sh_fused_done);
     }

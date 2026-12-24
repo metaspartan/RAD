@@ -179,11 +179,105 @@ fn load_f32_dev(g: &GgufFile, name: &str) -> Result<DevBuf> {
     }
 }
 
-fn split_qkv_f16(g: &GgufFile, w_name: &str, b_name: &str, n_embd: usize) -> Result<(DevBuf, DevBuf, DevBuf, DevBuf, DevBuf, DevBuf)> {
+fn permute_rope2d_norm_row_bytes(w: &[u8], n_head: usize, dh: usize, row_bytes: usize) -> Vec<u8> {
+    let half_d = dh / 2;
+    let quarter_d = dh / 4;
+    let mut out = vec![0u8; w.len()];
+    for h in 0..n_head {
+        let hbase = h * dh;
+        for m in 0..quarter_d {
+            let pairs = [
+                (hbase + 2 * m, hbase + m),
+                (hbase + 2 * m + 1, hbase + half_d + m),
+                (hbase + half_d + 2 * m, hbase + quarter_d + m),
+                (hbase + half_d + 2 * m + 1, hbase + half_d + quarter_d + m),
+            ];
+            for (src_r, dst_r) in pairs {
+                out[dst_r * row_bytes..(dst_r + 1) * row_bytes]
+                    .copy_from_slice(&w[src_r * row_bytes..(src_r + 1) * row_bytes]);
+            }
+        }
+    }
+    out
+}
+
+enum VitWeight {
+    F16(DevBuf),
+    Q8_0(DevBuf),
+}
+
+fn load_vit_weight(g: &GgufFile, name: &str, k_dim: usize) -> Result<VitWeight> {
+    let t = g.tensors.get(name).ok_or_else(|| anyhow!("missing vision tensor {name}"))?;
+    if t.ggml_type == 8 && (k_dim & 31) == 0 {
+        Ok(VitWeight::Q8_0(load_raw(g, name)?))
+    } else {
+        Ok(VitWeight::F16(load_f16_dev(g, name)?))
+    }
+}
+
+fn load_vit_weight_permuted_rope2d(g: &GgufFile, name: &str, n_head: usize, dh: usize, cols: usize) -> Result<VitWeight> {
+    let t = g.tensors.get(name).ok_or_else(|| anyhow!("missing vision tensor {name}"))?;
+    if t.ggml_type == 8 && (cols & 31) == 0 {
+        let bytes = g.tensor_bytes(name).ok_or_else(|| anyhow!("missing vision tensor bytes {name}"))?;
+        let row_bytes = (cols / 32) * 34;
+        if bytes.len() == n_head * dh * row_bytes {
+            let perm = permute_rope2d_norm_row_bytes(bytes, n_head, dh, row_bytes);
+            let mut b = DevBuf::new(perm.len().max(4)).map_err(he)?;
+            b.copy_from(&perm, None).map_err(he)?;
+            return Ok(VitWeight::Q8_0(b));
+        }
+    }
+    let wf = load_tensor_f32_host(g, name)?;
+    let wp = permute_rope2d_norm_rows(&wf, n_head, dh, cols);
+    Ok(VitWeight::F16(upload_f16_from_f32(&wp)?))
+}
+
+unsafe fn vit_gemm_bias(
+    s: HipStream,
+    w: &VitWeight,
+    bias: *const f32,
+    x: *const f32,
+    xq: *mut core::ffi::c_void,
+    y: *mut f32,
+    n: i32,
+    k: i32,
+    b: i32,
+) {
+    match w {
+        VitWeight::F16(buf) => {
+            ops::rad_gemm_f16_bias(s, buf.ptr as *const u16, bias, x, y, n, k, b);
+        }
+        VitWeight::Q8_0(buf) => {
+            let used_fp8 = b >= 64
+                && ops_ext::rad_llm_gemm_q8_f32_try(s, buf.ptr as *const u8, x, y, n, k, b) == 0;
+            if !used_fp8 {
+                ops::rad_quantize_q8_1(s, x, xq, k, b);
+                ops::rad_gemm_q8_0_sudot4(s, buf.ptr as *const u8, xq, y, n, k, b);
+            }
+            if !bias.is_null() {
+                ops_ext::rad_llm_add_bias(s, y, bias, n, b);
+            }
+        }
+    }
+}
+
+fn split_qkv_vit(g: &GgufFile, w_name: &str, b_name: &str, n_embd: usize) -> Result<(VitWeight, DevBuf, VitWeight, DevBuf, VitWeight, DevBuf)> {
     let w_t = g.tensors.get(w_name).ok_or_else(|| anyhow!("missing vision tensor {w_name}"))?;
     let w_bytes = g.tensor_bytes(w_name).ok_or_else(|| anyhow!("missing vision tensor bytes {w_name}"))?;
     let chunk_elems = n_embd * n_embd;
-    let (wq, wk, wv) = if w_t.ggml_type == 1 {
+    let (wq, wk, wv) = if w_t.ggml_type == 8 && (n_embd & 31) == 0 {
+        let cb = n_embd * (n_embd / 32) * 34;
+        if w_bytes.len() < cb * 3 {
+            return Err(anyhow!("vision qkv weight {w_name} too short"));
+        }
+        let mut q = DevBuf::new(cb).map_err(he)?;
+        let mut k = DevBuf::new(cb).map_err(he)?;
+        let mut v = DevBuf::new(cb).map_err(he)?;
+        q.copy_from(&w_bytes[0..cb], None).map_err(he)?;
+        k.copy_from(&w_bytes[cb..2 * cb], None).map_err(he)?;
+        v.copy_from(&w_bytes[2 * cb..3 * cb], None).map_err(he)?;
+        (VitWeight::Q8_0(q), VitWeight::Q8_0(k), VitWeight::Q8_0(v))
+    } else if w_t.ggml_type == 1 {
         let cb = chunk_elems * 2;
         if w_bytes.len() < cb * 3 {
             return Err(anyhow!("vision qkv weight {w_name} too short"));
@@ -194,16 +288,16 @@ fn split_qkv_f16(g: &GgufFile, w_name: &str, b_name: &str, n_embd: usize) -> Res
         q.copy_from(&w_bytes[0..cb], None).map_err(he)?;
         k.copy_from(&w_bytes[cb..2 * cb], None).map_err(he)?;
         v.copy_from(&w_bytes[2 * cb..3 * cb], None).map_err(he)?;
-        (q, k, v)
+        (VitWeight::F16(q), VitWeight::F16(k), VitWeight::F16(v))
     } else {
         let vals = load_tensor_f32_host(g, w_name)?;
         if vals.len() < chunk_elems * 3 {
             return Err(anyhow!("vision qkv weight {w_name} too short"));
         }
         (
-            upload_f16_from_f32(&vals[0..chunk_elems])?,
-            upload_f16_from_f32(&vals[chunk_elems..2 * chunk_elems])?,
-            upload_f16_from_f32(&vals[2 * chunk_elems..3 * chunk_elems])?,
+            VitWeight::F16(upload_f16_from_f32(&vals[0..chunk_elems])?),
+            VitWeight::F16(upload_f16_from_f32(&vals[chunk_elems..2 * chunk_elems])?),
+            VitWeight::F16(upload_f16_from_f32(&vals[2 * chunk_elems..3 * chunk_elems])?),
         )
     };
     let b_vals = load_tensor_f32_host(g, b_name)?;
@@ -240,18 +334,41 @@ struct VitLayer {
     ln2_b: DevBuf,
     ls1_w: Option<DevBuf>,
     ls2_w: Option<DevBuf>,
-    wq: DevBuf,
+    wq: VitWeight,
     bq: DevBuf,
-    wk: DevBuf,
+    wk: VitWeight,
     bk: DevBuf,
-    wv: DevBuf,
+    wv: VitWeight,
     bv: DevBuf,
-    wo: DevBuf,
+    wo: VitWeight,
     bo: DevBuf,
-    ffn_up_w: DevBuf,
+    ffn_up_w: VitWeight,
     ffn_up_b: DevBuf,
-    ffn_dn_w: DevBuf,
+    ffn_dn_w: VitWeight,
     ffn_dn_b: DevBuf,
+}
+
+struct VitScratch {
+    patches_buf: DevBuf,
+    dyn_pos_buf: DevBuf,
+    cos_buf: DevBuf,
+    sin_buf: DevBuf,
+    fwd_idx_buf: DevBuf,
+    cu_seq_buf: DevBuf,
+    cu_seq_win_buf: DevBuf,
+    x: DevBuf,
+    h: DevBuf,
+    q: DevBuf,
+    k: DevBuf,
+    v: DevBuf,
+    attn_out: DevBuf,
+    o_out: DevBuf,
+    ff_mid: DevBuf,
+    merged: DevBuf,
+    proj_mid: DevBuf,
+    proj_mid2: DevBuf,
+    proj_out: DevBuf,
+    xq_buf: DevBuf,
 }
 
 pub struct VisionEncoder {
@@ -287,33 +404,12 @@ pub struct VisionEncoder {
     post_ln_w: Option<DevBuf>,
     post_ln_b: Option<DevBuf>,
     layers: Vec<VitLayer>,
-    mm0: Option<DevBuf>,
+    mm0: Option<VitWeight>,
     mm0_dim: usize,
-    mm1: DevBuf,
+    mm1: VitWeight,
     mm1_b: Option<DevBuf>,
-    mm2: DevBuf,
+    mm2: VitWeight,
     mm2_b: Option<DevBuf>,
-    cap_tokens: usize,
-    patches_buf: DevBuf,
-    dyn_pos_buf: DevBuf,
-    cos_buf: DevBuf,
-    sin_buf: DevBuf,
-    fwd_idx_buf: DevBuf,
-    cu_seq_buf: DevBuf,
-    cu_seq_win_buf: DevBuf,
-    cap_cu_win: usize,
-    x: DevBuf,
-    h: DevBuf,
-    q: DevBuf,
-    k: DevBuf,
-    v: DevBuf,
-    attn_out: DevBuf,
-    o_out: DevBuf,
-    ff_mid: DevBuf,
-    merged: DevBuf,
-    proj_mid: DevBuf,
-    proj_mid2: DevBuf,
-    proj_out: DevBuf,
     stream: HipStream,
     embed_cache: Vec<(u64, Vec<f32>, usize)>,
 }
@@ -349,6 +445,9 @@ unsafe impl Send for VisionEncoder {}
 
 impl VisionEncoder {
     pub fn load(path: &Path) -> Result<Self> {
+        if crate::weights::radfile::is_rad_file(path) {
+            return Self::load_rad(path);
+        }
         let is_hf = path.is_dir()
             || path
                 .extension()
@@ -428,31 +527,27 @@ impl VisionEncoder {
         for i in 0..n_layers {
             let p = |s: &str| format!("v.blk.{i}.{s}");
             let (wq, bq, wk, bk, wv, bv) = if is_muse_glimmer {
-                let wq_f = load_tensor_f32_host(&g, &p("attn_q.weight"))?;
                 let bq_f = load_tensor_f32_host(&g, &p("attn_q.bias"))?;
-                let wk_f = load_tensor_f32_host(&g, &p("attn_k.weight"))?;
                 let bk_f = load_tensor_f32_host(&g, &p("attn_k.bias"))?;
-                let wq_p = permute_rope2d_norm_rows(&wq_f, n_head, dh, n_embd);
                 let bq_p = permute_rope2d_norm_rows(&bq_f, n_head, dh, 1);
-                let wk_p = permute_rope2d_norm_rows(&wk_f, n_head, dh, n_embd);
                 let bk_p = permute_rope2d_norm_rows(&bk_f, n_head, dh, 1);
                 (
-                    upload_f16_from_f32(&wq_p)?,
+                    load_vit_weight_permuted_rope2d(&g, &p("attn_q.weight"), n_head, dh, n_embd)?,
                     upload_f32_slice(&bq_p)?,
-                    upload_f16_from_f32(&wk_p)?,
+                    load_vit_weight_permuted_rope2d(&g, &p("attn_k.weight"), n_head, dh, n_embd)?,
                     upload_f32_slice(&bk_p)?,
-                    load_f16_dev(&g, &p("attn_v.weight"))?,
+                    load_vit_weight(&g, &p("attn_v.weight"), n_embd)?,
                     load_f32_dev(&g, &p("attn_v.bias"))?,
                 )
             } else if g.tensors.contains_key(&p("attn_qkv.weight")) {
-                split_qkv_f16(&g, &p("attn_qkv.weight"), &p("attn_qkv.bias"), n_embd)?
+                split_qkv_vit(&g, &p("attn_qkv.weight"), &p("attn_qkv.bias"), n_embd)?
             } else {
                 (
-                    load_f16_dev(&g, &p("attn_q.weight"))?,
+                    load_vit_weight(&g, &p("attn_q.weight"), n_embd)?,
                     load_f32_dev(&g, &p("attn_q.bias"))?,
-                    load_f16_dev(&g, &p("attn_k.weight"))?,
+                    load_vit_weight(&g, &p("attn_k.weight"), n_embd)?,
                     load_f32_dev(&g, &p("attn_k.bias"))?,
-                    load_f16_dev(&g, &p("attn_v.weight"))?,
+                    load_vit_weight(&g, &p("attn_v.weight"), n_embd)?,
                     load_f32_dev(&g, &p("attn_v.bias"))?,
                 )
             };
@@ -469,11 +564,11 @@ impl VisionEncoder {
                 bk,
                 wv,
                 bv,
-                wo: load_f16_dev(&g, &p("attn_out.weight"))?,
+                wo: load_vit_weight(&g, &p("attn_out.weight"), n_embd)?,
                 bo: load_f32_dev(&g, &p("attn_out.bias"))?,
-                ffn_up_w: load_f16_dev(&g, &p("ffn_up.weight"))?,
+                ffn_up_w: load_vit_weight(&g, &p("ffn_up.weight"), n_embd)?,
                 ffn_up_b: load_f32_dev(&g, &p("ffn_up.bias"))?,
-                ffn_dn_w: load_f16_dev(&g, &p("ffn_down.weight"))?,
+                ffn_dn_w: load_vit_weight(&g, &p("ffn_down.weight"), n_ff)?,
                 ffn_dn_b: load_f32_dev(&g, &p("ffn_down.bias"))?,
             });
         }
@@ -493,6 +588,7 @@ impl VisionEncoder {
         };
         let patch_bias = load_f32_dev_opt(&g, "v.patch_embd.bias")?;
 
+        let merged_dim_init = merge_size * merge_size * n_embd;
         let (class_embd, class_pos_embd, pos_embd, pos_embd_host, pos_grid_orig, pre_ln_w, pre_ln_b, post_ln_w, post_ln_b, mm0, mm0_dim, mm1, mm1_b, mm2, mm2_b) =
             if is_muse_glimmer {
                 let pe_host = load_tensor_f32_host(&g, "v.position_embd.weight")?;
@@ -516,11 +612,11 @@ impl VisionEncoder {
                     load_f32_dev_opt(&g, "v.pre_ln.bias")?,
                     load_f32_dev_opt(&g, "v.post_ln.weight")?,
                     load_f32_dev_opt(&g, "v.post_ln.bias")?,
-                    Some(load_f16_dev(&g, "mm.0.weight")?),
+                    Some(load_vit_weight(&g, "mm.0.weight", merged_dim_init)?),
                     mm0_dim,
-                    load_f16_dev(&g, "mm.1.weight")?,
+                    load_vit_weight(&g, "mm.1.weight", mm0_dim)?,
                     load_f32_dev_opt(&g, "mm.1.bias")?,
-                    load_f16_dev(&g, "mm.2.weight")?,
+                    load_vit_weight(&g, "mm.2.weight", mm0_dim)?,
                     load_f32_dev_opt(&g, "mm.2.bias")?,
                 )
             } else if is_qwen3vl {
@@ -542,9 +638,9 @@ impl VisionEncoder {
                     load_f32_dev_opt(&g, "v.post_ln.bias")?,
                     None,
                     0,
-                    load_f16_dev(&g, "mm.0.weight")?,
+                    load_vit_weight(&g, "mm.0.weight", merged_dim_init)?,
                     Some(load_f32_dev(&g, "mm.0.bias")?),
-                    load_f16_dev(&g, "mm.2.weight")?,
+                    load_vit_weight(&g, "mm.2.weight", merged_dim_init)?,
                     Some(load_f32_dev(&g, "mm.2.bias")?),
                 )
             } else {
@@ -560,9 +656,9 @@ impl VisionEncoder {
                     None,
                     None,
                     0,
-                    load_f16_dev(&g, "mm.1.weight")?,
+                    load_vit_weight(&g, "mm.1.weight", merged_dim_init)?,
                     None,
-                    load_f16_dev(&g, "mm.2.weight")?,
+                    load_vit_weight(&g, "mm.2.weight", merged_dim_init)?,
                     None,
                 )
             };
@@ -572,13 +668,6 @@ impl VisionEncoder {
         }
         let mut stream: HipStream = std::ptr::null_mut();
         unsafe { hipStreamCreate(&mut stream) };
-
-        let cap_tokens = n_tokens.max(1024);
-        let patch_dim = 3 * patch_size * patch_size;
-        let merged_dim = merge_size * merge_size * n_embd;
-        let mid_dim = merged_dim.max(mm0_dim);
-        let cap_out = (cap_tokens / (merge_size * merge_size)).max(out_tokens).max(1);
-        let cap_cu_win = 64usize;
 
         Ok(Self {
             kind,
@@ -619,27 +708,250 @@ impl VisionEncoder {
             mm1_b,
             mm2,
             mm2_b,
-            cap_tokens,
-            patches_buf: DevBuf::new(cap_tokens * patch_dim * 4).map_err(he)?,
-            dyn_pos_buf: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            cos_buf: DevBuf::new(cap_tokens * dh * 4).map_err(he)?,
-            sin_buf: DevBuf::new(cap_tokens * dh * 4).map_err(he)?,
-            fwd_idx_buf: DevBuf::new(cap_tokens * 4).map_err(he)?,
-            cu_seq_buf: DevBuf::new(16).map_err(he)?,
-            cu_seq_win_buf: DevBuf::new(cap_cu_win * 4).map_err(he)?,
-            cap_cu_win,
-            x: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            h: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            q: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            k: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            v: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            attn_out: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            o_out: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            ff_mid: DevBuf::new(cap_tokens * n_ff * 4).map_err(he)?,
-            merged: DevBuf::new(cap_out * merged_dim * 4).map_err(he)?,
-            proj_mid: DevBuf::new(cap_out * mid_dim * 4).map_err(he)?,
-            proj_mid2: DevBuf::new(cap_out * mid_dim * 4).map_err(he)?,
-            proj_out: DevBuf::new(cap_out * proj_dim * 4).map_err(he)?,
+            stream,
+            embed_cache: Vec::new(),
+        })
+    }
+
+    pub fn load_rad(path: &Path) -> Result<Self> {
+        let rad = crate::weights::radfile::RadFile::open(path)?;
+        let vm = rad
+            .vision_meta()
+            .ok_or_else(|| anyhow!("no embedded vision tower in {}", path.display()))?;
+        let is_muse_glimmer = vm.arch.to_ascii_lowercase().contains("muse")
+            || rad.has_raw_tensor("v.mlp.fc1.weight");
+        let kind = if is_muse_glimmer {
+            VisionKind::MuseGlimmer
+        } else {
+            VisionKind::Qwen3Vl
+        };
+        let n_embd = vm.hidden_size;
+        let n_ff = vm.intermediate_size;
+        let n_layers = vm.n_layers;
+        let n_head = vm.n_heads.max(1);
+        let dh = n_embd / n_head;
+        let patch_size = vm.patch_size.max(1);
+        let merge_size = vm.spatial_merge_size.max(1);
+        let image_size = vm.image_size.max(patch_size);
+        let proj_dim = vm.out_hidden_size;
+        let eps = rad
+            .kv_f64("vision_config.layer_norm_eps")
+            .or_else(|| rad.kv_f64("vision_config.rms_norm_eps"))
+            .map(|v| v as f32)
+            .unwrap_or(if is_muse_glimmer { 1e-5 } else { 1e-6 });
+        let rope_theta = rad
+            .kv_f64("vision_config.rope_parameters.rope_theta")
+            .or_else(|| rad.kv_f64("vision_config.rope_theta"))
+            .map(|v| v as f32)
+            .unwrap_or(10000.0);
+        let swap_pos_wh = !rad.kv_bool("vision_config.use_ij_pos_encoding").unwrap_or(true);
+        let sparse_factor = rad
+            .kv_str_list(&["vision_config.layer_types"])
+            .iter()
+            .position(|s| s.contains("full"))
+            .map(|idx| idx + 1)
+            .unwrap_or(4)
+            .max(1);
+        let load_rad_f32_dev = |name: &str| -> Result<DevBuf> {
+            let v = rad.load_f32(name)?;
+            upload_f32_slice(&v)
+        };
+        let load_rad_f32_dev_opt = |name: &str| -> Result<Option<DevBuf>> {
+            if rad.has_raw_tensor(name) {
+                Ok(Some(load_rad_f32_dev(name)?))
+            } else {
+                Ok(None)
+            }
+        };
+        let upload_q8_or_f16 = |f: &[f32], rows: usize, cols: usize| -> Result<VitWeight> {
+            if (cols & 31) == 0 && rows * cols == f.len() {
+                let nblk = cols / 32;
+                let mut q8 = vec![0u8; rows * nblk * 34];
+                for r in 0..rows {
+                    for b in 0..nblk {
+                        let mut blk = [0.0f32; 32];
+                        blk.copy_from_slice(&f[r * cols + b * 32..r * cols + (b + 1) * 32]);
+                        let off = (r * nblk + b) * 34;
+                        crate::weights::dequant::quantize_32_to_q8_0(&blk, &mut q8[off..off + 34]);
+                    }
+                }
+                let mut b = DevBuf::new(q8.len().max(4)).map_err(he)?;
+                b.copy_from(&q8, None).map_err(he)?;
+                Ok(VitWeight::Q8_0(b))
+            } else {
+                Ok(VitWeight::F16(upload_f16_from_f32(f)?))
+            }
+        };
+        let load_rad_vit_w = |name: &str, k_dim: usize| -> Result<VitWeight> {
+            if (k_dim & 31) == 0 {
+                let (q8, _, _) = rad.load_q8_0(name)?;
+                let mut b = DevBuf::new(q8.len().max(4)).map_err(he)?;
+                b.copy_from(&q8, None).map_err(he)?;
+                Ok(VitWeight::Q8_0(b))
+            } else {
+                let f = rad.load_f32(name)?;
+                Ok(VitWeight::F16(upload_f16_from_f32(&f)?))
+            }
+        };
+
+        let mut layers = Vec::with_capacity(n_layers);
+        for i in 0..n_layers {
+            let p = |s: &str| format!("v.blk.{i}.{s}");
+            let qkv_w = rad.load_f32(&p("qkv.weight"))?;
+            let qkv_b = if rad.has_raw_tensor(&p("qkv.bias")) {
+                rad.load_f32(&p("qkv.bias"))?
+            } else {
+                vec![0.0f32; 3 * n_embd]
+            };
+            let chunk_w = n_embd * n_embd;
+            let (wq_raw, wk_raw, wv_raw) = (
+                &qkv_w[0..chunk_w],
+                &qkv_w[chunk_w..2 * chunk_w],
+                &qkv_w[2 * chunk_w..3 * chunk_w],
+            );
+            let (bq_raw, bk_raw, bv_raw) = (
+                &qkv_b[0..n_embd],
+                &qkv_b[n_embd..2 * n_embd],
+                &qkv_b[2 * n_embd..3 * n_embd],
+            );
+            let (wq, bq, wk, bk) = if is_muse_glimmer {
+                let wqp = permute_rope2d_norm_rows(wq_raw, n_head, dh, n_embd);
+                let wkp = permute_rope2d_norm_rows(wk_raw, n_head, dh, n_embd);
+                let bqp = permute_rope2d_norm_rows(bq_raw, n_head, dh, 1);
+                let bkp = permute_rope2d_norm_rows(bk_raw, n_head, dh, 1);
+                (
+                    upload_q8_or_f16(&wqp, n_embd, n_embd)?,
+                    upload_f32_slice(&bqp)?,
+                    upload_q8_or_f16(&wkp, n_embd, n_embd)?,
+                    upload_f32_slice(&bkp)?,
+                )
+            } else {
+                (
+                    upload_q8_or_f16(wq_raw, n_embd, n_embd)?,
+                    upload_f32_slice(bq_raw)?,
+                    upload_q8_or_f16(wk_raw, n_embd, n_embd)?,
+                    upload_f32_slice(bk_raw)?,
+                )
+            };
+            let wv = upload_q8_or_f16(wv_raw, n_embd, n_embd)?;
+            let bv = upload_f32_slice(bv_raw)?;
+            let zeros_e = || upload_f32_slice(&vec![0.0f32; n_embd]);
+            let zeros_ff = || upload_f32_slice(&vec![0.0f32; n_ff]);
+            let bo = load_rad_f32_dev_opt(&p("proj.bias"))?.map(Ok).unwrap_or_else(zeros_e)?;
+            let ffn_up_b = load_rad_f32_dev_opt(&p("fc1.bias"))?.map(Ok).unwrap_or_else(zeros_ff)?;
+            let ffn_dn_b = load_rad_f32_dev_opt(&p("fc2.bias"))?.map(Ok).unwrap_or_else(zeros_e)?;
+            layers.push(VitLayer {
+                ln1_w: load_rad_f32_dev(&p("norm1.weight"))?,
+                ln1_b: load_rad_f32_dev_opt(&p("norm1.bias"))?.map(Ok).unwrap_or_else(zeros_e)?,
+                ln2_w: load_rad_f32_dev(&p("norm2.weight"))?,
+                ln2_b: load_rad_f32_dev_opt(&p("norm2.bias"))?.map(Ok).unwrap_or_else(zeros_e)?,
+                ls1_w: None,
+                ls2_w: None,
+                wq,
+                bq,
+                wk,
+                bk,
+                wv,
+                bv,
+                wo: load_rad_vit_w(&p("proj.weight"), n_embd)?,
+                bo,
+                ffn_up_w: load_rad_vit_w(&p("fc1.weight"), n_embd)?,
+                ffn_up_b,
+                ffn_dn_w: load_rad_vit_w(&p("fc2.weight"), n_ff)?,
+                ffn_dn_b,
+            });
+        }
+
+        let patch_f = rad.load_f32("v.patch.weight")?;
+        let patch_embd = upload_f16_from_f32(&patch_f)?;
+        let patch_bias = load_rad_f32_dev_opt("v.patch.bias")?;
+        let pos_embd_host = rad.load_f32("v.pos.weight")?;
+        let n_pos_orig = pos_embd_host.len() / n_embd.max(1);
+        let pos_grid_orig = (n_pos_orig as f64).sqrt().round() as usize;
+        let grid_size = image_size / patch_size;
+        let n_patches = grid_size * grid_size;
+        let n_tokens = n_patches;
+        let out_tokens = (grid_size / merge_size) * (grid_size / merge_size);
+        let merged_dim = merge_size * merge_size * n_embd;
+
+        let (pre_ln_w, pre_ln_b, post_ln_w, post_ln_b, mm0, mm0_dim, mm1, mm1_b, mm2, mm2_b) =
+            if is_muse_glimmer {
+                let mm0_shape = rad
+                    .entry("v.mlp.fc1.weight")
+                    .map(|e| e.shape[0] as usize)
+                    .unwrap_or(4096);
+                (
+                    load_rad_f32_dev_opt("v.lnpre.weight")?,
+                    load_rad_f32_dev_opt("v.lnpre.bias")?,
+                    load_rad_f32_dev_opt("v.lnpost.weight")?,
+                    load_rad_f32_dev_opt("v.lnpost.bias")?,
+                    Some(load_rad_vit_w("v.mlp.fc1.weight", merged_dim)?),
+                    mm0_shape,
+                    load_rad_vit_w("v.mlp.fc2.weight", mm0_shape)?,
+                    load_rad_f32_dev_opt("v.mlp.fc2.bias")?,
+                    load_rad_vit_w("v.proj.weight", mm0_shape)?,
+                    load_rad_f32_dev_opt("v.proj.bias")?,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    load_rad_f32_dev_opt("v.merger.norm.weight")?,
+                    load_rad_f32_dev_opt("v.merger.norm.bias")?,
+                    None,
+                    0,
+                    load_rad_vit_w("v.merger.fc1.weight", merged_dim)?,
+                    load_rad_f32_dev_opt("v.merger.fc1.bias")?,
+                    load_rad_vit_w("v.merger.fc2.weight", merged_dim)?,
+                    load_rad_f32_dev_opt("v.merger.fc2.bias")?,
+                )
+            };
+
+        extern "C" {
+            fn hipStreamCreate(s: *mut HipStream) -> i32;
+        }
+        let mut stream: HipStream = std::ptr::null_mut();
+        unsafe { hipStreamCreate(&mut stream) };
+
+        Ok(Self {
+            kind,
+            image_size,
+            patch_size,
+            grid_size,
+            n_patches,
+            n_tokens,
+            out_tokens,
+            n_embd,
+            n_ff,
+            n_head,
+            dh,
+            n_layers,
+            proj_dim,
+            merge_size,
+            eps,
+            rope_theta,
+            sparse_factor,
+            swap_pos_wh,
+            mean: [0.5, 0.5, 0.5],
+            std: [0.5, 0.5, 0.5],
+            class_embd: None,
+            class_pos_embd: None,
+            patch_embd,
+            patch_bias,
+            pos_embd: None,
+            pos_embd_host,
+            pos_grid_orig,
+            pre_ln_w,
+            pre_ln_b,
+            post_ln_w,
+            post_ln_b,
+            layers,
+            mm0,
+            mm0_dim,
+            mm1,
+            mm1_b,
+            mm2,
+            mm2_b,
             stream,
             embed_cache: Vec::new(),
         })
@@ -743,9 +1055,9 @@ impl VisionEncoder {
         let mean = read_rgb("image_mean");
         let std = read_rgb("image_std");
 
-        let load_f16_src = |name: &str| -> Result<DevBuf> {
+        let load_vit_src = |name: &str| -> Result<VitWeight> {
             let vals = src.load_f32(name)?;
-            upload_f16_from_f32(&vals)
+            Ok(VitWeight::F16(upload_f16_from_f32(&vals)?))
         };
         let load_f32_src_opt = |name: &str| -> Result<Option<DevBuf>> {
             if src.has_tensor(name) {
@@ -782,17 +1094,17 @@ impl VisionEncoder {
                 ln2_b: load_f32_src_or_zero(&p("norm2.bias"), n_embd)?,
                 ls1_w: load_f32_src_opt(&p("ls1.gamma"))?,
                 ls2_w: load_f32_src_opt(&p("ls2.gamma"))?,
-                wq: load_f16_src(&p("attn.q_proj.weight"))?,
+                wq: load_vit_src(&p("attn.q_proj.weight"))?,
                 bq: load_f32_src_or_zero(&p("attn.q_proj.bias"), n_embd)?,
-                wk: load_f16_src(&p("attn.k_proj.weight"))?,
+                wk: load_vit_src(&p("attn.k_proj.weight"))?,
                 bk: load_f32_src_or_zero(&p("attn.k_proj.bias"), n_embd)?,
-                wv: load_f16_src(&p("attn.v_proj.weight"))?,
+                wv: load_vit_src(&p("attn.v_proj.weight"))?,
                 bv: load_f32_src_or_zero(&p("attn.v_proj.bias"), n_embd)?,
-                wo: load_f16_src(&wo_w_name)?,
+                wo: load_vit_src(&wo_w_name)?,
                 bo: load_f32_src_or_zero(&wo_b_name, n_embd)?,
-                ffn_up_w: load_f16_src(&p("mlp.fc1.weight"))?,
+                ffn_up_w: load_vit_src(&p("mlp.fc1.weight"))?,
                 ffn_up_b: load_f32_src_or_zero(&p("mlp.fc1.bias"), n_ff)?,
-                ffn_dn_w: load_f16_src(&p("mlp.fc2.weight"))?,
+                ffn_dn_w: load_vit_src(&p("mlp.fc2.weight"))?,
                 ffn_dn_b: load_f32_src_or_zero(&p("mlp.fc2.bias"), n_embd)?,
             });
         }
@@ -817,10 +1129,10 @@ impl VisionEncoder {
         let pre_ln_b = load_f32_src_opt(&format!("{vp}ln_pre.bias"))?;
         let post_ln_w = load_f32_src_opt(&format!("{vp}ln_post.weight"))?;
         let post_ln_b = load_f32_src_opt(&format!("{vp}ln_post.bias"))?;
-        let mm0 = Some(load_f16_src(&format!("{ap}fc1.weight"))?);
-        let mm1 = load_f16_src(&format!("{ap}fc2.weight"))?;
+        let mm0 = Some(load_vit_src(&format!("{ap}fc1.weight"))?);
+        let mm1 = load_vit_src(&format!("{ap}fc2.weight"))?;
         let mm1_b = load_f32_src_opt(&format!("{ap}fc2.bias"))?;
-        let mm2 = load_f16_src(&format!("{pp}.weight"))?;
+        let mm2 = load_vit_src(&format!("{pp}.weight"))?;
         let mm2_b = load_f32_src_opt(&format!("{pp}.bias"))?;
 
         extern "C" {
@@ -828,12 +1140,6 @@ impl VisionEncoder {
         }
         let mut stream: HipStream = std::ptr::null_mut();
         unsafe { hipStreamCreate(&mut stream) };
-
-        let cap_tokens = n_tokens.max(1024);
-        let merged_dim = merge_size * merge_size * n_embd;
-        let mid_dim = merged_dim.max(mm0_dim);
-        let cap_out = (cap_tokens / (merge_size * merge_size)).max(out_tokens).max(1);
-        let cap_cu_win = 64usize;
 
         Ok(Self {
             kind: VisionKind::MuseGlimmer,
@@ -874,60 +1180,41 @@ impl VisionEncoder {
             mm1_b,
             mm2,
             mm2_b,
-            cap_tokens,
-            patches_buf: DevBuf::new(cap_tokens * patch_dim * 4).map_err(he)?,
-            dyn_pos_buf: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            cos_buf: DevBuf::new(cap_tokens * dh * 4).map_err(he)?,
-            sin_buf: DevBuf::new(cap_tokens * dh * 4).map_err(he)?,
-            fwd_idx_buf: DevBuf::new(cap_tokens * 4).map_err(he)?,
-            cu_seq_buf: DevBuf::new(16).map_err(he)?,
-            cu_seq_win_buf: DevBuf::new(cap_cu_win * 4).map_err(he)?,
-            cap_cu_win,
-            x: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            h: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            q: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            k: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            v: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            attn_out: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            o_out: DevBuf::new(cap_tokens * n_embd * 4).map_err(he)?,
-            ff_mid: DevBuf::new(cap_tokens * n_ff * 4).map_err(he)?,
-            merged: DevBuf::new(cap_out * merged_dim * 4).map_err(he)?,
-            proj_mid: DevBuf::new(cap_out * mid_dim * 4).map_err(he)?,
-            proj_mid2: DevBuf::new(cap_out * mid_dim * 4).map_err(he)?,
-            proj_out: DevBuf::new(cap_out * proj_dim * 4).map_err(he)?,
             stream,
             embed_cache: Vec::new(),
         })
     }
 
-    fn ensure_scratch(&mut self, need_tokens: usize) -> Result<()> {
-        if need_tokens <= self.cap_tokens {
-            return Ok(());
-        }
-        let cap = need_tokens.next_power_of_two().max(need_tokens);
+    fn alloc_scratch(&self, need_tokens: usize, cu_win_len: usize) -> Result<VitScratch> {
+        let cap = need_tokens.max(1);
         let patch_dim = 3 * self.patch_size * self.patch_size;
         let merged_dim = self.merge_size * self.merge_size * self.n_embd;
         let mid_dim = merged_dim.max(self.mm0_dim);
-        let cap_out = (cap / (self.merge_size * self.merge_size)).max(1);
-        self.patches_buf = DevBuf::new(cap * patch_dim * 4).map_err(he)?;
-        self.dyn_pos_buf = DevBuf::new(cap * self.n_embd * 4).map_err(he)?;
-        self.cos_buf = DevBuf::new(cap * self.dh * 4).map_err(he)?;
-        self.sin_buf = DevBuf::new(cap * self.dh * 4).map_err(he)?;
-        self.fwd_idx_buf = DevBuf::new(cap * 4).map_err(he)?;
-        self.x = DevBuf::new(cap * self.n_embd * 4).map_err(he)?;
-        self.h = DevBuf::new(cap * self.n_embd * 4).map_err(he)?;
-        self.q = DevBuf::new(cap * self.n_embd * 4).map_err(he)?;
-        self.k = DevBuf::new(cap * self.n_embd * 4).map_err(he)?;
-        self.v = DevBuf::new(cap * self.n_embd * 4).map_err(he)?;
-        self.attn_out = DevBuf::new(cap * self.n_embd * 4).map_err(he)?;
-        self.o_out = DevBuf::new(cap * self.n_embd * 4).map_err(he)?;
-        self.ff_mid = DevBuf::new(cap * self.n_ff * 4).map_err(he)?;
-        self.merged = DevBuf::new(cap_out * merged_dim * 4).map_err(he)?;
-        self.proj_mid = DevBuf::new(cap_out * mid_dim * 4).map_err(he)?;
-        self.proj_mid2 = DevBuf::new(cap_out * mid_dim * 4).map_err(he)?;
-        self.proj_out = DevBuf::new(cap_out * self.proj_dim * 4).map_err(he)?;
-        self.cap_tokens = cap;
-        Ok(())
+        let cap_out = (cap / (self.merge_size * self.merge_size)).max(self.out_tokens).max(1);
+        let max_k = self.n_embd.max(self.n_ff).max(merged_dim).max(self.mm0_dim);
+        let xq_bytes = cap * ((max_k + 31) / 32) * 40;
+        Ok(VitScratch {
+            patches_buf: DevBuf::new(cap * patch_dim * 4).map_err(he)?,
+            dyn_pos_buf: DevBuf::new(cap * self.n_embd * 4).map_err(he)?,
+            cos_buf: DevBuf::new(cap * self.dh * 4).map_err(he)?,
+            sin_buf: DevBuf::new(cap * self.dh * 4).map_err(he)?,
+            fwd_idx_buf: DevBuf::new(cap * 4).map_err(he)?,
+            cu_seq_buf: DevBuf::new(16).map_err(he)?,
+            cu_seq_win_buf: DevBuf::new(cu_win_len.max(4) * 4).map_err(he)?,
+            x: DevBuf::new(cap * self.n_embd * 4).map_err(he)?,
+            h: DevBuf::new(cap * self.n_embd * 4).map_err(he)?,
+            q: DevBuf::new(cap * self.n_embd * 4).map_err(he)?,
+            k: DevBuf::new(cap * self.n_embd * 4).map_err(he)?,
+            v: DevBuf::new(cap * self.n_embd * 4).map_err(he)?,
+            attn_out: DevBuf::new(cap * self.n_embd * 4).map_err(he)?,
+            o_out: DevBuf::new(cap * self.n_embd * 4).map_err(he)?,
+            ff_mid: DevBuf::new(cap * self.n_ff * 4).map_err(he)?,
+            merged: DevBuf::new(cap_out * merged_dim * 4).map_err(he)?,
+            proj_mid: DevBuf::new(cap_out * mid_dim * 4).map_err(he)?,
+            proj_mid2: DevBuf::new(cap_out * mid_dim * 4).map_err(he)?,
+            proj_out: DevBuf::new(cap_out * self.proj_dim * 4).map_err(he)?,
+            xq_buf: DevBuf::new(xq_bytes.max(64)).map_err(he)?,
+        })
     }
 
     pub fn hash_data_url(url: &str) -> u64 {
@@ -1053,13 +1340,14 @@ impl VisionEncoder {
     }
 
     fn encode_inkling_patches(&mut self, patches: &[f32]) -> Result<Vec<f32>> {
+        let mut sc = self.alloc_scratch(self.n_tokens, 4)?;
         let e = self.n_embd as i32;
         let nt = self.n_tokens as i32;
         let np = self.n_patches as i32;
         let patch_dim = (3 * self.patch_size * self.patch_size) as i32;
         let merged_dim = (self.merge_size * self.merge_size * self.n_embd) as i32;
         let pbytes = unsafe { std::slice::from_raw_parts(patches.as_ptr() as *const u8, patches.len() * 4) };
-        self.patches_buf.copy_from(pbytes, Some(self.stream)).map_err(he)?;
+        sc.patches_buf.copy_from(pbytes, Some(self.stream)).map_err(he)?;
 
         let class_embd = self.class_embd.as_ref().ok_or_else(|| anyhow!("missing class_embd"))?;
         let class_pos_embd = self.class_pos_embd.as_ref().ok_or_else(|| anyhow!("missing class_pos_embd"))?;
@@ -1068,64 +1356,67 @@ impl VisionEncoder {
         let pre_ln_b = self.pre_ln_b.as_ref().ok_or_else(|| anyhow!("missing pre_ln_b"))?;
 
         unsafe {
-            ops::rad_vec_add(self.stream, class_embd.ptr as *const f32, class_pos_embd.ptr as *const f32, self.x.ptr as *mut f32, e);
-            let x_patches = (self.x.ptr as *mut f32).add(self.n_embd);
-            ops::rad_gemm_f16_bias(self.stream, self.patch_embd.ptr as *const u16, std::ptr::null(), self.patches_buf.ptr as *const f32, x_patches, e, patch_dim, np);
+            ops::rad_vec_add(self.stream, class_embd.ptr as *const f32, class_pos_embd.ptr as *const f32, sc.x.ptr as *mut f32, e);
+            let x_patches = (sc.x.ptr as *mut f32).add(self.n_embd);
+            ops::rad_gemm_f16_bias(self.stream, self.patch_embd.ptr as *const u16, std::ptr::null(), sc.patches_buf.ptr as *const f32, x_patches, e, patch_dim, np);
             ops::rad_vec_add(self.stream, x_patches as *const f32, pos_embd.ptr as *const f32, x_patches, np * e);
-            ops::rad_layernorm_f32(self.stream, self.x.ptr as *const f32, pre_ln_w.ptr as *const f32, pre_ln_b.ptr as *const f32, self.x.ptr as *mut f32, e, nt, self.eps);
+            ops::rad_layernorm_f32(self.stream, sc.x.ptr as *const f32, pre_ln_w.ptr as *const f32, pre_ln_b.ptr as *const f32, sc.x.ptr as *mut f32, e, nt, self.eps);
 
             for l in &self.layers {
-                ops::rad_layernorm_f32(self.stream, self.x.ptr as *const f32, l.ln1_w.ptr as *const f32, l.ln1_b.ptr as *const f32, self.h.ptr as *mut f32, e, nt, self.eps);
-                ops::rad_gemm_f16_bias(self.stream, l.wq.ptr as *const u16, l.bq.ptr as *const f32, self.h.ptr as *const f32, self.q.ptr as *mut f32, e, e, nt);
-                ops::rad_gemm_f16_bias(self.stream, l.wk.ptr as *const u16, l.bk.ptr as *const f32, self.h.ptr as *const f32, self.k.ptr as *mut f32, e, e, nt);
-                ops::rad_gemm_f16_bias(self.stream, l.wv.ptr as *const u16, l.bv.ptr as *const f32, self.h.ptr as *const f32, self.v.ptr as *mut f32, e, e, nt);
-                ops::rad_vit_attn_f32(self.stream, self.q.ptr as *const f32, self.k.ptr as *const f32, self.v.ptr as *const f32, self.attn_out.ptr as *mut f32, nt, self.n_head as i32, self.dh as i32);
-                ops::rad_gemm_f16_bias(self.stream, l.wo.ptr as *const u16, l.bo.ptr as *const f32, self.attn_out.ptr as *const f32, self.o_out.ptr as *mut f32, e, e, nt);
+                ops::rad_layernorm_f32(self.stream, sc.x.ptr as *const f32, l.ln1_w.ptr as *const f32, l.ln1_b.ptr as *const f32, sc.h.ptr as *mut f32, e, nt, self.eps);
+                vit_gemm_bias(self.stream, &l.wq, l.bq.ptr as *const f32, sc.h.ptr as *const f32, sc.xq_buf.ptr, sc.q.ptr as *mut f32, e, e, nt);
+                vit_gemm_bias(self.stream, &l.wk, l.bk.ptr as *const f32, sc.h.ptr as *const f32, sc.xq_buf.ptr, sc.k.ptr as *mut f32, e, e, nt);
+                vit_gemm_bias(self.stream, &l.wv, l.bv.ptr as *const f32, sc.h.ptr as *const f32, sc.xq_buf.ptr, sc.v.ptr as *mut f32, e, e, nt);
+                ops::rad_vit_attn_f32(self.stream, sc.q.ptr as *const f32, sc.k.ptr as *const f32, sc.v.ptr as *const f32, sc.attn_out.ptr as *mut f32, nt, self.n_head as i32, self.dh as i32);
+                vit_gemm_bias(self.stream, &l.wo, l.bo.ptr as *const f32, sc.attn_out.ptr as *const f32, sc.xq_buf.ptr, sc.o_out.ptr as *mut f32, e, e, nt);
                 if let Some(ref ls1) = l.ls1_w {
-                    ops::rad_ls_res_add_f32(self.stream, self.x.ptr as *mut f32, self.o_out.ptr as *const f32, ls1.ptr as *const f32, e, nt);
+                    ops::rad_ls_res_add_f32(self.stream, sc.x.ptr as *mut f32, sc.o_out.ptr as *const f32, ls1.ptr as *const f32, e, nt);
                 } else {
-                    ops::rad_vec_add(self.stream, self.x.ptr as *const f32, self.o_out.ptr as *const f32, self.x.ptr as *mut f32, nt * e);
+                    ops::rad_vec_add(self.stream, sc.x.ptr as *const f32, sc.o_out.ptr as *const f32, sc.x.ptr as *mut f32, nt * e);
                 }
 
-                ops::rad_layernorm_f32(self.stream, self.x.ptr as *const f32, l.ln2_w.ptr as *const f32, l.ln2_b.ptr as *const f32, self.h.ptr as *mut f32, e, nt, self.eps);
+                ops::rad_layernorm_f32(self.stream, sc.x.ptr as *const f32, l.ln2_w.ptr as *const f32, l.ln2_b.ptr as *const f32, sc.h.ptr as *mut f32, e, nt, self.eps);
                 #[cfg(target_os = "macos")]
-                let used_ane_mlp = ops::rad_ane_vit_mlp_f16(
-                    self.stream,
-                    l.ffn_up_w.ptr as *const u16,
-                    l.ffn_up_b.ptr as *const f32,
-                    l.ffn_dn_w.ptr as *const u16,
-                    l.ffn_dn_b.ptr as *const f32,
-                    self.h.ptr as *const f32,
-                    self.o_out.ptr as *mut f32,
-                    e,
-                    self.n_ff as i32,
-                    nt,
-                ) != 0;
+                let used_ane_mlp = match (&l.ffn_up_w, &l.ffn_dn_w) {
+                    (VitWeight::F16(up_b), VitWeight::F16(dn_b)) => ops::rad_ane_vit_mlp_f16(
+                        self.stream,
+                        up_b.ptr as *const u16,
+                        l.ffn_up_b.ptr as *const f32,
+                        dn_b.ptr as *const u16,
+                        l.ffn_dn_b.ptr as *const f32,
+                        sc.h.ptr as *const f32,
+                        sc.o_out.ptr as *mut f32,
+                        e,
+                        self.n_ff as i32,
+                        nt,
+                    ) != 0,
+                    _ => false,
+                };
                 #[cfg(not(target_os = "macos"))]
                 let used_ane_mlp = false;
                 if !used_ane_mlp {
-                    ops::rad_gemm_f16_bias(self.stream, l.ffn_up_w.ptr as *const u16, l.ffn_up_b.ptr as *const f32, self.h.ptr as *const f32, self.ff_mid.ptr as *mut f32, self.n_ff as i32, e, nt);
-                    ops::rad_gelu_f32(self.stream, self.ff_mid.ptr as *mut f32, self.n_tokens * self.n_ff);
-                    ops::rad_gemm_f16_bias(self.stream, l.ffn_dn_w.ptr as *const u16, l.ffn_dn_b.ptr as *const f32, self.ff_mid.ptr as *const f32, self.o_out.ptr as *mut f32, e, self.n_ff as i32, nt);
+                    vit_gemm_bias(self.stream, &l.ffn_up_w, l.ffn_up_b.ptr as *const f32, sc.h.ptr as *const f32, sc.xq_buf.ptr, sc.ff_mid.ptr as *mut f32, self.n_ff as i32, e, nt);
+                    ops::rad_gelu_f32(self.stream, sc.ff_mid.ptr as *mut f32, self.n_tokens * self.n_ff);
+                    vit_gemm_bias(self.stream, &l.ffn_dn_w, l.ffn_dn_b.ptr as *const f32, sc.ff_mid.ptr as *const f32, sc.xq_buf.ptr, sc.o_out.ptr as *mut f32, e, self.n_ff as i32, nt);
                 }
                 if let Some(ref ls2) = l.ls2_w {
-                    ops::rad_ls_res_add_f32(self.stream, self.x.ptr as *mut f32, self.o_out.ptr as *const f32, ls2.ptr as *const f32, e, nt);
+                    ops::rad_ls_res_add_f32(self.stream, sc.x.ptr as *mut f32, sc.o_out.ptr as *const f32, ls2.ptr as *const f32, e, nt);
                 } else {
-                    ops::rad_vec_add(self.stream, self.x.ptr as *const f32, self.o_out.ptr as *const f32, self.x.ptr as *mut f32, nt * e);
+                    ops::rad_vec_add(self.stream, sc.x.ptr as *const f32, sc.o_out.ptr as *const f32, sc.x.ptr as *mut f32, nt * e);
                 }
             }
 
-            ops::rad_vit_merge_2x2(self.stream, (self.x.ptr as *const f32).add(self.n_embd), self.merged.ptr as *mut f32, self.grid_size as i32, self.grid_size as i32, e);
-            ops::rad_gemm_f16_bias(self.stream, self.mm1.ptr as *const u16, std::ptr::null(), self.merged.ptr as *const f32, self.proj_mid.ptr as *mut f32, merged_dim, merged_dim, self.out_tokens as i32);
-            ops::rad_gelu_f32(self.stream, self.proj_mid.ptr as *mut f32, self.out_tokens * (merged_dim as usize));
-            ops::rad_gemm_f16_bias(self.stream, self.mm2.ptr as *const u16, std::ptr::null(), self.proj_mid.ptr as *const f32, self.proj_out.ptr as *mut f32, self.proj_dim as i32, merged_dim, self.out_tokens as i32);
+            ops::rad_vit_merge_2x2(self.stream, (sc.x.ptr as *const f32).add(self.n_embd), sc.merged.ptr as *mut f32, self.grid_size as i32, self.grid_size as i32, e);
+            vit_gemm_bias(self.stream, &self.mm1, std::ptr::null(), sc.merged.ptr as *const f32, sc.xq_buf.ptr, sc.proj_mid.ptr as *mut f32, merged_dim, merged_dim, self.out_tokens as i32);
+            ops::rad_gelu_f32(self.stream, sc.proj_mid.ptr as *mut f32, self.out_tokens * (merged_dim as usize));
+            vit_gemm_bias(self.stream, &self.mm2, std::ptr::null(), sc.proj_mid.ptr as *const f32, sc.xq_buf.ptr, sc.proj_out.ptr as *mut f32, self.proj_dim as i32, merged_dim, self.out_tokens as i32);
             rad_hip::hipStreamSynchronize(self.stream);
         }
 
         let total_f32 = self.out_tokens * self.proj_dim;
         let mut out = vec![0.0f32; total_f32];
         let rc = unsafe {
-            rad_hip::hipMemcpy(out.as_mut_ptr() as *mut core::ffi::c_void, self.proj_out.ptr, total_f32 * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST)
+            rad_hip::hipMemcpy(out.as_mut_ptr() as *mut core::ffi::c_void, sc.proj_out.ptr, total_f32 * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST)
         };
         if rc != rad_hip::HIP_SUCCESS {
             return Err(he(rc));
@@ -1163,7 +1454,7 @@ impl VisionEncoder {
         let half_d = dh / 2;
         let quarter_d = dh / 4;
 
-        self.ensure_scratch(n_pos)?;
+        let mut sc = self.alloc_scratch(n_pos, 4)?;
 
         let lut = self.make_norm_lut();
         let mut patches = vec![0.0f32; n_pos * patch_dim];
@@ -1241,40 +1532,40 @@ impl VisionEncoder {
 
         unsafe {
             let pbytes = std::slice::from_raw_parts(patches.as_ptr() as *const u8, patches.len() * 4);
-            self.patches_buf.copy_from(pbytes, Some(self.stream)).map_err(he)?;
+            sc.patches_buf.copy_from(pbytes, Some(self.stream)).map_err(he)?;
             let pos_bytes = std::slice::from_raw_parts(dyn_pos.as_ptr() as *const u8, dyn_pos.len() * 4);
-            self.dyn_pos_buf.copy_from(pos_bytes, Some(self.stream)).map_err(he)?;
+            sc.dyn_pos_buf.copy_from(pos_bytes, Some(self.stream)).map_err(he)?;
             let cos_bytes = std::slice::from_raw_parts(cos_tbl.as_ptr() as *const u8, cos_tbl.len() * 4);
-            self.cos_buf.copy_from(cos_bytes, Some(self.stream)).map_err(he)?;
+            sc.cos_buf.copy_from(cos_bytes, Some(self.stream)).map_err(he)?;
             let sin_bytes = std::slice::from_raw_parts(sin_tbl.as_ptr() as *const u8, sin_tbl.len() * 4);
-            self.sin_buf.copy_from(sin_bytes, Some(self.stream)).map_err(he)?;
+            sc.sin_buf.copy_from(sin_bytes, Some(self.stream)).map_err(he)?;
             let fwd_bytes = std::slice::from_raw_parts(fwd_idx.as_ptr() as *const u8, fwd_idx.len() * 4);
-            self.fwd_idx_buf.copy_from(fwd_bytes, Some(self.stream)).map_err(he)?;
+            sc.fwd_idx_buf.copy_from(fwd_bytes, Some(self.stream)).map_err(he)?;
             let cu_bytes = std::slice::from_raw_parts(cu_seq.as_ptr() as *const u8, 8);
-            self.cu_seq_buf.copy_from(cu_bytes, Some(self.stream)).map_err(he)?;
+            sc.cu_seq_buf.copy_from(cu_bytes, Some(self.stream)).map_err(he)?;
 
             let ei = e as i32;
             let nti = n_pos as i32;
             let pdim = patch_dim as i32;
             let merged_dim = (ms * ms * e) as i32;
             let pb = self.patch_bias.as_ref().map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
-            ops::rad_gemm_f16_bias(self.stream, self.patch_embd.ptr as *const u16, pb, self.patches_buf.ptr as *const f32, self.x.ptr as *mut f32, ei, pdim, nti);
-            ops::rad_vec_add(self.stream, self.x.ptr as *const f32, self.dyn_pos_buf.ptr as *const f32, self.x.ptr as *mut f32, nti * ei);
+            ops::rad_gemm_f16_bias(self.stream, self.patch_embd.ptr as *const u16, pb, sc.patches_buf.ptr as *const f32, sc.x.ptr as *mut f32, ei, pdim, nti);
+            ops::rad_vec_add(self.stream, sc.x.ptr as *const f32, sc.dyn_pos_buf.ptr as *const f32, sc.x.ptr as *mut f32, nti * ei);
             if let (Some(ref pw), Some(ref pb2)) = (&self.pre_ln_w, &self.pre_ln_b) {
-                ops::rad_layernorm_f32(self.stream, self.x.ptr as *const f32, pw.ptr as *const f32, pb2.ptr as *const f32, self.x.ptr as *mut f32, ei, nti, self.eps);
+                ops::rad_layernorm_f32(self.stream, sc.x.ptr as *const f32, pw.ptr as *const f32, pb2.ptr as *const f32, sc.x.ptr as *mut f32, ei, nti, self.eps);
             }
 
             for l in &self.layers {
-                ops::rad_layernorm_f32(self.stream, self.x.ptr as *const f32, l.ln1_w.ptr as *const f32, l.ln1_b.ptr as *const f32, self.h.ptr as *mut f32, ei, nti, self.eps);
-                ops::rad_gemm_f16_bias(self.stream, l.wq.ptr as *const u16, l.bq.ptr as *const f32, self.h.ptr as *const f32, self.q.ptr as *mut f32, ei, ei, nti);
-                ops::rad_gemm_f16_bias(self.stream, l.wk.ptr as *const u16, l.bk.ptr as *const f32, self.h.ptr as *const f32, self.k.ptr as *mut f32, ei, ei, nti);
-                ops::rad_gemm_f16_bias(self.stream, l.wv.ptr as *const u16, l.bv.ptr as *const f32, self.h.ptr as *const f32, self.v.ptr as *mut f32, ei, ei, nti);
+                ops::rad_layernorm_f32(self.stream, sc.x.ptr as *const f32, l.ln1_w.ptr as *const f32, l.ln1_b.ptr as *const f32, sc.h.ptr as *mut f32, ei, nti, self.eps);
+                vit_gemm_bias(self.stream, &l.wq, l.bq.ptr as *const f32, sc.h.ptr as *const f32, sc.xq_buf.ptr, sc.q.ptr as *mut f32, ei, ei, nti);
+                vit_gemm_bias(self.stream, &l.wk, l.bk.ptr as *const f32, sc.h.ptr as *const f32, sc.xq_buf.ptr, sc.k.ptr as *mut f32, ei, ei, nti);
+                vit_gemm_bias(self.stream, &l.wv, l.bv.ptr as *const f32, sc.h.ptr as *const f32, sc.xq_buf.ptr, sc.v.ptr as *mut f32, ei, ei, nti);
                 let rrc = ops_ext::rad_3d_rope2d(
                     self.stream,
-                    self.q.ptr as *mut f32,
-                    self.k.ptr as *mut f32,
-                    self.cos_buf.ptr as *const f32,
-                    self.sin_buf.ptr as *const f32,
+                    sc.q.ptr as *mut f32,
+                    sc.k.ptr as *mut f32,
+                    sc.cos_buf.ptr as *const f32,
+                    sc.sin_buf.ptr as *const f32,
                     nti,
                     0,
                     self.n_head as i32,
@@ -1285,13 +1576,13 @@ impl VisionEncoder {
                 }
                 let arc = ops_ext::rad_3d_varlen_attn(
                     self.stream,
-                    self.q.ptr as *const f32,
-                    self.k.ptr as *const f32,
-                    self.v.ptr as *const f32,
-                    self.attn_out.ptr as *mut f32,
-                    self.fwd_idx_buf.ptr as *const i32,
-                    self.fwd_idx_buf.ptr as *const i32,
-                    self.cu_seq_buf.ptr as *const i32,
+                    sc.q.ptr as *const f32,
+                    sc.k.ptr as *const f32,
+                    sc.v.ptr as *const f32,
+                    sc.attn_out.ptr as *mut f32,
+                    sc.fwd_idx_buf.ptr as *const i32,
+                    sc.fwd_idx_buf.ptr as *const i32,
+                    sc.cu_seq_buf.ptr as *const i32,
                     1,
                     nti,
                     self.n_head as i32,
@@ -1302,40 +1593,40 @@ impl VisionEncoder {
                 if arc != 0 {
                     return Err(anyhow!("vision rad_3d_varlen_attn failed rc={arc}"));
                 }
-                ops::rad_gemm_f16_bias(self.stream, l.wo.ptr as *const u16, l.bo.ptr as *const f32, self.attn_out.ptr as *const f32, self.o_out.ptr as *mut f32, ei, ei, nti);
+                vit_gemm_bias(self.stream, &l.wo, l.bo.ptr as *const f32, sc.attn_out.ptr as *const f32, sc.xq_buf.ptr, sc.o_out.ptr as *mut f32, ei, ei, nti);
                 if let Some(ref ls1) = l.ls1_w {
-                    ops::rad_ls_res_add_f32(self.stream, self.x.ptr as *mut f32, self.o_out.ptr as *const f32, ls1.ptr as *const f32, ei, nti);
+                    ops::rad_ls_res_add_f32(self.stream, sc.x.ptr as *mut f32, sc.o_out.ptr as *const f32, ls1.ptr as *const f32, ei, nti);
                 } else {
-                    ops::rad_vec_add(self.stream, self.x.ptr as *const f32, self.o_out.ptr as *const f32, self.x.ptr as *mut f32, nti * ei);
+                    ops::rad_vec_add(self.stream, sc.x.ptr as *const f32, sc.o_out.ptr as *const f32, sc.x.ptr as *mut f32, nti * ei);
                 }
 
-                ops::rad_layernorm_f32(self.stream, self.x.ptr as *const f32, l.ln2_w.ptr as *const f32, l.ln2_b.ptr as *const f32, self.h.ptr as *mut f32, ei, nti, self.eps);
-                ops::rad_gemm_f16_bias(self.stream, l.ffn_up_w.ptr as *const u16, l.ffn_up_b.ptr as *const f32, self.h.ptr as *const f32, self.ff_mid.ptr as *mut f32, self.n_ff as i32, ei, nti);
-                ops::rad_gelu_f32(self.stream, self.ff_mid.ptr as *mut f32, n_pos * self.n_ff);
-                ops::rad_gemm_f16_bias(self.stream, l.ffn_dn_w.ptr as *const u16, l.ffn_dn_b.ptr as *const f32, self.ff_mid.ptr as *const f32, self.o_out.ptr as *mut f32, ei, self.n_ff as i32, nti);
+                ops::rad_layernorm_f32(self.stream, sc.x.ptr as *const f32, l.ln2_w.ptr as *const f32, l.ln2_b.ptr as *const f32, sc.h.ptr as *mut f32, ei, nti, self.eps);
+                vit_gemm_bias(self.stream, &l.ffn_up_w, l.ffn_up_b.ptr as *const f32, sc.h.ptr as *const f32, sc.xq_buf.ptr, sc.ff_mid.ptr as *mut f32, self.n_ff as i32, ei, nti);
+                ops::rad_gelu_f32(self.stream, sc.ff_mid.ptr as *mut f32, n_pos * self.n_ff);
+                vit_gemm_bias(self.stream, &l.ffn_dn_w, l.ffn_dn_b.ptr as *const f32, sc.ff_mid.ptr as *const f32, sc.xq_buf.ptr, sc.o_out.ptr as *mut f32, ei, self.n_ff as i32, nti);
                 if let Some(ref ls2) = l.ls2_w {
-                    ops::rad_ls_res_add_f32(self.stream, self.x.ptr as *mut f32, self.o_out.ptr as *const f32, ls2.ptr as *const f32, ei, nti);
+                    ops::rad_ls_res_add_f32(self.stream, sc.x.ptr as *mut f32, sc.o_out.ptr as *const f32, ls2.ptr as *const f32, ei, nti);
                 } else {
-                    ops::rad_vec_add(self.stream, self.x.ptr as *const f32, self.o_out.ptr as *const f32, self.x.ptr as *mut f32, nti * ei);
+                    ops::rad_vec_add(self.stream, sc.x.ptr as *const f32, sc.o_out.ptr as *const f32, sc.x.ptr as *mut f32, nti * ei);
                 }
             }
 
             if let (Some(ref pw), Some(ref pb2)) = (&self.post_ln_w, &self.post_ln_b) {
-                ops::rad_layernorm_f32(self.stream, self.x.ptr as *const f32, pw.ptr as *const f32, pb2.ptr as *const f32, self.x.ptr as *mut f32, ei, nti, self.eps);
+                ops::rad_layernorm_f32(self.stream, sc.x.ptr as *const f32, pw.ptr as *const f32, pb2.ptr as *const f32, sc.x.ptr as *mut f32, ei, nti, self.eps);
             }
 
             let b1 = self.mm1_b.as_ref().map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
             let b2 = self.mm2_b.as_ref().map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
-            ops::rad_gemm_f16_bias(self.stream, self.mm1.ptr as *const u16, b1, self.x.ptr as *const f32, self.proj_mid.ptr as *mut f32, merged_dim, merged_dim, n_out as i32);
-            ops::rad_gelu_f32(self.stream, self.proj_mid.ptr as *mut f32, n_out * (merged_dim as usize));
-            ops::rad_gemm_f16_bias(self.stream, self.mm2.ptr as *const u16, b2, self.proj_mid.ptr as *const f32, self.proj_out.ptr as *mut f32, self.proj_dim as i32, merged_dim, n_out as i32);
+            vit_gemm_bias(self.stream, &self.mm1, b1, sc.x.ptr as *const f32, sc.xq_buf.ptr, sc.proj_mid.ptr as *mut f32, merged_dim, merged_dim, n_out as i32);
+            ops::rad_gelu_f32(self.stream, sc.proj_mid.ptr as *mut f32, n_out * (merged_dim as usize));
+            vit_gemm_bias(self.stream, &self.mm2, b2, sc.proj_mid.ptr as *const f32, sc.xq_buf.ptr, sc.proj_out.ptr as *mut f32, self.proj_dim as i32, merged_dim, n_out as i32);
             rad_hip::hipStreamSynchronize(self.stream);
         }
 
         let total_f32 = n_out * self.proj_dim;
         let mut out = vec![0.0f32; total_f32];
         let rc = unsafe {
-            rad_hip::hipMemcpy(out.as_mut_ptr() as *mut core::ffi::c_void, self.proj_out.ptr, total_f32 * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST)
+            rad_hip::hipMemcpy(out.as_mut_ptr() as *mut core::ffi::c_void, sc.proj_out.ptr, total_f32 * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST)
         };
         if rc != rad_hip::HIP_SUCCESS {
             return Err(he(rc));
@@ -1375,8 +1666,6 @@ impl VisionEncoder {
         let quarter_d = dh / 4;
         let og = self.pos_grid_orig;
 
-        self.ensure_scratch(n_pos)?;
-
         let win = og;
         let nwin_h = (grid_h + win - 1) / win;
         let nwin_w = (grid_w + win - 1) / win;
@@ -1403,10 +1692,7 @@ impl VisionEncoder {
             }
         }
         let n_win = (cu_seq_win.len() - 1) as i32;
-        if cu_seq_win.len() > self.cap_cu_win {
-            self.cu_seq_win_buf = DevBuf::new(cu_seq_win.len() * 4).map_err(he)?;
-            self.cap_cu_win = cu_seq_win.len();
-        }
+        let mut sc = self.alloc_scratch(n_pos, cu_seq_win.len())?;
         let mut inv_perm = vec![0usize; n_pos];
         for (i, &orig) in sp_perm.iter().enumerate() {
             inv_perm[orig] = i;
@@ -1487,43 +1773,43 @@ impl VisionEncoder {
 
         unsafe {
             let pbytes = std::slice::from_raw_parts(patches.as_ptr() as *const u8, patches.len() * 4);
-            self.patches_buf.copy_from(pbytes, Some(self.stream)).map_err(he)?;
+            sc.patches_buf.copy_from(pbytes, Some(self.stream)).map_err(he)?;
             let pos_bytes = std::slice::from_raw_parts(dyn_pos.as_ptr() as *const u8, dyn_pos.len() * 4);
-            self.dyn_pos_buf.copy_from(pos_bytes, Some(self.stream)).map_err(he)?;
+            sc.dyn_pos_buf.copy_from(pos_bytes, Some(self.stream)).map_err(he)?;
             let cos_bytes = std::slice::from_raw_parts(cos_tbl.as_ptr() as *const u8, cos_tbl.len() * 4);
-            self.cos_buf.copy_from(cos_bytes, Some(self.stream)).map_err(he)?;
+            sc.cos_buf.copy_from(cos_bytes, Some(self.stream)).map_err(he)?;
             let sin_bytes = std::slice::from_raw_parts(sin_tbl.as_ptr() as *const u8, sin_tbl.len() * 4);
-            self.sin_buf.copy_from(sin_bytes, Some(self.stream)).map_err(he)?;
+            sc.sin_buf.copy_from(sin_bytes, Some(self.stream)).map_err(he)?;
             let fwd_bytes = std::slice::from_raw_parts(fwd_idx.as_ptr() as *const u8, fwd_idx.len() * 4);
-            self.fwd_idx_buf.copy_from(fwd_bytes, Some(self.stream)).map_err(he)?;
+            sc.fwd_idx_buf.copy_from(fwd_bytes, Some(self.stream)).map_err(he)?;
             let cu_full_bytes = std::slice::from_raw_parts(cu_seq_full.as_ptr() as *const u8, 8);
-            self.cu_seq_buf.copy_from(cu_full_bytes, Some(self.stream)).map_err(he)?;
+            sc.cu_seq_buf.copy_from(cu_full_bytes, Some(self.stream)).map_err(he)?;
             let cu_win_bytes = std::slice::from_raw_parts(cu_seq_win.as_ptr() as *const u8, cu_seq_win.len() * 4);
-            self.cu_seq_win_buf.copy_from(cu_win_bytes, Some(self.stream)).map_err(he)?;
+            sc.cu_seq_win_buf.copy_from(cu_win_bytes, Some(self.stream)).map_err(he)?;
 
             let ei = e as i32;
             let nti = n_pos as i32;
             let pdim = patch_dim as i32;
             let pb = self.patch_bias.as_ref().map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
-            ops::rad_gemm_f16_bias(self.stream, self.patch_embd.ptr as *const u16, pb, self.patches_buf.ptr as *const f32, self.x.ptr as *mut f32, ei, pdim, nti);
-            ops::rad_vec_add(self.stream, self.x.ptr as *const f32, self.dyn_pos_buf.ptr as *const f32, self.x.ptr as *mut f32, nti * ei);
+            ops::rad_gemm_f16_bias(self.stream, self.patch_embd.ptr as *const u16, pb, sc.patches_buf.ptr as *const f32, sc.x.ptr as *mut f32, ei, pdim, nti);
+            ops::rad_vec_add(self.stream, sc.x.ptr as *const f32, sc.dyn_pos_buf.ptr as *const f32, sc.x.ptr as *mut f32, nti * ei);
             if let (Some(ref pw), Some(ref pb2)) = (&self.pre_ln_w, &self.pre_ln_b) {
-                ops::rad_layernorm_f32(self.stream, self.x.ptr as *const f32, pw.ptr as *const f32, pb2.ptr as *const f32, self.x.ptr as *mut f32, ei, nti, self.eps);
+                ops::rad_layernorm_f32(self.stream, sc.x.ptr as *const f32, pw.ptr as *const f32, pb2.ptr as *const f32, sc.x.ptr as *mut f32, ei, nti, self.eps);
             }
 
             let sf = self.sparse_factor;
             for (il, l) in self.layers.iter().enumerate() {
                 let is_global = (il == self.n_layers - 1) || ((il + 1) % sf == 0);
-                ops::rad_layernorm_f32(self.stream, self.x.ptr as *const f32, l.ln1_w.ptr as *const f32, l.ln1_b.ptr as *const f32, self.h.ptr as *mut f32, ei, nti, self.eps);
-                ops::rad_gemm_f16_bias(self.stream, l.wq.ptr as *const u16, l.bq.ptr as *const f32, self.h.ptr as *const f32, self.q.ptr as *mut f32, ei, ei, nti);
-                ops::rad_gemm_f16_bias(self.stream, l.wk.ptr as *const u16, l.bk.ptr as *const f32, self.h.ptr as *const f32, self.k.ptr as *mut f32, ei, ei, nti);
-                ops::rad_gemm_f16_bias(self.stream, l.wv.ptr as *const u16, l.bv.ptr as *const f32, self.h.ptr as *const f32, self.v.ptr as *mut f32, ei, ei, nti);
+                ops::rad_layernorm_f32(self.stream, sc.x.ptr as *const f32, l.ln1_w.ptr as *const f32, l.ln1_b.ptr as *const f32, sc.h.ptr as *mut f32, ei, nti, self.eps);
+                vit_gemm_bias(self.stream, &l.wq, l.bq.ptr as *const f32, sc.h.ptr as *const f32, sc.xq_buf.ptr, sc.q.ptr as *mut f32, ei, ei, nti);
+                vit_gemm_bias(self.stream, &l.wk, l.bk.ptr as *const f32, sc.h.ptr as *const f32, sc.xq_buf.ptr, sc.k.ptr as *mut f32, ei, ei, nti);
+                vit_gemm_bias(self.stream, &l.wv, l.bv.ptr as *const f32, sc.h.ptr as *const f32, sc.xq_buf.ptr, sc.v.ptr as *mut f32, ei, ei, nti);
                 let rrc = ops_ext::rad_3d_rope2d(
                     self.stream,
-                    self.q.ptr as *mut f32,
-                    self.k.ptr as *mut f32,
-                    self.cos_buf.ptr as *const f32,
-                    self.sin_buf.ptr as *const f32,
+                    sc.q.ptr as *mut f32,
+                    sc.k.ptr as *mut f32,
+                    sc.cos_buf.ptr as *const f32,
+                    sc.sin_buf.ptr as *const f32,
                     nti,
                     0,
                     self.n_head as i32,
@@ -1533,18 +1819,18 @@ impl VisionEncoder {
                     return Err(anyhow!("vision rad_3d_rope2d failed rc={rrc}"));
                 }
                 let (cu_ptr, n_seq) = if is_global {
-                    (self.cu_seq_buf.ptr as *const i32, 1i32)
+                    (sc.cu_seq_buf.ptr as *const i32, 1i32)
                 } else {
-                    (self.cu_seq_win_buf.ptr as *const i32, n_win)
+                    (sc.cu_seq_win_buf.ptr as *const i32, n_win)
                 };
                 let arc = ops_ext::rad_3d_varlen_attn(
                     self.stream,
-                    self.q.ptr as *const f32,
-                    self.k.ptr as *const f32,
-                    self.v.ptr as *const f32,
-                    self.attn_out.ptr as *mut f32,
-                    self.fwd_idx_buf.ptr as *const i32,
-                    self.fwd_idx_buf.ptr as *const i32,
+                    sc.q.ptr as *const f32,
+                    sc.k.ptr as *const f32,
+                    sc.v.ptr as *const f32,
+                    sc.attn_out.ptr as *mut f32,
+                    sc.fwd_idx_buf.ptr as *const i32,
+                    sc.fwd_idx_buf.ptr as *const i32,
                     cu_ptr,
                     n_seq,
                     nti,
@@ -1556,36 +1842,36 @@ impl VisionEncoder {
                 if arc != 0 {
                     return Err(anyhow!("vision rad_3d_varlen_attn failed rc={arc}"));
                 }
-                ops::rad_gemm_f16_bias(self.stream, l.wo.ptr as *const u16, l.bo.ptr as *const f32, self.attn_out.ptr as *const f32, self.o_out.ptr as *mut f32, ei, ei, nti);
+                vit_gemm_bias(self.stream, &l.wo, l.bo.ptr as *const f32, sc.attn_out.ptr as *const f32, sc.xq_buf.ptr, sc.o_out.ptr as *mut f32, ei, ei, nti);
                 if let Some(ref ls1) = l.ls1_w {
-                    ops::rad_ls_res_add_f32(self.stream, self.x.ptr as *mut f32, self.o_out.ptr as *const f32, ls1.ptr as *const f32, ei, nti);
+                    ops::rad_ls_res_add_f32(self.stream, sc.x.ptr as *mut f32, sc.o_out.ptr as *const f32, ls1.ptr as *const f32, ei, nti);
                 } else {
-                    ops::rad_vec_add(self.stream, self.x.ptr as *const f32, self.o_out.ptr as *const f32, self.x.ptr as *mut f32, nti * ei);
+                    ops::rad_vec_add(self.stream, sc.x.ptr as *const f32, sc.o_out.ptr as *const f32, sc.x.ptr as *mut f32, nti * ei);
                 }
 
-                ops::rad_layernorm_f32(self.stream, self.x.ptr as *const f32, l.ln2_w.ptr as *const f32, l.ln2_b.ptr as *const f32, self.h.ptr as *mut f32, ei, nti, self.eps);
-                ops::rad_gemm_f16_bias(self.stream, l.ffn_up_w.ptr as *const u16, l.ffn_up_b.ptr as *const f32, self.h.ptr as *const f32, self.ff_mid.ptr as *mut f32, self.n_ff as i32, ei, nti);
-                let grc = ops_ext::rad_3d_gelu(self.stream, self.ff_mid.ptr as *const f32, self.ff_mid.ptr as *mut f32, (n_pos * self.n_ff) as i32, 0);
+                ops::rad_layernorm_f32(self.stream, sc.x.ptr as *const f32, l.ln2_w.ptr as *const f32, l.ln2_b.ptr as *const f32, sc.h.ptr as *mut f32, ei, nti, self.eps);
+                vit_gemm_bias(self.stream, &l.ffn_up_w, l.ffn_up_b.ptr as *const f32, sc.h.ptr as *const f32, sc.xq_buf.ptr, sc.ff_mid.ptr as *mut f32, self.n_ff as i32, ei, nti);
+                let grc = ops_ext::rad_3d_gelu(self.stream, sc.ff_mid.ptr as *const f32, sc.ff_mid.ptr as *mut f32, (n_pos * self.n_ff) as i32, 0);
                 if grc != 0 {
                     return Err(anyhow!("vision rad_3d_gelu failed rc={grc}"));
                 }
-                ops::rad_gemm_f16_bias(self.stream, l.ffn_dn_w.ptr as *const u16, l.ffn_dn_b.ptr as *const f32, self.ff_mid.ptr as *const f32, self.o_out.ptr as *mut f32, ei, self.n_ff as i32, nti);
+                vit_gemm_bias(self.stream, &l.ffn_dn_w, l.ffn_dn_b.ptr as *const f32, sc.ff_mid.ptr as *const f32, sc.xq_buf.ptr, sc.o_out.ptr as *mut f32, ei, self.n_ff as i32, nti);
                 if let Some(ref ls2) = l.ls2_w {
-                    ops::rad_ls_res_add_f32(self.stream, self.x.ptr as *mut f32, self.o_out.ptr as *const f32, ls2.ptr as *const f32, ei, nti);
+                    ops::rad_ls_res_add_f32(self.stream, sc.x.ptr as *mut f32, sc.o_out.ptr as *const f32, ls2.ptr as *const f32, ei, nti);
                 } else {
-                    ops::rad_vec_add(self.stream, self.x.ptr as *const f32, self.o_out.ptr as *const f32, self.x.ptr as *mut f32, nti * ei);
+                    ops::rad_vec_add(self.stream, sc.x.ptr as *const f32, sc.o_out.ptr as *const f32, sc.x.ptr as *mut f32, nti * ei);
                 }
             }
 
             if let (Some(ref pw), Some(ref pb2)) = (&self.post_ln_w, &self.post_ln_b) {
-                ops::rad_layernorm_f32(self.stream, self.x.ptr as *const f32, pw.ptr as *const f32, pb2.ptr as *const f32, self.x.ptr as *mut f32, ei, nti, self.eps);
+                ops::rad_layernorm_f32(self.stream, sc.x.ptr as *const f32, pw.ptr as *const f32, pb2.ptr as *const f32, sc.x.ptr as *mut f32, ei, nti, self.eps);
             }
             rad_hip::hipStreamSynchronize(self.stream);
         }
 
         let mut x_host = vec![0.0f32; n_pos * e];
         let rc_x = unsafe {
-            rad_hip::hipMemcpy(x_host.as_mut_ptr() as *mut core::ffi::c_void, self.x.ptr, x_host.len() * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST)
+            rad_hip::hipMemcpy(x_host.as_mut_ptr() as *mut core::ffi::c_void, sc.x.ptr, x_host.len() * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST)
         };
         if rc_x != rad_hip::HIP_SUCCESS {
             return Err(he(rc_x));
@@ -1613,31 +1899,31 @@ impl VisionEncoder {
         }
 
         let mbytes = unsafe { std::slice::from_raw_parts(merged_host.as_ptr() as *const u8, merged_host.len() * 4) };
-        self.merged.copy_from(mbytes, Some(self.stream)).map_err(he)?;
+        sc.merged.copy_from(mbytes, Some(self.stream)).map_err(he)?;
 
         let mm0_d = self.mm0_dim as i32;
         let n_out_i = n_out as i32;
         let b1 = self.mm1_b.as_ref().map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
         let b2 = self.mm2_b.as_ref().map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
         unsafe {
-            ops::rad_gemm_f16_bias(self.stream, mm0.ptr as *const u16, std::ptr::null(), self.merged.ptr as *const f32, self.proj_mid.ptr as *mut f32, mm0_d, merged_dim as i32, n_out_i);
-            let g0 = ops_ext::rad_3d_gelu(self.stream, self.proj_mid.ptr as *const f32, self.proj_mid.ptr as *mut f32, (n_out * self.mm0_dim) as i32, 0);
+            vit_gemm_bias(self.stream, mm0, std::ptr::null(), sc.merged.ptr as *const f32, sc.xq_buf.ptr, sc.proj_mid.ptr as *mut f32, mm0_d, merged_dim as i32, n_out_i);
+            let g0 = ops_ext::rad_3d_gelu(self.stream, sc.proj_mid.ptr as *const f32, sc.proj_mid.ptr as *mut f32, (n_out * self.mm0_dim) as i32, 0);
             if g0 != 0 {
                 return Err(anyhow!("vision mm0 gelu failed rc={g0}"));
             }
-            ops::rad_gemm_f16_bias(self.stream, self.mm1.ptr as *const u16, b1, self.proj_mid.ptr as *const f32, self.proj_mid2.ptr as *mut f32, mm0_d, mm0_d, n_out_i);
-            let g1 = ops_ext::rad_3d_gelu(self.stream, self.proj_mid2.ptr as *const f32, self.proj_mid2.ptr as *mut f32, (n_out * self.mm0_dim) as i32, 0);
+            vit_gemm_bias(self.stream, &self.mm1, b1, sc.proj_mid.ptr as *const f32, sc.xq_buf.ptr, sc.proj_mid2.ptr as *mut f32, mm0_d, mm0_d, n_out_i);
+            let g1 = ops_ext::rad_3d_gelu(self.stream, sc.proj_mid2.ptr as *const f32, sc.proj_mid2.ptr as *mut f32, (n_out * self.mm0_dim) as i32, 0);
             if g1 != 0 {
                 return Err(anyhow!("vision mm1 gelu failed rc={g1}"));
             }
-            ops::rad_gemm_f16_bias(self.stream, self.mm2.ptr as *const u16, b2, self.proj_mid2.ptr as *const f32, self.proj_out.ptr as *mut f32, self.proj_dim as i32, mm0_d, n_out_i);
+            vit_gemm_bias(self.stream, &self.mm2, b2, sc.proj_mid2.ptr as *const f32, sc.xq_buf.ptr, sc.proj_out.ptr as *mut f32, self.proj_dim as i32, mm0_d, n_out_i);
             rad_hip::hipStreamSynchronize(self.stream);
         }
 
         let total_f32 = n_out * self.proj_dim;
         let mut out = vec![0.0f32; total_f32];
         let rc = unsafe {
-            rad_hip::hipMemcpy(out.as_mut_ptr() as *mut core::ffi::c_void, self.proj_out.ptr, total_f32 * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST)
+            rad_hip::hipMemcpy(out.as_mut_ptr() as *mut core::ffi::c_void, sc.proj_out.ptr, total_f32 * 4, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST)
         };
         if rc != rad_hip::HIP_SUCCESS {
             return Err(he(rc));

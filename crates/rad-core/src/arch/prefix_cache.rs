@@ -135,11 +135,17 @@ impl StandardLlm {
                 kv_k.push(Vec::new());
                 kv_v.push(Vec::new());
             } else {
-                let mut k_buf = vec![0u8; kb];
-                let mut v_buf = vec![0u8; vb];
+                let ckb = kb.min(layer_kv.k.len);
+                let cvb = vb.min(layer_kv.v.len);
+                let mut k_buf = vec![0u8; ckb];
+                let mut v_buf = vec![0u8; cvb];
                 unsafe {
-                    rad_hip::hipMemcpy(k_buf.as_mut_ptr() as *mut core::ffi::c_void, layer_kv.k.ptr, kb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
-                    rad_hip::hipMemcpy(v_buf.as_mut_ptr() as *mut core::ffi::c_void, layer_kv.v.ptr, vb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    if ckb > 0 {
+                        rad_hip::hipMemcpy(k_buf.as_mut_ptr() as *mut core::ffi::c_void, layer_kv.k.ptr, ckb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    }
+                    if cvb > 0 {
+                        rad_hip::hipMemcpy(v_buf.as_mut_ptr() as *mut core::ffi::c_void, layer_kv.v.ptr, cvb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    }
                 }
                 kv_k.push(k_buf);
                 kv_v.push(v_buf);
@@ -156,11 +162,17 @@ impl StandardLlm {
                     loop_kv_k.push(Vec::new());
                     loop_kv_v.push(Vec::new());
                 } else {
-                    let mut k_buf = vec![0u8; kb];
-                    let mut v_buf = vec![0u8; vb];
+                    let ckb = kb.min(lkv.k.len);
+                    let cvb = vb.min(lkv.v.len);
+                    let mut k_buf = vec![0u8; ckb];
+                    let mut v_buf = vec![0u8; cvb];
                     unsafe {
-                        rad_hip::hipMemcpy(k_buf.as_mut_ptr() as *mut core::ffi::c_void, lkv.k.ptr, kb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
-                        rad_hip::hipMemcpy(v_buf.as_mut_ptr() as *mut core::ffi::c_void, lkv.v.ptr, vb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                        if ckb > 0 {
+                            rad_hip::hipMemcpy(k_buf.as_mut_ptr() as *mut core::ffi::c_void, lkv.k.ptr, ckb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                        }
+                        if cvb > 0 {
+                            rad_hip::hipMemcpy(v_buf.as_mut_ptr() as *mut core::ffi::c_void, lkv.v.ptr, cvb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                        }
                     }
                     loop_kv_k.push(k_buf);
                     loop_kv_v.push(v_buf);
@@ -231,11 +243,17 @@ impl StandardLlm {
                 kv_k.push(Vec::new());
                 kv_v.push(Vec::new());
             } else {
-                let mut k_buf = vec![0u8; kb];
-                let mut v_buf = vec![0u8; vb];
+                let ckb = kb.min(layer_kv.k.len);
+                let cvb = vb.min(layer_kv.v.len);
+                let mut k_buf = vec![0u8; ckb];
+                let mut v_buf = vec![0u8; cvb];
                 unsafe {
-                    rad_hip::hipMemcpy(k_buf.as_mut_ptr() as *mut core::ffi::c_void, layer_kv.k.ptr, kb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
-                    rad_hip::hipMemcpy(v_buf.as_mut_ptr() as *mut core::ffi::c_void, layer_kv.v.ptr, vb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    if ckb > 0 {
+                        rad_hip::hipMemcpy(k_buf.as_mut_ptr() as *mut core::ffi::c_void, layer_kv.k.ptr, ckb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    }
+                    if cvb > 0 {
+                        rad_hip::hipMemcpy(v_buf.as_mut_ptr() as *mut core::ffi::c_void, layer_kv.v.ptr, cvb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                    }
                 }
                 kv_k.push(k_buf);
                 kv_v.push(v_buf);
@@ -289,11 +307,17 @@ impl StandardLlm {
                     loop_kv_k.push(Vec::new());
                     loop_kv_v.push(Vec::new());
                 } else {
-                    let mut k_buf = vec![0u8; kb];
-                    let mut v_buf = vec![0u8; vb];
+                    let ckb = kb.min(lkv.k.len);
+                    let cvb = vb.min(lkv.v.len);
+                    let mut k_buf = vec![0u8; ckb];
+                    let mut v_buf = vec![0u8; cvb];
                     unsafe {
-                        rad_hip::hipMemcpy(k_buf.as_mut_ptr() as *mut core::ffi::c_void, lkv.k.ptr, kb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
-                        rad_hip::hipMemcpy(v_buf.as_mut_ptr() as *mut core::ffi::c_void, lkv.v.ptr, vb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                        if ckb > 0 {
+                            rad_hip::hipMemcpy(k_buf.as_mut_ptr() as *mut core::ffi::c_void, lkv.k.ptr, ckb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                        }
+                        if cvb > 0 {
+                            rad_hip::hipMemcpy(v_buf.as_mut_ptr() as *mut core::ffi::c_void, lkv.v.ptr, cvb, rad_hip::HIP_MEMCPY_DEVICE_TO_HOST);
+                        }
                     }
                     loop_kv_k.push(k_buf);
                     loop_kv_v.push(v_buf);
@@ -390,10 +414,16 @@ impl StandardLlm {
         let s = self.stream;
         for (layer_kv, (k_src, v_src)) in self.kv.iter().zip(snap.kv_k.iter().zip(snap.kv_v.iter())) {
             if !k_src.is_empty() {
+                let ckb = k_src.len().min(layer_kv.k.len);
+                let cvb = v_src.len().min(layer_kv.v.len);
                 unsafe {
                     crate::arch::ops_ext::rad_llm_qsa_kmx_invalidate(layer_kv.k.ptr);
-                    rad_hip::hipMemcpyAsync(layer_kv.k.ptr, k_src.as_ptr() as *const core::ffi::c_void, k_src.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
-                    rad_hip::hipMemcpyAsync(layer_kv.v.ptr, v_src.as_ptr() as *const core::ffi::c_void, v_src.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                    if ckb > 0 {
+                        rad_hip::hipMemcpyAsync(layer_kv.k.ptr, k_src.as_ptr() as *const core::ffi::c_void, ckb, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                    }
+                    if cvb > 0 {
+                        rad_hip::hipMemcpyAsync(layer_kv.v.ptr, v_src.as_ptr() as *const core::ffi::c_void, cvb, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                    }
                 }
             }
         }
@@ -414,9 +444,15 @@ impl StandardLlm {
         if let Some(ref mut lp) = self.looped {
             for (lkv, (ks, vs)) in lp.extra_kv.iter().zip(snap.loop_kv_k.iter().zip(snap.loop_kv_v.iter())) {
                 if !ks.is_empty() {
+                    let ckb = ks.len().min(lkv.k.len);
+                    let cvb = vs.len().min(lkv.v.len);
                     unsafe {
-                        rad_hip::hipMemcpyAsync(lkv.k.ptr, ks.as_ptr() as *const core::ffi::c_void, ks.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
-                        rad_hip::hipMemcpyAsync(lkv.v.ptr, vs.as_ptr() as *const core::ffi::c_void, vs.len(), rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                        if ckb > 0 {
+                            rad_hip::hipMemcpyAsync(lkv.k.ptr, ks.as_ptr() as *const core::ffi::c_void, ckb, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                        }
+                        if cvb > 0 {
+                            rad_hip::hipMemcpyAsync(lkv.v.ptr, vs.as_ptr() as *const core::ffi::c_void, cvb, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, s);
+                        }
                     }
                 }
             }

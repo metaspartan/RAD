@@ -540,14 +540,24 @@ static void encode_op(RadMtlStream* st, const MtlOp& op) {
         auto& e = g_prof_stats[nm];
         e.first += 1;
         e.second += ms;
-    } else if (!st->capturing && ++st->op_count >= 2048u) {
-        end_all_enc(st);
-        id<MTLCommandBuffer> cb = st->cmd;
-        st->cmd = nil;
-        st->op_count = 0;
-        if (cb) {
-            st->last_committed = cb;
-            [cb commit];
+    } else if (!st->capturing) {
+        static uint32_t cb_max_ops = 0u;
+        if (cb_max_ops == 0u) {
+            const char* ev = getenv("RAD_MTL_CB_MAX_OPS");
+            long v = ev ? strtol(ev, nullptr, 10) : 512L;
+            if (v < 64L) v = 64L;
+            if (v > 8192L) v = 8192L;
+            cb_max_ops = (uint32_t)v;
+        }
+        if (++st->op_count >= cb_max_ops) {
+            end_all_enc(st);
+            id<MTLCommandBuffer> cb = st->cmd;
+            st->cmd = nil;
+            st->op_count = 0;
+            if (cb) {
+                st->last_committed = cb;
+                [cb commit];
+            }
         }
     }
 }

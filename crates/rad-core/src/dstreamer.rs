@@ -740,6 +740,9 @@ fn infer_n_adapter_layers(names: &[String]) -> Option<usize> {
 impl DStreamerDrafter {
     fn is_dflash_gguf_or_hf(path: &Path) -> bool {
         if path.is_file() {
+            if crate::weights::radfile::is_rad_file(path) {
+                return true;
+            }
             return path
                 .extension()
                 .and_then(|s| s.to_str())
@@ -775,6 +778,7 @@ impl DStreamerDrafter {
         prefer_q4: bool,
     ) -> Result<Self> {
         let src = WeightSource::open(path)?;
+        let is_rad = src.is_rad();
         let is_gguf = src.is_gguf();
         let (
             model_name,
@@ -791,7 +795,43 @@ impl DStreamerDrafter {
             conv_group_size,
             rope_theta,
             rms_eps,
-        ) = if let WeightSource::Gguf(ref g, _, _) = src {
+        ) = if let WeightSource::Rad(ref rad, _, _) = src {
+            let dm = rad
+                .draft_meta()
+                .ok_or_else(|| anyhow!("no embedded DFlash drafter metadata in {}", path.display()))?;
+            let conv_gs = rad
+                .kv_int("draft.dflash_config.conv_group_size")
+                .or_else(|| rad.kv_int("draft.conv_group_size"))
+                .unwrap_or(16) as usize;
+            let is_causal = rad.kv_bool("draft.is_causal").unwrap_or(false);
+            let rope_theta = rad
+                .kv_f64("draft.rope_theta")
+                .or_else(|| rad.kv_f64("draft.rope_parameters.rope_theta"))
+                .map(|v| v as f32)
+                .filter(|&v| v > 0.0)
+                .unwrap_or(target.cfg.rope_theta);
+            let eps = rad
+                .kv_f64("draft.rms_norm_eps")
+                .map(|v| v as f32)
+                .filter(|&v| v > 0.0)
+                .unwrap_or(target.cfg.rms_eps);
+            (
+                Some(dm.arch),
+                dm.n_layers,
+                dm.n_embd,
+                dm.n_head,
+                dm.n_head_kv,
+                dm.head_dim,
+                dm.n_ff,
+                dm.block_size,
+                dm.mask_token_id,
+                dm.target_layer_ids,
+                is_causal,
+                conv_gs,
+                rope_theta,
+                eps,
+            )
+        } else if let WeightSource::Gguf(ref g, _, _) = src {
             let p = g.kv_str("general.architecture").unwrap_or("dflash");
             let n_layers = g.kv_u64(&format!("{p}.block_count")).unwrap_or(5) as usize;
             let n_embd = g
@@ -935,7 +975,12 @@ impl DStreamerDrafter {
             .clamp(32, 4096);
         let env_k = std::env::var("RAD_DSTREAMER_K").ok().and_then(|s| s.parse::<usize>().ok());
         let n_mask = cfg_window.max(2);
-        let window_size = env_k.unwrap_or(cfg_window).clamp(2, n_mask);
+        let default_k = if target.cfg.n_expert == 0 && target.cfg.n_embd >= 4096 {
+            cfg_window.min(8)
+        } else {
+            cfg_window
+        };
+        let window_size = env_k.unwrap_or(default_k).clamp(2, n_mask);
         let use_q4 = match std::env::var("RAD_DSTREAMER_Q4").ok().as_deref() {
             Some("1") => true,
             Some("0") => false,
@@ -943,20 +988,63 @@ impl DStreamerDrafter {
         };
         let lin_fmt = if use_q4 { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
         let aux_fmt = LinearFormat::Q8_0;
+        let mut free_ds: usize = 0;
+        let mut total_ds: usize = 0;
+        let tight_ds_vram = unsafe { rad_hip::hipMemGetInfo(&mut free_ds, &mut total_ds) } == rad_hip::HIP_SUCCESS
+            && total_ds > 0
+            && total_ds <= (36usize << 30);
+        let fc_is_q4_disk = match &src {
+            WeightSource::Gguf(g, _, _) => g
+                .tensors
+                .get("fc.weight")
+                .map(|t| matches!(t.ggml_type, 2 | 3 | 12 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23))
+                .unwrap_or(false),
+            _ => false,
+        };
         let fc_fmt = match std::env::var("RAD_DSTREAMER_FC_FMT").ok().as_deref() {
             Some("q4") => LinearFormat::Q4_0,
             Some("q8") => LinearFormat::Q8_0,
             Some("bf16") => LinearFormat::Bf16,
-            _ => LinearFormat::Q8_0,
+            _ => if use_q4 && tight_ds_vram && (fc_is_q4_disk || n_embd >= 4096) {
+                LinearFormat::Q4_0
+            } else {
+                LinearFormat::Q8_0
+            },
         };
 
-        let tap_fc = Some(src.load_linear_gpu("fc.weight", None, fc_fmt)?);
-        let tap_norm = Some(src.load_f32_dev_first(&["enc.output_norm.weight", "hidden_norm.weight"])?);
-        let adapter_norm = src.load_f32_dev_first(&["output_norm.weight", "norm.weight"])?;
-        let has_df2_sel = src.has_tensor("selector_hidden.weight")
+        let fc_name = if is_rad && src.has_tensor("dflash.fc.weight") {
+            "dflash.fc.weight"
+        } else {
+            "fc.weight"
+        };
+        let tap_fc = Some(src.load_linear_gpu(fc_name, None, fc_fmt)?);
+        let tap_norm = Some(src.load_f32_dev_first(&[
+            "dflash.hidden_norm.weight",
+            "enc.output_norm.weight",
+            "hidden_norm.weight",
+        ])?);
+        let adapter_norm = src.load_f32_dev_first(&[
+            "dflash.norm.weight",
+            "output_norm.weight",
+            "norm.weight",
+        ])?;
+        let has_df2_sel = src.has_tensor("dflash.sel_proj.weight")
+            || src.has_tensor("selector_hidden.weight")
             || src.has_tensor("candidate_selector.hidden_projection.weight");
-        let df2_selector = if has_df2_sel {
-            let (sh_n, sp_n, ss_n) = if src.has_tensor("selector_hidden.weight") {
+        let default_tree_b = if target.has_gdn() && n_mask == 8 {
+            8usize
+        } else {
+            0usize
+        };
+        let tree_b = std::env::var("RAD_DSTREAMER_TREE_B")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(default_tree_b);
+        let force_df2_sel = std::env::var("RAD_DSTREAMER_SELECTOR").map(|v| v == "1").unwrap_or(false);
+        let df2_selector = if has_df2_sel && (tree_b > 0 || force_df2_sel) {
+            let (sh_n, sp_n, ss_n) = if src.has_tensor("dflash.sel_proj.weight") {
+                ("dflash.sel_proj.weight", "dflash.sel_pred", "dflash.sel_succ")
+            } else if src.has_tensor("selector_hidden.weight") {
                 ("selector_hidden.weight", "selector_predecessor.weight", "selector_successor.weight")
             } else {
                 (
@@ -975,15 +1063,6 @@ impl DStreamerDrafter {
             } else {
                 0.0
             };
-            let default_tree_b = if target.has_gdn() && n_mask == 8 {
-                8usize
-            } else {
-                0usize
-            };
-            let tree_b = std::env::var("RAD_DSTREAMER_TREE_B")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(default_tree_b);
             let evict_alpha = std::env::var("RAD_DSTREAMER_EVICT_ALPHA")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
@@ -1017,7 +1096,11 @@ impl DStreamerDrafter {
         for i in 0..n_adapter_layers {
             let target_li = tap_layers.get(i).copied().unwrap_or(i);
             if is_gguf {
-                let p = format!("blk.{i}");
+                let p = if is_rad && src.has_tensor(&format!("dflash.blk.{i}.attn_norm.weight")) {
+                    format!("dflash.blk.{i}")
+                } else {
+                    format!("blk.{i}")
+                };
                 let q_norm = src.load_f32_dev(&format!("{p}.attn_q_norm.weight")).ok();
                 let k_norm = src.load_f32_dev(&format!("{p}.attn_k_norm.weight")).ok();
                 let attn_conv_base = src.load_f32_dev(&format!("{p}.attn_conv_base")).ok();
@@ -1032,6 +1115,20 @@ impl DStreamerDrafter {
                 } else {
                     None
                 };
+                let (gate_proj, up_proj) = if src.has_tensor(&format!("{p}.ffn_gate.weight")) {
+                    (
+                        Some(src.load_linear_gpu(&format!("{p}.ffn_gate.weight"), None, lin_fmt)?),
+                        Some(src.load_linear_gpu(&format!("{p}.ffn_up.weight"), None, lin_fmt)?),
+                    )
+                } else {
+                    let gu = format!("{p}.ffn_gate_up.weight");
+                    let gu_shape = src.tensor_shape(&gu)?;
+                    let half = gu_shape.first().copied().unwrap_or(adapter_mlp_rank * 2) / 2;
+                    (
+                        Some(src.load_linear_gpu_row_range(&gu, 0, half, lin_fmt)?),
+                        Some(src.load_linear_gpu_row_range(&gu, half, half, lin_fmt)?),
+                    )
+                };
                 layers.push(DStreamerAdapterLayer {
                     target_layer_idx: target_li,
                     input_layernorm: src.load_f32_dev(&format!("{p}.attn_norm.weight"))?,
@@ -1043,8 +1140,8 @@ impl DStreamerDrafter {
                     v_proj: src.load_linear_gpu(&format!("{p}.attn_v.weight"), None, lin_fmt)?,
                     o_proj: src.load_linear_gpu(&format!("{p}.attn_output.weight"), None, lin_fmt)?,
                     gate_up_proj: None,
-                    gate_proj: Some(src.load_linear_gpu(&format!("{p}.ffn_gate.weight"), None, lin_fmt)?),
-                    up_proj: Some(src.load_linear_gpu(&format!("{p}.ffn_up.weight"), None, lin_fmt)?),
+                    gate_proj,
+                    up_proj,
                     down_proj: src.load_linear_gpu(&format!("{p}.ffn_down.weight"), None, lin_fmt)?,
                     attn_conv_proj,
                     attn_conv_base,
@@ -1090,6 +1187,7 @@ impl DStreamerDrafter {
         }
 
         let want_q4_head = df2_selector.is_none()
+            && !target.can_screen_lm_head(1)
             && prefer_q4
             && std::env::var("RAD_DSTREAMER_FP_HEAD").map(|v| v != "1").unwrap_or(true);
         let q4_draft_head = if want_q4_head {
@@ -5482,8 +5580,9 @@ impl DStreamerDrafter {
             return Ok(vec![pending_tok]);
         }
         let n_spec = eff_k - 1;
-        let run_k = if self.cfg.tap_ring_window > 0 { eff_k } else { self.cfg.n_mask };
+        let run_k = if self.cfg.tap_ring_window > 0 && self.cfg.causal_block { eff_k } else { self.cfg.n_mask };
         self.run_adapter_on_seq(seq, pending_tok, target, run_k)?;
+        let (sub_mode, sub_n) = self.ensure_draft_vocab(target);
         let s = target.stream_handle();
         let h_dim = self.n_embd;
 
@@ -5499,11 +5598,13 @@ impl DStreamerDrafter {
                         0.0f32
                     }
                 });
-            if evict_alpha > 0.0 && n_spec >= 2 && target.try_lm_head_screen_topk16_on(
+            if evict_alpha > 0.0 && n_spec >= 2 && target.try_lm_head_screen_topk16_sub_on(
                 s,
                 slot_ptr,
                 self.xq.ptr,
                 n_spec,
+                sub_mode,
+                sub_n,
                 self.d_scr_ids.ptr as *mut i32,
                 self.d_scr_vals.ptr as *mut f32,
             ) {
@@ -5580,7 +5681,7 @@ impl DStreamerDrafter {
                 chain.truncate(best_b.clamp(2, eff_k));
                 return Ok(chain);
             }
-            let tail = if let Some(toks) = target.try_lm_head_screen_sample_rows(slot_ptr, n_spec, None)? {
+            let tail = if let Some(toks) = target.try_lm_head_screen_sample_rows_sub(slot_ptr, n_spec, sub_mode, sub_n, None)? {
                 toks
             } else if let Some(ref q4h) = self.q4_draft_head {
                 target.lm_head_sample_with_q4(q4h, slot_ptr, n_spec, None)?
@@ -7759,7 +7860,8 @@ impl DStreamerDrafter {
             return Ok(chains);
         }
 
-        let all_toks = if let Some(toks) = target.try_lm_head_screen_sample_rows(hout_p as *const f32, tot, None)? {
+        let (sub_mode, sub_n) = self.ensure_draft_vocab(target);
+        let all_toks = if let Some(toks) = target.try_lm_head_screen_sample_rows_sub(hout_p as *const f32, tot, sub_mode, sub_n, None)? {
             toks
         } else if let Some(ref q4h) = self.q4_draft_head {
             target.lm_head_sample_with_q4(q4h, hout_p as *const f32, tot, None)?

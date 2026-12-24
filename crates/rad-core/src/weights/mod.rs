@@ -8,6 +8,7 @@ pub mod iq_grids;
 pub mod jang;
 pub mod janght;
 pub mod mirai;
+pub mod radfile;
 pub mod ssd_stream;
 pub mod tfq;
 pub mod weightdojo;
@@ -233,6 +234,7 @@ impl GenesisRotation {
 
 pub enum WeightSource {
     Gguf(GgufFile, PathBuf, Option<LoraStack>),
+    Rad(radfile::RadFile, PathBuf, Option<LoraStack>),
     Safetensors {
         st: ShardedSafetensors,
         config: serde_json::Value,
@@ -282,9 +284,14 @@ impl WeightSource {
                 let g = GgufFile::open(path)?;
                 return Ok(Self::Gguf(g, path.to_path_buf(), lora_opt));
             }
+            if ext.eq_ignore_ascii_case("rad") || radfile::is_rad_file(path) {
+                let r = radfile::RadFile::open(path)?;
+                return Ok(Self::Rad(r, path.to_path_buf(), lora_opt));
+            }
         } else if path.is_dir() {
             let mut has_st = false;
             let mut ggufs: Vec<PathBuf> = Vec::new();
+            let mut rads: Vec<PathBuf> = Vec::new();
             if let Ok(rd) = std::fs::read_dir(path) {
                 for ent in rd.flatten() {
                     let p = ent.path();
@@ -297,6 +304,11 @@ impl WeightSource {
                             if !fname.contains("mmproj") && !fname.contains("lora") {
                                 ggufs.push(p);
                             }
+                        } else if ext.eq_ignore_ascii_case("rad") {
+                            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                            if !fname.contains("mmproj") && !fname.contains("lora") {
+                                rads.push(p);
+                            }
                         }
                     }
                 }
@@ -305,6 +317,11 @@ impl WeightSource {
                 ggufs.sort();
                 let g = GgufFile::open(&ggufs[0])?;
                 return Ok(Self::Gguf(g, ggufs[0].clone(), lora_opt));
+            }
+            if !has_st && !rads.is_empty() {
+                rads.sort();
+                let r = radfile::RadFile::open(&rads[0])?;
+                return Ok(Self::Rad(r, rads[0].clone(), lora_opt));
             }
         }
         let st = ShardedSafetensors::open_filtered(path, key_substr)?;
@@ -348,24 +365,35 @@ impl WeightSource {
     pub fn tfq_index(&self) -> Option<&tfq::TfqIndex> {
         match self {
             Self::Safetensors { tfq, .. } => tfq.as_ref(),
-            Self::Gguf(_, _, _) => None,
+            Self::Gguf(_, _, _) | Self::Rad(_, _, _) => None,
         }
     }
 
     pub fn is_gguf(&self) -> bool {
-        matches!(self, Self::Gguf(_, _, _))
+        matches!(self, Self::Gguf(_, _, _) | Self::Rad(_, _, _))
+    }
+
+    pub fn is_rad(&self) -> bool {
+        matches!(self, Self::Rad(_, _, _))
+    }
+
+    pub fn as_rad(&self) -> Option<&radfile::RadFile> {
+        match self {
+            Self::Rad(r, _, _) => Some(r),
+            _ => None,
+        }
     }
 
     pub fn base_dir(&self) -> &Path {
         match self {
-            Self::Gguf(_, p, _) => p.parent().unwrap_or(Path::new(".")),
+            Self::Gguf(_, p, _) | Self::Rad(_, p, _) => p.parent().unwrap_or(Path::new(".")),
             Self::Safetensors { st, .. } => &st.dir,
         }
     }
 
     pub fn file_name_hint(&self) -> Option<&str> {
         match self {
-            Self::Gguf(_, p, _) => p.file_name().and_then(|s| s.to_str()),
+            Self::Gguf(_, p, _) | Self::Rad(_, p, _) => p.file_name().and_then(|s| s.to_str()),
             Self::Safetensors { st, .. } => st.dir.file_name().and_then(|s| s.to_str()),
         }
     }
@@ -377,7 +405,7 @@ impl WeightSource {
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim() == "runtime_plus1_applied")
                 .unwrap_or(false),
-            Self::Gguf(_, _, _) => false,
+            Self::Gguf(_, _, _) | Self::Rad(_, _, _) => false,
         }
     }
 
@@ -785,6 +813,7 @@ impl WeightSource {
     pub fn has_tensor(&self, name: &str) -> bool {
         match self {
             Self::Gguf(g, _, _) => g.has_tensor(name),
+            Self::Rad(r, _, _) => r.has_tensor(name),
             Self::Safetensors { st, mirai, .. } => {
                 st.has_tensor(name)
                     || Self::has_packed_q4_st(st, name)
@@ -832,12 +861,13 @@ impl WeightSource {
                 }
                 ((*mlx_bits).max(1), (*mlx_group_size).max(1))
             }
-            Self::Gguf(_, _, _) => (4, 64),
+            Self::Gguf(_, _, _) | Self::Rad(_, _, _) => (4, 64),
         }
     }
 
     pub fn tensor_shape(&self, name: &str) -> Result<Vec<usize>> {
         match self {
+            Self::Rad(r, _, _) => r.tensor_shape(name),
             Self::Gguf(g, _, _) => {
                 let t = g.tensors.get(name).ok_or_else(|| anyhow!("missing gguf tensor {name}"))?;
                 let mut nd = (t.n_dims as usize).max(1).min(t.dims.len());
@@ -904,6 +934,18 @@ impl WeightSource {
 
     pub fn load_f32(&self, name: &str) -> Result<Vec<f32>> {
         match self {
+            Self::Rad(r, _, lora) => {
+                let mut out = r.load_f32(name)?;
+                if let Some(lr) = lora {
+                    let sh = r.tensor_shape(name)?;
+                    if sh.len() == 2 && lr.has_match(name) {
+                        lr.apply_2d(name, &mut out, sh[0], sh[1])?;
+                    } else {
+                        lr.apply_1d(name, &mut out)?;
+                    }
+                }
+                Ok(out)
+            }
             Self::Gguf(g, _, lora) => {
                 let t = g.tensors.get(name).ok_or_else(|| anyhow!("missing gguf tensor {name}"))?;
                 let bytes = g.tensor_bytes(name).ok_or_else(|| anyhow!("missing gguf bytes {name}"))?;
@@ -1078,7 +1120,8 @@ impl WeightSource {
                     _ => anyhow::bail!("unsupported integer dtype {} for {name}", t.dtype),
                 }
             }
-            Self::Gguf(_, _, _) => anyhow::bail!("load_i64 requires safetensors"),
+            Self::Rad(r, _, _) => r.load_i64(name),
+            Self::Gguf(_, _, _) => anyhow::bail!("load_i64 requires safetensors or rad"),
         }
     }
 
@@ -1226,6 +1269,40 @@ impl WeightSource {
                     Ok(GpuLinear { w: upload_bytes(&sliced)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
                 }
             }
+            Self::Rad(r, _, lora) => {
+                let has_lora = lora.as_ref().map(|l| l.has_match(weight_name)).unwrap_or(false);
+                let out = if !has_lora && c_range.start == 0 && c_range.end == full_in {
+                    let mut buf = Vec::with_capacity(n_out * n_in);
+                    for rr in &r_ranges {
+                        buf.extend_from_slice(&r.load_rows_f32(weight_name, rr.start, rr.len())?);
+                    }
+                    buf
+                } else {
+                    let full = self.load_f32(weight_name)?;
+                    let mut buf = Vec::with_capacity(n_out * n_in);
+                    for rr in &r_ranges {
+                        for row_i in rr.clone() {
+                            let off = row_i * full_in;
+                            buf.extend_from_slice(&full[off + c_range.start..off + c_range.end]);
+                        }
+                    }
+                    buf
+                };
+                if !can_q32 || target_fmt == LinearFormat::F32 {
+                    return Ok(GpuLinear { w: upload_f32(&out)?, bias, fmt: LinearFormat::F32, n_out, n_in, lora: Vec::new() });
+                }
+                if target_fmt == LinearFormat::Bf16 {
+                    let bf: Vec<u16> = out.iter().map(|&v| dequant::f32_to_bf16(v)).collect();
+                    let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
+                    return Ok(GpuLinear { w: upload_bytes(raw)?, bias, fmt: LinearFormat::Bf16, n_out, n_in, lora: Vec::new() });
+                }
+                let q8 = dequant::quantize_f32_rows_to_q(&out, false);
+                if target_fmt == LinearFormat::Q4_0 {
+                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() })
+                } else {
+                    Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
+                }
+            }
             Self::Safetensors { .. } => {
                 let full = self.load_f32(weight_name)?;
                 let mut out = Vec::with_capacity(n_out * n_in);
@@ -1259,6 +1336,27 @@ impl WeightSource {
             _ => None,
         };
         match self {
+            Self::Rad(r, _, _) => {
+                let sh = r.tensor_shape(weight_name)?;
+                let n_out = sh.first().copied().unwrap_or(1);
+                let n_in: usize = if sh.len() >= 2 { sh[1..].iter().product() } else { 1 };
+                let can_q = (n_in % 32) == 0;
+                let vals = self.load_f32(weight_name)?;
+                if target_fmt == LinearFormat::F32 || !can_q {
+                    return Ok(GpuLinear { w: upload_f32(&vals)?, bias, fmt: LinearFormat::F32, n_out, n_in, lora: Vec::new() });
+                }
+                if target_fmt == LinearFormat::Bf16 {
+                    let bf: Vec<u16> = vals.iter().map(|&v| dequant::f32_to_bf16(v)).collect();
+                    let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
+                    return Ok(GpuLinear { w: upload_bytes(raw)?, bias, fmt: LinearFormat::Bf16, n_out, n_in, lora: Vec::new() });
+                }
+                let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
+                if target_fmt == LinearFormat::Q4_0 {
+                    let buf = convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?;
+                    return Ok(GpuLinear { w: buf, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() });
+                }
+                Ok(GpuLinear { w: upload_bytes(&q8)?, bias, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
+            }
             Self::Gguf(g, _, lora) => {
                 let t = g
                     .tensors
@@ -1794,7 +1892,7 @@ impl WeightSource {
                     }
                 }
             }
-            Self::Safetensors { .. } => {
+            Self::Safetensors { .. } | Self::Rad(_, _, _) => {
                 let full = self.load_f32(weight_name)?;
                 let mut perm_f32 = Vec::with_capacity(n_out * n_in);
                 for &r in rows {
@@ -1869,6 +1967,22 @@ impl WeightSource {
                     Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&all_q8, n_pad, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out: n_pad, n_in, lora: Vec::new() })
                 } else {
                     Ok(GpuLinear { w: upload_bytes(&all_q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: n_pad, n_in, lora: Vec::new() })
+                }
+            }
+            Self::Rad(_, _, _) => {
+                let mut all = Vec::with_capacity(n_pad * n_in);
+                for &wn in weight_names {
+                    all.extend_from_slice(&self.load_f32(wn)?);
+                }
+                all.resize(n_pad * n_in, 0.0f32);
+                if !can_q || target_fmt == LinearFormat::F32 {
+                    return Ok(GpuLinear { w: upload_f32(&all)?, bias: None, fmt: LinearFormat::F32, n_out: n_pad, n_in, lora: Vec::new() });
+                }
+                let q8 = dequant::quantize_f32_rows_to_q(&all, false);
+                if target_fmt == LinearFormat::Q4_0 {
+                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_pad, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out: n_pad, n_in, lora: Vec::new() })
+                } else {
+                    Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: n_pad, n_in, lora: Vec::new() })
                 }
             }
             Self::Safetensors { st, .. } => {
@@ -1957,6 +2071,21 @@ impl WeightSource {
                     Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&all_q8, n_out, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() })
                 } else {
                     Ok(GpuLinear { w: upload_bytes(&all_q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
+                }
+            }
+            Self::Rad(_, _, _) => {
+                let mut all = Vec::with_capacity(n_out * n_in);
+                for &wn in weight_names {
+                    all.extend_from_slice(&self.load_f32(wn)?);
+                }
+                if !can_q || target_fmt == LinearFormat::F32 {
+                    return Ok(GpuLinear { w: upload_f32(&all)?, bias: None, fmt: LinearFormat::F32, n_out, n_in, lora: Vec::new() });
+                }
+                let q8 = dequant::quantize_f32_rows_to_q(&all, false);
+                if target_fmt == LinearFormat::Q4_0 {
+                    Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?, bias: None, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() })
+                } else {
+                    Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out, n_in, lora: Vec::new() })
                 }
             }
             Self::Safetensors { st, .. } => {
@@ -2052,6 +2181,23 @@ impl WeightSource {
                 return Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: row_count, n_in, lora: Vec::new() });
             }
         }
+        if let Self::Rad(r, _, None) = self {
+            let vals = r.load_rows_f32(weight_name, row_start, row_count)?;
+            if !can_q || target_fmt == LinearFormat::F32 {
+                return Ok(GpuLinear { w: upload_f32(&vals)?, bias: None, fmt: LinearFormat::F32, n_out: row_count, n_in, lora: Vec::new() });
+            }
+            if target_fmt == LinearFormat::Bf16 {
+                let bf: Vec<u16> = vals.iter().map(|&v| dequant::f32_to_bf16(v)).collect();
+                let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
+                return Ok(GpuLinear { w: upload_bytes(raw)?, bias: None, fmt: LinearFormat::Bf16, n_out: row_count, n_in, lora: Vec::new() });
+            }
+            let q8 = dequant::quantize_f32_rows_to_q(&vals, false);
+            if target_fmt == LinearFormat::Q4_0 {
+                let buf = convert_q8_host_to_gpu_q4(&q8, row_count, n_in)?;
+                return Ok(GpuLinear { w: buf, bias: None, fmt: LinearFormat::Q4_0, n_out: row_count, n_in, lora: Vec::new() });
+            }
+            return Ok(GpuLinear { w: upload_bytes(&q8)?, bias: None, fmt: LinearFormat::Q8_0, n_out: row_count, n_in, lora: Vec::new() });
+        }
         let all = self.load_f32(weight_name)?;
         let vals = &all[row_start * n_in..(row_start + row_count) * n_in];
         if !can_q || target_fmt == LinearFormat::F32 {
@@ -2111,6 +2257,32 @@ impl WeightSource {
                     } else {
                         let q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, slice);
                         if target_fmt == LinearFormat::Q4_0 && (n_in % 32) == 0 {
+                            (LinearFormat::Q4_0, convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?)
+                        } else {
+                            (LinearFormat::Q8_0, upload_bytes(&q8)?)
+                        }
+                    };
+                    out.push(GpuLinear { w, bias: None, fmt, n_out, n_in, lora: Vec::new() });
+                }
+                Ok(out)
+            }
+            Self::Rad(r, _, _) => {
+                let (layer, n_exp, n_out, n_in, mode) = r
+                    .expert_stack_info(weight_name)
+                    .ok_or_else(|| anyhow!("missing rad experts for {weight_name}"))?;
+                let can_q = (n_in % 32) == 0;
+                let mut out = Vec::with_capacity(n_exp);
+                for e in 0..n_exp {
+                    let f = r.load_expert_f32(layer, e, mode)?;
+                    let (fmt, w) = if target_fmt == LinearFormat::F32 || !can_q {
+                        (LinearFormat::F32, upload_f32(&f)?)
+                    } else if target_fmt == LinearFormat::Bf16 {
+                        let bf: Vec<u16> = f.iter().map(|&v| dequant::f32_to_bf16(v)).collect();
+                        let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
+                        (LinearFormat::Bf16, upload_bytes(raw)?)
+                    } else {
+                        let q8 = dequant::quantize_f32_rows_to_q(&f, false);
+                        if target_fmt == LinearFormat::Q4_0 {
                             (LinearFormat::Q4_0, convert_q8_host_to_gpu_q4(&q8, n_out, n_in)?)
                         } else {
                             (LinearFormat::Q8_0, upload_bytes(&q8)?)
@@ -2206,6 +2378,71 @@ impl WeightSource {
                 }
                 Ok((dst, n_exp, n_out, n_in))
             }
+            Self::Rad(r, _, _) => {
+                let (layer, n_exp, n_out, n_in, mode) = r
+                    .expert_stack_info(weight_name)
+                    .ok_or_else(|| anyhow!("missing rad experts for {weight_name}"))?;
+                if (n_in & 31) != 0 {
+                    anyhow::bail!("stacked rad expert weight {weight_name} n_in={n_in} not divisible by 32");
+                }
+                let nblk = n_in / 32;
+                let exp_q8_bytes = n_out * nblk * 34;
+                let exp_q4_bytes = n_out * q4_soa_row_bytes(nblk);
+                let dst = dev_alloc((n_exp * exp_q4_bytes).max(16))?;
+                let chunk_exp = 32usize.min(n_exp.max(1));
+                let mut tmp_q8 = dev_alloc((chunk_exp * exp_q8_bytes).max(16))?;
+                let mut host_q8 = vec![0u8; chunk_exp * exp_q8_bytes];
+                let mut e0 = 0usize;
+                while e0 < n_exp {
+                    let cnt = (n_exp - e0).min(chunk_exp);
+                    let active_host = &mut host_q8[..cnt * exp_q8_bytes];
+                    let n_thr = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8).min(cnt);
+                    let per = (cnt + n_thr - 1) / n_thr;
+                    std::thread::scope(|sc| {
+                        let mut handles = Vec::new();
+                        let mut rem = active_host;
+                        let mut cur_e = e0;
+                        let end_e = e0 + cnt;
+                        while cur_e < end_e {
+                            let take = (end_e - cur_e).min(per);
+                            let (part, rest) = rem.split_at_mut(take * exp_q8_bytes);
+                            rem = rest;
+                            let start = cur_e;
+                            cur_e += take;
+                            handles.push(sc.spawn(move || -> Result<()> {
+                                for i in 0..take {
+                                    let ei = start + i;
+                                    let f = r.load_expert_f32(layer, ei, mode)?;
+                                    let q8 = dequant::quantize_f32_rows_to_q(&f, false);
+                                    part[i * exp_q8_bytes..(i + 1) * exp_q8_bytes].copy_from_slice(&q8);
+                                }
+                                Ok(())
+                            }));
+                        }
+                        for h in handles {
+                            h.join().map_err(|_| anyhow!("rad expert worker panicked"))??;
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    })?;
+                    dev_copy_from(&mut tmp_q8, &host_q8[..cnt * exp_q8_bytes], None)?;
+                    unsafe {
+                        let dst_ptr = (dst.ptr as *mut u8).add(e0 * exp_q4_bytes);
+                        let rc = crate::ops::rad_q8_0_to_q4_0(
+                            std::ptr::null_mut(),
+                            tmp_q8.ptr as *const u8,
+                            dst_ptr,
+                            cnt * n_out,
+                            nblk as i32,
+                        );
+                        if rc != 0 {
+                            anyhow::bail!("rad_q8_0_to_q4_0 failed rc={rc}");
+                        }
+                        rad_hip::hipStreamSynchronize(std::ptr::null_mut());
+                    }
+                    e0 += cnt;
+                }
+                Ok((dst, n_exp, n_out, n_in))
+            }
             Self::Safetensors { .. } => anyhow::bail!("load_gguf_experts_stacked requires gguf"),
         }
     }
@@ -2259,7 +2496,7 @@ impl WeightSource {
                 }
                 Ok(Some((dst, n_exp, n_out, n_in, t.ggml_type)))
             }
-            Self::Safetensors { .. } => Ok(None),
+            Self::Safetensors { .. } | Self::Rad(_, _, _) => Ok(None),
         }
     }
 
@@ -2546,7 +2783,7 @@ impl WeightSource {
     pub fn is_native_exl3_i8_weight(&self, name: &str) -> bool {
         match self {
             Self::Safetensors { st, .. } => exl3::is_native_exl3_i8(st, name),
-            Self::Gguf(_, _, _) => false,
+            Self::Gguf(_, _, _) | Self::Rad(_, _, _) => false,
         }
     }
 

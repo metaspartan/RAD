@@ -69,14 +69,33 @@ impl StandardLlm {
                 }
             }
         }
+        let swa_ring = self.swa_ring_cap();
+        let (swa_k_bytes, swa_v_bytes) = if swa_ring > 0 && swa_ring < slot_ctx {
+            Self::kv_layer_bytes(swa_ring, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits)
+        } else {
+            (k_bytes, v_bytes)
+        };
         if self.kv.len() == 1 {
             kv.push(StdKvLayer { k: dev_alloc(k_bytes)?, v: dev_alloc(v_bytes)? });
         } else {
-            for layer in &self.layers {
-                if matches!(layer.attn, StdAttn::ShortConv(_) | StdAttn::Gdn(_)) {
+            for (li, layer) in self.layers.iter().enumerate() {
+                if matches!(layer.attn, StdAttn::ShortConv(_) | StdAttn::Gdn(_) | StdAttn::Dsv41(_)) {
                     kv.push(StdKvLayer { k: dev_alloc(16)?, v: dev_alloc(16)? });
                 } else {
-                    kv.push(StdKvLayer { k: dev_alloc(k_bytes)?, v: dev_alloc(v_bytes)? });
+                    let is_swa = self.cfg.layer_is_swa.get(self.layer_offset + li).copied().unwrap_or(false);
+                    if is_swa && swa_ring > 0 && swa_ring < slot_ctx {
+                        let k = dev_alloc(swa_k_bytes)?;
+                        let v = dev_alloc(swa_v_bytes)?;
+                        Self::register_kv_ring(k.ptr, v.ptr, swa_ring);
+                        kv.push(StdKvLayer { k, v });
+                    } else {
+                        let k = dev_alloc(k_bytes)?;
+                        let v = dev_alloc(v_bytes)?;
+                        if is_swa && swa_ring > 0 && swa_ring < self.max_ctx {
+                            Self::register_kv_ring(k.ptr, v.ptr, swa_ring);
+                        }
+                        kv.push(StdKvLayer { k, v });
+                    }
                 }
             }
         }
@@ -101,8 +120,14 @@ impl StandardLlm {
 
     fn slot_bytes_estimate_ctx(&self, slot_ctx: usize) -> usize {
         let (k_bytes, v_bytes) = Self::kv_layer_bytes(slot_ctx, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits);
+        let swa_ring = self.swa_ring_cap();
+        let (swa_k_bytes, swa_v_bytes) = if swa_ring > 0 && swa_ring < slot_ctx {
+            Self::kv_layer_bytes(swa_ring, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits)
+        } else {
+            (k_bytes, v_bytes)
+        };
         let mut tot = 0usize;
-        for layer in &self.layers {
+        for (li, layer) in self.layers.iter().enumerate() {
             match &layer.attn {
                 StdAttn::ShortConv(sc) => {
                     tot += self.cfg.n_embd * sc.l_cache.saturating_sub(1).max(1) * 4;
@@ -114,7 +139,12 @@ impl StandardLlm {
                     tot += gdn.n_v_heads * gdn.head_dim * gdn.head_dim * if gdn_f16 { 2 } else { 4 };
                 }
                 _ => {
-                    tot += k_bytes + v_bytes;
+                    let is_swa = self.cfg.layer_is_swa.get(self.layer_offset + li).copied().unwrap_or(false);
+                    if is_swa && swa_ring > 0 && swa_ring < slot_ctx {
+                        tot += swa_k_bytes + swa_v_bytes;
+                    } else {
+                        tot += k_bytes + v_bytes;
+                    }
                 }
             }
         }
@@ -1645,42 +1675,81 @@ impl StandardLlm {
                                 kc_ptrs.push(kc as *const u16);
                                 vc_ptrs.push(vc as *const u16);
                             }
-                            unsafe {
-                                ops_ext::rad_llm_qk_norm_rope_kv(
-                                    s,
-                                    self.q_buf.ptr as *mut f32,
-                                    self.k_buf.ptr as *mut f32,
-                                    self.v_buf.ptr as *const f32,
-                                    qn_ptr,
-                                    kn_ptr,
-                                    kc0,
-                                    vc0,
-                                    self.d_pos.ptr as *const i32,
-                                    self.d_kv_pos.ptr as *const i32,
-                                    b as i32,
-                                    self.cfg.n_head as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    layer_rope_dim,
-                                    self.max_ctx as i32,
-                                    layer_theta,
-                                    self.cfg.rms_eps,
-                                    layer_neox,
-                                    self.cfg.norm_weight_offset,
-                                    0,
-                                );
-                                ops_ext::rad_llm_kv_store_f16_multi(
-                                    s,
-                                    self.k_buf.ptr as *const f32,
-                                    self.v_buf.ptr as *const f32,
-                                    k_ptrs.as_ptr(),
-                                    v_ptrs.as_ptr(),
-                                    self.d_kv_pos.ptr as *const i32,
-                                    b as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    self.max_ctx as i32,
-                                );
+                            let swa_ring_active = is_swa && self.swa_ring_cap() > 0 && self.swa_ring_cap() < self.max_ctx;
+                            let mut offs_ring = Vec::new();
+                            let mut lens_ring = Vec::new();
+                            let mut p0_ring = Vec::new();
+                            if swa_ring_active {
+                                offs_ring = (0..b as i32).collect();
+                                lens_ring = vec![1i32; b];
+                                let caps_ring: Vec<i32> = seqs.iter().map(|&sq| self.slot_max_ctx(sq) as i32).collect();
+                                p0_ring = vec![0i32; b];
+                                unsafe {
+                                    ops_ext::rad_llm_qk_norm_rope_kv_multi(
+                                        s,
+                                        self.q_buf.ptr as *mut f32,
+                                        self.k_buf.ptr as *mut f32,
+                                        self.v_buf.ptr as *const f32,
+                                        qn_ptr,
+                                        kn_ptr,
+                                        k_ptrs.as_ptr(),
+                                        v_ptrs.as_ptr(),
+                                        offs_ring.as_ptr(),
+                                        lens_ring.as_ptr(),
+                                        caps_ring.as_ptr(),
+                                        self.d_pos.ptr as *const i32,
+                                        self.d_kv_pos.ptr as *const i32,
+                                        b as i32,
+                                        1,
+                                        self.cfg.n_head as i32,
+                                        self.cfg.n_head_kv as i32,
+                                        self.cfg.head_dim as i32,
+                                        layer_rope_dim,
+                                        layer_theta,
+                                        self.cfg.rms_eps,
+                                        layer_neox,
+                                        self.cfg.norm_weight_offset,
+                                        1,
+                                    );
+                                }
+                            } else {
+                                unsafe {
+                                    ops_ext::rad_llm_qk_norm_rope_kv(
+                                        s,
+                                        self.q_buf.ptr as *mut f32,
+                                        self.k_buf.ptr as *mut f32,
+                                        self.v_buf.ptr as *const f32,
+                                        qn_ptr,
+                                        kn_ptr,
+                                        kc0,
+                                        vc0,
+                                        self.d_pos.ptr as *const i32,
+                                        self.d_kv_pos.ptr as *const i32,
+                                        b as i32,
+                                        self.cfg.n_head as i32,
+                                        self.cfg.n_head_kv as i32,
+                                        self.cfg.head_dim as i32,
+                                        layer_rope_dim,
+                                        self.max_ctx as i32,
+                                        layer_theta,
+                                        self.cfg.rms_eps,
+                                        layer_neox,
+                                        self.cfg.norm_weight_offset,
+                                        0,
+                                    );
+                                    ops_ext::rad_llm_kv_store_f16_multi(
+                                        s,
+                                        self.k_buf.ptr as *const f32,
+                                        self.v_buf.ptr as *const f32,
+                                        k_ptrs.as_ptr(),
+                                        v_ptrs.as_ptr(),
+                                        self.d_kv_pos.ptr as *const i32,
+                                        b as i32,
+                                        self.cfg.n_head_kv as i32,
+                                        self.cfg.head_dim as i32,
+                                        self.max_ctx as i32,
+                                    );
+                                }
                             }
                             if qsa_layer_ok && use_qsa_sparse {
                                 let qsa = self.qsa.as_ref().unwrap();
@@ -1766,21 +1835,44 @@ impl StandardLlm {
                             }
                             if !qsa_ran {
                                 unsafe {
-                                    ops_ext::rad_llm_gqa_decode_f16_multi(
-                                        s,
-                                        self.q_buf.ptr as *const f32,
-                                        kc_ptrs.as_ptr(),
-                                        vc_ptrs.as_ptr(),
-                                        self.attn_out.ptr as *mut f32,
-                                        self.d_kv_pos.ptr as *const i32,
-                                        b as i32,
-                                        self.cfg.n_head as i32,
-                                        self.cfg.n_head_kv as i32,
-                                        self.cfg.head_dim as i32,
-                                        self.max_ctx as i32,
-                                        layer_swa,
-                                        self.cfg.attn_logit_softcap,
-                                    );
+                                    if swa_ring_active {
+                                        ops_ext::rad_llm_gqa_tree_dpos_multi(
+                                            s,
+                                            self.q_buf.ptr as *const f32,
+                                            kc_ptrs.as_ptr(),
+                                            vc_ptrs.as_ptr(),
+                                            offs_ring.as_ptr(),
+                                            lens_ring.as_ptr(),
+                                            p0_ring.as_ptr(),
+                                            std::ptr::null(),
+                                            self.attn_out.ptr as *mut f32,
+                                            self.d_kv_pos.ptr as *const i32,
+                                            b as i32,
+                                            1,
+                                            self.cfg.n_head as i32,
+                                            self.cfg.n_head_kv as i32,
+                                            self.cfg.head_dim as i32,
+                                            layer_swa,
+                                            self.cfg.attn_logit_softcap,
+                                            1,
+                                        );
+                                    } else {
+                                        ops_ext::rad_llm_gqa_decode_f16_multi(
+                                            s,
+                                            self.q_buf.ptr as *const f32,
+                                            kc_ptrs.as_ptr(),
+                                            vc_ptrs.as_ptr(),
+                                            self.attn_out.ptr as *mut f32,
+                                            self.d_kv_pos.ptr as *const i32,
+                                            b as i32,
+                                            self.cfg.n_head as i32,
+                                            self.cfg.n_head_kv as i32,
+                                            self.cfg.head_dim as i32,
+                                            self.max_ctx as i32,
+                                            layer_swa,
+                                            self.cfg.attn_logit_softcap,
+                                        );
+                                    }
                                 }
                             }
                         } else {
@@ -2064,42 +2156,81 @@ impl StandardLlm {
                                 kc_ptrs.push(kc as *const u16);
                                 vc_ptrs.push(vc as *const u16);
                             }
-                            unsafe {
-                                ops_ext::rad_llm_qk_norm_rope_kv(
-                                    s,
-                                    self.q_buf.ptr as *mut f32,
-                                    self.k_buf.ptr as *mut f32,
-                                    self.v_buf.ptr as *const f32,
-                                    qn_ptr,
-                                    kn_ptr,
-                                    kc0,
-                                    vc0,
-                                    self.d_pos.ptr as *const i32,
-                                    self.d_kv_pos.ptr as *const i32,
-                                    b as i32,
-                                    self.cfg.n_head as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    layer_rope_dim,
-                                    self.max_ctx as i32,
-                                    layer_theta,
-                                    self.cfg.rms_eps,
-                                    layer_neox,
-                                    self.cfg.norm_weight_offset,
-                                    0,
-                                );
-                                ops_ext::rad_llm_kv_store_f16_multi(
-                                    s,
-                                    self.k_buf.ptr as *const f32,
-                                    self.v_buf.ptr as *const f32,
-                                    k_ptrs.as_ptr(),
-                                    v_ptrs.as_ptr(),
-                                    self.d_kv_pos.ptr as *const i32,
-                                    b as i32,
-                                    self.cfg.n_head_kv as i32,
-                                    self.cfg.head_dim as i32,
-                                    self.max_ctx as i32,
-                                );
+                            let swa_ring_active = is_swa && self.swa_ring_cap() > 0 && self.swa_ring_cap() < self.max_ctx;
+                            let mut offs_ring = Vec::new();
+                            let mut lens_ring = Vec::new();
+                            let mut p0_ring = Vec::new();
+                            if swa_ring_active {
+                                offs_ring = (0..b as i32).collect();
+                                lens_ring = vec![1i32; b];
+                                let caps_ring: Vec<i32> = seqs.iter().map(|&sq| self.slot_max_ctx(sq) as i32).collect();
+                                p0_ring = vec![0i32; b];
+                                unsafe {
+                                    ops_ext::rad_llm_qk_norm_rope_kv_multi(
+                                        s,
+                                        self.q_buf.ptr as *mut f32,
+                                        self.k_buf.ptr as *mut f32,
+                                        self.v_buf.ptr as *const f32,
+                                        qn_ptr,
+                                        kn_ptr,
+                                        k_ptrs.as_ptr(),
+                                        v_ptrs.as_ptr(),
+                                        offs_ring.as_ptr(),
+                                        lens_ring.as_ptr(),
+                                        caps_ring.as_ptr(),
+                                        self.d_pos.ptr as *const i32,
+                                        self.d_kv_pos.ptr as *const i32,
+                                        b as i32,
+                                        1,
+                                        self.cfg.n_head as i32,
+                                        self.cfg.n_head_kv as i32,
+                                        self.cfg.head_dim as i32,
+                                        layer_rope_dim,
+                                        layer_theta,
+                                        self.cfg.rms_eps,
+                                        layer_neox,
+                                        self.cfg.norm_weight_offset,
+                                        1,
+                                    );
+                                }
+                            } else {
+                                unsafe {
+                                    ops_ext::rad_llm_qk_norm_rope_kv(
+                                        s,
+                                        self.q_buf.ptr as *mut f32,
+                                        self.k_buf.ptr as *mut f32,
+                                        self.v_buf.ptr as *const f32,
+                                        qn_ptr,
+                                        kn_ptr,
+                                        kc0,
+                                        vc0,
+                                        self.d_pos.ptr as *const i32,
+                                        self.d_kv_pos.ptr as *const i32,
+                                        b as i32,
+                                        self.cfg.n_head as i32,
+                                        self.cfg.n_head_kv as i32,
+                                        self.cfg.head_dim as i32,
+                                        layer_rope_dim,
+                                        self.max_ctx as i32,
+                                        layer_theta,
+                                        self.cfg.rms_eps,
+                                        layer_neox,
+                                        self.cfg.norm_weight_offset,
+                                        0,
+                                    );
+                                    ops_ext::rad_llm_kv_store_f16_multi(
+                                        s,
+                                        self.k_buf.ptr as *const f32,
+                                        self.v_buf.ptr as *const f32,
+                                        k_ptrs.as_ptr(),
+                                        v_ptrs.as_ptr(),
+                                        self.d_kv_pos.ptr as *const i32,
+                                        b as i32,
+                                        self.cfg.n_head_kv as i32,
+                                        self.cfg.head_dim as i32,
+                                        self.max_ctx as i32,
+                                    );
+                                }
                             }
                             if qsa_layer_ok && use_qsa_sparse {
                                 let qsa = self.qsa.as_ref().unwrap();
@@ -2185,21 +2316,44 @@ impl StandardLlm {
                             }
                             if !qsa_ran {
                                 unsafe {
-                                    ops_ext::rad_llm_gqa_decode_f16_multi(
-                                        s,
-                                        self.q_buf.ptr as *const f32,
-                                        kc_ptrs.as_ptr(),
-                                        vc_ptrs.as_ptr(),
-                                        self.attn_out.ptr as *mut f32,
-                                        self.d_kv_pos.ptr as *const i32,
-                                        b as i32,
-                                        self.cfg.n_head as i32,
-                                        self.cfg.n_head_kv as i32,
-                                        self.cfg.head_dim as i32,
-                                        self.max_ctx as i32,
-                                        layer_swa,
-                                        self.cfg.attn_logit_softcap,
-                                    );
+                                    if swa_ring_active {
+                                        ops_ext::rad_llm_gqa_tree_dpos_multi(
+                                            s,
+                                            self.q_buf.ptr as *const f32,
+                                            kc_ptrs.as_ptr(),
+                                            vc_ptrs.as_ptr(),
+                                            offs_ring.as_ptr(),
+                                            lens_ring.as_ptr(),
+                                            p0_ring.as_ptr(),
+                                            std::ptr::null(),
+                                            self.attn_out.ptr as *mut f32,
+                                            self.d_kv_pos.ptr as *const i32,
+                                            b as i32,
+                                            1,
+                                            self.cfg.n_head as i32,
+                                            self.cfg.n_head_kv as i32,
+                                            self.cfg.head_dim as i32,
+                                            layer_swa,
+                                            self.cfg.attn_logit_softcap,
+                                            1,
+                                        );
+                                    } else {
+                                        ops_ext::rad_llm_gqa_decode_f16_multi(
+                                            s,
+                                            self.q_buf.ptr as *const f32,
+                                            kc_ptrs.as_ptr(),
+                                            vc_ptrs.as_ptr(),
+                                            self.attn_out.ptr as *mut f32,
+                                            self.d_kv_pos.ptr as *const i32,
+                                            b as i32,
+                                            self.cfg.n_head as i32,
+                                            self.cfg.n_head_kv as i32,
+                                            self.cfg.head_dim as i32,
+                                            self.max_ctx as i32,
+                                            layer_swa,
+                                            self.cfg.attn_logit_softcap,
+                                        );
+                                    }
                                 }
                             }
                         } else {

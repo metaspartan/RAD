@@ -1753,13 +1753,6 @@ static RocmQ2uCacheEntry* q2u_get_entry(hipStream_t s, const uint8_t* src, int n
         }
     }
     if (q2u_is_capturing(s)) return nullptr;
-    int nblk = k >> 5;
-    size_t bytes = (size_t)n * q2u_row_bytes(nblk);
-    uint8_t* dst = nullptr;
-    if (hipMalloc(&dst, bytes) != hipSuccess || !dst) return nullptr;
-    int tpb = (nblk < 256) ? ((nblk + 31) & ~31) : 256;
-    if (tpb < 32) tpb = 32;
-    rad_q8_0_to_q2u_k<<<dim3(n), dim3(tpb), 0, s>>>(src, dst, n, nblk);
     uint4* wq = nullptr;
     __half* wd = nullptr;
 #if defined(RAD_GFX12) || defined(RAD_HAS_WMMA)
@@ -1793,6 +1786,15 @@ static RocmQ2uCacheEntry* q2u_get_entry(hipStream_t s, const uint8_t* src, int n
         }
     }
 #endif
+    uint8_t* dst = nullptr;
+    if (!wq || !wd) {
+        int nblk = k >> 5;
+        size_t bytes = (size_t)n * q2u_row_bytes(nblk);
+        if (hipMalloc(&dst, bytes) != hipSuccess || !dst) return nullptr;
+        int tpb = (nblk < 256) ? ((nblk + 31) & ~31) : 256;
+        if (tpb < 32) tpb = 32;
+        rad_q8_0_to_q2u_k<<<dim3(n), dim3(tpb), 0, s>>>(src, dst, n, nblk);
+    }
     (void)hipStreamSynchronize(s);
     int slot = g_q2u_count;
     if (slot < 8) {
@@ -2268,16 +2270,20 @@ extern "C" int rad_llm_q2u_subset_pack(
         e->sub_ids_dev = nullptr;
         e->sub_cap = 0;
         int cap = (n_sub + 511) & ~511;
-        if (hipMalloc(&e->q2_sub, (size_t)cap * rb) != hipSuccess) return 1;
+        if (e->q2_full != nullptr) {
+            if (hipMalloc(&e->q2_sub, (size_t)cap * rb) != hipSuccess) return 1;
+        }
         if (hipMalloc(&e->sub_ids_dev, (size_t)cap * sizeof(int)) != hipSuccess) return 1;
         e->sub_cap = cap;
     }
     int cnt = n_sub - start_idx;
     if (cnt <= 0) return 0;
     (void)hipMemcpyAsync(e->sub_ids_dev + start_idx, d_sub_ids + start_idx, (size_t)cnt * sizeof(int), hipMemcpyDeviceToDevice, s);
-    int tpb = row_u4 < 256 ? ((row_u4 + 31) & ~31) : 256;
-    if (tpb < 32) tpb = 32;
-    rad_q2u_gather_subset_k<<<dim3(cnt), dim3(tpb), 0, s>>>(e->q2_full, e->sub_ids_dev, e->q2_sub, n_sub, start_idx, row_u4);
+    if (e->q2_full != nullptr && e->q2_sub != nullptr) {
+        int tpb = row_u4 < 256 ? ((row_u4 + 31) & ~31) : 256;
+        if (tpb < 32) tpb = 32;
+        rad_q2u_gather_subset_k<<<dim3(cnt), dim3(tpb), 0, s>>>(e->q2_full, e->sub_ids_dev, e->q2_sub, n_sub, start_idx, row_u4);
+    }
     e->sub_len = n_sub;
     if (e->q2_wmma_q && e->q2_wmma_d && (k_dim & 127) == 0) {
         int n_nb_sub = (n_sub + 127) >> 7;
@@ -2446,7 +2452,7 @@ extern "C" int rad_llm_lm_head_screen_sample(
     }
     if (b == 0) {
         RocmQ2uCacheEntry* e = q2u_get_entry(s, w_exact, n_vocab, k_dim);
-        if (!e || !e->q2_full) return 1;
+        if (!e || (!e->q2_full && !(e->q2_wmma_q && e->q2_wmma_d))) return 1;
         size_t full_tiles = (size_t)((n_vocab + 31) / 32);
         size_t need_x = (size_t)64u * (size_t)((k_dim + 127) >> 7);
         return q2u_ensure_scratch(s, (size_t)64u * full_tiles, need_x) ? 0 : 1;
@@ -2466,13 +2472,13 @@ extern "C" int rad_llm_lm_head_screen_sample(
         return 0;
     }
     RocmQ2uCacheEntry* e = q2u_get_entry(s, w_exact, n_vocab, k_dim);
-    if (!e || !e->q2_full) return 1;
+    if (!e || (!e->q2_full && !(e->q2_wmma_q && e->q2_wmma_d))) return 1;
 
     const uint8_t* w_use = e->q2_full;
     const int* sub_ids = nullptr;
     int n_eff = n_vocab;
     if (use_subset != 0 && n_sub > 0) {
-        if (use_subset == 2 && e->q2_sub && e->sub_ids_dev && n_sub <= e->sub_len) {
+        if (use_subset == 2 && (e->q2_sub || (e->q2_wmma_sub_q && e->q2_wmma_sub_d && n_sub <= e->wmma_sub_cap)) && e->sub_ids_dev && n_sub <= e->sub_len) {
             w_use = e->q2_sub;
             sub_ids = e->sub_ids_dev;
             n_eff = n_sub;
@@ -2569,6 +2575,7 @@ extern "C" int rad_llm_lm_head_screen_sample(
     dim3 th(256);
     dim3 th512(512);
     if (!used_wmma) {
+        if (!w_use) return 1;
         if (b > 16) {
             int n_mb = (b + 31) / 32;
             rad_q2u_screen_topk_chunk32_k<<<dim3(n_mb, n_tiles), dim3(512), 0, s>>>(
@@ -2762,9 +2769,11 @@ extern "C" int rad_llm_cap_gather_f32(
     return 0;
 }
 
-struct HipKvMultiArgs16 { __half* kc[16]; __half* vc[16]; __half* const* d_kc; __half* const* d_vc; const int* d_off; const int* d_len; int off[16]; int len[16]; int cap[16]; };
+extern "C" int rad_rocm_kv_ring_mask(const void* ptr);
+
+struct HipKvMultiArgs16 { __half* kc[16]; __half* vc[16]; __half* const* d_kc; __half* const* d_vc; const int* d_off; const int* d_len; int off[16]; int len[16]; int cap[16]; int ring_mask; };
 struct HipGdnMultiArgs16 { float* conv[16]; float* ssm[16]; float* const* d_conv; float* const* d_ssm; const int* d_off; const int* d_len; int off[16]; int len[16]; };
-struct HipMultiGqa16 { const __half* kc[16]; const __half* vc[16]; const __half* const* d_kc; const __half* const* d_vc; const int* d_off; const int* d_len; int off[16]; int len[16]; int pos0[16]; };
+struct HipMultiGqa16 { const __half* kc[16]; const __half* vc[16]; const __half* const* d_kc; const __half* const* d_vc; const int* d_off; const int* d_len; int off[16]; int len[16]; int pos0[16]; int ring_mask; };
 
 static __device__ __forceinline__ float4 hip_load4_f16(const float* base, size_t elem_off, int lane) {
     const uint2* p = reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(base) + elem_off);
@@ -2852,10 +2861,11 @@ __global__ void hip_qk_norm_rope_kv_multi_k(
             for (int d = rope_dim + lane; d < dh; d += 32) kh[d] = sm_v[d];
         }
         __syncthreads();
-        if (store_kv && kv_pos >= 0 && kv_pos < max_ctx) {
+        if (store_kv && kv_pos >= 0 && (args.ring_mask != 0 || kv_pos < max_ctx)) {
             __half* kc = args.d_kc ? args.d_kc[u] : args.kc[u];
             __half* vc = args.d_vc ? args.d_vc[u] : args.vc[u];
-            size_t off = ((size_t)kv_pos * n_head_kv + kh_idx) * dh;
+            int slot = args.ring_mask ? (kv_pos & args.ring_mask) : kv_pos;
+            size_t off = ((size_t)slot * n_head_kv + kh_idx) * dh;
             for (int d = lane; d < dh; d += 32) { kc[off + d] = __float2half(sm_v[d]); vc[off + d] = __float2half(vh[d]); }
         }
     }
@@ -3323,7 +3333,8 @@ __global__ void hip_gqa_tree_multi_k(
     for (int s0 = start_all; s0 < end_all; s0 += 8) {
         int s_load = s0 + wid;
         if (s_load < end_all) {
-            size_t off = ((size_t)s_load * n_head_kv + kh) * dh;
+            int slot = args.ring_mask ? (s_load & args.ring_mask) : s_load;
+            size_t off = ((size_t)slot * n_head_kv + kh) * dh;
             if constexpr (D_LANES == 8) {
                 if (dh == 256) {
                     reinterpret_cast<uint4*>(sm_k + wid * STRIDE)[lane] = reinterpret_cast<const uint4*>(kc + off)[lane];
@@ -3426,7 +3437,8 @@ __global__ void hip_gqa_tree_multi_splitk4_128_k(
     for (int s0 = s_beg; s0 < s_end; s0 += 8) {
         int s_load = s0 + wid;
         if (s_load < s_end) {
-            size_t off = ((size_t)s_load * n_head_kv + kh) * 128u;
+            int slot = args.ring_mask ? (s_load & args.ring_mask) : s_load;
+            size_t off = ((size_t)slot * n_head_kv + kh) * 128u;
             reinterpret_cast<uint2*>(sm_k + wid * 128)[lane] = reinterpret_cast<const uint2*>(kc + off)[lane];
             reinterpret_cast<uint2*>(sm_v + wid * 128)[lane] = reinterpret_cast<const uint2*>(vc + off)[lane];
         }
@@ -3557,6 +3569,7 @@ extern "C" int rad_llm_gqa_tree_dpos_multi(
     for (int u0 = 0; u0 < nu; u0 += 16) {
         int cnt = (nu - u0 > 16) ? 16 : (nu - u0);
         HipMultiGqa16 args{};
+        args.ring_mask = rad_rocm_kv_ring_mask(dp ? (const void*)kc_ptrs : (const void*)kc_ptrs[u0]);
         if (dp) {
             args.d_kc = reinterpret_cast<const __half* const*>(kc_ptrs) + u0;
             args.d_vc = reinterpret_cast<const __half* const*>(vc_ptrs) + u0;
@@ -3600,6 +3613,7 @@ extern "C" int rad_llm_qk_norm_rope_kv_multi(
     for (int u0 = 0; u0 < nu; u0 += 16) {
         int cnt = (nu - u0 > 16) ? 16 : (nu - u0);
         HipKvMultiArgs16 args{};
+        args.ring_mask = store_kv ? rad_rocm_kv_ring_mask(dp ? (const void*)kc_ptrs : (const void*)kc_ptrs[u0]) : 0;
         if (dp) {
             args.d_kc = reinterpret_cast<__half* const*>(kc_ptrs) + u0;
             args.d_vc = reinterpret_cast<__half* const*>(vc_ptrs) + u0;

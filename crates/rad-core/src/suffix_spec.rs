@@ -393,6 +393,11 @@ pub struct SuffixIndex {
     last_draft_len: usize,
     last_prompt_cursor: usize,
     pending_prompt_pos: Option<usize>,
+    short_misses: usize,
+    short_quiet: usize,
+    realign_start: Option<usize>,
+    realign_delta: usize,
+    realign_carry: usize,
 }
 
 impl Default for SuffixIndex {
@@ -418,6 +423,11 @@ impl SuffixIndex {
             last_draft_len: 0,
             last_prompt_cursor: 0,
             pending_prompt_pos: None,
+            short_misses: 0,
+            short_quiet: 0,
+            realign_start: None,
+            realign_delta: 0,
+            realign_carry: 0,
         }
     }
 
@@ -430,6 +440,11 @@ impl SuffixIndex {
         self.last_draft_len = 0;
         self.last_prompt_cursor = 0;
         self.pending_prompt_pos = None;
+        self.short_misses = 0;
+        self.short_quiet = 0;
+        self.realign_start = None;
+        self.realign_delta = 0;
+        self.realign_carry = 0;
     }
 
     pub fn tokens(&self) -> &[i32] {
@@ -684,14 +699,182 @@ impl SuffixIndex {
             }
         }
         if best_len < 2 {
+            if let Some((rlen, rtoks)) = self.match_carried_resume(max_len) {
+                return Some((rlen, rtoks));
+            }
             return None;
         }
+        let eff_len = self.carried_match_len(best_len, best_pos, n);
         let end_limit = if best_pos < self.prompt_len { self.prompt_len } else { n };
         let avail = (end_limit - best_pos).min(max_len);
         if avail == 0 {
             return None;
         }
-        Some((best_len, self.tokens[best_pos..best_pos + avail].to_vec()))
+        Some((eff_len, self.tokens[best_pos..best_pos + avail].to_vec()))
+    }
+
+    fn carried_match_len(&self, raw_len: usize, pos: usize, n: usize) -> usize {
+        if let Some(rstart) = self.realign_start {
+            if self.realign_delta > 0 && n >= pos && (n - pos) == self.realign_delta && n >= rstart {
+                let run = n - rstart;
+                if raw_len >= run && run >= 1 {
+                    return (raw_len + self.realign_carry).min(self.max_depth);
+                }
+            }
+        }
+        raw_len
+    }
+
+    fn match_carried_resume(&self, max_len: usize) -> Option<(usize, Vec<i32>)> {
+        let rstart = self.realign_start?;
+        let n = self.tokens.len();
+        let delta = self.realign_delta;
+        if delta == 0 || n <= rstart || rstart < delta || n < delta {
+            return None;
+        }
+        for p in rstart..n {
+            if self.tokens[p] != self.tokens[p - delta] {
+                return None;
+            }
+        }
+        let pos = n - delta;
+        let end_limit = if pos < self.prompt_len { self.prompt_len } else { n };
+        let avail = end_limit.saturating_sub(pos).min(max_len);
+        if avail < 2 {
+            return None;
+        }
+        let eff_len = (self.realign_carry + (n - rstart)).min(self.max_depth);
+        Some((eff_len, self.tokens[pos..pos + avail].to_vec()))
+    }
+
+    pub fn has_long_copy_streak(&self, min_match: usize) -> bool {
+        if let Some((mlen, toks)) = self.match_local(4) {
+            mlen >= min_match && toks.len() >= 2
+        } else {
+            false
+        }
+    }
+
+    pub fn observe_short_verdict(&mut self, accepted: usize) {
+        if accepted == 0 {
+            self.short_misses += 1;
+            if self.short_misses >= 2 {
+                self.short_quiet = 16;
+                self.short_misses = 0;
+            }
+        } else {
+            self.short_misses = 0;
+        }
+    }
+
+    pub fn note_round_without_short_copy(&mut self) {
+        if self.short_quiet > 0 {
+            self.short_quiet -= 1;
+        }
+    }
+
+    pub fn propose_short_with_head(&self, head_tok: i32, max_len: usize) -> Option<(usize, Vec<i32>)> {
+        if self.short_quiet > 0 || max_len < 2 {
+            return None;
+        }
+        let (mlen, toks) = self.match_local(max_len)?;
+        if mlen >= 3 && mlen < 12 && toks.len() >= 2 && toks[0] == head_tok {
+            Some((mlen, toks))
+        } else {
+            None
+        }
+    }
+
+    pub fn propose_realigned(&mut self, head_tok: i32, max_len: usize) -> Option<Vec<i32>> {
+        let n = self.tokens.len();
+        const ENTER_MATCH: usize = 12;
+        const REALIGN_LOOKBACK: usize = 8;
+        const REALIGN_WINDOW: usize = 8;
+        if max_len < 2 || n <= ENTER_MATCH + 3 {
+            return None;
+        }
+        let tail = n - 1;
+        let mut found: Option<(usize, usize, i32, usize)> = None;
+        for since in 0..=REALIGN_LOOKBACK {
+            if tail < since + 1 {
+                break;
+            }
+            let prefix_end = tail - since - 1;
+            if prefix_end < ENTER_MATCH + 2 {
+                break;
+            }
+            let replaced = self.tokens[tail - since];
+            let (_, h4) = hash_tail(&self.tokens, prefix_end + 1);
+            let mut best_end: Option<usize> = None;
+            let mut best_len = 0usize;
+            if let Some(positions) = self.map4.get(&h4) {
+                for &p in positions.iter().rev() {
+                    if p == 0 || p > prefix_end {
+                        continue;
+                    }
+                    let end = p - 1;
+                    if end >= prefix_end {
+                        continue;
+                    }
+                    let cap = self.max_depth.min(end + 1).min(prefix_end + 1);
+                    let mut mlen = 0usize;
+                    while mlen < cap && self.tokens[end - mlen] == self.tokens[prefix_end - mlen] {
+                        mlen += 1;
+                    }
+                    if mlen >= ENTER_MATCH && end + 1 < n && self.tokens[end + 1] != replaced && mlen > best_len {
+                        best_end = Some(end);
+                        best_len = mlen;
+                    }
+                }
+            }
+            if let Some(bend) = best_end {
+                found = Some((since, bend, replaced, best_len));
+                break;
+            }
+        }
+        let (since, hit_end, replaced, before_len) = found?;
+        let nominal = hit_end + 2 + since;
+        let low = nominal.saturating_sub(REALIGN_WINDOW).max(1);
+        let high = (nominal + REALIGN_WINDOW).min(tail.saturating_sub(1));
+        if low > high {
+            return None;
+        }
+        let mut best_start: Option<usize> = None;
+        let mut best_key: (isize, usize, usize) = (0, 0, usize::MAX);
+        let mut best_back = 0usize;
+        for q in low..=high {
+            if self.tokens[q] != head_tok {
+                continue;
+            }
+            let mut back = 0usize;
+            while back < since && q >= back + 1 && self.tokens[tail - back] == self.tokens[q - 1 - back] {
+                back += 1;
+            }
+            let fits = q >= since + 1 && self.tokens[q - 1 - since] == replaced;
+            let dist = q.abs_diff(nominal);
+            let key = (-(back as isize), if fits { 0 } else { 1 }, dist);
+            if best_start.is_none() || key < best_key {
+                best_start = Some(q);
+                best_key = key;
+                best_back = back;
+            }
+        }
+        let start = best_start?;
+        let end_limit = if start < self.prompt_len { self.prompt_len } else { n };
+        let avail = end_limit.saturating_sub(start).min(max_len);
+        if avail < 2 {
+            return None;
+        }
+        if n > start {
+            let delta = n - start;
+            let run_start = n.saturating_sub(best_back);
+            if run_start >= delta && before_len >= ENTER_MATCH {
+                self.realign_start = Some(run_start);
+                self.realign_delta = delta;
+                self.realign_carry = before_len;
+            }
+        }
+        Some(self.tokens[start..start + avail].to_vec())
     }
 
     pub fn propose(&self, max_len: usize) -> Option<Vec<i32>> {
@@ -930,5 +1113,48 @@ mod tests {
         assert_eq!(d.match_len, 4);
         assert!(d.tokens.len() >= 7);
         assert!(d.expected_accepted >= 2.2);
+    }
+
+    #[test]
+    fn suffix_edit_realignment_substitution_insertion_deletion() {
+        let src: Vec<i32> = (100..130).collect();
+        let mut si = SuffixIndex::new();
+        si.index_prompt(&src);
+        let mut sub_seq: Vec<i32> = (100..115).collect();
+        sub_seq.push(999);
+        si.extend(&sub_seq);
+        let prop_sub = si.propose_realigned(116, 8).unwrap();
+        assert_eq!(&prop_sub[..4], &[116, 117, 118, 119]);
+
+        let mut si_ins = SuffixIndex::new();
+        si_ins.index_prompt(&src);
+        let mut ins_seq: Vec<i32> = (100..115).collect();
+        ins_seq.push(888);
+        si_ins.extend(&ins_seq);
+        let prop_ins = si_ins.propose_realigned(115, 8).unwrap();
+        assert_eq!(&prop_ins[..4], &[115, 116, 117, 118]);
+
+        let mut si_del = SuffixIndex::new();
+        si_del.index_prompt(&src);
+        let mut del_seq: Vec<i32> = (100..115).collect();
+        del_seq.push(116);
+        si_del.extend(&del_seq);
+        let prop_del = si_del.propose_realigned(117, 8).unwrap();
+        assert_eq!(&prop_del[..4], &[117, 118, 119, 120]);
+    }
+
+    #[test]
+    fn suffix_short_match_head_agreement_and_long_streak() {
+        let mut si = SuffixIndex::new();
+        let mut prompt: Vec<i32> = (10..35).collect();
+        prompt.extend_from_slice(&[10, 11, 12, 13, 14]);
+        si.index_prompt(&prompt);
+        assert!(si.propose_short_with_head(999, 8).is_none());
+        let (mlen, toks) = si.propose_short_with_head(15, 8).unwrap();
+        assert_eq!(mlen, 5);
+        assert_eq!(&toks[..3], &[15, 16, 17]);
+        assert!(!si.has_long_copy_streak(12));
+        si.extend(&[15, 16, 17, 18, 19, 20, 21]);
+        assert!(si.has_long_copy_streak(12));
     }
 }

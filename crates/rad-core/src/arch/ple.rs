@@ -6,6 +6,122 @@ use crate::arch::config::LlmConfig;
 use crate::arch::ops_ext;
 use crate::weights::{dev_alloc, dev_copy_from, GpuLinear, LinearFormat, WeightSource};
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn rad_llm_ple_mix(
+        s: HipStream,
+        d_key: *const f32,
+        streams: *mut f32,
+        d_val: *const f32,
+        norm_key: *const f32,
+        norm_query: *const f32,
+        norm_conv: *const f32,
+        conv_w: *const f32,
+        conv_state: *mut f32,
+        d_gv: *mut f32,
+        d_gv_norm: *mut f32,
+        n_embd: i32,
+        hc_mult: i32,
+        b: i32,
+        kern: i32,
+        dil: i32,
+        eps: f32,
+        fuse_conv: i32,
+    ) -> i32;
+}
+
+#[cfg(not(target_os = "macos"))]
+type PleMixFn = unsafe extern "C" fn(
+    HipStream,
+    *const f32,
+    *mut f32,
+    *const f32,
+    *const f32,
+    *const f32,
+    *const f32,
+    *const f32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    f32,
+    i32,
+) -> i32;
+
+#[cfg(target_os = "linux")]
+unsafe fn lookup_ple_mix_sym() -> Option<PleMixFn> {
+    extern "C" {
+        fn dlsym(handle: *mut core::ffi::c_void, symbol: *const i8) -> *mut core::ffi::c_void;
+    }
+    let p = dlsym(core::ptr::null_mut(), b"rad_llm_ple_mix\0".as_ptr() as *const i8);
+    if p.is_null() { None } else { Some(core::mem::transmute::<*mut core::ffi::c_void, PleMixFn>(p)) }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn lookup_ple_mix_sym() -> Option<PleMixFn> {
+    extern "system" {
+        fn GetModuleHandleA(name: *const u8) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *const core::ffi::c_void;
+    }
+    let h = GetModuleHandleA(b"rad_ops.dll\0".as_ptr());
+    if h.is_null() {
+        return None;
+    }
+    let p = GetProcAddress(h, b"rad_llm_ple_mix\0".as_ptr());
+    if p.is_null() { None } else { Some(core::mem::transmute::<*const core::ffi::c_void, PleMixFn>(p)) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn call_ple_mix(
+    s: HipStream,
+    d_key: *const f32,
+    streams: *mut f32,
+    d_val: *const f32,
+    norm_key: *const f32,
+    norm_query: *const f32,
+    norm_conv: *const f32,
+    conv_w: *const f32,
+    conv_state: *mut f32,
+    d_gv: *mut f32,
+    d_gv_norm: *mut f32,
+    n_embd: i32,
+    hc_mult: i32,
+    b: i32,
+    kern: i32,
+    dil: i32,
+    eps: f32,
+    fuse_conv: i32,
+) -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        rad_llm_ple_mix(
+            s, d_key, streams, d_val, norm_key, norm_query, norm_conv,
+            conv_w, conv_state, d_gv, d_gv_norm, n_embd, hc_mult, b, kern, dil, eps, fuse_conv,
+        )
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        static FN_PTR: std::sync::OnceLock<Option<PleMixFn>> = std::sync::OnceLock::new();
+        if let Some(f) = *FN_PTR.get_or_init(|| lookup_ple_mix_sym()) {
+            f(
+                s, d_key, streams, d_val, norm_key, norm_query, norm_conv,
+                conv_w, conv_state, d_gv, d_gv_norm, n_embd, hc_mult, b, kern, dil, eps, fuse_conv,
+            )
+        } else {
+            1
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (s, d_key, streams, d_val, norm_key, norm_query, norm_conv, conv_w, conv_state, d_gv, d_gv_norm, n_embd, hc_mult, b, kern, dil, eps, fuse_conv);
+        1
+    }
+}
+
 const IQ4NL_LUT: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
@@ -223,6 +339,29 @@ impl PleTable {
             }
             Self::GgufStream(_) => {}
             Self::MlxShards { mmaps, shards, .. } => {
+                let ram = crate::weights::ssd_stream::detect_system_ram_bytes() as usize;
+                let total_bytes: usize = shards
+                    .iter()
+                    .map(|sh| {
+                        sh.row_count
+                            .saturating_mul(sh.w_row_bytes + sh.s_row_bytes + sh.b_row_bytes)
+                    })
+                    .sum();
+                let skip = crate::weights::ssd_stream::ssd_stream_enabled()
+                    || std::env::var("RAD_PLE_NO_PREFAULT").ok().as_deref() == Some("1")
+                    || total_bytes > (ram / 2);
+                if skip {
+                    #[cfg(unix)]
+                    for sh in shards {
+                        let w_len = sh.row_count.saturating_mul(sh.w_row_bytes);
+                        let wm = &mmaps[sh.w_mmap];
+                        let w_end = sh.w_off.saturating_add(w_len).min(wm.len());
+                        if sh.w_off < w_end {
+                            let _ = wm.advise_range(memmap2::Advice::Random, sh.w_off, w_end - sh.w_off);
+                        }
+                    }
+                    return;
+                }
                 for sh in shards {
                     let w_len = sh.row_count.saturating_mul(sh.w_row_bytes);
                     let wm = &mmaps[sh.w_mmap];
@@ -254,6 +393,70 @@ impl PleTable {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(unix)]
+    fn advise_random_all(&self) {
+        match self {
+            Self::Gguf { mmap, table_off, table_rows, row_bytes, .. } => {
+                let len = (*table_rows).saturating_mul(*row_bytes);
+                let end = (*table_off).saturating_add(len).min(mmap.len());
+                if *table_off < end {
+                    let _ = mmap.advise_range(memmap2::Advice::Random, *table_off, end - *table_off);
+                }
+            }
+            Self::MlxShards { mmaps, shards, .. } => {
+                for sh in shards {
+                    let w_len = sh.row_count.saturating_mul(sh.w_row_bytes);
+                    let wm = &mmaps[sh.w_mmap];
+                    let w_end = sh.w_off.saturating_add(w_len).min(wm.len());
+                    if sh.w_off < w_end {
+                        let _ = wm.advise_range(memmap2::Advice::Random, sh.w_off, w_end - sh.w_off);
+                    }
+                }
+            }
+            Self::GgufStream(_) => {}
+        }
+    }
+
+    #[cfg(unix)]
+    fn advise_rows_willneed(&self, rows: &[usize]) {
+        match self {
+            Self::Gguf { mmap, table_off, table_rows, row_bytes, .. } => {
+                for &row in rows {
+                    if row < *table_rows {
+                        let bo = table_off + row * row_bytes;
+                        let end = (bo + row_bytes).min(mmap.len());
+                        if bo < end {
+                            let _ = mmap.advise_range(memmap2::Advice::WillNeed, bo, end - bo);
+                        }
+                    }
+                }
+            }
+            Self::MlxShards { mmaps, shards, total_rows } => {
+                if shards.is_empty() {
+                    return;
+                }
+                for &row in rows {
+                    if row >= *total_rows {
+                        continue;
+                    }
+                    let si = shards.partition_point(|s| s.row_start + s.row_count <= row);
+                    if si >= shards.len() {
+                        continue;
+                    }
+                    let sh = &shards[si];
+                    let lr = row - sh.row_start;
+                    let wm = &mmaps[sh.w_mmap];
+                    let bo = sh.w_off + lr * sh.w_row_bytes;
+                    let end = (bo + sh.w_row_bytes).min(wm.len());
+                    if bo < end {
+                        let _ = wm.advise_range(memmap2::Advice::WillNeed, bo, end - bo);
+                    }
+                }
+            }
+            Self::GgufStream(_) => {}
         }
     }
 
@@ -450,7 +653,148 @@ impl PleState {
         match src {
             WeightSource::Gguf(g, _, _) => Self::try_load_gguf(src, g, cfg, lin_fmt, max_batch),
             WeightSource::Safetensors { st, config, .. } => Self::try_load_st(src, st, config, cfg, lin_fmt, max_batch),
+            WeightSource::Rad(rad, path, _) => Self::try_load_rad(src, rad, path, cfg, lin_fmt, max_batch),
         }
+    }
+
+    fn try_load_rad(
+        src: &WeightSource,
+        rad: &crate::weights::radfile::RadFile,
+        path: &std::path::Path,
+        cfg: &LlmConfig,
+        lin_fmt: LinearFormat,
+        max_batch: usize,
+    ) -> Result<Option<Self>> {
+        let info = match rad.ple_table_info() {
+            Some(i) => i,
+            None => return Ok(None),
+        };
+        let s_dtype = match info.dtype {
+            crate::weights::radfile::RAD_BF16 => 1u8,
+            crate::weights::radfile::RAD_F16 => 2u8,
+            crate::weights::radfile::RAD_F8E4M3 => 3u8,
+            _ => return Ok(None),
+        };
+        let elem_b = if s_dtype == 3 { 1usize } else { 2usize };
+        let f = File::open(path)?;
+        let mm = unsafe { Mmap::map(&f)? };
+        let w_row_bytes = info.head_dim * elem_b;
+        let shards = vec![MlxPleShard {
+            row_start: 0,
+            row_count: info.rows,
+            w_mmap: 0,
+            w_off: info.data_offset as usize,
+            w_row_bytes,
+            s_mmap: 0,
+            s_off: 0,
+            s_row_bytes: 0,
+            b_mmap: 0,
+            b_off: 0,
+            b_row_bytes: 0,
+            s_dtype,
+            bits: 0,
+            group_size: 0,
+            fp8_scale: info.scale_value,
+            codebook: [0.0; 16],
+        }];
+        let table = PleTable::MlxShards {
+            mmaps: vec![mm],
+            shards,
+            total_rows: info.rows,
+        };
+        #[cfg(unix)]
+        table.advise_random_all();
+        let l0 = format!("blk.{}", info.layer);
+        let multipliers: Vec<u64> = rad
+            .load_i64(&format!("{l0}.ple_mult"))?
+            .into_iter()
+            .map(|v| v as u64)
+            .collect();
+        let head_offsets: Vec<u64> = rad
+            .load_i64(&format!("{l0}.ple_offsets"))?
+            .into_iter()
+            .map(|v| v as u64)
+            .collect();
+        let head_vocab_sizes: Vec<u64> = rad
+            .load_i64(&format!("{l0}.ple_vocab_sizes"))?
+            .into_iter()
+            .map(|v| v as u64)
+            .collect();
+        let ngram_size = info.ngram_size.max(3);
+        let n_heads = head_offsets.len().max(1);
+        let heads_per_ngram = n_heads / (ngram_size - 1).max(1);
+        let head_dim = info.head_dim;
+        let ple_embed_dim = n_heads * head_dim;
+        let conv_kernel = info.conv_kernel.max(4);
+        let conv_dilation = info.dilation.max(ngram_size);
+        let conv_hist = (conv_kernel - 1) * conv_dilation;
+        let eos_token_id = info.eos_id;
+        let n_embd = cfg.n_embd;
+        let hc_mult = cfg.hc_mult.max(1);
+        let hc_dim = n_embd * hc_mult;
+        let mut layers = Vec::with_capacity(cfg.ple_layers.len());
+        for &li in &cfg.ple_layers {
+            let lp = format!("blk.{li}");
+            if !src.has_tensor(&format!("{lp}.ple_key.weight")) {
+                continue;
+            }
+            let conv_name = if src.has_tensor(&format!("{lp}.ple_conv1d.weight")) {
+                format!("{lp}.ple_conv1d.weight")
+            } else {
+                format!("{lp}.ple_conv.weight")
+            };
+            let st_bytes = conv_hist * hc_dim * 4;
+            let mut conv_state = dev_alloc(st_bytes)?;
+            dev_copy_from(&mut conv_state, &vec![0u8; st_bytes], None)?;
+            layers.push(PleLayer {
+                layer_idx: li,
+                key_proj: src.load_linear_gpu(&format!("{lp}.ple_key.weight"), None, lin_fmt)?,
+                value_proj: src.load_linear_gpu(&format!("{lp}.ple_value.weight"), None, lin_fmt)?,
+                norm_key: src.load_f32_dev(&format!("{lp}.ple_norm_key.weight"))?,
+                norm_query: src.load_f32_dev(&format!("{lp}.ple_norm_query.weight"))?,
+                norm_conv: src.load_f32_dev(&format!("{lp}.ple_norm_conv.weight"))?,
+                conv_w: src.load_f32_dev(&conv_name)?,
+                conv_state,
+                tree_gv_norm: None,
+            });
+        }
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        let n_prev = ngram_size - 1;
+        Ok(Some(Self {
+            table,
+            head_dim,
+            ngram_size,
+            heads_per_ngram,
+            n_heads,
+            ple_embed_dim,
+            conv_kernel,
+            conv_dilation,
+            conv_hist,
+            eos_token_id,
+            n_embd,
+            hc_mult,
+            hc_dim,
+            multipliers,
+            head_offsets,
+            head_vocab_sizes,
+            prev_tokens: vec![eos_token_id; n_prev],
+            host_emb: vec![0.0f32; max_batch * ple_embed_dim],
+            host_raw: Vec::new(),
+            raw_row_bytes: 0,
+            raw_tok_bytes: 0,
+            use_raw_iq4nl: false,
+            layers,
+            d_ple_emb: dev_alloc(max_batch * ple_embed_dim * 4)?,
+            d_ple_raw: None,
+            d_key: dev_alloc(max_batch * hc_dim * 4)?,
+            d_val: dev_alloc(max_batch * n_embd * 4)?,
+            d_key_norm: dev_alloc(max_batch * hc_dim * 4)?,
+            d_q_norm: dev_alloc(max_batch * hc_dim * 4)?,
+            d_gv: dev_alloc(max_batch * hc_dim * 4)?,
+            d_gv_norm: dev_alloc(max_batch * hc_dim * 4)?,
+        }))
     }
 
     fn try_load_gguf(
@@ -503,6 +847,8 @@ impl PleState {
             if table_bytes <= (sys_ram * 40 / 100) {
                 t_mm.prefault();
             } else {
+                #[cfg(unix)]
+                t_mm.advise_random_all();
                 eprintln!(
                     "rad: PLE n-gram table demand-paged via OS mmap ({:.2} GB on disk, {:.1} GB RAM)",
                     table_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -1243,6 +1589,43 @@ impl PleState {
         }
         let n_prev = self.ngram_size - 1;
         let prev_snap = self.prev_tokens.clone();
+        #[cfg(unix)]
+        if b >= 4 && b <= 256 && !matches!(self.table, PleTable::GgufStream(_)) {
+            let mut pf_rows = Vec::with_capacity(b * self.n_heads);
+            let mut ctx = vec![self.eos_token_id; self.ngram_size];
+            for i in 0..b {
+                ctx[0] = tokens[i];
+                let mut cut = false;
+                for shift in 1..self.ngram_size {
+                    let t = if cut {
+                        -1
+                    } else if i >= shift {
+                        tokens[i - shift]
+                    } else {
+                        let need_back = shift - i;
+                        if need_back <= n_prev { prev_snap[n_prev - need_back] } else { -1 }
+                    };
+                    if t < 0 || t == self.eos_token_id {
+                        cut = true;
+                        ctx[shift] = self.eos_token_id;
+                    } else {
+                        ctx[shift] = t;
+                    }
+                }
+                for n in 2..=self.ngram_size {
+                    let mut mixed = (ctx[0] as u64).wrapping_mul(self.multipliers[0]);
+                    for j in 1..n {
+                        mixed ^= (ctx[j] as u64).wrapping_mul(self.multipliers[j]);
+                    }
+                    let h_base = (n - 2) * self.heads_per_ngram;
+                    for g in 0..self.heads_per_ngram {
+                        let h_i = h_base + g;
+                        pf_rows.push(((mixed % self.head_vocab_sizes[h_i]) + self.head_offsets[h_i]) as usize);
+                    }
+                }
+            }
+            self.table.advise_rows_willneed(&pf_rows);
+        }
         if self.use_raw_iq4nl {
             let need_raw = b * self.raw_tok_bytes;
             if self.host_raw.len() < need_raw {
@@ -1529,59 +1912,94 @@ impl PleState {
             layer.key_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_key.ptr as *mut f32, b)?;
             layer.value_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_val.ptr as *mut f32, b)?;
         }
+        let mut mix_fused = false;
+        let mut conv_fused = false;
+        {
+            let fuse_conv = if b == 1 { 1 } else { 0 };
+            let rc = unsafe {
+                call_ple_mix(
+                    s,
+                    self.d_key.ptr as *const f32,
+                    streams.ptr as *mut f32,
+                    self.d_val.ptr as *const f32,
+                    layer.norm_key.ptr as *const f32,
+                    layer.norm_query.ptr as *const f32,
+                    layer.norm_conv.ptr as *const f32,
+                    layer.conv_w.ptr as *const f32,
+                    layer.conv_state.ptr as *mut f32,
+                    self.d_gv.ptr as *mut f32,
+                    self.d_gv_norm.ptr as *mut f32,
+                    self.n_embd as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                    self.conv_kernel as i32,
+                    self.conv_dilation as i32,
+                    eps,
+                    fuse_conv,
+                )
+            };
+            if rc == 0 {
+                mix_fused = true;
+                conv_fused = fuse_conv != 0;
+            }
+        }
         unsafe {
-            ops_ext::rad_llm_hc_group_rmsnorm(
-                s,
-                self.d_key.ptr as *const f32,
-                layer.norm_key.ptr as *const f32,
-                self.d_key_norm.ptr as *mut f32,
-                self.n_embd as i32,
-                self.hc_mult as i32,
-                b as i32,
-                eps,
-            );
-            ops_ext::rad_llm_hc_group_rmsnorm(
-                s,
-                streams.ptr as *const f32,
-                layer.norm_query.ptr as *const f32,
-                self.d_q_norm.ptr as *mut f32,
-                self.n_embd as i32,
-                self.hc_mult as i32,
-                b as i32,
-                eps,
-            );
-            ops_ext::rad_llm_ple_gate_val(
-                s,
-                self.d_key_norm.ptr as *const f32,
-                self.d_q_norm.ptr as *const f32,
-                self.d_val.ptr as *const f32,
-                self.d_gv.ptr as *mut f32,
-                self.n_embd as i32,
-                self.hc_mult as i32,
-                b as i32,
-            );
-            ops_ext::rad_llm_hc_group_rmsnorm(
-                s,
-                self.d_gv.ptr as *const f32,
-                layer.norm_conv.ptr as *const f32,
-                self.d_gv_norm.ptr as *mut f32,
-                self.n_embd as i32,
-                self.hc_mult as i32,
-                b as i32,
-                eps,
-            );
-            ops_ext::rad_llm_ple_conv_add(
-                s,
-                self.d_gv.ptr as *const f32,
-                self.d_gv_norm.ptr as *const f32,
-                layer.conv_w.ptr as *const f32,
-                layer.conv_state.ptr as *mut f32,
-                streams.ptr as *mut f32,
-                self.hc_dim as i32,
-                self.conv_kernel as i32,
-                self.conv_dilation as i32,
-                b as i32,
-            );
+            if !mix_fused {
+                ops_ext::rad_llm_hc_group_rmsnorm(
+                    s,
+                    self.d_key.ptr as *const f32,
+                    layer.norm_key.ptr as *const f32,
+                    self.d_key_norm.ptr as *mut f32,
+                    self.n_embd as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                    eps,
+                );
+                ops_ext::rad_llm_hc_group_rmsnorm(
+                    s,
+                    streams.ptr as *const f32,
+                    layer.norm_query.ptr as *const f32,
+                    self.d_q_norm.ptr as *mut f32,
+                    self.n_embd as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                    eps,
+                );
+                ops_ext::rad_llm_ple_gate_val(
+                    s,
+                    self.d_key_norm.ptr as *const f32,
+                    self.d_q_norm.ptr as *const f32,
+                    self.d_val.ptr as *const f32,
+                    self.d_gv.ptr as *mut f32,
+                    self.n_embd as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                );
+                ops_ext::rad_llm_hc_group_rmsnorm(
+                    s,
+                    self.d_gv.ptr as *const f32,
+                    layer.norm_conv.ptr as *const f32,
+                    self.d_gv_norm.ptr as *mut f32,
+                    self.n_embd as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                    eps,
+                );
+            }
+            if !conv_fused {
+                ops_ext::rad_llm_ple_conv_add(
+                    s,
+                    self.d_gv.ptr as *const f32,
+                    self.d_gv_norm.ptr as *const f32,
+                    layer.conv_w.ptr as *const f32,
+                    layer.conv_state.ptr as *mut f32,
+                    streams.ptr as *mut f32,
+                    self.hc_dim as i32,
+                    self.conv_kernel as i32,
+                    self.conv_dilation as i32,
+                    b as i32,
+                );
+            }
         }
         Ok(())
     }
@@ -1615,47 +2033,77 @@ impl PleState {
             layer.key_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_key.ptr as *mut f32, b)?;
             layer.value_proj.matmul(s, self.d_ple_emb.ptr as *const f32, xq_ptr, self.d_val.ptr as *mut f32, b)?;
         }
+        let mut mix_fused = false;
+        {
+            let rc = unsafe {
+                call_ple_mix(
+                    s,
+                    self.d_key.ptr as *const f32,
+                    streams.ptr as *mut f32,
+                    self.d_val.ptr as *const f32,
+                    layer.norm_key.ptr as *const f32,
+                    layer.norm_query.ptr as *const f32,
+                    layer.norm_conv.ptr as *const f32,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    self.d_gv.ptr as *mut f32,
+                    gv_norm_dst,
+                    self.n_embd as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                    self.conv_kernel as i32,
+                    self.conv_dilation as i32,
+                    eps,
+                    0,
+                )
+            };
+            if rc == 0 {
+                mix_fused = true;
+            }
+        }
         unsafe {
-            ops_ext::rad_llm_hc_group_rmsnorm(
-                s,
-                self.d_key.ptr as *const f32,
-                layer.norm_key.ptr as *const f32,
-                self.d_key_norm.ptr as *mut f32,
-                self.n_embd as i32,
-                self.hc_mult as i32,
-                b as i32,
-                eps,
-            );
-            ops_ext::rad_llm_hc_group_rmsnorm(
-                s,
-                streams.ptr as *const f32,
-                layer.norm_query.ptr as *const f32,
-                self.d_q_norm.ptr as *mut f32,
-                self.n_embd as i32,
-                self.hc_mult as i32,
-                b as i32,
-                eps,
-            );
-            ops_ext::rad_llm_ple_gate_val(
-                s,
-                self.d_key_norm.ptr as *const f32,
-                self.d_q_norm.ptr as *const f32,
-                self.d_val.ptr as *const f32,
-                self.d_gv.ptr as *mut f32,
-                self.n_embd as i32,
-                self.hc_mult as i32,
-                b as i32,
-            );
-            ops_ext::rad_llm_hc_group_rmsnorm(
-                s,
-                self.d_gv.ptr as *const f32,
-                layer.norm_conv.ptr as *const f32,
-                gv_norm_dst,
-                self.n_embd as i32,
-                self.hc_mult as i32,
-                b as i32,
-                eps,
-            );
+            if !mix_fused {
+                ops_ext::rad_llm_hc_group_rmsnorm(
+                    s,
+                    self.d_key.ptr as *const f32,
+                    layer.norm_key.ptr as *const f32,
+                    self.d_key_norm.ptr as *mut f32,
+                    self.n_embd as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                    eps,
+                );
+                ops_ext::rad_llm_hc_group_rmsnorm(
+                    s,
+                    streams.ptr as *const f32,
+                    layer.norm_query.ptr as *const f32,
+                    self.d_q_norm.ptr as *mut f32,
+                    self.n_embd as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                    eps,
+                );
+                ops_ext::rad_llm_ple_gate_val(
+                    s,
+                    self.d_key_norm.ptr as *const f32,
+                    self.d_q_norm.ptr as *const f32,
+                    self.d_val.ptr as *const f32,
+                    self.d_gv.ptr as *mut f32,
+                    self.n_embd as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                );
+                ops_ext::rad_llm_hc_group_rmsnorm(
+                    s,
+                    self.d_gv.ptr as *const f32,
+                    layer.norm_conv.ptr as *const f32,
+                    gv_norm_dst,
+                    self.n_embd as i32,
+                    self.hc_mult as i32,
+                    b as i32,
+                    eps,
+                );
+            }
             ops_ext::rad_llm_ple_conv_add_tree(
                 s,
                 self.d_gv.ptr as *const f32,

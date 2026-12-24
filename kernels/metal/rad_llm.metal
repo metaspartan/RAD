@@ -102,6 +102,18 @@ kernel void mtl_rad_llm_embed_lookup(
             int q = int((blk[2 + (j >> 2)] >> ((j & 3) * 2)) & 3u) - 1;
             dst[i] = d * float(q) * p.scale;
         }
+    } else if (p.fmt == 2) {
+        int nblk = p.n_embd >> 5;
+        ulong qb = ulong(nblk) * 16ul;
+        ulong rb = qb + ((ulong(nblk) * 2ul + 15ul) & ~15ul);
+        device const uchar* row = embd + ulong(tok) * rb;
+        device const half* dp = reinterpret_cast<device const half*>(row + qb);
+        for (int i = int(tid); i < p.n_embd; i += int(tpg)) {
+            int bi = i >> 5;
+            int j = i & 31;
+            uchar by = row[bi * 16 + (j & 15)];
+            dst[i] = float(dp[bi]) * float(int(j < 16 ? (by & 0x0fu) : (by >> 4)) - 8) * p.scale;
+        }
     } else if (p.fmt == 30) {
         device const ushort* row = reinterpret_cast<device const ushort*>(embd) + ulong(tok) * ulong(p.n_embd);
         for (int i = int(tid); i < p.n_embd; i += int(tpg)) {

@@ -79,6 +79,12 @@ pub(super) struct StdKvLayer {
     pub(super) v: DevBuf,
 }
 
+impl Drop for StdKvLayer {
+    fn drop(&mut self) {
+        StandardLlm::unregister_kv_ring(self.k.ptr);
+    }
+}
+
 pub struct GpuInPlaceSnap {
     pub owner_key: usize,
     pub salt: u64,
@@ -392,7 +398,11 @@ impl StandardLlm {
             } else if total_b >= 60 * 1024 * 1024 * 1024 {
                 default_batch = 4096;
             } else if total_b >= 28 * 1024 * 1024 * 1024 {
-                default_batch = 4096;
+                default_batch = if cfg.n_expert == 0 && cfg.n_embd >= 4096 && total_b <= (36usize << 30) {
+                    2048
+                } else {
+                    4096
+                };
             } else if total_b >= 20 * 1024 * 1024 * 1024 {
                 default_batch = 1024;
             } else if free_b < 2 * 1024 * 1024 * 1024 {
@@ -436,7 +446,25 @@ impl StandardLlm {
         let has_sep_lm_head = src
             .first_existing(&["output.weight", "lm_head.weight", "language_model.lm_head.weight"])
             .is_some();
-        let emb_fmt = if (tight_vram_moe && prefer_q4 && raw_iq_ok) || auto_ssd { LinearFormat::Q4_0 } else { LinearFormat::Q8_0 };
+        let emb_is_q4_disk = match &src {
+            WeightSource::Gguf(g, _, _) => g
+                .tensors
+                .get(emb_name)
+                .map(|t| matches!(t.ggml_type, 2 | 3 | 12 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23))
+                .unwrap_or(false),
+            _ => false,
+        };
+        let tight_vram_dense_emb = has_sep_lm_head
+            && cfg.n_expert == 0
+            && prefer_q4
+            && emb_is_q4_disk
+            && total_b > 0
+            && total_b <= (36usize << 30);
+        let emb_fmt = if (tight_vram_moe && prefer_q4 && raw_iq_ok) || auto_ssd || tight_vram_dense_emb {
+            LinearFormat::Q4_0
+        } else {
+            LinearFormat::Q8_0
+        };
         let (tok_embd, tok_embd_fmt, host_embd) = if auto_ssd && has_sep_lm_head && cfg.n_expert >= 64 {
             if let WeightSource::Gguf(ref g, _, _) = src {
                 let he = HostEmbedTable::open_gguf(g, emb_name, cfg.embd_scale)?;
@@ -878,19 +906,41 @@ impl StandardLlm {
                 }
             }
         }
+        let swa_ring = Self::swa_ring_cap_for(cfg.swa_window, max_batch);
+        let (swa_k_bytes, swa_v_bytes) = if swa_ring > 0 && swa_ring < max_ctx {
+            Self::kv_layer_bytes(swa_ring, cfg.n_head_kv, cfg.head_dim, kv_tq_bits)
+        } else {
+            (k_bytes, v_bytes)
+        };
+        let mut n_swa_ring_layers = 0usize;
         if load_lm_head {
-            for layer in &layers {
+            for (li, layer) in layers.iter().enumerate() {
                 if matches!(layer.attn, StdAttn::ShortConv(_) | StdAttn::Gdn(_) | StdAttn::Dsv41(_)) {
                     kv.push(StdKvLayer {
                         k: dev_alloc(16)?,
                         v: dev_alloc(16)?,
                     });
                 } else {
-                    kv.push(StdKvLayer {
-                        k: dev_alloc(k_bytes)?,
-                        v: dev_alloc(v_bytes)?,
-                    });
+                    let is_swa = cfg.layer_is_swa.get(li).copied().unwrap_or(false);
+                    if is_swa && swa_ring > 0 && swa_ring < max_ctx {
+                        let k = dev_alloc(swa_k_bytes)?;
+                        let v = dev_alloc(swa_v_bytes)?;
+                        Self::register_kv_ring(k.ptr, v.ptr, swa_ring);
+                        n_swa_ring_layers += 1;
+                        kv.push(StdKvLayer { k, v });
+                    } else {
+                        kv.push(StdKvLayer {
+                            k: dev_alloc(k_bytes)?,
+                            v: dev_alloc(v_bytes)?,
+                        });
+                    }
                 }
+            }
+            if n_swa_ring_layers > 0 {
+                eprintln!(
+                    "rad: swa ring kv cap={swa_ring} for {n_swa_ring_layers}/{} layers (max_ctx={max_ctx})",
+                    layers.len()
+                );
             }
         } else {
             kv.push(StdKvLayer {
@@ -1346,6 +1396,150 @@ impl StandardLlm {
         Ok((n, first_tok))
     }
 
+    pub(super) fn swa_ring_supported() -> bool {
+        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *OK.get_or_init(|| {
+            if cfg!(target_os = "macos")
+                || std::env::var("RAD_NO_SWA_RING").ok().as_deref() == Some("1")
+            {
+                return false;
+            }
+            unsafe {
+                ops_ext::rad_llm_gqa_batch_tq_dpos(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    -777,
+                    0,
+                ) == 777
+            }
+        })
+    }
+
+    pub(super) fn swa_ring_cap_for(swa_window: usize, max_batch: usize) -> usize {
+        if !Self::swa_ring_supported() || swa_window == 0 {
+            return 0;
+        }
+        (swa_window + max_batch).next_power_of_two().max(256)
+    }
+
+    pub(super) fn swa_ring_cap(&self) -> usize {
+        Self::swa_ring_cap_for(self.cfg.swa_window, self.max_batch)
+    }
+
+    pub(super) fn layer_kv_cap(&self, global_li: usize, slot_ctx: usize) -> usize {
+        let is_swa = self.cfg.layer_is_swa.get(global_li).copied().unwrap_or(false);
+        let ring = self.swa_ring_cap();
+        if is_swa && ring > 0 && ring < slot_ctx {
+            ring
+        } else {
+            slot_ctx
+        }
+    }
+
+    pub(super) fn register_kv_ring(k_ptr: *mut core::ffi::c_void, v_ptr: *mut core::ffi::c_void, ring_cap: usize) {
+        if ring_cap == 0 || k_ptr.is_null() || !Self::swa_ring_supported() {
+            return;
+        }
+        unsafe {
+            let _ = ops_ext::rad_llm_qk_norm_rope_kv(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                k_ptr as *mut u16,
+                v_ptr as *mut u16,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                ring_cap as i32,
+                0.0,
+                0.0,
+                0,
+                0.0,
+                -778,
+            );
+        }
+    }
+
+    pub(super) fn unregister_kv_ring(k_ptr: *mut core::ffi::c_void) {
+        if k_ptr.is_null() || !Self::swa_ring_supported() {
+            return;
+        }
+        unsafe {
+            let _ = ops_ext::rad_llm_qk_norm_rope_kv(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                k_ptr as *mut u16,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0.0,
+                0.0,
+                0,
+                0.0,
+                -779,
+            );
+        }
+    }
+
+    pub(super) fn unregister_kv_ring_range(base_ptr: *mut core::ffi::c_void, len_bytes: usize) {
+        if base_ptr.is_null() || len_bytes == 0 || !Self::swa_ring_supported() {
+            return;
+        }
+        unsafe {
+            let _ = ops_ext::rad_llm_qk_norm_rope_kv(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                base_ptr as *mut u16,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                len_bytes as i32,
+                0.0,
+                0.0,
+                0,
+                0.0,
+                -780,
+            );
+        }
+    }
+
     pub(super) fn post_norm_flag(&self) -> i32 {
         if (self.cfg.post_norm_eps - self.cfg.rms_eps).abs() > 1e-12 { 2 } else { 0 }
     }
@@ -1428,6 +1622,38 @@ impl StandardLlm {
             }
             mlp.w_down.matmul_prequant(s, act_q8, act_buf, out_f32, 1)?;
             return Ok(());
+        }
+        if b >= 65
+            && Self::swa_ring_supported()
+            && act_i != 2
+            && act_i != 4
+            && !mlp.rot_down
+            && mlp.w_gate.fmt == LinearFormat::Q4_0
+            && mlp.w_up.fmt == LinearFormat::Q4_0
+            && mlp.w_gate.bias.is_none()
+            && mlp.w_up.bias.is_none()
+            && mlp.w_gate.lora.is_empty()
+            && mlp.w_up.lora.is_empty()
+            && (mlp.w_gate.n_out & 31) == 0
+            && (mlp.w_gate.n_in & 63) == 0
+        {
+            let rc = unsafe {
+                ops_ext::rad_llm_gu_act_q4_b4(
+                    s,
+                    mlp.w_gate.w.ptr as *const u8,
+                    mlp.w_up.w.ptr as *const u8,
+                    x_f32 as *const core::ffi::c_void,
+                    act_buf as *mut core::ffi::c_void,
+                    n_ff,
+                    mlp.w_gate.n_in as i32,
+                    b as i32,
+                    act_i | 0x100,
+                )
+            };
+            if rc == 0 {
+                mlp.w_down.matmul(s, act_buf, xq_scratch, out_f32, b)?;
+                return Ok(());
+            }
         }
         let max_gu_b = if cfg!(target_os = "macos") { 1024 } else { 128 };
         let min_gu_b = if mlp.w_gate.fmt == LinearFormat::Q8_0 { 1 } else { 2 };
@@ -2210,7 +2436,12 @@ impl StandardLlm {
                             let last_dkv = unsafe { (self.d_kv_pos.ptr as *const i32).add(b - 1) };
                             let qsa_r1 = if layer_swa == 0 {
                                 if let Some(ref qsa) = self.qsa {
-                                    qsa.run_prep_and_select(s, li, kv_idx, self.xq_buf.ptr, last_x, last_dpos, last_dkv, std::ptr::null(), (kv_pos0 + b - 1) as i32, 1, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, false)?
+                                    if kv_pos0 + b <= qsa.top_k_blocks * qsa.kpool {
+                                        qsa.run_prep_k_only(s, li, kv_idx, self.xq_buf.ptr, last_x, last_dpos, last_dkv, 1, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset)?;
+                                        false
+                                    } else {
+                                        qsa.run_prep_and_select(s, li, kv_idx, self.xq_buf.ptr, last_x, last_dpos, last_dkv, std::ptr::null(), (kv_pos0 + b - 1) as i32, 1, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, false)?
+                                    }
                                 } else { false }
                             } else { false };
                             unsafe {
@@ -2437,9 +2668,20 @@ impl StandardLlm {
                                 if b >= 512 && gqa.q_has_gate {
                                     unsafe { ops_ext::rad_mtl_expect_f16_out(q_proj_dst as *const core::ffi::c_void); }
                                 }
-                                gqa.wq.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, q_proj_dst, b)?;
-                                gqa.wk.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.k_buf.ptr as *mut f32, b)?;
-                                gqa.wv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.v_buf.ptr as *mut f32, b)?;
+                                if b >= 65
+                                    && Self::swa_ring_supported()
+                                    && gqa.wq.fmt == LinearFormat::Q4_0
+                                    && gqa.wk.fmt == LinearFormat::Q4_0
+                                    && gqa.wv.fmt == LinearFormat::Q4_0
+                                {
+                                    gqa.wq.matmul(s, attn_x_ptr, self.xq_buf.ptr, q_proj_dst, b)?;
+                                    gqa.wk.matmul(s, attn_x_ptr, self.xq_buf.ptr, self.k_buf.ptr as *mut f32, b)?;
+                                    gqa.wv.matmul(s, attn_x_ptr, self.xq_buf.ptr, self.v_buf.ptr as *mut f32, b)?;
+                                } else {
+                                    gqa.wq.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, q_proj_dst, b)?;
+                                    gqa.wk.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.k_buf.ptr as *mut f32, b)?;
+                                    gqa.wv.matmul_prequant(s, self.xq_buf.ptr, attn_x_ptr, self.v_buf.ptr as *mut f32, b)?;
+                                }
                             }
                         }
                         let q_gate_fp8_fuse = !cfg!(target_os = "macos")
@@ -2470,8 +2712,14 @@ impl StandardLlm {
                         let kn_ptr = layer.k_norm.as_ref().map(|d| d.ptr as *const f32).unwrap_or(std::ptr::null());
                         let qsa_ready = if use_mask == 0 && layer_swa == 0 {
                             if let Some(ref qsa) = self.qsa {
-                                let d_p0 = if is_decode && self.graph_capturing { self.d_kv_pos.ptr as *const i32 } else { std::ptr::null() };
-                                qsa.run_prep_and_select(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, d_p0, kv_pos0 as i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, false)?
+                                let short_qsa = !(is_decode && self.graph_capturing) && (kv_pos0 + b <= qsa.top_k_blocks * qsa.kpool);
+                                if short_qsa {
+                                    qsa.run_prep_k_only(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset)?;
+                                    false
+                                } else {
+                                    let d_p0 = if is_decode && self.graph_capturing { self.d_kv_pos.ptr as *const i32 } else { std::ptr::null() };
+                                    qsa.run_prep_and_select(s, li, kv_idx, self.xq_buf.ptr, attn_x_ptr, self.d_pos.ptr as *const i32, self.d_kv_pos.ptr as *const i32, d_p0, kv_pos0 as i32, b, layer_rope_dim, layer_theta, self.cfg.rms_eps, layer_neox, self.cfg.norm_weight_offset, false)?
+                                }
                             } else { false }
                         } else { false };
                         let mut wo_q8_ready = false;

@@ -4,6 +4,9 @@
 #include <stdint.h>
 #include <math.h>
 
+extern "C" int rad_rocm_kv_ring_mask(const void* ptr);
+extern "C" void rad_rocm_invalidate_xi8(const void* xq);
+
 static __device__ __constant__ float TQ3_C[8] = {
     -2.15194f, -1.34391f, -0.75601f, -0.24509f,
      0.24509f,  0.75601f,  1.34391f,  2.15194f
@@ -199,15 +202,16 @@ __global__ void rad_llm_tq_store_kv_k(
     uint32_t* __restrict__ k_tq,
     uint32_t* __restrict__ v_tq,
     const int* __restrict__ d_kv_pos,
-    int b_cnt, int n_head_kv, int dh
+    int b_cnt, int n_head_kv, int dh, int ring_mask
 ) {
     int kh = blockIdx.x;
     int t = blockIdx.y;
     if (kh >= n_head_kv || t >= b_cnt) return;
     int pos = d_kv_pos[t];
+    int slot = ring_mask ? (pos & ring_mask) : pos;
     size_t in_off = ((size_t)t * n_head_kv + kh) * dh;
-    uint32_t* kdst = k_tq + ((size_t)pos * n_head_kv + kh) * tq_k_words(dh, BITS);
-    uint32_t* vdst = v_tq + ((size_t)pos * n_head_kv + kh) * tq_v_words(dh, BITS);
+    uint32_t* kdst = k_tq + ((size_t)slot * n_head_kv + kh) * tq_k_words(dh, BITS);
+    uint32_t* vdst = v_tq + ((size_t)slot * n_head_kv + kh) * tq_v_words(dh, BITS);
     tq_store_kv_body<DL, BITS>(k_in + in_off, v_in + in_off, kdst, vdst, threadIdx.x, dh);
 }
 
@@ -218,7 +222,7 @@ __global__ void rad_llm_gqa_decode_tq_k(
     const uint32_t* __restrict__ v_tq,
     float* __restrict__ out,
     int seq_len, int n_head, int n_head_kv, int dh,
-    int swa_window, float softcap
+    int swa_window, float softcap, int ring_mask
 ) {
     int h = blockIdx.x;
     if (h >= n_head) return;
@@ -257,7 +261,8 @@ __global__ void rad_llm_gqa_decode_tq_k(
     for (int i = 0; i < DL; ++i) o_w[i] = 0.0f;
 
     for (int pos = start + wid; pos < seq_len; pos += 4) {
-        const uint32_t* kp = k_tq + ((size_t)pos * n_head_kv + kh) * kw;
+        int slot = ring_mask ? (pos & ring_mask) : pos;
+        const uint32_t* kp = k_tq + ((size_t)slot * n_head_kv + kh) * kw;
         uint32_t raw0 = (lane < kw) ? kp[lane] : 0u;
         uint32_t raw1 = (lane + 32 < kw) ? kp[lane + 32] : 0u;
         uint32_t kh_u = __shfl(raw0, 0, 32);
@@ -286,7 +291,7 @@ __global__ void rad_llm_gqa_decode_tq_k(
         float dot = tq_warp_sum(fmaf(sk, dm, sr * dr));
         if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap) * LOG2E;
         if (dot < m_w - 18.0f) continue;
-        const uint32_t* vp = v_tq + ((size_t)pos * n_head_kv + kh) * vw;
+        const uint32_t* vp = v_tq + ((size_t)slot * n_head_kv + kh) * vw;
         uint32_t vr0 = (lane < vw) ? vp[lane] : 0u;
         uint32_t vr1 = (lane + 32 < vw) ? vp[lane + 32] : 0u;
         uint32_t vh_u = __shfl(vr0, 0, 32);
@@ -360,7 +365,7 @@ __global__ void rad_llm_gqa_batch_tq_k(
     const uint64_t* __restrict__ d_tree_anc,
     float* __restrict__ out,
     int pos0, int b_cnt, int n_head, int n_head_kv, int dh,
-    int swa_window, float softcap, int is_tree
+    int swa_window, float softcap, int is_tree, int ring_mask
 ) {
     int kh = blockIdx.x;
     int gqa = n_head / n_head_kv;
@@ -406,7 +411,8 @@ __global__ void rad_llm_gqa_batch_tq_k(
             int j = s - pos0;
             if (((anc >> (uint32_t)j) & 1ULL) == 0ULL) continue;
         }
-        const uint32_t* kp = k_tq + ((size_t)s * n_head_kv + kh) * kw;
+        int slot = ring_mask ? (s & ring_mask) : s;
+        const uint32_t* kp = k_tq + ((size_t)slot * n_head_kv + kh) * kw;
         uint32_t kh_u = kp[0];
         __half2 kh2 = *reinterpret_cast<const __half2*>(&kh_u);
         float sk = __half2float(__low2half(kh2));
@@ -428,7 +434,7 @@ __global__ void rad_llm_gqa_batch_tq_k(
         }
         float dot = tq_warp_sum(fmaf(sk, dm, sr * dr));
         if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap) * LOG2E;
-        const uint32_t* vp = v_tq + ((size_t)s * n_head_kv + kh) * vw;
+        const uint32_t* vp = v_tq + ((size_t)slot * n_head_kv + kh) * vw;
         uint32_t vh_u = vp[0];
         float sv = __half2float(__low2half(*reinterpret_cast<const __half2*>(&vh_u)));
         if (dot > m_loc) {
@@ -479,7 +485,7 @@ extern "C" __global__ void rad_llm_tq_compact_tree_k(
     uint32_t* __restrict__ k_tq,
     uint32_t* __restrict__ v_tq,
     const int* __restrict__ d_path,
-    int pos0, int n_head_kv, int kw, int vw, int n_acc
+    int pos0, int n_head_kv, int kw, int vw, int n_acc, int ring_mask
 ) {
     int h = blockIdx.x;
     int w0 = threadIdx.x;
@@ -487,11 +493,13 @@ extern "C" __global__ void rad_llm_tq_compact_tree_k(
     for (int step = 1; step < n_acc; ++step) {
         int src = d_path[step];
         if (src == step) continue;
-        size_t ks = ((size_t)(pos0 + src) * n_head_kv + h) * kw;
-        size_t kd = ((size_t)(pos0 + step) * n_head_kv + h) * kw;
+        int s_slot = ring_mask ? ((pos0 + src) & ring_mask) : (pos0 + src);
+        int d_slot = ring_mask ? ((pos0 + step) & ring_mask) : (pos0 + step);
+        size_t ks = ((size_t)s_slot * n_head_kv + h) * kw;
+        size_t kd = ((size_t)d_slot * n_head_kv + h) * kw;
         for (int w = w0; w < kw; w += blockDim.x) k_tq[kd + w] = k_tq[ks + w];
-        size_t vs = ((size_t)(pos0 + src) * n_head_kv + h) * vw;
-        size_t vd = ((size_t)(pos0 + step) * n_head_kv + h) * vw;
+        size_t vs = ((size_t)s_slot * n_head_kv + h) * vw;
+        size_t vd = ((size_t)d_slot * n_head_kv + h) * vw;
         for (int w = w0; w < vw; w += blockDim.x) v_tq[vd + w] = v_tq[vs + w];
     }
 }
@@ -531,7 +539,7 @@ __global__ void rad_llm_gqa_batch_tq_splitk_k(
     float* __restrict__ sk_l,
     float* __restrict__ sk_o,
     int pos0, const int* __restrict__ d_pos0, int b_cnt, int n_head, int n_head_kv, int dh,
-    int swa_window, float softcap, int is_tree, int n_splits
+    int swa_window, float softcap, int is_tree, int n_splits, int ring_mask
 ) {
     if (d_pos0 != nullptr) pos0 = d_pos0[0];
     int kh = blockIdx.x;
@@ -604,7 +612,8 @@ __global__ void rad_llm_gqa_batch_tq_splitk_k(
         if (tid == 0) sm_vneed = 0u;
         int s_load = s0 + wid;
         if (s_load < s_end) {
-            const uint32_t* kp = k_tq + ((size_t)s_load * n_head_kv + kh) * kw;
+            int slot = ring_mask ? (s_load & ring_mask) : s_load;
+            const uint32_t* kp = k_tq + ((size_t)slot * n_head_kv + kh) * kw;
             for (int w = lane; w < kw; w += 32) sm_k[wid][w] = kp[w];
         }
         __syncthreads();
@@ -652,7 +661,8 @@ __global__ void rad_llm_gqa_batch_tq_splitk_k(
         uint32_t vneed = sm_vneed;
         if (vneed != 0u) {
             if (wid < tile_n && ((vneed >> wid) & 1u)) {
-                const uint32_t* vp = v_tq + ((size_t)(s0 + wid) * n_head_kv + kh) * vw;
+                int vslot = ring_mask ? ((s0 + wid) & ring_mask) : (s0 + wid);
+                const uint32_t* vp = v_tq + ((size_t)vslot * n_head_kv + kh) * vw;
                 for (int w = lane; w < vw; w += 32) sm_v[wid][w] = vp[w];
             }
             __syncthreads();
@@ -806,16 +816,17 @@ int rad_llm_tq_store_kv(
     uint32_t* k_tq, uint32_t* v_tq, const int* d_kv_pos,
     int b, int n_head_kv, int dh, int bits
 ) {
+    int ring_mask = rad_rocm_kv_ring_mask(k_tq);
     dim3 g(n_head_kv, b);
     if (bits == 3) {
-        if (dh == 64) rad_llm_tq_store_kv_k<2, 3><<<g, 32, 0, s>>>(k_in, v_in, k_tq, v_tq, d_kv_pos, b, n_head_kv, dh);
-        else if (dh == 128) rad_llm_tq_store_kv_k<4, 3><<<g, 32, 0, s>>>(k_in, v_in, k_tq, v_tq, d_kv_pos, b, n_head_kv, dh);
-        else if (dh == 256) rad_llm_tq_store_kv_k<8, 3><<<g, 32, 0, s>>>(k_in, v_in, k_tq, v_tq, d_kv_pos, b, n_head_kv, dh);
+        if (dh == 64) rad_llm_tq_store_kv_k<2, 3><<<g, 32, 0, s>>>(k_in, v_in, k_tq, v_tq, d_kv_pos, b, n_head_kv, dh, ring_mask);
+        else if (dh == 128) rad_llm_tq_store_kv_k<4, 3><<<g, 32, 0, s>>>(k_in, v_in, k_tq, v_tq, d_kv_pos, b, n_head_kv, dh, ring_mask);
+        else if (dh == 256) rad_llm_tq_store_kv_k<8, 3><<<g, 32, 0, s>>>(k_in, v_in, k_tq, v_tq, d_kv_pos, b, n_head_kv, dh, ring_mask);
         else return -1;
     } else {
-        if (dh == 64) rad_llm_tq_store_kv_k<2, 4><<<g, 32, 0, s>>>(k_in, v_in, k_tq, v_tq, d_kv_pos, b, n_head_kv, dh);
-        else if (dh == 128) rad_llm_tq_store_kv_k<4, 4><<<g, 32, 0, s>>>(k_in, v_in, k_tq, v_tq, d_kv_pos, b, n_head_kv, dh);
-        else if (dh == 256) rad_llm_tq_store_kv_k<8, 4><<<g, 32, 0, s>>>(k_in, v_in, k_tq, v_tq, d_kv_pos, b, n_head_kv, dh);
+        if (dh == 64) rad_llm_tq_store_kv_k<2, 4><<<g, 32, 0, s>>>(k_in, v_in, k_tq, v_tq, d_kv_pos, b, n_head_kv, dh, ring_mask);
+        else if (dh == 128) rad_llm_tq_store_kv_k<4, 4><<<g, 32, 0, s>>>(k_in, v_in, k_tq, v_tq, d_kv_pos, b, n_head_kv, dh, ring_mask);
+        else if (dh == 256) rad_llm_tq_store_kv_k<8, 4><<<g, 32, 0, s>>>(k_in, v_in, k_tq, v_tq, d_kv_pos, b, n_head_kv, dh, ring_mask);
         else return -1;
     }
     return 0;
@@ -826,24 +837,335 @@ int rad_llm_gqa_decode_tq(
     float* out, int seq_len, int n_head, int n_head_kv, int dh,
     int swa_window, float softcap, int bits
 ) {
+    rad_rocm_invalidate_xi8(out);
+    int ring_mask = rad_rocm_kv_ring_mask(k_tq);
     int eff_len = (swa_window > 0 && seq_len > swa_window) ? swa_window : seq_len;
     if (eff_len >= 256 && n_head >= n_head_kv && (n_head % n_head_kv) == 0 && (dh == 64 || dh == 128 || dh == 256)) {
         return rad_llm_gqa_batch_tq(s, q, k_tq, v_tq, nullptr, out, seq_len - 1, 1, n_head, n_head_kv, dh, swa_window, softcap, bits, 0);
     }
     if (bits == 3) {
-        if (dh == 64) rad_llm_gqa_decode_tq_k<2, 3><<<n_head, 128, 0, s>>>(q, k_tq, v_tq, out, seq_len, n_head, n_head_kv, dh, swa_window, softcap);
-        else if (dh == 128) rad_llm_gqa_decode_tq_k<4, 3><<<n_head, 128, 0, s>>>(q, k_tq, v_tq, out, seq_len, n_head, n_head_kv, dh, swa_window, softcap);
-        else if (dh == 256) rad_llm_gqa_decode_tq_k<8, 3><<<n_head, 128, 0, s>>>(q, k_tq, v_tq, out, seq_len, n_head, n_head_kv, dh, swa_window, softcap);
+        if (dh == 64) rad_llm_gqa_decode_tq_k<2, 3><<<n_head, 128, 0, s>>>(q, k_tq, v_tq, out, seq_len, n_head, n_head_kv, dh, swa_window, softcap, ring_mask);
+        else if (dh == 128) rad_llm_gqa_decode_tq_k<4, 3><<<n_head, 128, 0, s>>>(q, k_tq, v_tq, out, seq_len, n_head, n_head_kv, dh, swa_window, softcap, ring_mask);
+        else if (dh == 256) rad_llm_gqa_decode_tq_k<8, 3><<<n_head, 128, 0, s>>>(q, k_tq, v_tq, out, seq_len, n_head, n_head_kv, dh, swa_window, softcap, ring_mask);
         else return -1;
     } else {
-        if (dh == 64) rad_llm_gqa_decode_tq_k<2, 4><<<n_head, 128, 0, s>>>(q, k_tq, v_tq, out, seq_len, n_head, n_head_kv, dh, swa_window, softcap);
-        else if (dh == 128) rad_llm_gqa_decode_tq_k<4, 4><<<n_head, 128, 0, s>>>(q, k_tq, v_tq, out, seq_len, n_head, n_head_kv, dh, swa_window, softcap);
-        else if (dh == 256) rad_llm_gqa_decode_tq_k<8, 4><<<n_head, 128, 0, s>>>(q, k_tq, v_tq, out, seq_len, n_head, n_head_kv, dh, swa_window, softcap);
+        if (dh == 64) rad_llm_gqa_decode_tq_k<2, 4><<<n_head, 128, 0, s>>>(q, k_tq, v_tq, out, seq_len, n_head, n_head_kv, dh, swa_window, softcap, ring_mask);
+        else if (dh == 128) rad_llm_gqa_decode_tq_k<4, 4><<<n_head, 128, 0, s>>>(q, k_tq, v_tq, out, seq_len, n_head, n_head_kv, dh, swa_window, softcap, ring_mask);
+        else if (dh == 256) rad_llm_gqa_decode_tq_k<8, 4><<<n_head, 128, 0, s>>>(q, k_tq, v_tq, out, seq_len, n_head, n_head_kv, dh, swa_window, softcap, ring_mask);
         else return -1;
     }
     return 0;
 }
 
+}
+
+template <int BITS>
+__launch_bounds__(128, 4)
+__global__ void rad_llm_gqa_batch_tq_wmma_dh128_k(
+    const float* __restrict__ q,
+    const uint32_t* __restrict__ k_tq,
+    const uint32_t* __restrict__ v_tq,
+    float* __restrict__ out,
+    int pos0, int b_cnt, int n_head, int n_head_kv,
+    int swa_window, float softcap, int ring_mask
+) {
+    int kh = blockIdx.x;
+    int q_blk = blockIdx.y * 16;
+    int gqa = n_head / n_head_kv;
+    int g_grp = blockIdx.z * 4;
+    if (kh >= n_head_kv || q_blk >= b_cnt || g_grp >= gqa) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int col = lane & 15;
+    int half = lane >> 4;
+    int g_loc = g_grp + wid;
+    bool vh = (g_loc < gqa);
+    int stride_q = n_head * 128;
+    int q_idx = q_blk + col;
+    bool vq = vh && (q_idx < b_cnt);
+    int q_pos = pos0 + q_idx;
+    int win_lo_q = (swa_window > 0 && q_pos + 1 > swa_window) ? (q_pos + 1 - swa_window) : 0;
+
+    int min_q_pos = pos0 + q_blk;
+    int max_q_pos = pos0 + min(q_blk + 15, b_cnt - 1);
+    int k_start = (swa_window > 0 && min_q_pos + 1 > swa_window)
+        ? (ring_mask ? (min_q_pos + 1 - swa_window) : ((min_q_pos + 1 - swa_window) & ~15))
+        : 0;
+    int k_end = max_q_pos + 1;
+
+    float inv_sqrt_d = rsqrtf(128.0f);
+    float q_scale = inv_sqrt_d * (softcap > 0.0f ? 1.0f : LOG2E);
+    uint32_t lmask = 1u << lane;
+
+    __shared__ union {
+        struct {
+            _Float16 km[16][136];
+            _Float16 kr[16][136];
+        } k2;
+        _Float16 vt[128][24];
+        float of[16][128];
+    } sm_kv;
+    __shared__ uint32_t sm_vneed;
+
+    wmma_h8_v q1_reg[8];
+    wmma_h8_v q2_reg[8];
+
+    for (int p = 0; p < 4; ++p) {
+        int gp = g_grp + p;
+        bool vhp = (gp < gqa);
+        int hp = kh * gqa + min(gp, gqa - 1);
+        for (int sub = 0; sub < 4; ++sub) {
+            int qi = wid + sub * 4;
+            int t = q_blk + qi;
+            if (vhp && t < b_cnt) {
+                const float* qh = q + (size_t)t * stride_q + (size_t)hp * 128u;
+                float q1[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    int d = lane * 4 + i;
+                    q1[i] = qh[d] * q_scale * tq_sign(d, 0x51a7c3d9u);
+                }
+                tq_fwht_warp<4>(q1, lane, inv_sqrt_d);
+                _Float16 h1[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) h1[i] = (_Float16)q1[i];
+                *reinterpret_cast<uint2*>(&sm_kv.k2.km[qi][lane * 4]) = *reinterpret_cast<const uint2*>(h1);
+                float q2[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    int d = lane * 4 + i;
+                    q2[i] = (float)h1[i] * tq_sign(d, 0xa3f19b27u);
+                }
+                tq_fwht_warp<4>(q2, lane, inv_sqrt_d);
+                _Float16 h2[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) h2[i] = (_Float16)q2[i];
+                *reinterpret_cast<uint2*>(&sm_kv.k2.kr[qi][lane * 4]) = *reinterpret_cast<const uint2*>(h2);
+            } else {
+                *reinterpret_cast<uint2*>(&sm_kv.k2.km[qi][lane * 4]) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(&sm_kv.k2.kr[qi][lane * 4]) = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+        if (wid == p) {
+#pragma unroll
+            for (int db = 0; db < 8; ++db) {
+                int dbase = db * 16 + half * 8;
+                uint4 v1 = *reinterpret_cast<const uint4*>(&sm_kv.k2.km[col][dbase]);
+                uint4 v2 = *reinterpret_cast<const uint4*>(&sm_kv.k2.kr[col][dbase]);
+                q1_reg[db] = *reinterpret_cast<const wmma_h8_v*>(&v1);
+                q2_reg[db] = *reinterpret_cast<const wmma_h8_v*>(&v2);
+            }
+        }
+        __syncthreads();
+    }
+
+    int kw = tq_k_words(128, BITS);
+    int vw = tq_v_words(128, BITS);
+    float m_q = -1e30f;
+    float l_q = 0.0f;
+    wmma_f8_v o_acc[8];
+#pragma unroll
+    for (int db = 0; db < 8; ++db) o_acc[db] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int k_base = k_start; k_base < k_end; k_base += 16) {
+        int n_kv = min(16, k_end - k_base);
+        if (tid == 0) sm_vneed = 0u;
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            int tk = wid + sub * 4;
+            if (tk < n_kv) {
+                int ks = k_base + tk;
+                int slot = ring_mask ? (ks & ring_mask) : ks;
+                const uint32_t* kp = k_tq + ((size_t)slot * n_head_kv + kh) * kw;
+                uint32_t raw0 = (lane < kw) ? kp[lane] : 0u;
+                uint32_t kh_u = __shfl(raw0, 0, 32);
+                __half2 kh2 = *reinterpret_cast<const __half2*>(&kh_u);
+                float sk = __half2float(__low2half(kh2));
+                float sr = __half2float(__high2half(kh2));
+                _Float16 sr_p = (_Float16)sr;
+                _Float16 sr_n = (_Float16)(-sr);
+                _Float16 hm[4];
+                _Float16 hr[4];
+                if constexpr (BITS == 3) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int b0 = 1 + i * 3;
+                        uint32_t w0 = __shfl(raw0, b0, 32);
+                        uint32_t w1 = __shfl(raw0, b0 + 1, 32);
+                        uint32_t w2 = __shfl(raw0, b0 + 2, 32);
+                        hm[i] = (_Float16)(sk * tq3_decode_bits(w0, w1, w2, lmask));
+                        uint32_t rw = __shfl(raw0, 13 + i, 32);
+                        hr[i] = (rw & lmask) ? sr_p : sr_n;
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int b0 = 1 + i * 4;
+                        uint32_t w0 = __shfl(raw0, b0, 32);
+                        uint32_t w1 = __shfl(raw0, b0 + 1, 32);
+                        uint32_t w2 = __shfl(raw0, b0 + 2, 32);
+                        uint32_t w3 = __shfl(raw0, b0 + 3, 32);
+                        hm[i] = (_Float16)(sk * tq4_decode_bits(w0, w1, w2, w3, lmask));
+                        uint32_t rw = __shfl(raw0, 17 + i, 32);
+                        hr[i] = (rw & lmask) ? sr_p : sr_n;
+                    }
+                }
+                *reinterpret_cast<uint2*>(&sm_kv.k2.km[tk][lane * 4]) = *reinterpret_cast<const uint2*>(hm);
+                *reinterpret_cast<uint2*>(&sm_kv.k2.kr[tk][lane * 4]) = *reinterpret_cast<const uint2*>(hr);
+            } else {
+                *reinterpret_cast<uint2*>(&sm_kv.k2.km[tk][lane * 4]) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(&sm_kv.k2.kr[tk][lane * 4]) = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        wmma_f8_v s_v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int db = 0; db < 8; ++db) {
+            int dbase = db * 16 + half * 8;
+            uint4 vm = *reinterpret_cast<const uint4*>(&sm_kv.k2.km[col][dbase]);
+            uint4 vr = *reinterpret_cast<const uint4*>(&sm_kv.k2.kr[col][dbase]);
+            s_v = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&vm), q1_reg[db], s_v);
+            s_v = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&vr), q2_reg[db], s_v);
+        }
+
+        float local_max = -1e30f;
+        float sc_arr[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int tk = half * 8 + i;
+            int ks = k_base + tk;
+            bool ok = vq && (tk < n_kv) && (ks <= q_pos) && (ks >= win_lo_q);
+            if (ok) {
+                float sc = s_v[i];
+                if (softcap > 0.0f) sc = softcap * tanhf(sc / softcap) * LOG2E;
+                sc_arr[i] = sc;
+                local_max = fmaxf(local_max, sc);
+            } else {
+                sc_arr[i] = -1e30f;
+            }
+        }
+        float tile_max = fmaxf(local_max, __shfl_xor(local_max, 16, 32));
+        float m_new = fmaxf(m_q, tile_max);
+        uint32_t tmask = 0u;
+        if (vq && tile_max > -1e29f && tile_max >= m_new - 18.0f) {
+            float thr = m_new - 18.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (sc_arr[i] >= thr) tmask |= (1u << (half * 8 + i));
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) tmask |= __shfl_xor(tmask, off, 32);
+        if (lane == 0 && tmask) atomicOr(&sm_vneed, tmask);
+        __syncthreads();
+
+        uint32_t vneed = sm_vneed;
+        if (vneed != 0u) {
+#pragma unroll 1
+            for (int sub = 0; sub < 4; ++sub) {
+                int tk = wid + sub * 4;
+                if (tk < n_kv && ((vneed >> tk) & 1u)) {
+                    int ks = k_base + tk;
+                    int slot = ring_mask ? (ks & ring_mask) : ks;
+                    const uint32_t* vp = v_tq + ((size_t)slot * n_head_kv + kh) * vw;
+                    uint32_t vr0 = (lane < vw) ? vp[lane] : 0u;
+                    uint32_t vh_u = __shfl(vr0, 0, 32);
+                    float sv = __half2float(__low2half(*reinterpret_cast<const __half2*>(&vh_u)));
+                    if constexpr (BITS == 3) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            int b0 = 1 + i * 3;
+                            uint32_t w0 = __shfl(vr0, b0, 32);
+                            uint32_t w1 = __shfl(vr0, b0 + 1, 32);
+                            uint32_t w2 = __shfl(vr0, b0 + 2, 32);
+                            sm_kv.vt[lane * 4 + i][tk] = (_Float16)(sv * tq3_decode_bits(w0, w1, w2, lmask));
+                        }
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            int b0 = 1 + i * 4;
+                            uint32_t w0 = __shfl(vr0, b0, 32);
+                            uint32_t w1 = __shfl(vr0, b0 + 1, 32);
+                            uint32_t w2 = __shfl(vr0, b0 + 2, 32);
+                            uint32_t w3 = __shfl(vr0, b0 + 3, 32);
+                            sm_kv.vt[lane * 4 + i][tk] = (_Float16)(sv * tq4_decode_bits(w0, w1, w2, w3, lmask));
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) sm_kv.vt[lane * 4 + i][tk] = (_Float16)0.0f;
+                }
+            }
+            __syncthreads();
+
+            if (tmask != 0u) {
+                bool need_rescale = (m_q > -1e29f && m_new > m_q);
+                float alpha = (m_q > -1e29f) ? (need_rescale ? exp2f(m_q - m_new) : 1.0f) : 0.0f;
+                wmma_h8_v p_reg;
+                float local_sum = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int tk = half * 8 + i;
+                    float p = (((vneed >> tk) & 1u) && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
+                    p_reg[i] = (_Float16)p;
+                    local_sum += p;
+                }
+                l_q = l_q * alpha + local_sum + __shfl_xor(local_sum, 16, 32);
+                m_q = m_new;
+                if (alpha != 1.0f) {
+#pragma unroll
+                    for (int db = 0; db < 8; ++db) o_acc[db] *= alpha;
+                }
+#pragma unroll
+                for (int db = 0; db < 8; ++db) {
+                    int d_row = db * 16 + col;
+                    uint4 vv = *reinterpret_cast<const uint4*>(&sm_kv.vt[d_row][half * 8]);
+                    o_acc[db] = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&vv), p_reg, o_acc[db]);
+                }
+            }
+            __syncthreads();
+        } else {
+            __syncthreads();
+        }
+    }
+
+    for (int p = 0; p < 4; ++p) {
+        if (wid == p && vq) {
+            float inv_l = l_q > 0.0f ? (1.0f / l_q) : 0.0f;
+            float* dst = sm_kv.of[col];
+#pragma unroll
+            for (int db = 0; db < 8; ++db) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) dst[db * 16 + half * 8 + i] = o_acc[db][i] * inv_l;
+            }
+        }
+        __syncthreads();
+        int gp = g_grp + p;
+        if (gp < gqa) {
+            int hp = kh * gqa + gp;
+            for (int sub = 0; sub < 4; ++sub) {
+                int qi = wid + sub * 4;
+                int t = q_blk + qi;
+                if (t < b_cnt) {
+                    const float* src = sm_kv.of[qi];
+                    float o_rot[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) o_rot[i] = src[lane * 4 + i];
+                    tq_fwht_warp<4>(o_rot, lane, inv_sqrt_d);
+                    float* oh = out + (size_t)t * stride_q + (size_t)hp * 128u;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int d = lane * 4 + i;
+                        oh[d] = o_rot[i] * tq_sign(d, 0x51a7c3d9u);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
 }
 
 template <int BITS>
@@ -854,7 +1176,7 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh256_k(
     const uint32_t* __restrict__ v_tq,
     float* __restrict__ out,
     int pos0, int b_cnt, int n_head, int n_head_kv,
-    int swa_window, float softcap
+    int swa_window, float softcap, int ring_mask
 ) {
     int kh = blockIdx.x;
     int q_blk = blockIdx.y * 16;
@@ -879,7 +1201,9 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh256_k(
 
     int min_q_pos = pos0 + q_blk;
     int max_q_pos = pos0 + min(q_blk + 15, b_cnt - 1);
-    int k_start = (swa_window > 0 && min_q_pos + 1 > swa_window) ? ((min_q_pos + 1 - swa_window) & ~15) : 0;
+    int k_start = (swa_window > 0 && min_q_pos + 1 > swa_window)
+        ? (ring_mask ? (min_q_pos + 1 - swa_window) : ((min_q_pos + 1 - swa_window) & ~15))
+        : 0;
     int k_end = max_q_pos + 1;
 
     float inv_sqrt_d = rsqrtf(256.0f);
@@ -967,7 +1291,8 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh256_k(
             int tk = wid + sub * 4;
             if (tk < n_kv) {
                 int ks = k_base + tk;
-                const uint32_t* kp = k_tq + ((size_t)ks * n_head_kv + kh) * kw;
+                int slot = ring_mask ? (ks & ring_mask) : ks;
+                const uint32_t* kp = k_tq + ((size_t)slot * n_head_kv + kh) * kw;
                 uint32_t raw0 = (lane < kw) ? kp[lane] : 0u;
                 uint32_t raw1 = (lane + 32 < kw) ? kp[lane + 32] : 0u;
                 uint32_t kh_u = __shfl(raw0, 0, 32);
@@ -1063,7 +1388,8 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh256_k(
                 int tk = wid + sub * 4;
                 if (tk < n_kv && ((vneed >> tk) & 1u)) {
                     int ks = k_base + tk;
-                    const uint32_t* vp = v_tq + ((size_t)ks * n_head_kv + kh) * vw;
+                    int slot = ring_mask ? (ks & ring_mask) : ks;
+                    const uint32_t* vp = v_tq + ((size_t)slot * n_head_kv + kh) * vw;
                     uint32_t vr0 = (lane < vw) ? vp[lane] : 0u;
                     uint32_t vr1 = (lane + 32 < vw) ? vp[lane + 32] : 0u;
                     uint32_t vh_u = __shfl(vr0, 0, 32);
@@ -1173,7 +1499,7 @@ __global__ __launch_bounds__(128, 4) void rad_llm_gqa_batch_tq_splitk_wmma_dh256
     float* __restrict__ sk_l,
     float* __restrict__ sk_o,
     int pos0, const int* __restrict__ d_pos0, int b_cnt, int n_head, int n_head_kv,
-    int swa_window, float softcap, int is_tree, int n_splits
+    int swa_window, float softcap, int is_tree, int n_splits, int ring_mask
 ) {
     if (d_pos0 != nullptr) pos0 = d_pos0[0];
     int kh = blockIdx.x;
@@ -1301,7 +1627,8 @@ __global__ __launch_bounds__(128, 4) void rad_llm_gqa_batch_tq_splitk_wmma_dh256
             int tk = wid + sub * 4;
             if (tk < n_kv) {
                 int ks = k_base + tk;
-                const uint32_t* kp = k_tq + ((size_t)ks * n_head_kv + kh) * kw;
+                int slot = ring_mask ? (ks & ring_mask) : ks;
+                const uint32_t* kp = k_tq + ((size_t)slot * n_head_kv + kh) * kw;
                 uint32_t raw0 = (lane < kw) ? kp[lane] : 0u;
                 uint32_t raw1 = (lane + 32 < kw) ? kp[lane + 32] : 0u;
                 uint32_t kh_u = __shfl(raw0, 0, 32);
@@ -1428,7 +1755,8 @@ __global__ __launch_bounds__(128, 4) void rad_llm_gqa_batch_tq_splitk_wmma_dh256
                 int tk = wid + sub * 4;
                 if (tk < n_kv && ((vneed >> tk) & 1u)) {
                     int ks = k_base + tk;
-                    const uint32_t* vp = v_tq + ((size_t)ks * n_head_kv + kh) * vw;
+                    int slot = ring_mask ? (ks & ring_mask) : ks;
+                    const uint32_t* vp = v_tq + ((size_t)slot * n_head_kv + kh) * vw;
                     uint32_t vr0 = (lane < vw) ? vp[lane] : 0u;
                     uint32_t vr1 = (lane + 32 < vw) ? vp[lane + 32] : 0u;
                     uint32_t vh_u = __shfl(vr0, 0, 32);
@@ -1510,24 +1838,362 @@ __global__ __launch_bounds__(128, 4) void rad_llm_gqa_batch_tq_splitk_wmma_dh256
     }
 }
 
+template <int BITS>
+__launch_bounds__(128, 2)
+__global__ void rad_llm_gqa_batch_tq_splitk_wmma_dh128_k(
+    const float* __restrict__ q,
+    const uint32_t* __restrict__ k_tq,
+    const uint32_t* __restrict__ v_tq,
+    const uint64_t* __restrict__ d_tree_anc,
+    float* __restrict__ sk_m,
+    float* __restrict__ sk_l,
+    float* __restrict__ sk_o,
+    int pos0_in, const int* __restrict__ d_pos0, int b_cnt,
+    int n_head, int n_head_kv, int swa_window, float softcap, int is_tree, int n_splits, int ring_mask
+) {
+    int pos0 = d_pos0 ? *d_pos0 : pos0_in;
+    int kh = blockIdx.x;
+    int qi_base = blockIdx.y * 64;
+    int sp = blockIdx.z;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int col = lane & 15;
+    int half = lane >> 4;
+    int gqa = n_head / n_head_kv;
+    int total_q = gqa * b_cnt;
+    int end_all = pos0 + b_cnt;
+    int start_all = (swa_window > 0 && end_all > swa_window) ? (end_all - swa_window) : 0;
+    int span = end_all - start_all;
+    int eff_splits = tq_eff_splits(span, n_splits);
+    if (sp >= eff_splits) return;
+    int chunk = (span + eff_splits - 1) / eff_splits;
+    int s_beg = start_all + sp * chunk;
+    int s_end = min(end_all, s_beg + chunk);
+
+    int q_idx = qi_base + wid * 16 + col;
+    bool vq = (kh < n_head_kv && q_idx < total_q);
+    int t_q = vq ? (q_idx / gqa) : 0;
+    int h_q = vq ? (kh * gqa + (q_idx % gqa)) : 0;
+    if (s_beg >= s_end) {
+        if (vq && half == 0) {
+            size_t sidx = ((size_t)t_q * n_head + h_q) * (size_t)n_splits + (size_t)sp;
+            sk_m[sidx] = -1e30f;
+            sk_l[sidx] = 0.0f;
+        }
+        return;
+    }
+
+    int q_end = is_tree ? end_all : (pos0 + t_q + 1);
+    int q_start = (swa_window > 0 && q_end > swa_window) ? (q_end - swa_window) : 0;
+    uint64_t anc_q = (vq && is_tree && d_tree_anc != nullptr) ? d_tree_anc[t_q] : ~0ULL;
+    bool warp_active = (kh < n_head_kv && (qi_base + wid * 16) < total_q);
+
+    float inv_sqrt_d = rsqrtf(128.0f);
+    float q_scale = inv_sqrt_d * (softcap > 0.0f ? 1.0f : LOG2E);
+    uint32_t lmask = 1u << lane;
+
+    __shared__ union {
+        _Float16 k1[16][136];
+        _Float16 vt[128][24];
+    } sm_kv;
+    __shared__ _Float16 sm_q2[64][128];
+    __shared__ uint32_t sm_vneed;
+
+    wmma_h8_v q1_reg[8];
+
+    for (int w = 0; w < 4; ++w) {
+        int q_w0 = qi_base + w * 16;
+        if (q_w0 < total_q) {
+            for (int sub = 0; sub < 4; ++sub) {
+                int u = wid + sub * 4;
+                int qiu = q_w0 + u;
+                if (qiu < total_q) {
+                    int tu = qiu / gqa;
+                    int hu = kh * gqa + (qiu % gqa);
+                    const float* qh = q + ((size_t)tu * n_head + hu) * 128u;
+                    float q1[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int d = lane * 4 + i;
+                        q1[i] = qh[d] * q_scale * tq_sign(d, 0x51a7c3d9u);
+                    }
+                    tq_fwht_warp<4>(q1, lane, inv_sqrt_d);
+                    _Float16 h1[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) h1[i] = (_Float16)q1[i];
+                    *reinterpret_cast<uint2*>(&sm_kv.k1[u][lane * 4]) = *reinterpret_cast<const uint2*>(h1);
+                    float q2[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int d = lane * 4 + i;
+                        q2[i] = (float)h1[i] * tq_sign(d, 0xa3f19b27u);
+                    }
+                    tq_fwht_warp<4>(q2, lane, inv_sqrt_d);
+                    _Float16 h2[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) h2[i] = (_Float16)q2[i];
+                    *reinterpret_cast<uint2*>(&sm_q2[w * 16 + u][lane * 4]) = *reinterpret_cast<const uint2*>(h2);
+                } else {
+                    *reinterpret_cast<uint2*>(&sm_kv.k1[u][lane * 4]) = make_uint2(0u, 0u);
+                    *reinterpret_cast<uint2*>(&sm_q2[w * 16 + u][lane * 4]) = make_uint2(0u, 0u);
+                }
+            }
+            __syncthreads();
+            if (wid == w) {
+#pragma unroll
+                for (int db = 0; db < 8; ++db) {
+                    int dbase = db * 16 + half * 8;
+                    uint4 v1 = *reinterpret_cast<const uint4*>(&sm_kv.k1[col][dbase]);
+                    q1_reg[db] = *reinterpret_cast<const wmma_h8_v*>(&v1);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    int kw = tq_k_words(128, BITS);
+    int vw = tq_v_words(128, BITS);
+    float m_q = -1e30f;
+    float l_q = 0.0f;
+    wmma_f8_v o_acc[8];
+#pragma unroll
+    for (int db = 0; db < 8; ++db) o_acc[db] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int k_base = s_beg; k_base < s_end; k_base += 16) {
+        int n_kv = min(16, s_end - k_base);
+        if (tid == 0) sm_vneed = 0u;
+        uint32_t hr_bits = 0u;
+        _Float16 sr_arr[4];
+#pragma unroll 1
+        for (int sub = 0; sub < 4; ++sub) {
+            int tk = wid + sub * 4;
+            if (tk < n_kv) {
+                int ks = k_base + tk;
+                int slot = ring_mask ? (ks & ring_mask) : ks;
+                const uint32_t* kp = k_tq + ((size_t)slot * n_head_kv + kh) * kw;
+                uint32_t raw0 = (lane < kw) ? kp[lane] : 0u;
+                uint32_t kh_u = __shfl(raw0, 0, 32);
+                __half2 kh2 = *reinterpret_cast<const __half2*>(&kh_u);
+                float sk = __half2float(__low2half(kh2));
+                float sr = __half2float(__high2half(kh2));
+                sr_arr[sub] = (_Float16)sr;
+                _Float16 hm[4];
+                uint32_t sb = 0u;
+                if constexpr (BITS == 3) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int b0 = 1 + i * 3;
+                        uint32_t w0 = __shfl(raw0, b0, 32);
+                        uint32_t w1 = __shfl(raw0, b0 + 1, 32);
+                        uint32_t w2 = __shfl(raw0, b0 + 2, 32);
+                        hm[i] = (_Float16)(sk * tq3_decode_bits(w0, w1, w2, lmask));
+                        uint32_t rw = __shfl(raw0, 13 + i, 32);
+                        if (rw & lmask) sb |= (1u << i);
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int b0 = 1 + i * 4;
+                        uint32_t w0 = __shfl(raw0, b0, 32);
+                        uint32_t w1 = __shfl(raw0, b0 + 1, 32);
+                        uint32_t w2 = __shfl(raw0, b0 + 2, 32);
+                        uint32_t w3 = __shfl(raw0, b0 + 3, 32);
+                        hm[i] = (_Float16)(sk * tq4_decode_bits(w0, w1, w2, w3, lmask));
+                        uint32_t rw = __shfl(raw0, 17 + i, 32);
+                        if (rw & lmask) sb |= (1u << i);
+                    }
+                }
+                hr_bits |= (sb << (sub * 4));
+                *reinterpret_cast<uint2*>(&sm_kv.k1[tk][lane * 4]) = *reinterpret_cast<const uint2*>(hm);
+            } else {
+                sr_arr[sub] = (_Float16)0.0f;
+                *reinterpret_cast<uint2*>(&sm_kv.k1[tk][lane * 4]) = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        wmma_f8_v s_v = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if (warp_active) {
+#pragma unroll
+            for (int db = 0; db < 8; ++db) {
+                int dbase = db * 16 + half * 8;
+                uint4 vm = *reinterpret_cast<const uint4*>(&sm_kv.k1[col][dbase]);
+                s_v = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&vm), q1_reg[db], s_v);
+            }
+        }
+        __syncthreads();
+
+#pragma unroll 1
+        for (int sub = 0; sub < 4; ++sub) {
+            int tk = wid + sub * 4;
+            if (tk < n_kv) {
+                _Float16 sr_p = sr_arr[sub];
+                _Float16 sr_n = -sr_p;
+                uint32_t sb = hr_bits >> (sub * 4);
+                _Float16 hr[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) hr[i] = ((sb >> i) & 1u) ? sr_p : sr_n;
+                *reinterpret_cast<uint2*>(&sm_kv.k1[tk][lane * 4]) = *reinterpret_cast<const uint2*>(hr);
+            } else {
+                *reinterpret_cast<uint2*>(&sm_kv.k1[tk][lane * 4]) = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        if (warp_active) {
+#pragma unroll
+            for (int db = 0; db < 8; ++db) {
+                int dbase = db * 16 + half * 8;
+                uint4 vr = *reinterpret_cast<const uint4*>(&sm_kv.k1[col][dbase]);
+                uint4 vq2 = *reinterpret_cast<const uint4*>(&sm_q2[wid * 16 + col][dbase]);
+                s_v = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&vr), *reinterpret_cast<const wmma_h8_v*>(&vq2), s_v);
+            }
+        }
+
+        float sc_arr[8];
+        float m_new = m_q;
+        uint32_t tmask = 0u;
+        if (warp_active) {
+            float local_max = -1e30f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int tk = half * 8 + i;
+                int ks = k_base + tk;
+                bool ok = vq && (tk < n_kv) && (ks >= q_start) && (ks < q_end)
+                    && (!is_tree || ks < pos0 || (((anc_q >> (uint32_t)(ks - pos0)) & 1ULL) != 0ULL));
+                if (ok) {
+                    float sc = s_v[i];
+                    if (softcap > 0.0f) sc = softcap * tanhf(sc / softcap) * LOG2E;
+                    sc_arr[i] = sc;
+                    local_max = fmaxf(local_max, sc);
+                } else {
+                    sc_arr[i] = -1e30f;
+                }
+            }
+            float tile_max = fmaxf(local_max, __shfl_xor(local_max, 16, 32));
+            m_new = fmaxf(m_q, tile_max);
+            if (vq && tile_max > -1e29f && tile_max >= m_new - 18.0f) {
+                float thr = m_new - 18.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (sc_arr[i] >= thr) tmask |= (1u << (half * 8 + i));
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) tmask |= __shfl_xor(tmask, off, 32);
+            if (lane == 0 && tmask) atomicOr(&sm_vneed, tmask);
+        }
+        __syncthreads();
+
+        uint32_t vneed = sm_vneed;
+        if (vneed != 0u) {
+#pragma unroll 1
+            for (int sub = 0; sub < 4; ++sub) {
+                int tk = wid + sub * 4;
+                if (tk < n_kv && ((vneed >> tk) & 1u)) {
+                    int ks = k_base + tk;
+                    int slot = ring_mask ? (ks & ring_mask) : ks;
+                    const uint32_t* vp = v_tq + ((size_t)slot * n_head_kv + kh) * vw;
+                    uint32_t vr0 = (lane < vw) ? vp[lane] : 0u;
+                    uint32_t vh_u = __shfl(vr0, 0, 32);
+                    float sv = __half2float(__low2half(*reinterpret_cast<const __half2*>(&vh_u)));
+                    if constexpr (BITS == 3) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            int b0 = 1 + i * 3;
+                            uint32_t w0 = __shfl(vr0, b0, 32);
+                            uint32_t w1 = __shfl(vr0, b0 + 1, 32);
+                            uint32_t w2 = __shfl(vr0, b0 + 2, 32);
+                            sm_kv.vt[lane * 4 + i][tk] = (_Float16)(sv * tq3_decode_bits(w0, w1, w2, lmask));
+                        }
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            int b0 = 1 + i * 4;
+                            uint32_t w0 = __shfl(vr0, b0, 32);
+                            uint32_t w1 = __shfl(vr0, b0 + 1, 32);
+                            uint32_t w2 = __shfl(vr0, b0 + 2, 32);
+                            uint32_t w3 = __shfl(vr0, b0 + 3, 32);
+                            sm_kv.vt[lane * 4 + i][tk] = (_Float16)(sv * tq4_decode_bits(w0, w1, w2, w3, lmask));
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) sm_kv.vt[lane * 4 + i][tk] = (_Float16)0.0f;
+                }
+            }
+            __syncthreads();
+
+            if (warp_active && tmask != 0u) {
+                bool need_rescale = (m_q > -1e29f && m_new > m_q);
+                float alpha = (m_q > -1e29f) ? (need_rescale ? exp2f(m_q - m_new) : 1.0f) : 0.0f;
+                wmma_h8_v p_reg;
+                float local_sum = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int tk = half * 8 + i;
+                    float p = (((vneed >> tk) & 1u) && sc_arr[i] > -1e20f) ? exp2f(sc_arr[i] - m_new) : 0.0f;
+                    p_reg[i] = (_Float16)p;
+                    local_sum += p;
+                }
+                l_q = l_q * alpha + local_sum + __shfl_xor(local_sum, 16, 32);
+                m_q = m_new;
+                if (alpha != 1.0f) {
+#pragma unroll
+                    for (int db = 0; db < 8; ++db) o_acc[db] *= alpha;
+                }
+#pragma unroll
+                for (int db = 0; db < 8; ++db) {
+                    int d_row = db * 16 + col;
+                    uint4 vv = *reinterpret_cast<const uint4*>(&sm_kv.vt[d_row][half * 8]);
+                    o_acc[db] = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&vv), p_reg, o_acc[db]);
+                }
+            }
+            __syncthreads();
+        } else {
+            __syncthreads();
+        }
+    }
+
+    if (vq) {
+        size_t sidx = ((size_t)t_q * n_head + h_q) * (size_t)n_splits + (size_t)sp;
+        if (half == 0) {
+            sk_m[sidx] = m_q;
+            sk_l[sidx] = l_q;
+        }
+        if (l_q > 0.0f) {
+            float* op = sk_o + sidx * 128u;
+#pragma unroll
+            for (int db = 0; db < 8; ++db) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    op[db * 16 + half * 8 + i] = o_acc[db][i];
+                }
+            }
+        }
+    }
+}
+
 template <int DL, int BITS>
 __global__ void rad_llm_tq_dequant_kv_f16_k(
     const uint32_t* __restrict__ k_tq,
     const uint32_t* __restrict__ v_tq,
     __half* __restrict__ k_f16,
     __half* __restrict__ v_f16,
-    int k_start, int k_end, int n_head_kv, int dh
+    int k_start, int k_end, int n_head_kv, int dh, int ring_mask
 ) {
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int pos = k_start + blockIdx.x * 4 + wid;
     int kh = blockIdx.y;
     if (kh >= n_head_kv || pos >= k_end) return;
+    int slot = ring_mask ? (pos & ring_mask) : pos;
     float inv_sqrt_d = rsqrtf((float)dh);
     uint32_t lmask = 1u << lane;
     int kw = tq_k_words(dh, BITS);
     int vw = tq_v_words(dh, BITS);
-    const uint32_t* kp = k_tq + ((size_t)pos * n_head_kv + kh) * kw;
+    const uint32_t* kp = k_tq + ((size_t)slot * n_head_kv + kh) * kw;
     uint32_t raw0 = (lane < kw) ? kp[lane] : 0u;
     uint32_t raw1 = (lane + 32 < kw) ? kp[lane + 32] : 0u;
     uint32_t kh_u = __shfl(raw0, 0, 32);
@@ -1554,7 +2220,7 @@ __global__ void rad_llm_tq_dequant_kv_f16_k(
 #pragma unroll
     for (int i = 0; i < DL; ++i) km[i] += kr[i] * tq_sign(lane * DL + i, 0xa3f19b27u);
     tq_fwht_warp<DL>(km, lane, inv_sqrt_d);
-    size_t out_off = ((size_t)pos * n_head_kv + kh) * (size_t)dh;
+    size_t out_off = ((size_t)slot * n_head_kv + kh) * (size_t)dh;
     __half* kdst = k_f16 + out_off + lane * DL;
     __half kh_out[DL];
 #pragma unroll
@@ -1563,7 +2229,7 @@ __global__ void rad_llm_tq_dequant_kv_f16_k(
     else if constexpr (DL == 4) *reinterpret_cast<uint2*>(kdst) = *reinterpret_cast<const uint2*>(kh_out);
     else *reinterpret_cast<uint32_t*>(kdst) = *reinterpret_cast<const uint32_t*>(kh_out);
 
-    const uint32_t* vp = v_tq + ((size_t)pos * n_head_kv + kh) * vw;
+    const uint32_t* vp = v_tq + ((size_t)slot * n_head_kv + kh) * vw;
     uint32_t vr0 = (lane < vw) ? vp[lane] : 0u;
     uint32_t vr1 = (lane + 32 < vw) ? vp[lane + 32] : 0u;
     uint32_t vh_u = __shfl(vr0, 0, 32);
@@ -1739,7 +2405,7 @@ int rad_rocm_tq_dequant_kv_fp8_buf(
     int k_start, int end_all, int n_head_kv, int dh, int bits,
     const uint8_t** out_k, const uint8_t** out_v
 ) {
-    if (!rad_rocm_device_is_gfx12()) return 1;
+    if (!rad_rocm_device_is_gfx12() || rad_rocm_kv_ring_mask(k_tq) != 0) return 1;
     if (end_all <= 0 || end_all > 131072 || k_start < 0 || k_start >= end_all || dh != 256 || (bits != 3 && bits != 4)) return 1;
     hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
     if (hipStreamIsCapturing(s, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone) return 1;
@@ -1768,6 +2434,7 @@ int rad_rocm_tq_dequant_kv_f16_buf(
     const uint16_t** out_k, const uint16_t** out_v
 ) {
     if (end_all <= 0 || end_all > 131072 || k_start < 0 || k_start >= end_all || (dh != 64 && dh != 128 && dh != 256) || (bits != 3 && bits != 4)) return 1;
+    if (rad_rocm_kv_ring_mask(k_tq) != 0) return 1;
     hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
     if (hipStreamIsCapturing(s, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone) return 1;
     size_t need_elems = (size_t)end_all * (size_t)n_head_kv * (size_t)dh;
@@ -1775,13 +2442,13 @@ int rad_rocm_tq_dequant_kv_f16_buf(
     int n_tok = end_all - k_start;
     dim3 gd((n_tok + 3) / 4, n_head_kv);
     if (bits == 3) {
-        if (dh == 64) rad_llm_tq_dequant_kv_f16_k<2, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
-        else if (dh == 128) rad_llm_tq_dequant_kv_f16_k<4, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
-        else rad_llm_tq_dequant_kv_f16_k<8, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
+        if (dh == 64) rad_llm_tq_dequant_kv_f16_k<2, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh, 0);
+        else if (dh == 128) rad_llm_tq_dequant_kv_f16_k<4, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh, 0);
+        else rad_llm_tq_dequant_kv_f16_k<8, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh, 0);
     } else {
-        if (dh == 64) rad_llm_tq_dequant_kv_f16_k<2, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
-        else if (dh == 128) rad_llm_tq_dequant_kv_f16_k<4, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
-        else rad_llm_tq_dequant_kv_f16_k<8, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
+        if (dh == 64) rad_llm_tq_dequant_kv_f16_k<2, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh, 0);
+        else if (dh == 128) rad_llm_tq_dequant_kv_f16_k<4, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh, 0);
+        else rad_llm_tq_dequant_kv_f16_k<8, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh, 0);
     }
     *out_k = g_tq_dq_k;
     *out_v = g_tq_dq_v;
@@ -1799,6 +2466,8 @@ int rad_llm_gqa_batch_tq(
     const uint64_t* d_tree_anc, float* out, int pos0, int b,
     int n_head, int n_head_kv, int dh, int swa_window, float softcap, int bits, int is_tree
 ) {
+    rad_rocm_invalidate_xi8(out);
+    int ring_mask = rad_rocm_kv_ring_mask(k_tq);
     int gqa = n_head / n_head_kv;
     int end_all = pos0 + b;
     {
@@ -1809,32 +2478,45 @@ int rad_llm_gqa_batch_tq(
             }
         }
     }
-    if (is_tree == 0 && b >= 64 && end_all <= 131072 && (dh == 64 || dh == 128 || dh == 256)) {
-        size_t need_elems = (size_t)end_all * (size_t)n_head_kv * (size_t)dh;
+    if (is_tree == 0 && (b >= 64 || (dh == 128 && b >= 8 && end_all >= 256)) && (ring_mask != 0 || end_all <= 131072) && (dh == 64 || dh == 128 || dh == 256)) {
+        size_t dq_tokens = ring_mask ? (size_t)(ring_mask + 1) : (size_t)end_all;
+        size_t need_elems = dq_tokens * (size_t)n_head_kv * (size_t)dh;
         hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
         bool capturing = (hipStreamIsCapturing(s, &cap_st) == hipSuccess && cap_st != hipStreamCaptureStatusNone);
         if (!capturing && ensure_tq_dequant_f16(s, need_elems)) {
-            int k_start = (swa_window > 0 && pos0 + 1 > swa_window) ? ((pos0 + 1 - swa_window) & ~15) : 0;
+            int k_start = (swa_window > 0 && pos0 + 1 > swa_window)
+                ? (ring_mask ? (pos0 + 1 - swa_window) : ((pos0 + 1 - swa_window) & ~15))
+                : 0;
             int n_tok = end_all - k_start;
             dim3 gd((n_tok + 3) / 4, n_head_kv);
             if (bits == 3) {
-                if (dh == 64) rad_llm_tq_dequant_kv_f16_k<2, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
-                else if (dh == 128) rad_llm_tq_dequant_kv_f16_k<4, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
-                else rad_llm_tq_dequant_kv_f16_k<8, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
+                if (dh == 64) rad_llm_tq_dequant_kv_f16_k<2, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh, ring_mask);
+                else if (dh == 128) rad_llm_tq_dequant_kv_f16_k<4, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh, ring_mask);
+                else rad_llm_tq_dequant_kv_f16_k<8, 3><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh, ring_mask);
             } else {
-                if (dh == 64) rad_llm_tq_dequant_kv_f16_k<2, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
-                else if (dh == 128) rad_llm_tq_dequant_kv_f16_k<4, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
-                else rad_llm_tq_dequant_kv_f16_k<8, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh);
+                if (dh == 64) rad_llm_tq_dequant_kv_f16_k<2, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh, ring_mask);
+                else if (dh == 128) rad_llm_tq_dequant_kv_f16_k<4, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh, ring_mask);
+                else rad_llm_tq_dequant_kv_f16_k<8, 4><<<gd, 128, 0, s>>>(k_tq, v_tq, reinterpret_cast<__half*>(g_tq_dq_k), reinterpret_cast<__half*>(g_tq_dq_v), k_start, end_all, n_head_kv, dh, ring_mask);
             }
-            return rad_llm_gqa_prefill(s, q, g_tq_dq_k, g_tq_dq_v, nullptr, out, pos0, b, n_head, n_head_kv, dh, end_all, swa_window, softcap, 0);
+            int pf_max_ctx = ring_mask ? -(ring_mask + 1) : end_all;
+            return rad_llm_gqa_prefill(s, q, g_tq_dq_k, g_tq_dq_v, nullptr, out, pos0, b, n_head, n_head_kv, dh, pf_max_ctx, swa_window, softcap, 0);
         }
+    }
+    if (is_tree == 0 && dh == 128 && b >= 64) {
+        dim3 gw(n_head_kv, (b + 15) / 16, (gqa + 3) / 4);
+        if (bits == 3) {
+            rad_llm_gqa_batch_tq_wmma_dh128_k<3><<<gw, 128, 0, s>>>(q, k_tq, v_tq, out, pos0, b, n_head, n_head_kv, swa_window, softcap, ring_mask);
+        } else {
+            rad_llm_gqa_batch_tq_wmma_dh128_k<4><<<gw, 128, 0, s>>>(q, k_tq, v_tq, out, pos0, b, n_head, n_head_kv, swa_window, softcap, ring_mask);
+        }
+        return 0;
     }
     if (is_tree == 0 && dh == 256 && b >= 64) {
         dim3 gw(n_head_kv, (b + 15) / 16, (gqa + 1) / 2);
         if (bits == 3) {
-            rad_llm_gqa_batch_tq_wmma_dh256_k<3><<<gw, 128, 0, s>>>(q, k_tq, v_tq, out, pos0, b, n_head, n_head_kv, swa_window, softcap);
+            rad_llm_gqa_batch_tq_wmma_dh256_k<3><<<gw, 128, 0, s>>>(q, k_tq, v_tq, out, pos0, b, n_head, n_head_kv, swa_window, softcap, ring_mask);
         } else {
-            rad_llm_gqa_batch_tq_wmma_dh256_k<4><<<gw, 128, 0, s>>>(q, k_tq, v_tq, out, pos0, b, n_head, n_head_kv, swa_window, softcap);
+            rad_llm_gqa_batch_tq_wmma_dh256_k<4><<<gw, 128, 0, s>>>(q, k_tq, v_tq, out, pos0, b, n_head, n_head_kv, swa_window, softcap, ring_mask);
         }
         return 0;
     }
@@ -1849,51 +2531,71 @@ int rad_llm_gqa_batch_tq(
         if (!capturing) ensure_tq_splitk(s, need_ml, need_o);
         if (g_tq_sk_cap_ml >= need_ml && g_tq_sk_cap_o >= need_o && g_tq_sk_m && g_tq_sk_l && g_tq_sk_o) {
             if (dh == 256) {
-                if (is_tree == 0 && b <= 2 && gqa <= 8 && rad_rocm_gqa_decode_tq_splitk_dh256(s, q, k_tq, v_tq, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, swa_window, softcap, bits, n_splits) == 0) {
+                if (ring_mask == 0 && is_tree == 0 && b <= 2 && gqa <= 8 && rad_rocm_gqa_decode_tq_splitk_dh256(s, q, k_tq, v_tq, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, swa_window, softcap, bits, n_splits) == 0) {
                     rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, pos0, nullptr, b, swa_window, n_head, dh, n_splits);
                     return 0;
                 }
                 int ny = (gqa * b + 31) / 32;
                 dim3 gs(n_head_kv, ny, n_splits);
                 if (bits == 3) {
-                    rad_llm_gqa_batch_tq_splitk_wmma_dh256_k<3><<<gs, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, swa_window, softcap, is_tree, n_splits);
+                    rad_llm_gqa_batch_tq_splitk_wmma_dh256_k<3><<<gs, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, swa_window, softcap, is_tree, n_splits, ring_mask);
                 } else {
-                    rad_llm_gqa_batch_tq_splitk_wmma_dh256_k<4><<<gs, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, swa_window, softcap, is_tree, n_splits);
+                    rad_llm_gqa_batch_tq_splitk_wmma_dh256_k<4><<<gs, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, swa_window, softcap, is_tree, n_splits, ring_mask);
                 }
                 rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, pos0, nullptr, b, swa_window, n_head, dh, n_splits);
+                return 0;
+            }
+            if (dh == 128 && gqa * b >= 16) {
+                int ny = (gqa * b + 63) / 64;
+                dim3 gs(n_head_kv, ny, n_splits);
+                if (bits == 3) {
+                    rad_llm_gqa_batch_tq_splitk_wmma_dh128_k<3><<<gs, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, swa_window, softcap, is_tree, n_splits, ring_mask);
+                } else {
+                    rad_llm_gqa_batch_tq_splitk_wmma_dh128_k<4><<<gs, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, swa_window, softcap, is_tree, n_splits, ring_mask);
+                }
+                rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, pos0, nullptr, b, swa_window, n_head, dh, n_splits);
                 return 0;
             }
             int ny = (gqa * b + 7) / 8;
             dim3 gs(n_head_kv, ny, n_splits);
             if (bits == 3) {
-                if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, pos0, nullptr, b, swa_window, n_head, dh, n_splits); }
-                else { rad_llm_gqa_batch_tq_splitk_k<4, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, pos0, nullptr, b, swa_window, n_head, dh, n_splits); }
+                if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits, ring_mask); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, pos0, nullptr, b, swa_window, n_head, dh, n_splits); }
+                else { rad_llm_gqa_batch_tq_splitk_k<4, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits, ring_mask); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, pos0, nullptr, b, swa_window, n_head, dh, n_splits); }
             } else {
-                if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, pos0, nullptr, b, swa_window, n_head, dh, n_splits); }
-                else { rad_llm_gqa_batch_tq_splitk_k<4, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, pos0, nullptr, b, swa_window, n_head, dh, n_splits); }
+                if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits, ring_mask); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, pos0, nullptr, b, swa_window, n_head, dh, n_splits); }
+                else { rad_llm_gqa_batch_tq_splitk_k<4, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, pos0, nullptr, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits, ring_mask); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, pos0, nullptr, b, swa_window, n_head, dh, n_splits); }
             }
             return 0;
         }
     }
+    if (is_tree == 0 && dh == 128 && b >= 16) {
+        dim3 gw(n_head_kv, (b + 15) / 16, (gqa + 3) / 4);
+        if (bits == 3) {
+            rad_llm_gqa_batch_tq_wmma_dh128_k<3><<<gw, 128, 0, s>>>(q, k_tq, v_tq, out, pos0, b, n_head, n_head_kv, swa_window, softcap, ring_mask);
+        } else {
+            rad_llm_gqa_batch_tq_wmma_dh128_k<4><<<gw, 128, 0, s>>>(q, k_tq, v_tq, out, pos0, b, n_head, n_head_kv, swa_window, softcap, ring_mask);
+        }
+        return 0;
+    }
     if (is_tree == 0 && dh == 256 && b >= 16) {
         dim3 gw(n_head_kv, (b + 15) / 16, (gqa + 1) / 2);
         if (bits == 3) {
-            rad_llm_gqa_batch_tq_wmma_dh256_k<3><<<gw, 128, 0, s>>>(q, k_tq, v_tq, out, pos0, b, n_head, n_head_kv, swa_window, softcap);
+            rad_llm_gqa_batch_tq_wmma_dh256_k<3><<<gw, 128, 0, s>>>(q, k_tq, v_tq, out, pos0, b, n_head, n_head_kv, swa_window, softcap, ring_mask);
         } else {
-            rad_llm_gqa_batch_tq_wmma_dh256_k<4><<<gw, 128, 0, s>>>(q, k_tq, v_tq, out, pos0, b, n_head, n_head_kv, swa_window, softcap);
+            rad_llm_gqa_batch_tq_wmma_dh256_k<4><<<gw, 128, 0, s>>>(q, k_tq, v_tq, out, pos0, b, n_head, n_head_kv, swa_window, softcap, ring_mask);
         }
         return 0;
     }
     dim3 g(n_head_kv, (gqa * b + 3) / 4);
     if (bits == 3) {
-        if (dh == 64) rad_llm_gqa_batch_tq_k<2, 3><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree);
-        else if (dh == 128) rad_llm_gqa_batch_tq_k<4, 3><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree);
-        else if (dh == 256) rad_llm_gqa_batch_tq_k<8, 3><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree);
+        if (dh == 64) rad_llm_gqa_batch_tq_k<2, 3><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, ring_mask);
+        else if (dh == 128) rad_llm_gqa_batch_tq_k<4, 3><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, ring_mask);
+        else if (dh == 256) rad_llm_gqa_batch_tq_k<8, 3><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, ring_mask);
         else return -1;
     } else {
-        if (dh == 64) rad_llm_gqa_batch_tq_k<2, 4><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree);
-        else if (dh == 128) rad_llm_gqa_batch_tq_k<4, 4><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree);
-        else if (dh == 256) rad_llm_gqa_batch_tq_k<8, 4><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree);
+        if (dh == 64) rad_llm_gqa_batch_tq_k<2, 4><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, ring_mask);
+        else if (dh == 128) rad_llm_gqa_batch_tq_k<4, 4><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, ring_mask);
+        else if (dh == 256) rad_llm_gqa_batch_tq_k<8, 4><<<g, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, out, pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, ring_mask);
         else return -1;
     }
     return 0;
@@ -1904,7 +2606,10 @@ int rad_llm_gqa_batch_tq_dpos(
     const uint64_t* d_tree_anc, float* out, const int* d_pos0, int b,
     int n_head, int n_head_kv, int dh, int swa_window, float softcap, int bits, int is_tree
 ) {
+    if (b == 0 && bits == -777) return 777;
     if (b <= 0 || b > 32 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    rad_rocm_invalidate_xi8(out);
+    int ring_mask = rad_rocm_kv_ring_mask(k_tq);
     int gqa = n_head / n_head_kv;
     int n_splits = (b == 1) ? 64 : ((b <= 8) ? 16 : 8);
     size_t max_ml = (size_t)1024 * (size_t)n_head;
@@ -1918,28 +2623,39 @@ int rad_llm_gqa_batch_tq_dpos(
         return -1;
     }
     if (dh == 256) {
-        if (is_tree == 0 && b <= 2 && gqa <= 8 && rad_rocm_gqa_decode_tq_splitk_dh256(s, q, k_tq, v_tq, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, swa_window, softcap, bits, n_splits) == 0) {
+        if (ring_mask == 0 && is_tree == 0 && b <= 2 && gqa <= 8 && rad_rocm_gqa_decode_tq_splitk_dh256(s, q, k_tq, v_tq, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, swa_window, softcap, bits, n_splits) == 0) {
             rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, 0, d_pos0, b, swa_window, n_head, dh, n_splits);
             return 0;
         }
         int ny = (gqa * b + 31) / 32;
         dim3 gs(n_head_kv, ny, n_splits);
         if (bits == 3) {
-            rad_llm_gqa_batch_tq_splitk_wmma_dh256_k<3><<<gs, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, swa_window, softcap, is_tree, n_splits);
+            rad_llm_gqa_batch_tq_splitk_wmma_dh256_k<3><<<gs, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, swa_window, softcap, is_tree, n_splits, ring_mask);
         } else {
-            rad_llm_gqa_batch_tq_splitk_wmma_dh256_k<4><<<gs, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, swa_window, softcap, is_tree, n_splits);
+            rad_llm_gqa_batch_tq_splitk_wmma_dh256_k<4><<<gs, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, swa_window, softcap, is_tree, n_splits, ring_mask);
         }
         rad_llm_gqa_tq_splitk_reduce_k<8><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, 0, d_pos0, b, swa_window, n_head, dh, n_splits);
+        return 0;
+    }
+    if (dh == 128 && gqa * b >= 16) {
+        int ny = (gqa * b + 63) / 64;
+        dim3 gs(n_head_kv, ny, n_splits);
+        if (bits == 3) {
+            rad_llm_gqa_batch_tq_splitk_wmma_dh128_k<3><<<gs, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, swa_window, softcap, is_tree, n_splits, ring_mask);
+        } else {
+            rad_llm_gqa_batch_tq_splitk_wmma_dh128_k<4><<<gs, 128, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, swa_window, softcap, is_tree, n_splits, ring_mask);
+        }
+        rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, 0, d_pos0, b, swa_window, n_head, dh, n_splits);
         return 0;
     }
     int ny = (gqa * b + 7) / 8;
     dim3 gs(n_head_kv, ny, n_splits);
     if (bits == 3) {
-        if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, 0, d_pos0, b, swa_window, n_head, dh, n_splits); }
-        else { rad_llm_gqa_batch_tq_splitk_k<4, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, 0, d_pos0, b, swa_window, n_head, dh, n_splits); }
+        if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits, ring_mask); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, 0, d_pos0, b, swa_window, n_head, dh, n_splits); }
+        else { rad_llm_gqa_batch_tq_splitk_k<4, 3><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits, ring_mask); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, 0, d_pos0, b, swa_window, n_head, dh, n_splits); }
     } else {
-        if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, 0, d_pos0, b, swa_window, n_head, dh, n_splits); }
-        else { rad_llm_gqa_batch_tq_splitk_k<4, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, 0, d_pos0, b, swa_window, n_head, dh, n_splits); }
+        if (dh == 64) { rad_llm_gqa_batch_tq_splitk_k<2, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits, ring_mask); rad_llm_gqa_tq_splitk_reduce_k<2><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, 0, d_pos0, b, swa_window, n_head, dh, n_splits); }
+        else { rad_llm_gqa_batch_tq_splitk_k<4, 4><<<gs, 256, 0, s>>>(q, k_tq, v_tq, d_tree_anc, g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, 0, d_pos0, b, n_head, n_head_kv, dh, swa_window, softcap, is_tree, n_splits, ring_mask); rad_llm_gqa_tq_splitk_reduce_k<4><<<dim3(n_head, b), 128, 0, s>>>(g_tq_sk_m, g_tq_sk_l, g_tq_sk_o, out, 0, d_pos0, b, swa_window, n_head, dh, n_splits); }
     }
     return 0;
 }
@@ -1948,10 +2664,11 @@ int rad_llm_tq_compact_tree(
     hipStream_t s, uint32_t* k_tq, uint32_t* v_tq, const int* d_path,
     int pos0, int n_head_kv, int dh, int bits, int n_acc
 ) {
+    int ring_mask = rad_rocm_kv_ring_mask(k_tq);
     int kw = tq_k_words(dh, bits);
     int vw = tq_v_words(dh, bits);
     rad_llm_tq_compact_tree_k<<<dim3(n_head_kv), dim3(128), 0, s>>>(
-        k_tq, v_tq, d_path, pos0, n_head_kv, kw, vw, n_acc
+        k_tq, v_tq, d_path, pos0, n_head_kv, kw, vw, n_acc, ring_mask
     );
     return 0;
 }
@@ -1973,16 +2690,17 @@ __global__ void rad_llm_tq_store_kv_multi_k(
     TqMultiPtrs16 k_ptrs,
     TqMultiPtrs16 v_ptrs,
     const int* __restrict__ d_kv_pos,
-    int b_cnt, int n_head_kv, int dh
+    int b_cnt, int n_head_kv, int dh, int ring_mask
 ) {
     int kh = blockIdx.x;
     int t = blockIdx.y;
     if (kh >= n_head_kv || t >= b_cnt) return;
     int pos = d_kv_pos[t];
     if (pos < 0) return;
+    int slot = ring_mask ? (pos & ring_mask) : pos;
     size_t in_off = ((size_t)t * n_head_kv + kh) * dh;
-    uint32_t* kdst = k_ptrs.p[t] + ((size_t)pos * n_head_kv + kh) * tq_k_words(dh, BITS);
-    uint32_t* vdst = v_ptrs.p[t] + ((size_t)pos * n_head_kv + kh) * tq_v_words(dh, BITS);
+    uint32_t* kdst = k_ptrs.p[t] + ((size_t)slot * n_head_kv + kh) * tq_k_words(dh, BITS);
+    uint32_t* vdst = v_ptrs.p[t] + ((size_t)slot * n_head_kv + kh) * tq_v_words(dh, BITS);
     tq_store_kv_body<DL, BITS>(k_in + in_off, v_in + in_off, kdst, vdst, threadIdx.x, dh);
 }
 
@@ -1994,7 +2712,7 @@ __global__ void rad_llm_gqa_decode_tq_multi_k(
     float* __restrict__ out,
     const int* __restrict__ d_kv_pos,
     int b_cnt, int n_head, int n_head_kv, int dh,
-    int swa_window, float softcap
+    int swa_window, float softcap, int ring_mask
 ) {
     int h = blockIdx.x;
     int u = blockIdx.y;
@@ -2037,7 +2755,8 @@ __global__ void rad_llm_gqa_decode_tq_multi_k(
     for (int i = 0; i < DL; ++i) o_w[i] = 0.0f;
 
     for (int pos = start + wid; pos < seq_len; pos += 4) {
-        const uint32_t* kp = k_tq + ((size_t)pos * n_head_kv + kh) * kw;
+        int slot = ring_mask ? (pos & ring_mask) : pos;
+        const uint32_t* kp = k_tq + ((size_t)slot * n_head_kv + kh) * kw;
         uint32_t raw0 = (lane < kw) ? kp[lane] : 0u;
         uint32_t raw1 = (lane + 32 < kw) ? kp[lane + 32] : 0u;
         uint32_t kh_u = __shfl(raw0, 0, 32);
@@ -2067,7 +2786,7 @@ __global__ void rad_llm_gqa_decode_tq_multi_k(
         float dot = tq_warp_sum(fmaf(sk, dm, sr * dr));
         if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap) * LOG2E;
         if (dot < m_w - 18.0f) continue;
-        const uint32_t* vp = v_tq + ((size_t)pos * n_head_kv + kh) * vw;
+        const uint32_t* vp = v_tq + ((size_t)slot * n_head_kv + kh) * vw;
         uint32_t vr0 = (lane < vw) ? vp[lane] : 0u;
         uint32_t vr1 = (lane + 32 < vw) ? vp[lane + 32] : 0u;
         uint32_t vh_u = __shfl(vr0, 0, 32);
@@ -2135,6 +2854,7 @@ int rad_llm_tq_store_kv_multi(
     int b, int n_head_kv, int dh, int bits
 ) {
     if (b <= 0 || b > 256 || (dh != 64 && dh != 128 && dh != 256)) return -1;
+    int ring_mask = rad_rocm_kv_ring_mask(k_ptrs[0]);
     size_t kv_stride = (size_t)n_head_kv * (size_t)dh;
     for (int u0 = 0; u0 < b; u0 += 16) {
         int cnt = (b - u0 > 16) ? 16 : (b - u0);
@@ -2144,13 +2864,13 @@ int rad_llm_tq_store_kv_multi(
         const float* ku = k_in + (size_t)u0 * kv_stride;
         const float* vu = v_in + (size_t)u0 * kv_stride;
         if (bits == 3) {
-            if (dh == 64) rad_llm_tq_store_kv_multi_k<2, 3><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh);
-            else if (dh == 128) rad_llm_tq_store_kv_multi_k<4, 3><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh);
-            else rad_llm_tq_store_kv_multi_k<8, 3><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh);
+            if (dh == 64) rad_llm_tq_store_kv_multi_k<2, 3><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh, ring_mask);
+            else if (dh == 128) rad_llm_tq_store_kv_multi_k<4, 3><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh, ring_mask);
+            else rad_llm_tq_store_kv_multi_k<8, 3><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh, ring_mask);
         } else {
-            if (dh == 64) rad_llm_tq_store_kv_multi_k<2, 4><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh);
-            else if (dh == 128) rad_llm_tq_store_kv_multi_k<4, 4><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh);
-            else rad_llm_tq_store_kv_multi_k<8, 4><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh);
+            if (dh == 64) rad_llm_tq_store_kv_multi_k<2, 4><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh, ring_mask);
+            else if (dh == 128) rad_llm_tq_store_kv_multi_k<4, 4><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh, ring_mask);
+            else rad_llm_tq_store_kv_multi_k<8, 4><<<g, 32, 0, s>>>(ku, vu, kp, vp, d_kv_pos + u0, cnt, n_head_kv, dh, ring_mask);
         }
     }
     return 0;
@@ -2163,7 +2883,9 @@ int rad_llm_gqa_decode_tq_multi(
     int n_head, int n_head_kv, int dh, int swa_window, float softcap, int bits
 ) {
     if (b <= 0 || b > 256 || (dh != 64 && dh != 128 && dh != 256)) return -1;
-    if (dh == 256 && b <= 16) {
+    rad_rocm_invalidate_xi8(out);
+    int ring_mask = rad_rocm_kv_ring_mask(k_ptrs[0]);
+    if (ring_mask == 0 && dh == 256 && b <= 16) {
         int n_splits = (b <= 4) ? 64 : ((b <= 8) ? 32 : 16);
         size_t need_ml = (size_t)b * (size_t)n_head * (size_t)n_splits;
         size_t need_o = need_ml * 256u;
@@ -2183,13 +2905,13 @@ int rad_llm_gqa_decode_tq_multi(
         const float* qu = q + (size_t)u0 * stride;
         float* ou = out + (size_t)u0 * stride;
         if (bits == 3) {
-            if (dh == 64) rad_llm_gqa_decode_tq_multi_k<2, 3><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap);
-            else if (dh == 128) rad_llm_gqa_decode_tq_multi_k<4, 3><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap);
-            else rad_llm_gqa_decode_tq_multi_k<8, 3><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap);
+            if (dh == 64) rad_llm_gqa_decode_tq_multi_k<2, 3><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap, ring_mask);
+            else if (dh == 128) rad_llm_gqa_decode_tq_multi_k<4, 3><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap, ring_mask);
+            else rad_llm_gqa_decode_tq_multi_k<8, 3><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap, ring_mask);
         } else {
-            if (dh == 64) rad_llm_gqa_decode_tq_multi_k<2, 4><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap);
-            else if (dh == 128) rad_llm_gqa_decode_tq_multi_k<4, 4><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap);
-            else rad_llm_gqa_decode_tq_multi_k<8, 4><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap);
+            if (dh == 64) rad_llm_gqa_decode_tq_multi_k<2, 4><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap, ring_mask);
+            else if (dh == 128) rad_llm_gqa_decode_tq_multi_k<4, 4><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap, ring_mask);
+            else rad_llm_gqa_decode_tq_multi_k<8, 4><<<g, 128, 0, s>>>(qu, kp, vp, ou, d_kv_pos + u0, cnt, n_head, n_head_kv, dh, swa_window, softcap, ring_mask);
         }
     }
     return 0;
@@ -2206,6 +2928,7 @@ struct TqMultiStoreArgs16 {
     const int* d_len;
     int off[16];
     int len[16];
+    int ring_mask;
 };
 
 struct TqMultiGqaArgs16 {
@@ -2218,6 +2941,7 @@ struct TqMultiGqaArgs16 {
     int off[16];
     int len[16];
     int pos0[16];
+    int ring_mask;
 };
 
 template <int DL, int BITS>
@@ -2238,11 +2962,12 @@ __global__ void rad_llm_tq_store_kv_multi_dev_k(
     int g_idx = uoff + t;
     int pos = d_kv_pos[g_idx];
     if (pos < 0) return;
+    int slot = args.ring_mask ? (pos & args.ring_mask) : pos;
     uint32_t* kbase = args.d_kc ? args.d_kc[u] : args.kc[u];
     uint32_t* vbase = args.d_vc ? args.d_vc[u] : args.vc[u];
     size_t in_off = ((size_t)g_idx * n_head_kv + kh) * dh;
-    uint32_t* kdst = kbase + ((size_t)pos * n_head_kv + kh) * tq_k_words(dh, BITS);
-    uint32_t* vdst = vbase + ((size_t)pos * n_head_kv + kh) * tq_v_words(dh, BITS);
+    uint32_t* kdst = kbase + ((size_t)slot * n_head_kv + kh) * tq_k_words(dh, BITS);
+    uint32_t* vdst = vbase + ((size_t)slot * n_head_kv + kh) * tq_v_words(dh, BITS);
     tq_store_kv_body<DL, BITS>(k_in + in_off, v_in + in_off, kdst, vdst, threadIdx.x, dh);
 }
 
@@ -2268,6 +2993,7 @@ __global__ __launch_bounds__(256, 2) void rad_llm_gqa_batch_tq_splitk_wmma_dh256
     int pos0 = use_dpos ? d_kv_pos[uoff] : args.pos0[u];
     const uint32_t* k_tq = args.d_kc ? args.d_kc[u] : args.kc[u];
     const uint32_t* v_tq = args.d_vc ? args.d_vc[u] : args.vc[u];
+    int ring_mask = args.ring_mask;
     const float* q_u = q + (size_t)uoff * (size_t)n_head * 256u;
 
     int gqa = n_head / n_head_kv;
@@ -2404,7 +3130,8 @@ __global__ __launch_bounds__(256, 2) void rad_llm_gqa_batch_tq_splitk_wmma_dh256
             int tk = wid + sub * 8;
             if (tk < n_kv) {
                 int ks = k_base + tk;
-                const uint32_t* kp = k_tq + ((size_t)ks * n_head_kv + kh) * kw;
+                int slot = ring_mask ? (ks & ring_mask) : ks;
+                const uint32_t* kp = k_tq + ((size_t)slot * n_head_kv + kh) * kw;
                 uint32_t raw0 = (lane < kw) ? kp[lane] : 0u;
                 uint32_t raw1 = (lane + 32 < kw) ? kp[lane + 32] : 0u;
                 uint32_t kh_u = __shfl(raw0, 0, 32);
@@ -2505,7 +3232,8 @@ __global__ __launch_bounds__(256, 2) void rad_llm_gqa_batch_tq_splitk_wmma_dh256
                 int tk = wid + sub * 8;
                 if (tk < n_kv && ((vneed >> tk) & 1u)) {
                     int ks = k_base + tk;
-                    const uint32_t* vp = v_tq + ((size_t)ks * n_head_kv + kh) * vw;
+                    int slot = ring_mask ? (ks & ring_mask) : ks;
+                    const uint32_t* vp = v_tq + ((size_t)slot * n_head_kv + kh) * vw;
                     uint32_t vr0 = (lane < vw) ? vp[lane] : 0u;
                     uint32_t vr1 = (lane + 32 < vw) ? vp[lane + 32] : 0u;
                     uint32_t vh_u = __shfl(vr0, 0, 32);
@@ -2672,6 +3400,7 @@ int rad_llm_tq_store_kv_multi_dev(
     for (int u0 = 0; u0 < nu; u0 += 16) {
         int cnt = (nu - u0 > 16) ? 16 : (nu - u0);
         TqMultiStoreArgs16 args{};
+        args.ring_mask = rad_rocm_kv_ring_mask(dp ? (const void*)k_ptrs : (const void*)k_ptrs[u0]);
         if (dp) {
             args.d_kc = k_ptrs + u0;
             args.d_vc = v_ptrs + u0;
@@ -2725,6 +3454,7 @@ int rad_llm_gqa_batch_tq_dpos_multi(
         }
     }
     if (total_b <= 0) return 1;
+    rad_rocm_invalidate_xi8(out);
     int gqa = n_head / n_head_kv;
     int ny = (gqa * max_ku + 31) / 32;
     int n_splits = (nu >= 4) ? 8 : ((max_ku <= 8 && total_b <= 64) ? 16 : 8);
@@ -2739,6 +3469,7 @@ int rad_llm_gqa_batch_tq_dpos_multi(
     for (int u0 = 0; u0 < nu; u0 += 16) {
         int cnt = (nu - u0 > 16) ? 16 : (nu - u0);
         TqMultiGqaArgs16 args{};
+        args.ring_mask = rad_rocm_kv_ring_mask(dp ? (const void*)kc_ptrs : (const void*)kc_ptrs[u0]);
         if (dp) {
             args.d_kc = kc_ptrs + u0;
             args.d_vc = vc_ptrs + u0;

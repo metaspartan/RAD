@@ -85,6 +85,7 @@ pub struct StdTreeState {
 
 impl Drop for StdTreeState {
     fn drop(&mut self) {
+        StandardLlm::unregister_kv_ring_range(self.d_multi_ptrs.ptr, self.d_multi_ptrs.len);
         if !self.draft_done_ev.is_null() {
             unsafe { let _ = rad_hip::hipEventDestroy(self.draft_done_ev); }
             self.draft_done_ev = std::ptr::null_mut();
@@ -390,7 +391,21 @@ impl StandardLlm {
             d_cur_offs: dev_alloc(256 * 4)?,
             d_cur_lens: dev_alloc(256 * 4)?,
             d_verify_meta: dev_alloc(512 * 4)?,
-            d_multi_ptrs: dev_alloc((self.layers.len() * 64 + self.ple.as_ref().map(|p| p.layers.len()).unwrap_or(0) * 16 + 16).max(64) * 8)?,
+            d_multi_ptrs: {
+                let buf = dev_alloc((self.layers.len() * 64 + self.ple.as_ref().map(|p| p.layers.len()).unwrap_or(0) * 16 + 16).max(64) * 8)?;
+                let swa_ring = self.swa_ring_cap();
+                if swa_ring > 0 && swa_ring < self.max_ctx {
+                    let base = buf.ptr as *mut u64;
+                    for li in 0..self.layers.len() {
+                        if self.cfg.layer_is_swa.get(self.layer_offset + li).copied().unwrap_or(false) {
+                            let k_slot_ptr = unsafe { base.add(li * 64) as *mut core::ffi::c_void };
+                            let v_slot_ptr = unsafe { base.add(li * 64 + 16) as *mut core::ffi::c_void };
+                            Self::register_kv_ring(k_slot_ptr, v_slot_ptr, swa_ring);
+                        }
+                    }
+                }
+                buf
+            },
             d_multi_ptrs_seqs: Vec::new(),
             sc_saved,
             last_pos0: 0,
@@ -1804,6 +1819,32 @@ impl StandardLlm {
                                 );
                             }
                         } else if qsa_tree_ready && self.qsa.as_ref().map(|qsa| qsa.run_sparse_f16_ctx(s, self.q_buf.ptr as *const f32, self.kv[kv_idx].k.ptr as *const u16, self.kv[kv_idx].v.ptr as *const u16, d_anc_ptr, self.attn_out.ptr as *mut f32, d_p0_tree, pos0 as i32, b, self.cfg.n_head as i32, self.cfg.n_head_kv as i32, self.cfg.head_dim as i32, self.max_ctx, self.cfg.attn_logit_softcap, true)).unwrap_or(false) {
+                        } else if is_swa && self.swa_ring_cap() > 0 && self.swa_ring_cap() < self.max_ctx {
+                            let kc_one = [self.kv[kv_idx].k.ptr as *const u16];
+                            let vc_one = [self.kv[kv_idx].v.ptr as *const u16];
+                            let off_one = [0i32];
+                            let len_one = [b as i32];
+                            let p0_one = [pos0 as i32];
+                            ops_ext::rad_llm_gqa_tree_dpos_multi(
+                                s,
+                                self.q_buf.ptr as *const f32,
+                                kc_one.as_ptr(),
+                                vc_one.as_ptr(),
+                                off_one.as_ptr(),
+                                len_one.as_ptr(),
+                                p0_one.as_ptr(),
+                                d_anc_ptr,
+                                self.attn_out.ptr as *mut f32,
+                                d_kv_pos_p,
+                                1,
+                                b as i32,
+                                self.cfg.n_head as i32,
+                                self.cfg.n_head_kv as i32,
+                                self.cfg.head_dim as i32,
+                                layer_swa,
+                                self.cfg.attn_logit_softcap,
+                                if use_dpos { 1 } else { 0 },
+                            );
                         } else if use_dpos {
                             ops_ext::rad_llm_gqa_tree_dpos(
                                 s,
@@ -2424,6 +2465,7 @@ impl StandardLlm {
             )
         };
         let global_li = self.layer_offset + layer_idx;
+        let max_ctx = self.layer_kv_cap(global_li, max_ctx);
         let is_swa = self.cfg.layer_is_swa.get(global_li).copied().unwrap_or(false);
         let swa_window = if is_swa { self.cfg.swa_window as i32 } else { 0 };
         let no_rope = self.cfg.layer_no_rope.get(global_li).copied().unwrap_or(false);

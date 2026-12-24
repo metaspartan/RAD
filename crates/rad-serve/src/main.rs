@@ -968,7 +968,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         } else {
             resolve_sibling(&model, &["tokenizer.json", "tokenizer-compat/tokenizer.json", "tiktoken.model"])
         };
-        if tokenizer.is_none() && model.ends_with(".gguf") {
+        if tokenizer.is_none() && (model.ends_with(".gguf") || rad_core::weights::radfile::is_rad_file(Path::new(&model))) {
             tokenizer = Some(model.clone());
         } else if tokenizer.is_none() && Path::new(&model).is_dir() {
             if let Ok(rd) = std::fs::read_dir(&model) {
@@ -977,7 +977,7 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
                     .map(|e| e.path())
                     .filter(|p| {
                         p.is_file()
-                            && p.extension().and_then(|s| s.to_str()) == Some("gguf")
+                            && matches!(p.extension().and_then(|s| s.to_str()), Some("gguf") | Some("rad"))
                             && !p
                                 .file_name()
                                 .and_then(|s| s.to_str())
@@ -1063,6 +1063,15 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     }
     if dspark.is_none() {
         dspark = resolve_sibling(&model, &["dspark-Inkling-2-Mini-Q8_0.gguf", "dspark.gguf"]);
+    }
+    if mmproj.is_none() {
+        if rad_core::weights::radfile::is_rad_file(Path::new(&model)) {
+            if let Ok(r) = rad_core::weights::radfile::RadFile::open(Path::new(&model)) {
+                if r.has_vision() {
+                    mmproj = Some(model.clone());
+                }
+            }
+        }
     }
     if mmproj.is_none() {
         mmproj = resolve_sibling(&model, &["mmproj-F16.gguf", "mmproj.gguf", "../mmproj-F16.gguf", "../mmproj.gguf"]);
@@ -1325,7 +1334,9 @@ fn resolve_gpu_ids(gpus_arg: &str) -> anyhow::Result<(Vec<i32>, usize)> {
 }
 
 pub(crate) fn load_tokenizer_auto(path: &str) -> anyhow::Result<Tokenizer> {
-    let mut tok = if path.ends_with(".gguf") {
+    let mut tok = if rad_core::weights::radfile::is_rad_file(Path::new(path)) {
+        rad_core::weights::radfile::load_tokenizer_from_rad(Path::new(path))?
+    } else if path.ends_with(".gguf") {
         rad_image::load_tokenizer_from_gguf(Path::new(path))?
     } else if path.ends_with(".model") || path.ends_with(".tiktoken") {
         rad_image::load_tokenizer_from_tiktoken(Path::new(path))?
@@ -1360,7 +1371,7 @@ fn resolve_llm_model_file(raw: &Path) -> std::path::PathBuf {
                 return false;
             }
             let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-            n.ends_with(".gguf")
+            (n.ends_with(".gguf") || n.ends_with(".rad"))
                 && !n.contains("mmproj")
                 && !n.contains("dflash")
                 && !n.contains("ubtree")
@@ -1413,6 +1424,13 @@ fn find_colocated_dflash_gguf(base: &Path) -> Option<std::path::PathBuf> {
 }
 
 fn auto_detect_llm_drafter(model_path: &Path, models_dir: Option<&Path>) -> Option<String> {
+    if rad_core::weights::radfile::is_rad_file(model_path) {
+        if let Ok(r) = rad_core::weights::radfile::RadFile::open(model_path) {
+            if r.has_dflash() {
+                return Some(format!("dstreamer:{}", model_path.to_string_lossy()));
+            }
+        }
+    }
     let base = if model_path.is_dir() { model_path } else { model_path.parent()? };
     if base.join("dstreamer").is_dir() {
         return Some(format!("dstreamer:{}", base.join("dstreamer").to_string_lossy()));
@@ -1494,6 +1512,13 @@ fn auto_detect_llm_drafter(model_path: &Path, models_dir: Option<&Path>) -> Opti
 }
 
 fn auto_detect_llm_mmproj(model_path: &Path) -> Option<String> {
+    if rad_core::weights::radfile::is_rad_file(model_path) {
+        if let Ok(r) = rad_core::weights::radfile::RadFile::open(model_path) {
+            if r.has_vision() {
+                return Some(model_path.to_string_lossy().into_owned());
+            }
+        }
+    }
     let base = if model_path.is_dir() { model_path } else { model_path.parent()? };
     let rd = std::fs::read_dir(base).ok()?;
     let mut hits: Vec<std::path::PathBuf> = rd
@@ -1533,6 +1558,9 @@ fn load_llm_tokenizer_for_path(resolved: &Path) -> anyhow::Result<Arc<Tokenizer>
                 return Ok(Arc::new(t));
             }
         }
+    }
+    if resolved.is_file() && rad_core::weights::radfile::is_rad_file(resolved) {
+        return Ok(Arc::new(rad_core::weights::radfile::load_tokenizer_from_rad(resolved)?));
     }
     if resolved.is_file() && resolved.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("gguf")).unwrap_or(false) {
         return Ok(Arc::new(rad_image::load_tokenizer_from_gguf(resolved)?));
@@ -2513,7 +2541,9 @@ async fn async_main() -> anyhow::Result<()> {
     } else {
         fallback_tok_path.unwrap_or(tok_path.clone())
     };
-    let tokenizer = Arc::new(if eff_tok_path.ends_with(".gguf") && Path::new(&eff_tok_path).is_file() {
+    let tokenizer = Arc::new(if rad_core::weights::radfile::is_rad_file(Path::new(&eff_tok_path)) {
+        rad_core::weights::radfile::load_tokenizer_from_rad(Path::new(&eff_tok_path))?
+    } else if eff_tok_path.ends_with(".gguf") && Path::new(&eff_tok_path).is_file() {
         rad_image::load_tokenizer_from_gguf(Path::new(&eff_tok_path))?
     } else if Path::new(&eff_tok_path).is_file() {
         Tokenizer::from_file(&eff_tok_path).map_err(|e| anyhow::anyhow!("tokenizer {eff_tok_path}: {e}"))?
@@ -2715,14 +2745,6 @@ async fn async_main() -> anyhow::Result<()> {
                 let vg = vocab_grammar
                     .get_or_insert_with(|| Arc::new(grammar::VocabGrammarTable::build(&tokenizer, engine.cfg.vocab_size)))
                     .clone();
-                let warm_n = if engine.max_batch >= 4096 && engine.max_ctx > 4100 { 4096usize } else { 256usize };
-                if engine.max_batch >= 256 && engine.max_ctx > warm_n + 24 && !cfg!(target_os = "macos") && tp_coord.is_none() {
-                    let warm_toks = vec![1i32; warm_n];
-                    if let Ok(t0) = engine.prefill(&warm_toks) {
-                        let _ = engine.step(t0);
-                        engine.reset();
-                    }
-                }
                 let worker_prefill_chunk = opts.prefill_chunk_size;
                 let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
                 std::thread::spawn(move || {

@@ -217,6 +217,17 @@ impl StandardLlm {
         n_rows: usize,
         sample_cfg: Option<(f32, i32, f32, f32, u64)>,
     ) -> Result<Option<Vec<i32>>> {
+        self.try_lm_head_screen_sample_rows_sub(hidden_f32, n_rows, 0, 0, sample_cfg)
+    }
+
+    pub fn try_lm_head_screen_sample_rows_sub(
+        &mut self,
+        hidden_f32: *const f32,
+        n_rows: usize,
+        use_subset: i32,
+        n_sub: usize,
+        sample_cfg: Option<(f32, i32, f32, f32, u64)>,
+    ) -> Result<Option<Vec<i32>>> {
         if !self.can_screen_lm_head(n_rows) {
             return Ok(None);
         }
@@ -244,8 +255,8 @@ impl StandardLlm {
                 self.cfg.vocab_size as i32,
                 self.cfg.n_embd as i32,
                 n_rows as i32,
-                0,
-                0,
+                use_subset,
+                n_sub as i32,
                 self.cfg.final_logit_softcap,
                 temp,
                 top_k,

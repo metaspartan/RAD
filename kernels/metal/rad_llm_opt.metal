@@ -758,6 +758,34 @@ kernel void mtl_gemv_f16_b1_1row(
     }
 }
 
+static inline float qwen4_lane_sum4(float a0, float a1, float a2, float a3, uint lane) {
+    bool o1 = (lane & 1u) != 0u;
+    float s01 = (o1 ? a1 : a0) + simd_shuffle_xor(o1 ? a0 : a1, 1u);
+    float s23 = (o1 ? a3 : a2) + simd_shuffle_xor(o1 ? a2 : a3, 1u);
+    bool o2 = (lane & 2u) != 0u;
+    float s = (o2 ? s23 : s01) + simd_shuffle_xor(o2 ? s01 : s23, 2u);
+    s += simd_shuffle_xor(s, 4u);
+    s += simd_shuffle_xor(s, 8u);
+    s += simd_shuffle_xor(s, 16u);
+    return s;
+}
+
+static inline float qwen4_lane_sum8(float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7, uint lane) {
+    bool o1 = (lane & 1u) != 0u;
+    float s01 = (o1 ? a1 : a0) + simd_shuffle_xor(o1 ? a0 : a1, 1u);
+    float s23 = (o1 ? a3 : a2) + simd_shuffle_xor(o1 ? a2 : a3, 1u);
+    float s45 = (o1 ? a5 : a4) + simd_shuffle_xor(o1 ? a4 : a5, 1u);
+    float s67 = (o1 ? a7 : a6) + simd_shuffle_xor(o1 ? a6 : a7, 1u);
+    bool o2 = (lane & 2u) != 0u;
+    float s03 = (o2 ? s23 : s01) + simd_shuffle_xor(o2 ? s01 : s23, 2u);
+    float s47 = (o2 ? s67 : s45) + simd_shuffle_xor(o2 ? s45 : s67, 2u);
+    bool o4 = (lane & 4u) != 0u;
+    float s = (o4 ? s47 : s03) + simd_shuffle_xor(o4 ? s03 : s47, 4u);
+    s += simd_shuffle_xor(s, 8u);
+    s += simd_shuffle_xor(s, 16u);
+    return s;
+}
+
 kernel void mtl_gemv_f16_b4(
     const device half* W [[buffer(0)]],
     const device float* X [[buffer(1)]],
@@ -785,16 +813,10 @@ kernel void mtl_gemv_f16_b4(
         if (b_cnt > 2) a2 += dot(wf, x2[j]);
         if (b_cnt > 3) a3 += dot(wf, x3[j]);
     }
-    a0 = simd_sum(a0);
-    a1 = simd_sum(a1);
-    if (b_cnt > 2) a2 = simd_sum(a2);
-    if (b_cnt > 3) a3 = simd_sum(a3);
+    float ls = qwen4_lane_sum4(a0, a1, a2, a3, lane);
     threadgroup float sm[4][4];
-    if (lane == 0u) {
-        sm[0][sg] = a0;
-        sm[1][sg] = a1;
-        if (b_cnt > 2) sm[2][sg] = a2;
-        if (b_cnt > 3) sm[3][sg] = a3;
+    if (int(lane) < b_cnt) {
+        sm[lane][sg] = ls;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (int(tid) < b_cnt) {
@@ -838,16 +860,10 @@ kernel void mtl_gemv_f16_pair_b4(
         if (b_cnt > 2) a2 += dot(wf, x2[j]);
         if (b_cnt > 3) a3 += dot(wf, x3[j]);
     }
-    a0 = simd_sum(a0);
-    a1 = simd_sum(a1);
-    if (b_cnt > 2) a2 = simd_sum(a2);
-    if (b_cnt > 3) a3 = simd_sum(a3);
+    float ls = qwen4_lane_sum4(a0, a1, a2, a3, lane);
     threadgroup float sm[4][4];
-    if (lane == 0u) {
-        sm[0][sg] = a0;
-        sm[1][sg] = a1;
-        if (b_cnt > 2) sm[2][sg] = a2;
-        if (b_cnt > 3) sm[3][sg] = a3;
+    if (int(lane) < b_cnt) {
+        sm[lane][sg] = ls;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (int(tid) < b_cnt) {

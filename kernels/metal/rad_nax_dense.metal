@@ -821,7 +821,7 @@ kernel void mtl_nax_gemm_q8_0_tp_f16_pf(
     uint gy = uint((p.B + 63) >> 6);
     uint at = tgid.y * 16u + tgid.x;
     if (at >= gx * gy) return;
-    uint2 tile = nax_f16_walk16(at, gx, gy);
+    uint2 tile = nax_f16_band2(at, gx, gy);
     int m_sg = int(sg >> 1);
     int n_sg = int(sg & 1);
     int m0 = int(tile.y) * 64 + m_sg * 32;

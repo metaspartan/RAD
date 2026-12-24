@@ -745,12 +745,9 @@ kernel void mtl_nax_router_b8_f16(
             }
         }
     }
-    #pragma unroll
-    for (int m = 0; m < 8; ++m) {
-        if (m < b_cnt) {
-            float s = simd_sum(acc[m]);
-            if (lane == 0u) Y[ulong(m) * ulong(p.n) + ulong(row)] = s;
-        }
+    float ls = qwen4_nax_lane_sum8(acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7], uint(lane));
+    if (int(lane) < b_cnt) {
+        Y[ulong(lane) * ulong(p.n) + ulong(row)] = ls;
     }
 }
 
@@ -1262,15 +1259,15 @@ kernel void mtl_nax_loop_ctrl_down_1_f16(
         ac += dot(float4(wr[i]), cv);
         am += dot(float4(wr[n4 + i]), mv);
     }
-    sc = simd_sum(sc); sm = simd_sum(sm); ac = simd_sum(ac); am = simd_sum(am);
-    threadgroup float rc[4], rm[4], ra[4], rb[4];
-    if (lane == 0u) { rc[wid] = sc; rm[wid] = sm; ra[wid] = ac; rb[wid] = am; }
+    float ls = qwen4_nax_lane_sum4(sc, sm, ac, am, lane);
+    threadgroup float red[4][4];
+    if (lane < 4u) red[lane][wid] = ls;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
-        float tc = (rc[0] + rc[1]) + (rc[2] + rc[3]);
-        float tm = (rm[0] + rm[1]) + (rm[2] + rm[3]);
-        float ta = (ra[0] + ra[1]) + (ra[2] + ra[3]);
-        float tb = (rb[0] + rb[1]) + (rb[2] + rb[3]);
+        float tc = (red[0][0] + red[0][1]) + (red[0][2] + red[0][3]);
+        float tm = (red[1][0] + red[1][1]) + (red[1][2] + red[1][3]);
+        float ta = (red[2][0] + red[2][1]) + (red[2][2] + red[2][3]);
+        float tb = (red[3][0] + red[3][1]) + (red[3][2] + red[3][3]);
         h_out[rr] = ta * rsqrt(tc / float(p.n_embd) + 1e-6f) + tb * rsqrt(tm / float(p.n_embd) + 1e-6f);
     }
 }
@@ -1308,15 +1305,15 @@ kernel void mtl_nax_loop_ctrl_down_3_f16_b1(
         ac += dot(float4(wr[i]), cv);
         am += dot(float4(wr[n4 + i]), mv);
     }
-    sc = simd_sum(sc); sm = simd_sum(sm); ac = simd_sum(ac); am = simd_sum(am);
-    threadgroup float rc[4], rm[4], ra[4], rb[4];
-    if (lane == 0u) { rc[wid] = sc; rm[wid] = sm; ra[wid] = ac; rb[wid] = am; }
+    float ls = qwen4_nax_lane_sum4(sc, sm, ac, am, lane);
+    threadgroup float red[4][4];
+    if (lane < 4u) red[lane][wid] = ls;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
-        float tc = (rc[0] + rc[1]) + (rc[2] + rc[3]);
-        float tm = (rm[0] + rm[1]) + (rm[2] + rm[3]);
-        float ta = (ra[0] + ra[1]) + (ra[2] + ra[3]);
-        float tb = (rb[0] + rb[1]) + (rb[2] + rb[3]);
+        float tc = (red[0][0] + red[0][1]) + (red[0][2] + red[0][3]);
+        float tm = (red[1][0] + red[1][1]) + (red[1][2] + red[1][3]);
+        float ta = (red[2][0] + red[2][1]) + (red[2][2] + red[2][3]);
+        float tb = (red[3][0] + red[3][1]) + (red[3][2] + red[3][3]);
         h_out[ulong(q) * ulong(p.rank) + ulong(rr)] = ta * rsqrt(tc / float(p.n_embd) + 1e-6f) + tb * rsqrt(tm / float(p.n_embd) + 1e-6f);
     }
 }

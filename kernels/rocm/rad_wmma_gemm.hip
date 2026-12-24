@@ -6424,7 +6424,7 @@ extern "C" int rad_gemm_q4_0_wmma(hipStream_t s, const uint8_t* W, const void* X
     static int w8a8_min_b = -1;
     if (w8a8_min_b < 0) {
         const char* ev = getenv("RAD_W8A8_MIN_B");
-        w8a8_min_b = (ev && ev[0]) ? atoi(ev) : 65;
+        w8a8_min_b = (ev && ev[0]) ? atoi(ev) : 9;
     }
     if (B >= w8a8_min_b && (k & 31) == 0 && (n & 31) == 0 && rad_rocm_gemm_q4_w8a8(s, W, Xq, Y, n, k, B)) {
         return 0;

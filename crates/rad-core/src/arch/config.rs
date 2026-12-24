@@ -136,6 +136,7 @@ impl LlmConfig {
     pub fn detect(src: &WeightSource) -> Result<Self> {
         match src {
             WeightSource::Gguf(g, _, _) => Self::from_gguf(g),
+            WeightSource::Rad(r, _, _) => Self::from_radfile(r),
             WeightSource::Safetensors { st, config, .. } => Self::from_hf(src, st, config),
         }
     }
@@ -1091,6 +1092,672 @@ impl LlmConfig {
             n_nextn_layers,
             layer_prefix,
             weight_prefix,
+        })
+    }
+
+    pub fn from_radfile(r: &crate::weights::radfile::RadFile) -> Result<Self> {
+        let arch_raw = if !r.header.arch_id.is_empty() {
+            r.header.arch_id.as_str()
+        } else {
+            r.kv_str_first(&[
+                "general.architecture",
+                "text_config.model_type",
+                "model_type",
+            ])
+            .unwrap_or("llama")
+        };
+        let arch_name = arch_raw.to_ascii_lowercase();
+        let arch = Self::map_arch(&arch_name);
+
+        let n_layer = r
+            .kv_int_first(&[
+                "n_layers",
+                "text_config.num_hidden_layers",
+                "num_hidden_layers",
+                &format!("{arch_name}.block_count"),
+            ])
+            .map(|v| v as usize)
+            .unwrap_or_else(|| {
+                let mut mx = 0usize;
+                for e in &r.entries {
+                    if let Some(rest) = e.name.strip_prefix("blk.") {
+                        if let Some(dot) = rest.find('.') {
+                            if let Ok(idx) = rest[..dot].parse::<usize>() {
+                                mx = mx.max(idx + 1);
+                            }
+                        }
+                    }
+                }
+                mx.max(1)
+            });
+
+        let n_embd = r
+            .kv_int_first(&[
+                "n_embd",
+                "text_config.hidden_size",
+                "hidden_size",
+                &format!("{arch_name}.embedding_length"),
+            ])
+            .unwrap_or(2048) as usize;
+
+        let n_ff = r
+            .kv_int_first(&[
+                "n_ff",
+                "text_config.intermediate_size",
+                "intermediate_size",
+                "text_config.moe_intermediate_size",
+                "moe_intermediate_size",
+                &format!("{arch_name}.feed_forward_length"),
+            ])
+            .unwrap_or((n_embd * 3) as i64) as usize;
+
+        let n_head = r
+            .kv_int_first(&[
+                "n_head",
+                "text_config.num_attention_heads",
+                "num_attention_heads",
+                &format!("{arch_name}.attention.head_count"),
+            ])
+            .unwrap_or(16) as usize;
+
+        let n_head_kv = r
+            .kv_int_first(&[
+                "n_head_kv",
+                "text_config.num_key_value_heads",
+                "num_key_value_heads",
+                &format!("{arch_name}.attention.head_count_kv"),
+            ])
+            .unwrap_or(n_head as i64) as usize;
+
+        let head_dim = r
+            .kv_int_first(&[
+                "head_dim",
+                "text_config.head_dim",
+                &format!("{arch_name}.attention.key_length"),
+            ])
+            .map(|v| v as usize)
+            .unwrap_or_else(|| if n_head > 0 { n_embd / n_head } else { 128 });
+
+        let vocab_size = r
+            .kv_int_first(&["n_vocab", "text_config.vocab_size", "vocab_size"])
+            .map(|v| v as usize)
+            .or_else(|| r.vocab.as_ref().map(|v| v.tokens.len()))
+            .or_else(|| r.entry("token_embd.weight").and_then(|e| e.shape.first().copied()))
+            .unwrap_or(32000);
+
+        let partial_rotary = r
+            .kv_f64_first(&[
+                "rope_parameters.partial_rotary_factor",
+                "text_config.rope_parameters.partial_rotary_factor",
+                "partial_rotary_factor",
+                "text_config.partial_rotary_factor",
+            ])
+            .unwrap_or(1.0);
+        let rope_dim = r
+            .kv_int_first(&[
+                "rope_dim",
+                "rope.dimension_count",
+                &format!("{arch_name}.rope.dimension_count"),
+            ])
+            .map(|v| v as usize)
+            .unwrap_or_else(|| {
+                let d = ((head_dim as f64) * partial_rotary).round() as usize;
+                if d > 0 && d <= head_dim { d } else { head_dim }
+            });
+        let rope_dim_full = r
+            .kv_int_first(&[
+                "rope_dim_full",
+                "rope_parameters.full_attention.head_dim",
+                "text_config.rope_parameters.full_attention.head_dim",
+            ])
+            .map(|v| v as usize)
+            .unwrap_or(rope_dim);
+        let rope_full_head_split = arch == ArchKind::Gemma || arch == ArchKind::MuseGlimmer;
+
+        let rope_theta = r
+            .kv_f64_first(&[
+                "rope_theta",
+                "rope_parameters.full_attention.rope_theta",
+                "text_config.rope_parameters.full_attention.rope_theta",
+                "rope_parameters.rope_theta",
+                "text_config.rope_parameters.rope_theta",
+                "text_config.rope_theta",
+                &format!("{arch_name}.rope.freq_base"),
+            ])
+            .unwrap_or(1_000_000.0) as f32;
+
+        let rope_theta_local = r
+            .kv_f64_first(&[
+                "rope_theta_local",
+                "rope_parameters.sliding_attention.rope_theta",
+                "text_config.rope_parameters.sliding_attention.rope_theta",
+                "rope_local_base_freq",
+                "text_config.rope_local_base_freq",
+            ])
+            .unwrap_or(rope_theta as f64) as f32;
+
+        let rms_eps = r
+            .kv_f64_first(&[
+                "rms_eps",
+                "rms_norm_eps",
+                "text_config.rms_norm_eps",
+                &format!("{arch_name}.attention.layer_norm_rms_epsilon"),
+            ])
+            .unwrap_or(1e-6) as f32;
+
+        let post_norm_eps = r
+            .kv_f64_first(&["post_norm_eps", "text_config.post_norm_eps"])
+            .unwrap_or(rms_eps as f64) as f32;
+
+        let norm_weight_offset = if arch == ArchKind::Gemma { 1.0 } else { 0.0 };
+
+        let embd_scale = if arch == ArchKind::Gemma {
+            (n_embd as f32).sqrt()
+        } else {
+            r.kv_f64_first(&["embedding_multiplier", "text_config.embedding_multiplier"])
+                .unwrap_or(1.0) as f32
+        };
+
+        let logit_scale = r
+            .kv_f64_first(&[
+                "output_multiplier",
+                "text_config.output_multiplier",
+                "logit_scale",
+                "text_config.logit_scale",
+            ])
+            .unwrap_or(1.0) as f32;
+
+        let qk_scale_factor = r
+            .kv_f64_first(&["qk_scale_factor", "text_config.qk_scale_factor"])
+            .unwrap_or(1.0) as f32;
+
+        let hidden_act = r
+            .kv_str_first(&[
+                "hidden_act",
+                "hidden_activation",
+                "text_config.hidden_act",
+                "text_config.hidden_activation",
+            ])
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let act_kind = if arch == ArchKind::Gemma || hidden_act.contains("gelu") {
+            ActKind::GeGlu
+        } else if hidden_act.contains("situ") {
+            ActKind::Situ
+        } else if hidden_act.contains("relu2") || hidden_act.contains("squared_relu") {
+            ActKind::SquaredReluClamped
+        } else {
+            ActKind::SwiGlu
+        };
+
+        let has_qk_norm = arch == ArchKind::MuseGlimmer
+            || r.has_tensor("blk.0.attn_q_norm.weight")
+            || (n_layer > 1 && r.has_tensor(&format!("blk.{}.attn_q_norm.weight", n_layer - 1)));
+        let has_post_attn_norm = arch == ArchKind::MuseGlimmer
+            || arch == ArchKind::Gemma
+            || r.has_tensor("blk.0.post_attention_norm.weight")
+            || r.has_tensor("blk.0.attn_post.weight");
+        let has_post_ffn_norm = arch == ArchKind::MuseGlimmer
+            || arch == ArchKind::Gemma
+            || r.has_tensor("blk.0.post_ffw_norm.weight")
+            || r.has_tensor("blk.0.ffn_post.weight");
+
+        let tie_word_embeddings = r
+            .kv_bool_first(&["tie_word_embeddings", "text_config.tie_word_embeddings"])
+            .unwrap_or_else(|| !r.has_tensor("output.weight"));
+
+        let swa_window = r
+            .kv_int_first(&[
+                "sliding_window",
+                "text_config.sliding_window",
+                &format!("{arch_name}.attention.sliding_window"),
+            ])
+            .unwrap_or(0) as usize;
+
+        let lt_list = r.kv_str_list(&["layer_types", "text_config.layer_types"]);
+        let mut layer_is_swa = vec![false; n_layer];
+        let mut layer_is_linear = vec![false; n_layer];
+        if !lt_list.is_empty() {
+            for (li, s) in lt_list.iter().enumerate().take(n_layer) {
+                let lo = s.to_ascii_lowercase();
+                if lo.contains("sliding") || lo.contains("swa") || lo.contains("local") {
+                    layer_is_swa[li] = true;
+                }
+                if lo.contains("linear") || lo.contains("gdn") || lo.contains("kda") || lo.contains("ssm") {
+                    layer_is_linear[li] = true;
+                }
+            }
+        } else {
+            let full_int = r
+                .kv_int_first(&[
+                    "full_attention_interval",
+                    "text_config.full_attention_interval",
+                    "qwen4exp.full_attention_interval",
+                ])
+                .unwrap_or(0) as usize;
+            if full_int > 1 {
+                let is_gdn_family = matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe | ArchKind::Qwen3 | ArchKind::Qwen3Moe)
+                    || r.has_tensor("blk.0.ssm_conv1d.weight");
+                for li in 0..n_layer {
+                    if ((li + 1) % full_int) != 0 {
+                        if is_gdn_family {
+                            layer_is_linear[li] = true;
+                        } else if swa_window > 0 {
+                            layer_is_swa[li] = true;
+                        }
+                    }
+                }
+            } else {
+                for li in 0..n_layer {
+                    if r.has_tensor(&format!("blk.{li}.ssm_conv1d.weight")) {
+                        layer_is_linear[li] = true;
+                    }
+                }
+            }
+        }
+
+        let mut layer_no_rope = vec![false; n_layer];
+        let lrt_strs = r.kv_str_list(&["layer_rope_theta", "text_config.layer_rope_theta"]);
+        if !lrt_strs.is_empty() {
+            for (li, s) in lrt_strs.iter().enumerate().take(n_layer) {
+                if let Ok(v) = s.parse::<f64>() {
+                    if v == 0.0 {
+                        layer_no_rope[li] = true;
+                    }
+                }
+            }
+        } else if arch == ArchKind::MuseGlimmer {
+            for li in 0..n_layer {
+                layer_no_rope[li] = !layer_is_swa[li];
+            }
+        }
+        let embed_rms_norm = arch == ArchKind::MuseGlimmer;
+
+        let attn_logit_softcap = r
+            .kv_f64_first(&[
+                "attn_logit_softcapping",
+                "text_config.attn_logit_softcapping",
+            ])
+            .unwrap_or(0.0) as f32;
+        let final_logit_softcap = r
+            .kv_f64_first(&[
+                "final_logit_softcapping",
+                "text_config.final_logit_softcapping",
+            ])
+            .unwrap_or(0.0) as f32;
+
+        let n_expert = r
+            .kv_int_first(&[
+                "n_expert",
+                "text_config.num_experts",
+                "num_experts",
+                "text_config.n_routed_experts",
+                "n_routed_experts",
+                "qwen4exp.n_expert",
+            ])
+            .unwrap_or(0) as usize;
+        let n_expert_used = r
+            .kv_int_first(&[
+                "n_expert_used",
+                "text_config.num_experts_per_tok",
+                "num_experts_per_tok",
+                "qwen4exp.n_expert_used",
+            ])
+            .unwrap_or(0) as usize;
+        let n_ff_exp = r
+            .kv_int_first(&[
+                "n_ff_exp",
+                "text_config.moe_intermediate_size",
+                "moe_intermediate_size",
+                "qwen4exp.n_ff_exp",
+            ])
+            .map(|v| v as usize)
+            .unwrap_or(n_ff);
+        let n_shared_expert = r
+            .kv_int_first(&[
+                "n_expert_shared",
+                "text_config.n_shared_experts",
+                "n_shared_experts",
+            ])
+            .map(|v| v as usize)
+            .unwrap_or_else(|| {
+                if r.has_tensor("blk.0.ffn_gate_shexp.weight")
+                    || r.has_tensor("blk.0.ffn_gate_up_shexp.weight")
+                {
+                    1
+                } else {
+                    0
+                }
+            });
+        let n_ff_shared = r
+            .kv_int_first(&[
+                "n_ff_shared",
+                "text_config.shared_expert_intermediate_size",
+                "shared_expert_intermediate_size",
+                "qwen4exp.n_ff_shared",
+            ])
+            .map(|v| v as usize)
+            .unwrap_or_else(|| {
+                if let Ok(sh) = r.tensor_shape("blk.0.ffn_gate_shexp.weight") {
+                    sh[0]
+                } else if n_shared_expert > 0 {
+                    n_ff_exp
+                } else {
+                    0
+                }
+            });
+        let has_shared_expert_gate = r.has_tensor("blk.0.ffn_gate_inp_shexp.weight");
+        let moe_norm_topk = r
+            .kv_bool_first(&["norm_topk_prob", "text_config.norm_topk_prob"])
+            .unwrap_or(matches!(
+                arch,
+                ArchKind::Qwen4Moe | ArchKind::Qwen3Moe | ArchKind::DeepSeek | ArchKind::DeepSeek41
+            ));
+        let moe_sigmoid_router = r
+            .kv_str_first(&["scoring_func", "text_config.scoring_func"])
+            .map(|s| s.eq_ignore_ascii_case("sigmoid"))
+            .unwrap_or(matches!(arch, ArchKind::DeepSeek | ArchKind::DeepSeek41));
+        let moe_router_scale = r
+            .kv_f64_first(&["routed_scaling_factor", "text_config.routed_scaling_factor"])
+            .unwrap_or(1.0) as f32;
+        let first_k_dense_replace = r
+            .kv_int_first(&["first_k_dense_replace", "text_config.first_k_dense_replace"])
+            .unwrap_or(0) as usize;
+        let moe_layer_step = r
+            .kv_int_first(&["decoder_sparse_step", "text_config.decoder_sparse_step"])
+            .unwrap_or(1)
+            .max(1) as usize;
+        let mut layer_is_moe = Vec::new();
+        if n_expert > 0 {
+            layer_is_moe = (0..n_layer)
+                .map(|li| {
+                    r.has_tensor(&format!("blk.{li}.ffn_gate_inp.weight"))
+                        || (li >= first_k_dense_replace && ((li - first_k_dense_replace) % moe_layer_step) == 0)
+                })
+                .collect();
+        }
+
+        let hc_mult = r
+            .kv_int_first(&[
+                "qwen4exp.hc_count",
+                "hc_count",
+                "text_config.hc_count",
+                "text_config.num_hyper_connections",
+                "num_hyper_connections",
+            ])
+            .unwrap_or(1)
+            .max(1) as usize;
+        let hc_low_rank = r
+            .kv_int_first(&[
+                "qwen4exp.hc_lowrank",
+                "hc_lowrank",
+                "text_config.hc_lowrank",
+                "text_config.hc_low_rank",
+            ])
+            .unwrap_or(0) as usize;
+        let hc_sinkhorn_iters = r
+            .kv_int_first(&["qwen4exp.hc_sinkhorn_iters", "hc_sinkhorn_iters"])
+            .unwrap_or(0) as usize;
+        let hc_eps = r
+            .kv_f64_first(&["qwen4exp.hc_eps", "hc_eps"])
+            .unwrap_or(rms_eps as f64) as f32;
+
+        let mut ple_layers: Vec<usize> = r
+            .kv_int_list(&[
+                "qwen4exp.ple_layers",
+                "ple_layers",
+                "text_config.ple_layers",
+            ])
+            .into_iter()
+            .filter_map(|v| usize::try_from(v).ok())
+            .collect();
+        if ple_layers.is_empty() {
+            if let Some(pi) = r.ple_table_info() {
+                ple_layers.push(pi.layer);
+            }
+        }
+        let ple_info = r.ple_table_info();
+        let ple_ngram_size = ple_info
+            .as_ref()
+            .map(|p| p.ngram_size)
+            .unwrap_or_else(|| {
+                r.kv_int_first(&["qwen4exp.ple_ngram", "ple_ngram", "text_config.ple_ngram_size"])
+                    .unwrap_or(0) as usize
+            });
+        let ple_dim = ple_info
+            .as_ref()
+            .map(|p| p.ple_dim)
+            .unwrap_or_else(|| {
+                r.kv_int_first(&["qwen4exp.ple_embed_dim", "ple_embed_dim", "text_config.ple_dim"])
+                    .unwrap_or(0) as usize
+            });
+        let ple_conv_kernel = ple_info
+            .as_ref()
+            .map(|p| p.conv_kernel)
+            .unwrap_or_else(|| {
+                r.kv_int_first(&["qwen4exp.ple_conv_width", "ple_conv_width", "text_config.ple_conv_kernel"])
+                    .unwrap_or(0) as usize
+            });
+
+        let ssm_d_conv = r
+            .kv_int_first(&[
+                "ssm.conv_kernel",
+                "qwen4exp.ssm.conv_kernel",
+                "linear_conv_kernel_dim",
+                "text_config.linear_conv_kernel_dim",
+            ])
+            .unwrap_or(0) as usize;
+        let ssm_state_size = r
+            .kv_int_first(&[
+                "ssm.state_size",
+                "qwen4exp.ssm.state_size",
+                "linear_key_head_dim",
+                "text_config.linear_key_head_dim",
+            ])
+            .unwrap_or(0) as usize;
+        let ssm_n_group = r
+            .kv_int_first(&[
+                "ssm.group_count",
+                "qwen4exp.ssm.group_count",
+                "linear_num_key_heads",
+                "text_config.linear_num_key_heads",
+            ])
+            .unwrap_or(0) as usize;
+        let ssm_dt_rank = r
+            .kv_int_first(&[
+                "ssm.time_step_rank",
+                "qwen4exp.ssm.time_step_rank",
+                "linear_num_value_heads",
+                "text_config.linear_num_value_heads",
+            ])
+            .unwrap_or(0) as usize;
+        let ssm_inner_size = r
+            .kv_int_first(&["ssm.inner_size", "qwen4exp.ssm.inner_size"])
+            .map(|v| v as usize)
+            .unwrap_or(ssm_state_size * ssm_dt_rank);
+
+        let indexer_n_head = r
+            .kv_int_first(&[
+                "qwen4exp.qsa_n_head",
+                "index_n_heads",
+                "text_config.index_n_heads",
+                "indexer_n_head",
+            ])
+            .unwrap_or(0) as usize;
+        let indexer_head_size = r
+            .kv_int_first(&[
+                "qwen4exp.qsa_head_dim",
+                "index_head_dim",
+                "text_config.index_head_dim",
+                "indexer_head_size",
+            ])
+            .unwrap_or(0) as usize;
+        let indexer_top_k = r
+            .kv_int_first(&[
+                "qwen4exp.qsa_topk",
+                "index_topk",
+                "text_config.index_topk",
+                "indexer_top_k",
+            ])
+            .unwrap_or(0) as usize;
+        let indexer_kpool = r
+            .kv_int_first(&[
+                "qwen4exp.qsa_ratio",
+                "indexer_kpool",
+                "text_config.indexer_compress_ratio",
+            ])
+            .unwrap_or(1)
+            .max(1) as usize;
+
+        let q_lora_rank = r
+            .kv_int_first(&["q_lora_rank", "text_config.q_lora_rank"])
+            .unwrap_or(0) as usize;
+        let kv_lora_rank = r
+            .kv_int_first(&["kv_lora_rank", "text_config.kv_lora_rank"])
+            .unwrap_or(0) as usize;
+        let qk_nope_head_dim = r
+            .kv_int_first(&["qk_nope_head_dim", "text_config.qk_nope_head_dim"])
+            .unwrap_or(0) as usize;
+        let qk_rope_head_dim = r
+            .kv_int_first(&["qk_rope_head_dim", "text_config.qk_rope_head_dim"])
+            .unwrap_or(0) as usize;
+        let v_head_dim = r
+            .kv_int_first(&["v_head_dim", "text_config.v_head_dim"])
+            .unwrap_or(0) as usize;
+
+        let mut eos_token_ids: Vec<i32> = Vec::new();
+        if let Some(ref v) = r.vocab {
+            if v.eos >= 0 {
+                eos_token_ids.push(v.eos);
+            }
+            if v.eot >= 0 && !eos_token_ids.contains(&v.eot) {
+                eos_token_ids.push(v.eot);
+            }
+        }
+        for id in r.kv_int_list(&[
+            "generation.eos_token_id",
+            "eos_token_id",
+            "text_config.eos_token_id",
+        ]) {
+            let i = id as i32;
+            if i >= 0 && !eos_token_ids.contains(&i) {
+                eos_token_ids.push(i);
+            }
+        }
+        if eos_token_ids.is_empty() {
+            eos_token_ids.push(if matches!(arch, ArchKind::Qwen4 | ArchKind::Qwen4Moe) {
+                248046
+            } else if matches!(arch, ArchKind::Qwen3 | ArchKind::Qwen3Moe | ArchKind::Qwen2) {
+                151645
+            } else if arch == ArchKind::MuseGlimmer {
+                200008
+            } else {
+                2
+            });
+        }
+        let pad_token_id = r
+            .vocab
+            .as_ref()
+            .and_then(|v| if v.pad_id >= 0 { Some(v.pad_id) } else { None })
+            .or_else(|| {
+                r.kv_int_first(&["pad_token_id", "text_config.pad_token_id", "generation.pad_token_id"])
+                    .map(|v| v as i32)
+            })
+            .unwrap_or(0);
+
+        let n_nextn_layers = r
+            .kv_int_first(&["num_nextn_predict_layers", "text_config.num_nextn_predict_layers"])
+            .unwrap_or(0) as usize;
+
+        Ok(Self {
+            arch,
+            arch_name,
+            n_layer,
+            n_embd,
+            n_ff,
+            n_head,
+            n_head_kv,
+            head_dim,
+            vocab_size,
+            rope_dim,
+            rope_dim_full,
+            rope_full_head_split,
+            rope_theta,
+            rope_theta_local,
+            rope_neox: true,
+            conv_l_cache: 0,
+            rms_eps,
+            post_norm_eps,
+            norm_weight_offset,
+            embd_scale,
+            embed_rms_norm,
+            logit_scale,
+            qk_scale_factor,
+            act_kind,
+            has_qk_norm,
+            has_post_attn_norm,
+            has_post_ffn_norm,
+            tie_word_embeddings,
+            swa_window,
+            layer_is_swa,
+            layer_no_rope,
+            attn_logit_softcap,
+            final_logit_softcap,
+            n_expert,
+            n_expert_used,
+            n_ff_exp,
+            n_shared_expert,
+            n_ff_shared,
+            moe_norm_topk,
+            moe_sigmoid_router,
+            moe_router_mode: 0,
+            moe_router_scale,
+            first_k_dense_replace,
+            moe_layer_step,
+            layer_is_moe,
+            n_ff_dense: n_ff,
+            has_shared_expert_gate,
+            q_lora_rank,
+            kv_lora_rank,
+            o_groups: 0,
+            o_lora_rank: 0,
+            compress_ratios: Vec::new(),
+            compress_rope_theta: 0.0,
+            kv_source_layers: Vec::new(),
+            yarn_factor: 1.0,
+            yarn_orig_ctx: 0,
+            engram_pad_token_id: 0,
+            qk_nope_head_dim,
+            qk_rope_head_dim,
+            v_head_dim,
+            hc_mult,
+            hc_low_rank,
+            hc_sinkhorn_iters,
+            hc_eps,
+            ple_layers,
+            ple_ngram_size,
+            ple_dim,
+            ple_conv_kernel,
+            kda_head_dim: ssm_state_size,
+            ssm_d_conv,
+            ssm_state_size,
+            ssm_n_group,
+            ssm_dt_rank,
+            ssm_inner_size,
+            hadamard_block_size: 0,
+            gdn_v_grouped: false,
+            layer_is_linear,
+            indexer_n_head,
+            indexer_head_size,
+            indexer_top_k,
+            indexer_kpool,
+            swiglu_clamp: 0.0,
+            swiglu_alpha: 1.0,
+            eos_token_ids,
+            pad_token_id,
+            n_nextn_layers,
+            layer_prefix: String::new(),
+            weight_prefix: String::new(),
         })
     }
 }

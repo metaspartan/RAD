@@ -521,25 +521,25 @@ kernel void mtl_llm_gdn_recur_tree(
         float sp = (a_in > 20.0f) ? a_in : log(1.0f + exp(a_in));
         float decay = exp(sa * sp);
         float bv = 1.0f / (1.0f + exp(-beta[ulong(t) * ulong(p.n_v_heads) + ulong(hv)]));
-        float yv[8];
+        float kd[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            sr[i] *= decay;
+            kd[i] = dot(sr[i], kv);
+        }
+        float k_ls = qwen4_lane_sum8(kd[0], kd[1], kd[2], kd[3], kd[4], kd[5], kd[6], kd[7], uint(lane));
+        float qd[8];
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             int ri = min(row0 + i, p.head_dim - 1);
-            sr[i] *= decay;
-            float km = simd_sum(dot(sr[i], kv));
+            float km = simd_shuffle(k_ls, ushort(i));
             sr[i] = fma(kv, float4((vh[ri] - km) * bv), sr[i]);
-            yv[i] = simd_sum(dot(sr[i], qv));
+            qd[i] = dot(sr[i], qv);
         }
-        if (lane == 0) {
-            ulong ob = (ulong(t) * ulong(p.n_v_heads) + ulong(hv)) * ulong(p.head_dim) + ulong(row0);
-            if (row0 + 7 < p.head_dim) {
-                *reinterpret_cast<device float4*>(out + ob) = float4(yv[0], yv[1], yv[2], yv[3]);
-                *reinterpret_cast<device float4*>(out + ob + 4ul) = float4(yv[4], yv[5], yv[6], yv[7]);
-            } else {
-                for (int i = 0; i < 8; ++i) {
-                    if (row0 + i < p.head_dim) out[ob + ulong(i)] = yv[i];
-                }
-            }
+        float y_ls = qwen4_lane_sum8(qd[0], qd[1], qd[2], qd[3], qd[4], qd[5], qd[6], qd[7], uint(lane));
+        if (lane < 8 && row0 + lane < p.head_dim) {
+            ulong ob = (ulong(t) * ulong(p.n_v_heads) + ulong(hv)) * ulong(p.head_dim) + ulong(row0 + lane);
+            out[ob] = y_ls;
         }
         if (((need_store >> uint(t)) & 1ul) != 0ul) {
             device float* dst = tree_ssm + ulong(t) * layer_elems;
@@ -643,17 +643,23 @@ kernel void mtl_llm_gdn_recur_norm_gate_tree_128(
             const device float* vh = qkv_conv + ulong(t) * ulong(conv_dim) + ulong(q_dim * 2) + ulong(hv) * 128ul + ulong(row0);
             float4 vh0 = reinterpret_cast<const device float4*>(vh)[0], vh1 = reinterpret_cast<const device float4*>(vh)[1];
             float v_arr[8] = {vh0.x, vh0.y, vh0.z, vh0.w, vh1.x, vh1.y, vh1.z, vh1.w};
-            float yv[8];
+            float kd[8];
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 sr[i] *= decay;
-                float km = simd_sum(dot(sr[i], kv));
-                sr[i] = fma(kv, float4((v_arr[i] - km) * bv), sr[i]);
-                yv[i] = simd_sum(dot(sr[i], qv));
+                kd[i] = dot(sr[i], kv);
             }
-            if (lane == 0) {
-                reinterpret_cast<threadgroup float4*>(sm_y[ti] + row0)[0] = float4(yv[0], yv[1], yv[2], yv[3]);
-                reinterpret_cast<threadgroup float4*>(sm_y[ti] + row0)[1] = float4(yv[4], yv[5], yv[6], yv[7]);
+            float k_ls = qwen4_lane_sum8(kd[0], kd[1], kd[2], kd[3], kd[4], kd[5], kd[6], kd[7], uint(lane));
+            float qd[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float km = simd_shuffle(k_ls, ushort(i));
+                sr[i] = fma(kv, float4((v_arr[i] - km) * bv), sr[i]);
+                qd[i] = dot(sr[i], qv);
+            }
+            float y_ls = qwen4_lane_sum8(qd[0], qd[1], qd[2], qd[3], qd[4], qd[5], qd[6], qd[7], uint(lane));
+            if (lane < 8) {
+                sm_y[ti][row0 + lane] = y_ls;
             }
             if (((need_store >> uint(t)) & 1ul) != 0ul) {
                 if (state_f16) {
@@ -851,10 +857,16 @@ kernel void mtl_llm_gdn_recur_norm_gate_tree_roll_128(
                 const device float* vh = prev_qkv_conv + ulong(pid) * ulong(conv_dim) + ulong(q_dim * 2) + ulong(hv) * 128ul + ulong(row0);
                 float4 vh0 = reinterpret_cast<const device float4*>(vh)[0], vh1 = reinterpret_cast<const device float4*>(vh)[1];
                 float v_arr[8] = {vh0.x, vh0.y, vh0.z, vh0.w, vh1.x, vh1.y, vh1.z, vh1.w};
+                float kd[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     sr[i] *= decay;
-                    float km = simd_sum(dot(sr[i], kv));
+                    kd[i] = dot(sr[i], kv);
+                }
+                float k_ls = qwen4_lane_sum8(kd[0], kd[1], kd[2], kd[3], kd[4], kd[5], kd[6], kd[7], uint(lane));
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float km = simd_shuffle(k_ls, ushort(i));
                     sr[i] = fma(kv, float4((v_arr[i] - km) * bv), sr[i]);
                 }
             }
@@ -912,27 +924,38 @@ kernel void mtl_llm_gdn_recur_norm_gate_tree_roll_128(
             const device float* vh = qkv_conv + ulong(t) * ulong(conv_dim) + ulong(q_dim * 2) + ulong(hv) * 128ul + ulong(row0);
             float4 vh0 = reinterpret_cast<const device float4*>(vh)[0], vh1 = reinterpret_cast<const device float4*>(vh)[1];
             float v_arr[8] = {vh0.x, vh0.y, vh0.z, vh0.w, vh1.x, vh1.y, vh1.z, vh1.w};
-            float yv[8];
+            float y_ls;
             if (need_up) {
+                float kd[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     sr[i] *= decay;
-                    float km = simd_sum(dot(sr[i], kv));
-                    sr[i] = fma(kv, float4((v_arr[i] - km) * bv), sr[i]);
-                    yv[i] = simd_sum(dot(sr[i], qv));
+                    kd[i] = dot(sr[i], kv);
                 }
-            } else {
-                float kq = simd_sum(dot(kv, qv));
+                float k_ls = qwen4_lane_sum8(kd[0], kd[1], kd[2], kd[3], kd[4], kd[5], kd[6], kd[7], uint(lane));
+                float qd[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    float km = simd_sum(dot(sr[i], kv)) * decay;
-                    float qm = simd_sum(dot(sr[i], qv)) * decay;
-                    yv[i] = fma((v_arr[i] - km) * bv, kq, qm);
+                    float km = simd_shuffle(k_ls, ushort(i));
+                    sr[i] = fma(kv, float4((v_arr[i] - km) * bv), sr[i]);
+                    qd[i] = dot(sr[i], qv);
                 }
+                y_ls = qwen4_lane_sum8(qd[0], qd[1], qd[2], qd[3], qd[4], qd[5], qd[6], qd[7], uint(lane));
+            } else {
+                float kq = simd_sum(dot(kv, qv));
+                float kd[8], qd[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    kd[i] = dot(sr[i], kv);
+                    qd[i] = dot(sr[i], qv);
+                }
+                float k_ls = qwen4_lane_sum8(kd[0], kd[1], kd[2], kd[3], kd[4], kd[5], kd[6], kd[7], uint(lane));
+                float q_ls = qwen4_lane_sum8(qd[0], qd[1], qd[2], qd[3], qd[4], qd[5], qd[6], qd[7], uint(lane));
+                float v_lane = (lane < 8) ? v_arr[lane] : 0.0f;
+                y_ls = fma((v_lane - k_ls * decay) * bv, kq, q_ls * decay);
             }
-            if (lane == 0) {
-                reinterpret_cast<threadgroup float4*>(sm_y[ti] + row0)[0] = float4(yv[0], yv[1], yv[2], yv[3]);
-                reinterpret_cast<threadgroup float4*>(sm_y[ti] + row0)[1] = float4(yv[4], yv[5], yv[6], yv[7]);
+            if (lane < 8) {
+                sm_y[ti][row0 + lane] = y_ls;
             }
             if (((need_store >> uint(t)) & 1ul) != 0ul) {
                 if (state_f16) {
@@ -1028,32 +1051,51 @@ kernel void mtl_llm_gdn_recur_norm_gate_b1_128(
     float v_arr[8] = {vh0.x, vh0.y, vh0.z, vh0.w, vh1.x, vh1.y, vh1.z, vh1.w};
     ulong h_off = ulong(hv) * 16384ul;
     bool state_f16 = (p.head_dim < 0);
-    float yv[8];
+    float y_ls;
     if (state_f16) {
         device half* ssm_h = reinterpret_cast<device half*>(ssm_state);
+        float4 sr[8];
+        float kd[8];
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             device half4* sp4 = reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + i) * 128ul);
-            float4 sr = float4(sp4[lane]) * decay;
-            float km = simd_sum(dot(sr, kv));
-            sr = fma(kv, float4((v_arr[i] - km) * bv), sr);
-            sp4[lane] = half4(sr);
-            yv[i] = simd_sum(dot(sr, qv));
+            sr[i] = float4(sp4[lane]) * decay;
+            kd[i] = dot(sr[i], kv);
         }
+        float k_ls = qwen4_lane_sum8(kd[0], kd[1], kd[2], kd[3], kd[4], kd[5], kd[6], kd[7], uint(lane));
+        float qd[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float km = simd_shuffle(k_ls, ushort(i));
+            sr[i] = fma(kv, float4((v_arr[i] - km) * bv), sr[i]);
+            device half4* sp4 = reinterpret_cast<device half4*>(ssm_h + h_off + ulong(row0 + i) * 128ul);
+            sp4[lane] = half4(sr[i]);
+            qd[i] = dot(sr[i], qv);
+        }
+        y_ls = qwen4_lane_sum8(qd[0], qd[1], qd[2], qd[3], qd[4], qd[5], qd[6], qd[7], uint(lane));
     } else {
+        float4 sr[8];
+        float kd[8];
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             device float4* sp4 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + i) * 128ul);
-            float4 sr = sp4[lane] * decay;
-            float km = simd_sum(dot(sr, kv));
-            sr = fma(kv, float4((v_arr[i] - km) * bv), sr);
-            sp4[lane] = sr;
-            yv[i] = simd_sum(dot(sr, qv));
+            sr[i] = sp4[lane] * decay;
+            kd[i] = dot(sr[i], kv);
         }
+        float k_ls = qwen4_lane_sum8(kd[0], kd[1], kd[2], kd[3], kd[4], kd[5], kd[6], kd[7], uint(lane));
+        float qd[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float km = simd_shuffle(k_ls, ushort(i));
+            sr[i] = fma(kv, float4((v_arr[i] - km) * bv), sr[i]);
+            device float4* sp4 = reinterpret_cast<device float4*>(ssm_state + h_off + ulong(row0 + i) * 128ul);
+            sp4[lane] = sr[i];
+            qd[i] = dot(sr[i], qv);
+        }
+        y_ls = qwen4_lane_sum8(qd[0], qd[1], qd[2], qd[3], qd[4], qd[5], qd[6], qd[7], uint(lane));
     }
-    if (lane == 0) {
-        reinterpret_cast<threadgroup float4*>(sm_y + row0)[0] = float4(yv[0], yv[1], yv[2], yv[3]);
-        reinterpret_cast<threadgroup float4*>(sm_y + row0)[1] = float4(yv[4], yv[5], yv[6], yv[7]);
+    if (lane < 8) {
+        sm_y[row0 + lane] = y_ls;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

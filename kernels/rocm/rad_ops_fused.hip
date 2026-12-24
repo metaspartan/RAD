@@ -886,19 +886,21 @@ extern "C" int rad_moe_down_conv_add_q8_0(hipStream_t s,
     return 0;
 }
 
+extern "C" int rad_rocm_kv_ring_mask(const void* ptr);
+
 extern "C" __global__ void rocm_gqa_decode_dpos_k(
     const float* __restrict__ Q,
     const __half* __restrict__ K_cache,
     const __half* __restrict__ V_cache,
     const int* __restrict__ d_pos,
     float* __restrict__ O,
-    int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap)
+    int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap, int ring_mask)
 {
     int h = blockIdx.x;
     if (h >= n_head) return;
     int seq_len = d_pos[0] + 1;
     if (seq_len < 1) seq_len = 1;
-    if (seq_len > max_ctx) seq_len = max_ctx;
+    if (ring_mask == 0 && seq_len > max_ctx) seq_len = max_ctx;
     int kv_h = (h * n_head_kv) / n_head;
     int tid = threadIdx.x;
     int wid = tid >> 5;
@@ -918,7 +920,8 @@ extern "C" __global__ void rocm_gqa_decode_dpos_k(
         float l_w = 0.0f;
         float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
         for (int pos = k_start + wid; pos < seq_len; pos += 8) {
-            size_t off = ((size_t)pos * n_head_kv + kv_h) * 256u + (size_t)lane * 8u;
+            int slot = ring_mask ? (pos & ring_mask) : pos;
+            size_t off = ((size_t)slot * n_head_kv + kv_h) * 256u + (size_t)lane * 8u;
             uint4 kv = *reinterpret_cast<const uint4*>(K_cache + off);
             const __half2* kh2 = reinterpret_cast<const __half2*>(&kv);
             float2 k0 = __half22float2(kh2[0]);
@@ -983,7 +986,8 @@ extern "C" __global__ void rocm_gqa_decode_dpos_k(
     int d_per_lane = (dh + 31) >> 5;
     for (int i = 0; i < d_per_lane; ++i) acc[i] = 0.0f;
     for (int pos = k_start + wid; pos < seq_len; pos += 8) {
-        size_t off = ((size_t)pos * n_head_kv + kv_h) * dh;
+        int slot = ring_mask ? (pos & ring_mask) : pos;
+        size_t off = ((size_t)slot * n_head_kv + kv_h) * dh;
         const __half* kp = K_cache + off;
         const __half* vp = V_cache + off;
         float dot = 0.0f;
@@ -1243,7 +1247,11 @@ extern "C" int rad_rocm_gqa_decode_splitk_dh256(hipStream_t s, const float* q, c
         n_head, n_head_kv, max_ctx, swa_window, softcap, n_splits);
 }
 
+extern "C" void rad_rocm_invalidate_xi8(const void* xq);
+
 extern "C" int rad_llm_gqa_decode_dpos(hipStream_t s, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, const int* d_pos, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap) {
+    rad_rocm_invalidate_xi8(out);
+    int ring_mask = rad_rocm_kv_ring_mask(kc);
     int gqa = (n_head_kv > 0) ? (n_head / n_head_kv) : 99;
     int eff_max = (swa_window > 0 && max_ctx > swa_window) ? swa_window : max_ctx;
     if (dh == 256 && gqa >= 1 && gqa <= 16 && eff_max >= 256) {
@@ -1258,7 +1266,7 @@ extern "C" int rad_llm_gqa_decode_dpos(hipStream_t s, const float* q, const uint
     }
     rocm_gqa_decode_dpos_k<<<dim3(n_head), dim3(256), 0, s>>>(
         q, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc),
-        d_pos, out, n_head, n_head_kv, dh, max_ctx, swa_window, softcap);
+        d_pos, out, n_head, n_head_kv, dh, max_ctx, swa_window, softcap, ring_mask);
     return 0;
 }
 
@@ -1848,7 +1856,13 @@ static inline int fsd_wmma_min_b() {
     return v;
 }
 
+extern "C" int rad_rocm_gu_act_q4_f32_fp8(hipStream_t s, const uint8_t* wg, const uint8_t* wu, const float* x_f32, float* act_out, int n_ff, int k, int B, int act_kind);
+
 extern "C" int rad_llm_gu_act_q4_b4(hipStream_t s, const uint8_t* w_gate, const uint8_t* w_up, const void* xq, void* act_q8, int n_ff, int k_dim, int b, int act_kind) {
+    if ((act_kind & 0x100) != 0) {
+        return rad_rocm_gu_act_q4_f32_fp8(s, w_gate, w_up, reinterpret_cast<const float*>(xq), reinterpret_cast<float*>(act_q8), n_ff, k_dim, b, act_kind & 0xFF);
+    }
+    rad_rocm_invalidate_xi8(act_q8);
     if (k_dim < 0) return rad_dflash2_gu_act_q8_rocm(s, w_gate, w_up, xq, act_q8, n_ff, -k_dim, b, act_kind);
     if (k_dim <= 0 || (n_ff & 31) != 0 || (k_dim & 31) != 0) return 1;
     if (b >= fsd_wmma_min_b() && b <= 128) {
@@ -1954,6 +1968,8 @@ __global__ void rad_llm_pair_q4_lv_nt_k(
 }
 
 extern "C" int rad_llm_pair_q4_b14(hipStream_t s, const uint8_t* wa, const uint8_t* wb, const void* xq, float* ya, float* yb, int n_a, int n_b, int k, int b) {
+    rad_rocm_invalidate_xi8(ya);
+    rad_rocm_invalidate_xi8(yb);
     if (k < 0) return rad_dflash2_pair_q8_rocm(s, wa, wb, xq, ya, yb, n_a, n_b, -k, b);
     if (k <= 0 || (k & 31) != 0) return 1;
     if (b >= fsd_wmma_min_b() && b <= 128) {
@@ -1976,6 +1992,9 @@ extern "C" int rad_llm_pair_q4_b14(hipStream_t s, const uint8_t* wa, const uint8
 }
 
 extern "C" int rad_llm_qkv_q4_b4(hipStream_t s, const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const void* xq, float* q, float* k, float* v, int n_q, int n_kv, int k_dim, int b) {
+    rad_rocm_invalidate_xi8(q);
+    rad_rocm_invalidate_xi8(k);
+    rad_rocm_invalidate_xi8(v);
     if (k_dim < 0) return rad_dflash2_qkv_q8_rocm(s, wq, wk, wv, xq, q, k, v, n_q, n_kv, -k_dim, b);
     if (k_dim <= 0 || (k_dim & 31) != 0) return 1;
     if (b >= fsd_wmma_min_b() && b <= 128) {
