@@ -952,7 +952,7 @@ void rad_cuda_mqa_attn_sink_causal_multi_f16(
     int slot_ctx, int raw_ring, int sliding_window, int comp_ratio, float scale,
     int rope_dim, float rope_theta, int rope_orig, cudaStream_t stream
 ) {
-    if ((n_heads % 32) == 0 && M >= 48) {
+    if ((n_heads % 32) == 0 && M >= 20) {
         mqa_flash_mma_causal_multi_f16_k<2><<<dim3(n_heads / 32, M), 256, 0, stream>>>(
             q, k_cache, comp_kv, attn_sink, out, n_heads, d_slot_base, d_pos,
             slot_ctx, raw_ring, sliding_window, comp_ratio, scale, rope_dim, rope_theta, rope_orig

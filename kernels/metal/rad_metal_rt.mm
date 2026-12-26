@@ -84,6 +84,7 @@ static id<MTLBuffer> g_dummy_buf = nil;
 static id<MTLBuffer> g_stage_buf = nil;
 static std::mutex g_stage_mtx;
 static size_t g_stage_off = 0;
+static uint64_t g_stage_gen = 0;
 static constexpr size_t kStageBufSize = 16u * 1024u * 1024u;
 
 static inline uint32_t rad_mtl_cb_max_ops() {
@@ -712,6 +713,11 @@ static void sync_all_if_needed(hipStream_t stream) {
 }
 
 static void sync_all_streams() {
+    uint64_t gen_before = 0;
+    {
+        std::lock_guard<std::mutex> glk(g_stage_mtx);
+        gen_before = g_stage_gen;
+    }
     rad_mtl_sync(nullptr);
     std::vector<RadMtlStream*> live;
     {
@@ -721,6 +727,12 @@ static void sync_all_streams() {
     for (RadMtlStream* s : live) {
         if (s) {
             rad_mtl_sync(reinterpret_cast<hipStream_t>(s));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> glk(g_stage_mtx);
+        if (g_stage_gen == gen_before) {
+            g_stage_off = 0;
         }
     }
 }
@@ -1385,32 +1397,48 @@ int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind, hipStream_
         id<MTLBuffer> dst_buf = nil;
         NSUInteger dst_off = 0;
         if (try_resolve_ptr(dst, dst_buf, dst_off)) {
-            std::lock_guard<std::recursive_mutex> slk(st->mtx);
-            if (!st->capturing && (st->cmd || st->last_committed)) {
-                size_t aligned = (size + 15u) & ~(size_t)15u;
-                size_t so = 0;
-                {
-                    std::lock_guard<std::mutex> glk(g_stage_mtx);
-                    if (g_stage_off + aligned > kStageBufSize) g_stage_off = 0;
-                    so = g_stage_off;
-                    g_stage_off += aligned;
-                    memcpy(static_cast<uint8_t*>(g_stage_buf.contents) + so, src, size);
+            bool staged = false;
+            bool stage_full = false;
+            {
+                std::lock_guard<std::recursive_mutex> slk(st->mtx);
+                if (!st->capturing && (st->cmd || st->last_committed)) {
+                    size_t aligned = (size + 15u) & ~(size_t)15u;
+                    size_t so = 0;
+                    {
+                        std::lock_guard<std::mutex> glk(g_stage_mtx);
+                        if (g_stage_off + aligned <= kStageBufSize) {
+                            so = g_stage_off;
+                            g_stage_off += aligned;
+                            ++g_stage_gen;
+                            memcpy(static_cast<uint8_t*>(g_stage_buf.contents) + so, src, size);
+                            staged = true;
+                        } else {
+                            stage_full = true;
+                        }
+                    }
+                    if (staged) {
+                        MtlOp op;
+                        op.kind = 1;
+                        op.name = "blit_htod";
+                        op.pso = nil;
+                        op.n_bufs = 0;
+                        op.params_size = 0;
+                        op.tg_mem_bytes = 0;
+                        op.blit_src = g_stage_buf;
+                        op.blit_src_off = (NSUInteger)so;
+                        op.blit_dst = dst_buf;
+                        op.blit_dst_off = dst_off;
+                        op.blit_bytes = size;
+                        @autoreleasepool {
+                            encode_op(st, op);
+                        }
+                        return 0;
+                    }
                 }
-                MtlOp op;
-                op.kind = 1;
-                op.name = "blit_htod";
-                op.pso = nil;
-                op.n_bufs = 0;
-                op.params_size = 0;
-                op.tg_mem_bytes = 0;
-                op.blit_src = g_stage_buf;
-                op.blit_src_off = (NSUInteger)so;
-                op.blit_dst = dst_buf;
-                op.blit_dst_off = dst_off;
-                op.blit_bytes = size;
-                @autoreleasepool {
-                    encode_op(st, op);
-                }
+            }
+            if (stage_full) {
+                sync_all_streams();
+                memcpy(dst, src, size);
                 return 0;
             }
         }

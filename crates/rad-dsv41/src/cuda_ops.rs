@@ -6,6 +6,7 @@ extern "C" {
     pub fn rad_cuda_fp4_moe_init_meta();
     pub fn rad_cuda_exl3_cublas_warmup(stream: CudaStream);
     pub fn rad_cuda_janght_warmup(aux_stream: CudaStream);
+    pub fn rad_cuda_dsa_warmup();
 
     pub fn rad_cuda_janght_affine_embed_to_mhc_bf16(
         weight: *const c_void,
@@ -98,6 +99,7 @@ extern "C" {
         w_sc: *const c_void,
         w_i4: *mut c_void,
         s_i4: *mut c_void,
+        r_i4: *mut c_void,
         n: i32,
         k: i32,
         stream: CudaStream,
@@ -110,6 +112,7 @@ extern "C" {
         w_sc_swz: *const c_void,
         w_i4: *const c_void,
         s_i4: *const c_void,
+        r_i4: *const c_void,
         gate_in: *const c_void,
         y_f16: *mut c_void,
         m: i32,
@@ -127,12 +130,30 @@ extern "C" {
         w_sc_swz_arr: *const *const c_void,
         w_i4_arr: *const *const c_void,
         s_i4_arr: *const *const c_void,
+        r_i4_arr: *const *const c_void,
         scratch_f16: *mut c_void,
         y_f16: *mut c_void,
         m: i32,
         g: i32,
         k: i32,
         n: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_wo_ab_i4_f16(
+        x_f16: *const c_void,
+        woa_w_i4_arr: *const *const c_void,
+        woa_s_i4_arr: *const *const c_void,
+        woa_r_i4_arr: *const *const c_void,
+        wob_w_i4: *const c_void,
+        wob_s_i4: *const c_void,
+        wob_r_i4: *const c_void,
+        y_f16: *mut c_void,
+        m: i32,
+        g: i32,
+        k_a: i32,
+        n_a: i32,
+        n_b: i32,
         stream: CudaStream,
     );
 
@@ -1002,11 +1023,21 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_mhc_build_i8_from_bf16(
+        hc_fn: *const c_void,
+        hc_fn_i8: *mut c_void,
+        hc_fn_sc: *mut c_void,
+        d4: i32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(
         streams: *mut c_void,
         branch_out: *const c_void,
         peer_branch_out: *const c_void,
         hc_fn: *const c_void,
+        hc_fn_i8: *const c_void,
+        hc_fn_sc: *const c_void,
         hc_base: *const c_void,
         hc_scale: *const c_void,
         prev_pre: *const c_void,
@@ -1041,6 +1072,8 @@ extern "C" {
     pub fn rad_cuda_mhc_coeff_proj_only(
         streams: *const c_void,
         hc_fn: *const c_void,
+        hc_fn_i8: *const c_void,
+        hc_fn_sc: *const c_void,
         hc_base: *const c_void,
         hc_scale: *const c_void,
         h_coeff: *mut c_void,
@@ -1055,6 +1088,8 @@ extern "C" {
     pub fn rad_cuda_mhc_pre_coeff_rmsnorm(
         streams: *const c_void,
         hc_fn: *const c_void,
+        hc_fn_i8: *const c_void,
+        hc_fn_sc: *const c_void,
         hc_base: *const c_void,
         hc_scale: *const c_void,
         prev_pre: *const c_void,
@@ -1085,6 +1120,8 @@ extern "C" {
     pub fn rad_cuda_mhc_pre_and_coeff(
         streams: *const c_void,
         hc_fn: *const c_void,
+        hc_fn_i8: *const c_void,
+        hc_fn_sc: *const c_void,
         hc_base: *const c_void,
         hc_scale: *const c_void,
         prev_pre: *const c_void,
@@ -1499,6 +1536,26 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_moe_route_i8_tc_topp_prequant(
+        x_f16: *const c_void,
+        gate_w_i8: *const c_void,
+        gate_s_i8: *const c_void,
+        gate_bias: *const c_void,
+        raw_scores: *mut c_void,
+        sel_scores: *mut c_void,
+        topk_ids: *mut c_void,
+        topk_weights: *mut c_void,
+        m: i32,
+        e: i32,
+        k: i32,
+        top_k: i32,
+        scaling_factor: f32,
+        expert_top_p: f32,
+        keep_first_full: i32,
+        prequant_row_i8: i32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_janght_mxfp8_dual_swiglu_f16(
         x_f16: *const c_void,
         wg_fp8: *const c_void,
@@ -1506,11 +1563,13 @@ extern "C" {
         sg_swz: *const c_void,
         wg_i4: *const c_void,
         sg_i4: *const c_void,
+        rg_i4: *const c_void,
         wu_fp8: *const c_void,
         su_raw: *const c_void,
         su_swz: *const c_void,
         wu_i4: *const c_void,
         su_i4: *const c_void,
+        ru_i4: *const c_void,
         y_out_f16: *mut c_void,
         m: i32,
         k: i32,
@@ -1526,6 +1585,7 @@ extern "C" {
         s1_swz: *const c_void,
         w1_i4: *const c_void,
         s1_i4: *const c_void,
+        r1_i4: *const c_void,
         y1_f16: *mut c_void,
         n1: i32,
         w2_fp8: *const c_void,
@@ -1533,6 +1593,7 @@ extern "C" {
         s2_swz: *const c_void,
         w2_i4: *const c_void,
         s2_i4: *const c_void,
+        r2_i4: *const c_void,
         y2_f16: *mut c_void,
         n2: i32,
         m: i32,
@@ -1648,6 +1709,7 @@ extern "C" {
         q: *const c_void,
         k_cache: *const c_void,
         comp_kv: *const c_void,
+        topk_idx: *const c_void,
         attn_sink: *const f32,
         out: *mut c_void,
         m: i32,
@@ -1660,10 +1722,21 @@ extern "C" {
         raw_ring: i32,
         sliding_window: i32,
         comp_ratio: i32,
+        topk: i32,
         scale: f32,
         rope_dim: i32,
         rope_theta: f32,
         rope_orig: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_idx_k_quant_scatter_f16(
+        k_in: *const c_void,
+        k_cache: *mut c_void,
+        start_pos: i32,
+        d_start_pos: *const i32,
+        n_new: i32,
+        comp_cap: i32,
         stream: CudaStream,
     );
 
@@ -1701,6 +1774,20 @@ extern "C" {
         kv_normed: *mut c_void,
         h_coeff: *mut c_void,
         pre_a: *mut c_void,
+        blk: i32,
+        d_hidden: i32,
+        q_dim: i32,
+        head_dim: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_dspark_l0_dedup_multi_scatter_f16(
+        streams: *mut c_void,
+        q: *mut c_void,
+        kv_normed: *mut c_void,
+        h_coeff: *mut c_void,
+        pre_a: *mut c_void,
+        n_users: i32,
         blk: i32,
         d_hidden: i32,
         q_dim: i32,
@@ -2064,8 +2151,10 @@ extern "C" {
     pub fn rad_cuda_janght_mxfp8_dual_swiglu_prequant_i8_f16(
         wg_i4: *const c_void,
         sg_i4: *const c_void,
+        rg_i4: *const c_void,
         wu_i4: *const c_void,
         su_i4: *const c_void,
+        ru_i4: *const c_void,
         y_out_f16: *mut c_void,
         m: i32,
         k: i32,
@@ -2077,10 +2166,12 @@ extern "C" {
     pub fn rad_cuda_janght_mxfp8_dual_proj_prequant_i8_f16(
         w1_i4: *const c_void,
         s1_i4: *const c_void,
+        r1_i4: *const c_void,
         y1_f16: *mut c_void,
         n1: i32,
         w2_i4: *const c_void,
         s2_i4: *const c_void,
+        r2_i4: *const c_void,
         y2_f16: *mut c_void,
         n2: i32,
         m: i32,
@@ -2091,6 +2182,7 @@ extern "C" {
     pub fn rad_cuda_janght_mxfp8_gemm_prequant_i8_f16(
         w_i4: *const c_void,
         s_i4: *const c_void,
+        r_i4: *const c_void,
         gate_in: *const c_void,
         y_f16: *mut c_void,
         m: i32,
@@ -2098,6 +2190,24 @@ extern "C" {
         n: i32,
         add_to_y: i32,
         swiglu_lim: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_wq_b_rope_prequant_i8_f16(
+        w_i4: *const c_void,
+        s_i4: *const c_void,
+        r_i4: *const c_void,
+        y_f16: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        start_pos: i32,
+        d_start_pos: *const i32,
+        d_pos: *const i32,
+        rope_dim: i32,
+        rope_theta: f32,
+        rope_orig: i32,
+        rope_sign: f32,
         stream: CudaStream,
     );
 
@@ -2122,6 +2232,8 @@ extern "C" {
     pub fn rad_cuda_mhc_coeff_proj_rsqrt_ready(
         streams: *const c_void,
         hc_fn: *const c_void,
+        hc_fn_i8: *const c_void,
+        hc_fn_sc: *const c_void,
         hc_base: *const c_void,
         hc_scale: *const c_void,
         h_coeff: *mut c_void,
@@ -2163,6 +2275,140 @@ extern "C" {
         n: i32,
         k: i32,
         bits: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_cert_head_last_union_cnt() -> i32;
+
+    pub fn rad_cuda_janght_cert_head_argmax_f32(
+        best_val: *mut c_void,
+        best_id: *mut c_void,
+        m: i32,
+        n: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_build_dspark_head_i2_g64(
+        weight: *const c_void,
+        scales: *const c_void,
+        biases: *const c_void,
+        out_w_i2: *mut c_void,
+        out_s_i2: *mut c_void,
+        n: i32,
+        k: i32,
+        bits: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_dspark_head_i2_shortlist512_f16(
+        weight: *const c_void,
+        scales: *const c_void,
+        biases: *const c_void,
+        w_i2: *const c_void,
+        s_i2: *const c_void,
+        x_f16: *const c_void,
+        xq_buf: *mut c_void,
+        xsc_buf: *mut c_void,
+        logits_f16: *mut c_void,
+        cand_ids: *mut c_void,
+        cand_scores: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+        bits: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_dspark_head_i2_rescore_full_f16(
+        weight: *const c_void,
+        scales: *const c_void,
+        biases: *const c_void,
+        w_i2: *const c_void,
+        s_i2: *const c_void,
+        x_f16: *const c_void,
+        xq_buf: *mut c_void,
+        xsc_buf: *mut c_void,
+        logits_f16: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+        bits: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_prewarm_prefill_lt(
+        w_fp8: *const c_void,
+        w_sc_swz: *const c_void,
+        y_scratch: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        ldc: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_moe_prep_ahead_f16(
+        x_f16: *const c_void,
+        g_su: *const c_void,
+        g_ocol: *const c_void,
+        m: i32,
+        topk: i32,
+        k_gu: i32,
+        gu_bits_x2: i32,
+        g_nout: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_mxfp8_swz_n8k64_repack(
+        w_raw: *const c_void,
+        s_raw: *const c_void,
+        w_swz: *mut c_void,
+        s_swz: *mut c_void,
+        n: i32,
+        k: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_mxfp8_swz_gemm_f16(
+        x_f16: *const c_void,
+        w_swz: *const c_void,
+        s_swz: *const c_void,
+        gate_in: *const c_void,
+        y_f16: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        add_to_y: i32,
+        swiglu_lim: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_mxfp8_swz_dual_swiglu_f16(
+        x_f16: *const c_void,
+        wg_swz: *const c_void,
+        sg_swz: *const c_void,
+        wu_swz: *const c_void,
+        su_swz: *const c_void,
+        y_out_f16: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        swiglu_lim: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_mxfp8_swz_wo_ab_f16(
+        x_f16: *const c_void,
+        woa_w_swz_arr: *const *const c_void,
+        woa_s_swz_arr: *const *const c_void,
+        wob_w_swz: *const c_void,
+        wob_s_swz: *const c_void,
+        y_f16: *mut c_void,
+        m: i32,
+        g: i32,
+        k_a: i32,
+        n_a: i32,
+        n_b: i32,
         stream: CudaStream,
     );
 }

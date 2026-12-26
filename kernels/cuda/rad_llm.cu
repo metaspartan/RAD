@@ -1578,7 +1578,8 @@ extern "C" __global__ void rad_llm_elem_gate_mul_q8_k(
 }
 
 int rad_llm_head_gate_mul(void* s_v, float* attn_out, const float* gate_logits, void* out_q8, int n_head, int dh, int b, int write_q8) {
-    if (write_q8 == 2 && out_q8 != nullptr && ((n_head * dh) & 31) == 0) {
+    if (attn_out != nullptr) rad_cu_invalidate_xi8(attn_out);
+    if ((write_q8 == 2 || write_q8 == 3) && out_q8 != nullptr && ((n_head * dh) & 31) == 0) {
         int n = n_head * dh;
         rad_cu_invalidate_xi8(out_q8);
         rad_llm_elem_gate_mul_q8_k<<<dim3(((n >> 2) + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(
@@ -1586,7 +1587,7 @@ int rad_llm_head_gate_mul(void* s_v, float* attn_out, const float* gate_logits, 
         return 0;
     }
     size_t total = (size_t)b * (size_t)n_head * (size_t)dh;
-    int do_q8 = (write_q8 != 0 && b == 1 && out_q8 != nullptr && ((n_head * dh) & 31) == 0) ? 1 : 0;
+    int do_q8 = (write_q8 == 1 && b == 1 && out_q8 != nullptr && ((n_head * dh) & 31) == 0) ? 1 : 0;
     if (do_q8) rad_cu_invalidate_xi8(out_q8);
     rad_llm_head_gate_mul_k<<<dim3((unsigned int)((total + 255u) / 256u)), dim3(256), 0, (cudaStream_t)s_v>>>(
         attn_out, gate_logits, reinterpret_cast<q8_1_blk_llm*>(out_q8), n_head, dh, b, do_q8);
@@ -2057,7 +2058,15 @@ int rad_llm_fwht(void* s_v, const float* x, const float* signs, float* y, int di
     rad_llm_fwht_k<<<dim3(dim / block_size, b), dim3(256), 0, (cudaStream_t)s_v>>>(x, signs, y, dim, b, block_size, inverse, perm_hd, perm_nk, perm_rep); return 0;
 }
 int rad_llm_q_gate_split(void* s_v, const float* q_full, float* q_out, float* gate_out, int n_head, int dh, int b) { if (gate_out != nullptr && b >= 128 && (dh & 3) == 0) rad_cu_bf16_allow(q_full); if (gate_out != nullptr && rad_cu_bf16_consume(q_full) && (dh & 3) == 0) return rad_cuda_q_gate_split_bf16(s_v, q_full, q_out, gate_out, n_head, dh, b); rad_llm_q_gate_split_k<<<dim3((n_head * dh + 255) / 256, b), dim3(256), 0, (cudaStream_t)s_v>>>(q_full, q_out, gate_out, n_head, dh, b); return 0; }
-int rad_llm_elem_gate_mul(void* s_v, float* attn_out, const float* gate, int n, int b) { if (n < 0) return 1; if (b >= 128 && rad_cuda_elem_gate_mul_mxfp8(s_v, attn_out, gate, n, b) == 0) return 0; rad_llm_elem_gate_mul_k<<<dim3((n + 1023) / 1024, b), dim3(256), 0, (cudaStream_t)s_v>>>(attn_out, gate, n, b); return 0; }
+int rad_llm_elem_gate_mul(void* s_v, float* attn_out, const float* gate, int n, int b) {
+    if (n < 0) return 1;
+    int abs_b = (b < 0) ? -b : b;
+    if (abs_b <= 0) return 0;
+    if (abs_b >= 128 && rad_cuda_elem_gate_mul_mxfp8(s_v, attn_out, gate, n, abs_b) == 0) return 0;
+    rad_cu_invalidate_xi8(attn_out);
+    rad_llm_elem_gate_mul_k<<<dim3((n + 1023) / 1024, abs_b), dim3(256), 0, (cudaStream_t)s_v>>>(attn_out, gate, n, abs_b);
+    return 0;
+}
 int rad_cuda_gdn_conv_silu_d4_tile16(void* s_v, const float* qkv, const float* conv_w, const float* conv_state, float* qkv_out, int conv_dim, int b);
 int rad_llm_gdn_conv_silu(void* s_v, const float* qkv, const float* conv_w, float* conv_state, float* qkv_out, int conv_dim, int d_conv, int b) {
     if (b >= 128 && d_conv == 4) rad_cu_bf16_allow(qkv); if (rad_cu_bf16_consume(qkv) && d_conv == 4 && b >= 32) return rad_cuda_gdn_conv_silu_bf16(s_v, qkv, conv_w, conv_state, qkv_out, conv_dim, d_conv, b);

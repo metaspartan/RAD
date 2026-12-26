@@ -665,6 +665,7 @@ struct MtlGdnSaveConvHost {
 };
 
 extern "C" int rad_mtl_alloc_pre_i8(const float* f32_tag, int k, int b, void** out_xi8, void** out_sx);
+extern "C" int rad_mtl_prefill_i8_enabled(void);
 extern "C" int rad_mtl_has_tp_q4(void);
 extern "C" int rad_mtl_is_tp_q4(const void* w);
 extern "C" int rad_mtl_consume_f16_out(const void* ptr);
@@ -898,7 +899,7 @@ extern "C" int rad_llm_gdn_recur_chain_multi_roll(
             }
             int qkv_f16 = rad_mtl_consume_f16_out(qkv_raw);
             int z_f16 = rad_mtl_consume_f16_out(z);
-            int use_out_f16 = (tot_toks >= 512 && n_v_heads == 32 && head_dim == 128 && rad_mtl_has_tp_q4()) ? 1 : 0;
+            int use_out_f16 = (rad_mtl_prefill_i8_enabled() && tot_toks >= 512 && n_v_heads == 32 && head_dim == 128 && rad_mtl_has_tp_q4()) ? 1 : 0;
             const void* scbufs[1] = {qkv_raw};
             rad_mtl_dispatch_res(
                 s, qkv_f16 ? "mtl_llm_gdn_save_conv_all256_f16" : "mtl_llm_gdn_save_conv_all256",

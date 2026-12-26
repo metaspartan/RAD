@@ -1092,7 +1092,7 @@ struct RadLlmActF16Params { int n; int B; int act_kind; };
 int rad_llm_act_mul_q8(hipStream_t s, const float* gate, const float* up, float* out_f32, void* out_q8, int n, int b, int act_kind, int write_q8) {
     int g_f16 = rad_mtl_consume_f16_out(gate);
     int u_f16 = rad_mtl_consume_f16_out(up);
-    if ((write_q8 == 1 || write_q8 == 2) && rad_mtl_has_nax() && b >= 512 && (n & 127) == 0 && n <= 32768 && rad_mtl_has_tp_q4()) {
+    if ((write_q8 == 1 || write_q8 == 2) && rad_mtl_has_nax() && rad_mtl_prefill_i8_enabled() && b >= 512 && (n & 127) == 0 && n <= 32768 && rad_mtl_has_tp_q4()) {
         void* xi8 = nullptr;
         void* sx = nullptr;
         if (rad_mtl_alloc_xf16_i8_slot(out_q8, n, b, &xi8, &sx)) {
@@ -1105,7 +1105,7 @@ int rad_llm_act_mul_q8(hipStream_t s, const float* gate, const float* up, float*
             return 0;
         }
     }
-    if (write_q8 == 0 && rad_mtl_has_nax() && b >= 512 && (n & 127) == 0 && n <= 32768 && rad_mtl_has_tp_q4()) {
+    if (write_q8 == 0 && rad_mtl_has_nax() && rad_mtl_prefill_i8_enabled() && b >= 512 && (n & 127) == 0 && n <= 32768 && rad_mtl_has_tp_q4()) {
         void* xi8 = nullptr;
         void* sx = nullptr;
         if (rad_mtl_alloc_pre_i8(out_f32, n, b, &xi8, &sx)) {
@@ -1782,7 +1782,7 @@ int rad_llm_elem_gate_mul_q8(hipStream_t s, const float* attn_in, const float* g
         rad_mtl_dispatch(s, "mtl_rad_llm_elem_gate_mul_q8_b1", cdiv(n >> 5, 4), 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p));
         return 0;
     }
-    if (rad_mtl_has_nax() && b >= 512 && (n & 127) == 0 && n <= 4096 && rad_mtl_has_tp_q4()) {
+    if (rad_mtl_has_nax() && rad_mtl_prefill_i8_enabled() && b >= 512 && (n & 127) == 0 && n <= 4096 && rad_mtl_has_tp_q4()) {
         void* xi8 = nullptr;
         void* sx = nullptr;
         if (rad_mtl_alloc_xf16_i8_slot(out_q8, n, b, &xi8, &sx)) {
@@ -1792,7 +1792,7 @@ int rad_llm_elem_gate_mul_q8(hipStream_t s, const float* attn_in, const float* g
         }
     }
     if (rad_mtl_has_nax() && b >= 2 && b < 512 && rad_mtl_has_tp_q4()) {
-        void* xh = rad_mtl_alloc_xf16_for_f32(out_q8, attn_in, n, b);
+        void* xh = rad_mtl_alloc_xf16_for_f32(out_q8, nullptr, n, b);
         if (xh != nullptr) {
             const void* fbufs[3] = {attn_in, gate, xh};
             rad_mtl_dispatch(s, "mtl_rad_llm_elem_gate_mul_f16", cdiv(n >> 2, 16), cdiv(b, 16), 1, 16, 16, 1, fbufs, 3, &p, sizeof(p));
@@ -1803,7 +1803,7 @@ int rad_llm_elem_gate_mul_q8(hipStream_t s, const float* attn_in, const float* g
 }
 
 int rad_llm_elem_gate_mul(hipStream_t s, float* attn_out, const float* gate, int n, int b) {
-    if (rad_mtl_has_nax() && b >= 512 && (n & 127) == 0 && n <= 4096 && rad_mtl_has_tp_q4()) {
+    if (rad_mtl_has_nax() && rad_mtl_prefill_i8_enabled() && b >= 512 && (n & 127) == 0 && n <= 4096 && rad_mtl_has_tp_q4()) {
         void* xi8 = nullptr;
         void* sx = nullptr;
         if (rad_mtl_alloc_pre_i8(attn_out, n, b, &xi8, &sx)) {
@@ -1903,7 +1903,7 @@ int rad_llm_gdn_recur_norm_gate(hipStream_t s, const float* qkv_conv, const floa
     RadLlmGdnRecurParamsExt pr_qk{nk, n_v_heads, head_dim, b, fabsf(eps)};
     RadLlmGdnRecurParamsExt pr{n_k_heads, n_v_heads, hd_arg, b, fabsf(eps)};
     RadLlmGdnRecurParamsExt p{nk, n_v_heads, head_dim, b, eps};
-    int want_pre_i8 = (rad_mtl_has_nax() && b >= 512 && n_v_heads == 32 && head_dim == 128 && rad_mtl_has_tp_q4()) ? 1 : 0;
+    int want_pre_i8 = (rad_mtl_has_nax() && rad_mtl_prefill_i8_enabled() && b >= 128 && n_v_heads == 32 && head_dim == 128 && rad_mtl_has_tp_q4()) ? 1 : 0;
     void* xi8 = nullptr;
     void* sx = nullptr;
     int pre_i8_ok = want_pre_i8 ? rad_mtl_alloc_pre_i8(out, 4096, b, &xi8, &sx) : 0;

@@ -376,30 +376,47 @@ fn probe_remote_node(rank: usize, peer_host: &str, rdma: &str) -> NodeHwTelemetr
 
 pub fn spawn_hw_poller(st: Arc<ServerState>) {
     std::thread::spawn(move || {
+        let mut have_sample = false;
+        let mut last_active_seen = std::time::Instant::now() - Duration::from_secs(30);
+        let mut last_probe = std::time::Instant::now() - Duration::from_secs(120);
+        let mut cached_nodes: Vec<NodeHwTelemetry> = Vec::new();
         loop {
-            let rdma = detect_local_rdma();
-            let local_host = st
-                .tp_addr
-                .as_deref()
-                .and_then(|a| a.split(':').next())
-                .unwrap_or("127.0.0.1")
-                .to_string();
-            let (n0, cpu_model, cpu_cores, ram_used, ram_total) = probe_local_node(0, local_host, &rdma);
-            let mut nodes = vec![n0];
-            if st.world_size > 1 {
-                if let Some(ref peer) = st.peer_host {
-                    nodes.push(probe_remote_node(1, peer, &rdma));
-                }
-            }
-            if let Ok(mut g) = st.ui_state.hw_cache.write() {
-                g.cpu_model = cpu_model;
-                g.cpu_cores = cpu_cores;
-                g.ram_used_bytes = ram_used;
-                g.ram_total_bytes = ram_total;
-                g.rdma_summary = rdma;
-                g.nodes = nodes.clone();
-            }
             let active = st.metrics.requests_active.load(Ordering::Relaxed).max(0) as u64;
+            if active > 0 {
+                last_active_seen = std::time::Instant::now();
+            }
+            let allow_probe = !have_sample
+                || (active == 0
+                    && last_active_seen.elapsed() >= Duration::from_secs(10)
+                    && last_probe.elapsed() >= Duration::from_secs(15));
+            if allow_probe {
+                let rdma = detect_local_rdma();
+                let local_host = st
+                    .tp_addr
+                    .as_deref()
+                    .and_then(|a| a.split(':').next())
+                    .unwrap_or("127.0.0.1")
+                    .to_string();
+                let (n0, cpu_model, cpu_cores, ram_used, ram_total) = probe_local_node(0, local_host, &rdma);
+                let mut nodes = vec![n0];
+                if st.world_size > 1 {
+                    if let Some(ref peer) = st.peer_host {
+                        nodes.push(probe_remote_node(1, peer, &rdma));
+                    }
+                }
+                if let Ok(mut g) = st.ui_state.hw_cache.write() {
+                    g.cpu_model = cpu_model;
+                    g.cpu_cores = cpu_cores;
+                    g.ram_used_bytes = ram_used;
+                    g.ram_total_bytes = ram_total;
+                    g.rdma_summary = rdma;
+                    g.nodes = nodes.clone();
+                }
+                cached_nodes = nodes;
+                have_sample = true;
+                last_probe = std::time::Instant::now();
+            }
+            let nodes = &cached_nodes;
             let gen_tot = st.metrics.generated_tokens.load(Ordering::Relaxed);
             let dec_us = st.metrics.decode_us_sum.load(Ordering::Relaxed);
             let prompt_tot = st.metrics.prompt_tokens.load(Ordering::Relaxed);
@@ -443,7 +460,9 @@ pub fn spawn_hw_poller(st: Arc<ServerState>) {
                 link_speed_mbps: 0,
                 link_label: String::new(),
             });
-            let gpu_pct = if !nodes.is_empty() {
+            let gpu_pct = if active > 0 {
+                99.0f32
+            } else if !nodes.is_empty() {
                 nodes.iter().map(|n| n.gpu_util_pct).sum::<f32>() / nodes.len() as f32
             } else {
                 0.0

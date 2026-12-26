@@ -22,6 +22,10 @@ pub fn jangt_words_for_k(k: usize, bits_x2: usize) -> usize {
     ((off + 12 + 31) / 32) + 1
 }
 
+pub fn jangt_padded_words_for_k(k: usize, bits_x2: usize) -> usize {
+    (jangt_words_for_k(k, bits_x2) + 3) & !3
+}
+
 pub fn jangt_infer_bits_x2(k: usize, words: usize) -> Option<usize> {
     (2..=6).find(|&b2| jangt_words_for_k(k, b2) == words)
 }
@@ -105,9 +109,13 @@ pub struct Exl3Linear {
     pub mxfp8_swz: Option<CudaBuf>,
     pub i4_w: Option<CudaBuf>,
     pub i4_s: Option<CudaBuf>,
+    pub i4_r: Option<CudaBuf>,
     pub k: usize,
     pub n: usize,
     pub bits: usize,
+    pub is_mtp: bool,
+    pub is_mtp_main: bool,
+    pub mxfp8_n8k64: bool,
 }
 
 impl Exl3Linear {
@@ -149,6 +157,54 @@ impl Exl3Linear {
         } else {
             self.suh.ptr
         }
+    }
+
+    pub fn drop_mxfp8_prefill_weights(&mut self) -> Result<()> {
+        if self.is_mxfp8() && self.i4_w.is_some() && self.i4_s.is_some() && self.i4_r.is_some() {
+            self.trellis = CudaBuf::new(16).map_err(CudaFail)?;
+            self.suh = CudaBuf::new(16).map_err(CudaFail)?;
+            self.mxfp8_swz = None;
+            self.mxfp8_n8k64 = false;
+        }
+        Ok(())
+    }
+
+    pub fn drop_i4_weights(&mut self) {
+        if self.mxfp8_n8k64 {
+            self.i4_w = None;
+            self.i4_s = None;
+            self.i4_r = None;
+        }
+    }
+
+    pub fn swizzle_mxfp8_n8k64_inplace(&mut self) -> Result<()> {
+        if self.is_mxfp8()
+            && !self.mxfp8_n8k64
+            && (self.n & 7) == 0
+            && (self.k & 63) == 0
+            && self.trellis.len >= self.n * self.k
+            && self.suh.len >= self.n * (self.k / 32)
+        {
+            let w_swz = CudaBuf::new(self.n * self.k).map_err(CudaFail)?;
+            let s_swz = CudaBuf::new(self.n * (self.k / 32)).map_err(CudaFail)?;
+            unsafe {
+                cuda_ops::rad_cuda_janght_mxfp8_swz_n8k64_repack(
+                    self.trellis.ptr,
+                    self.suh.ptr,
+                    w_swz.ptr,
+                    s_swz.ptr,
+                    self.n as i32,
+                    self.k as i32,
+                    std::ptr::null_mut(),
+                );
+            }
+            rad_cuda::sync_device().map_err(CudaFail)?;
+            self.trellis = w_swz;
+            self.suh = s_swz;
+            self.mxfp8_swz = None;
+            self.mxfp8_n8k64 = true;
+        }
+        Ok(())
     }
 }
 
@@ -451,6 +507,7 @@ impl Exl3Linear {
         let mut mxfp8_swz = None;
         let mut i4_w = None;
         let mut i4_s = None;
+        let mut i4_r = None;
         if bits == 32 && (k & 31) == 0 {
             let swz_bytes = unsafe { cuda_ops::rad_cuda_janght_mxfp8_swz_bytes(n as i32, k as i32) };
             let swz_buf = CudaBuf::new(swz_bytes).map_err(CudaFail)?;
@@ -466,13 +523,15 @@ impl Exl3Linear {
             mxfp8_swz = Some(swz_buf);
             if use_janght_dense_i4() {
                 let iw = CudaBuf::new(n * (k / 2)).map_err(CudaFail)?;
-                let isc = CudaBuf::new(n * (k / 32) * 2).map_err(CudaFail)?;
+                let isc = CudaBuf::new(n * (k / 32)).map_err(CudaFail)?;
+                let ir = CudaBuf::new(n * 4).map_err(CudaFail)?;
                 unsafe {
                     cuda_ops::rad_cuda_janght_mxfp8_to_int4_g32(
                         trellis.ptr,
                         suh_buf.ptr,
                         iw.ptr,
                         isc.ptr,
+                        ir.ptr,
                         n as i32,
                         k as i32,
                         std::ptr::null_mut(),
@@ -480,6 +539,7 @@ impl Exl3Linear {
                 }
                 i4_w = Some(iw);
                 i4_s = Some(isc);
+                i4_r = Some(ir);
             }
         }
         Ok(Self {
@@ -489,9 +549,13 @@ impl Exl3Linear {
             mxfp8_swz,
             i4_w,
             i4_s,
+            i4_r,
             k,
             n,
             bits,
+            is_mtp: false,
+            is_mtp_main: false,
+            mxfp8_n8k64: false,
         })
     }
 
@@ -1001,6 +1065,62 @@ pub fn load_raw_bytes_replicated(
     Ok(bytes)
 }
 
+pub fn load_i8_row_shard(
+    idx: Option<&mut SafetensorsIndex>,
+    name: &str,
+    cols: usize,
+    comm: &mut Tp2Comm,
+) -> Result<(CudaBuf, CudaBuf)> {
+    let f16_bytes = {
+        let world = comm.world_size();
+        if world > 1 && !comm.is_weights_owner() {
+            comm.recv_bytes()?
+        } else {
+            let idx = idx.ok_or_else(|| anyhow!("weights owner missing safetensors index"))?;
+            let (meta, raw) = idx.get_tensor(name)?;
+            let bytes = convert_bytes_to_f16(&meta.dtype, raw);
+            if world > 1 {
+                let half = bytes.len() / world;
+                if comm.rank == 0 {
+                    comm.send_bytes(&bytes[half..])?;
+                    bytes[..half].to_vec()
+                } else {
+                    comm.send_bytes(&bytes[..half])?;
+                    bytes[half..].to_vec()
+                }
+            } else {
+                bytes
+            }
+        }
+    };
+    let rows = (f16_bytes.len() / 2) / cols;
+    let mut i8_bytes = vec![0u8; rows * cols];
+    let mut sc_bytes = Vec::with_capacity(rows * 2);
+    for r in 0..rows {
+        let row_off = r * cols * 2;
+        let mut amax = 0.0f32;
+        for c in 0..cols {
+            let off = row_off + c * 2;
+            let v = f16_to_f32(u16::from_le_bytes([f16_bytes[off], f16_bytes[off + 1]])).abs();
+            if v > amax {
+                amax = v;
+            }
+        }
+        let sc = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+        let inv = if sc > 0.0 { 1.0 / sc } else { 0.0 };
+        sc_bytes.extend_from_slice(&f32_to_f16(sc).to_le_bytes());
+        let dst_off = r * cols;
+        for c in 0..cols {
+            let off = row_off + c * 2;
+            let v = f16_to_f32(u16::from_le_bytes([f16_bytes[off], f16_bytes[off + 1]]));
+            let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            i8_bytes[dst_off + c] = q as u8;
+        }
+    }
+    Ok((buf_from_slice(&i8_bytes)?, buf_from_slice(&sc_bytes)?))
+}
+
+#[allow(dead_code)]
 pub fn load_f16_and_i8_row_shard(
     idx: Option<&mut SafetensorsIndex>,
     name: &str,
@@ -1213,6 +1333,7 @@ pub struct JanghtMoeWeights {
     pub g_ocol: Option<CudaBuf>,
     pub g_wout: Option<CudaBuf>,
     pub g_nout: usize,
+    pub g_ocol_uniform: bool,
     pub u_packed: CudaBuf,
     pub u_scale: CudaBuf,
     pub u_ocol: Option<CudaBuf>,
@@ -1274,13 +1395,91 @@ fn slice_down_jangh(raw: &[u8], e_cnt: usize, n: usize, w_full: usize, i_full: u
     out
 }
 
+fn slice_3d_dim1_range_padded(
+    raw: &[u8],
+    e_cnt: usize,
+    n_full: usize,
+    n_start: usize,
+    n_len: usize,
+    w_src: usize,
+    w_dst: usize,
+) -> Vec<u8> {
+    if w_src == w_dst {
+        return slice_3d_dim1_range(raw, e_cnt, n_full, n_start, n_len, w_src * 4);
+    }
+    let src_rb = w_src * 4;
+    let dst_rb = w_dst * 4;
+    let chunk_bytes = n_len * dst_rb;
+    let mut out = vec![0u8; e_cnt * chunk_bytes];
+    let n_threads = 8usize.min(e_cnt.max(1));
+    let per = (e_cnt + n_threads - 1) / n_threads;
+    std::thread::scope(|s| {
+        for (t, dst_chunk) in out.chunks_mut(per * chunk_bytes).enumerate() {
+            let e0 = t * per;
+            let e1 = (e0 + per).min(e_cnt);
+            s.spawn(move || {
+                for e in e0..e1 {
+                    let dst_e = (e - e0) * chunk_bytes;
+                    for r in 0..n_len {
+                        let src_off = (e * n_full + n_start + r) * src_rb;
+                        let dst_off = dst_e + r * dst_rb;
+                        dst_chunk[dst_off..dst_off + src_rb].copy_from_slice(&raw[src_off..src_off + src_rb]);
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+fn pad_packed_rows(raw: &[u8], total_rows: usize, w_src: usize, w_dst: usize) -> Vec<u8> {
+    if w_src == w_dst {
+        return raw.to_vec();
+    }
+    let src_rb = w_src * 4;
+    let dst_rb = w_dst * 4;
+    let mut out = vec![0u8; total_rows * dst_rb];
+    let n_threads = 8usize.min(total_rows.max(1));
+    let per = (total_rows + n_threads - 1) / n_threads;
+    std::thread::scope(|s| {
+        for (t, dst_chunk) in out.chunks_mut(per * dst_rb).enumerate() {
+            let r0 = t * per;
+            let r1 = (r0 + per).min(total_rows);
+            s.spawn(move || {
+                for row in r0..r1 {
+                    let src_off = row * src_rb;
+                    let dst_off = (row - r0) * dst_rb;
+                    dst_chunk[dst_off..dst_off + src_rb].copy_from_slice(&raw[src_off..src_off + src_rb]);
+                }
+            });
+        }
+    });
+    out
+}
+
+fn is_uniform_ocol(goc: &[u8], uoc: &[u8], e_cnt: usize, g_nout: usize, u_nout: usize) -> bool {
+    if g_nout == 0 || goc.is_empty() || e_cnt == 0 {
+        return false;
+    }
+    if u_nout > 0 && (u_nout != g_nout || goc != uoc) {
+        return false;
+    }
+    let row_bytes = g_nout * 4;
+    if goc.len() != e_cnt * row_bytes {
+        return false;
+    }
+    let first = &goc[..row_bytes];
+    (1..e_cnt).all(|e| &goc[e * row_bytes..(e + 1) * row_bytes] == first)
+}
+
 fn slice_down_jangt(raw: &[u8], e_cnt: usize, n: usize, w_full: usize, bits_x2: usize, i_start: usize, i_len: usize) -> Vec<u8> {
     let t_start = i_start / 2;
     let src_w_off = (t_start * bits_x2) / 32;
     let w_rank = jangt_words_for_k(i_len, bits_x2);
+    let w_rank_pad = jangt_padded_words_for_k(i_len, bits_x2);
     let copy_w = w_rank.min(w_full.saturating_sub(src_w_off));
     let total_rows = e_cnt * n;
-    let row_dst = w_rank * 4;
+    let row_dst = w_rank_pad * 4;
     let copy_bytes = copy_w * 4;
     let mut out = vec![0u8; total_rows * row_dst];
     let n_threads = 8usize.min(total_rows.max(1));
@@ -1357,6 +1556,7 @@ impl JanghtMoeWeights {
             let dn_is_jangh = meta[6] != 0;
             let dn_param = meta[7] as usize;
             let d_nout = meta[8] as usize;
+            let g_ocol_uniform = meta.get(9).copied().unwrap_or(0) != 0;
             let g_packed = buf_from_slice(&comm.recv_bytes()?)?;
             let g_scale = buf_from_slice(&comm.recv_bytes()?)?;
             let g_su = buf_from_slice(&comm.recv_bytes()?)?;
@@ -1383,6 +1583,7 @@ impl JanghtMoeWeights {
                 g_ocol,
                 g_wout,
                 g_nout,
+                g_ocol_uniform,
                 u_packed,
                 u_scale,
                 u_ocol,
@@ -1483,16 +1684,26 @@ impl JanghtMoeWeights {
 
         let i_rank = inter_full / world;
         let _ = n_experts;
+        let w_gu_pad = jangt_padded_words_for_k(hidden_size, gu_bits_x2);
+        let g_ocol_uniform = is_uniform_ocol(&goc_all, &uoc_all, e_cnt, g_nout, u_nout);
         let slice_for = |r: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
             if world <= 1 {
+                let gp_p = pad_packed_rows(&gp_all, e_cnt * n_full, w_gu, w_gu_pad);
+                let up_p = pad_packed_rows(&up_all, e_cnt * n_full, w_gu, w_gu_pad);
+                let dp_p = if dn_is_jangh {
+                    dp_all.clone()
+                } else {
+                    let w_dn_pad = jangt_padded_words_for_k(inter_full, dn_param);
+                    pad_packed_rows(&dp_all, e_cnt * hidden_size, d_w_full, w_dn_pad)
+                };
                 return (
-                    gp_all.clone(),
+                    gp_p,
                     gs_all.clone(),
                     gwo_all.clone(),
-                    up_all.clone(),
+                    up_p,
                     us_all.clone(),
                     uwo_all.clone(),
-                    dp_all.clone(),
+                    dp_p,
                     ds_all.clone(),
                     dsu_all.clone(),
                     dcs_all.clone(),
@@ -1502,14 +1713,14 @@ impl JanghtMoeWeights {
                 );
             }
             let i_start = r * i_rank;
-            let gp_r = slice_3d_dim1_range(&gp_all, e_cnt, n_full, i_start, i_rank, w_gu * 4);
+            let gp_r = slice_3d_dim1_range_padded(&gp_all, e_cnt, n_full, i_start, i_rank, w_gu, w_gu_pad);
             let gs_r = slice_3d_dim1_range(&gs_all, e_cnt, n_full, i_start, i_rank, 4);
             let gwo_r = if g_nout > 0 {
                 slice_3d_dim1_range(&gwo_all, e_cnt, n_full, i_start, i_rank, g_nout * 2)
             } else {
                 Vec::new()
             };
-            let up_r = slice_3d_dim1_range(&up_all, e_cnt, n_full, i_start, i_rank, w_gu * 4);
+            let up_r = slice_3d_dim1_range_padded(&up_all, e_cnt, n_full, i_start, i_rank, w_gu, w_gu_pad);
             let us_r = slice_3d_dim1_range(&us_all, e_cnt, n_full, i_start, i_rank, 4);
             let uwo_r = if u_nout > 0 {
                 slice_3d_dim1_range(&uwo_all, e_cnt, n_full, i_start, i_rank, u_nout * 2)
@@ -1552,6 +1763,7 @@ impl JanghtMoeWeights {
                 if dn_is_jangh { 1 } else { 0 },
                 dn_param as u64,
                 d_nout as u64,
+                if g_ocol_uniform { 1 } else { 0 },
             ])?;
             comm.send_bytes(&gp1)?;
             comm.send_bytes(&gs1)?;
@@ -1582,6 +1794,7 @@ impl JanghtMoeWeights {
             g_ocol: opt_buf_from_slice(&goc_all)?,
             g_wout: opt_buf_from_slice(&gwo0)?,
             g_nout,
+            g_ocol_uniform,
             u_packed: buf_from_slice(&up0)?,
             u_scale: buf_from_slice(&us0)?,
             u_ocol: opt_buf_from_slice(&uoc_all)?,
@@ -1804,9 +2017,13 @@ pub struct LayerWeights {
     pub shared_w2: Exl3Linear,
     pub shared_w3: Exl3Linear,
     pub hc_attn_fn: CudaBuf,
+    pub hc_attn_fn_i8: CudaBuf,
+    pub hc_attn_fn_sc: CudaBuf,
     pub hc_attn_base: CudaBuf,
     pub hc_attn_scale: CudaBuf,
     pub hc_ffn_fn: CudaBuf,
+    pub hc_ffn_fn_i8: CudaBuf,
+    pub hc_ffn_fn_sc: CudaBuf,
     pub hc_ffn_base: CudaBuf,
     pub hc_ffn_scale: CudaBuf,
     pub w1_slab: ExpertSlab,
@@ -1818,6 +2035,7 @@ pub struct LayerWeights {
     pub wo_a_mxfp8_swz: Vec<*const c_void>,
     pub wo_a_mxfp8_i4w: Vec<*const c_void>,
     pub wo_a_mxfp8_i4s: Vec<*const c_void>,
+    pub wo_a_mxfp8_i4r: Vec<*const c_void>,
     pub n_local_experts: usize,
     pub expert_start: usize,
 }
@@ -1922,6 +2140,10 @@ impl LayerWeights {
             .iter()
             .map(|s| s.i4_s.as_ref().map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null()))
             .collect();
+        let wo_a_mxfp8_i4r = wo_a_slices
+            .iter()
+            .map(|s| s.i4_r.as_ref().map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null()))
+            .collect();
 
         let gate_w = load_f16_buf_replicated(idx.as_deref_mut(), &format!("{p}.ffn.gate.weight"), comm)?;
         let (gate_w_i8, gate_s_i8) = if is_janght_layer && (n_routed_experts & 7) == 0 && (tc.hidden_size & 63) == 0 {
@@ -1941,6 +2163,34 @@ impl LayerWeights {
         } else {
             (None, None)
         };
+
+        let hc_attn_fn = load_bf16_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_attn_fn"), comm)?;
+        let hc_attn_base = load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_attn_base"), comm)?;
+        let hc_attn_scale = load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_attn_scale"), comm)?;
+        let hc_ffn_fn = load_bf16_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_ffn_fn"), comm)?;
+        let hc_ffn_base = load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_ffn_base"), comm)?;
+        let hc_ffn_scale = load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_ffn_scale"), comm)?;
+        let d4 = tc.hidden_size * 4;
+        let hc_attn_fn_i8 = CudaBuf::new(24 * d4).map_err(CudaFail)?;
+        let hc_attn_fn_sc = CudaBuf::new(24 * 4).map_err(CudaFail)?;
+        let hc_ffn_fn_i8 = CudaBuf::new(24 * d4).map_err(CudaFail)?;
+        let hc_ffn_fn_sc = CudaBuf::new(24 * 4).map_err(CudaFail)?;
+        unsafe {
+            crate::cuda_ops::rad_cuda_mhc_build_i8_from_bf16(
+                hc_attn_fn.ptr,
+                hc_attn_fn_i8.ptr,
+                hc_attn_fn_sc.ptr,
+                d4 as i32,
+                std::ptr::null_mut(),
+            );
+            crate::cuda_ops::rad_cuda_mhc_build_i8_from_bf16(
+                hc_ffn_fn.ptr,
+                hc_ffn_fn_i8.ptr,
+                hc_ffn_fn_sc.ptr,
+                d4 as i32,
+                std::ptr::null_mut(),
+            );
+        }
 
         Ok(Self {
             attn_norm: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.attn_norm.weight"), comm)?,
@@ -1963,12 +2213,16 @@ impl LayerWeights {
             shared_w1: Exl3Linear::load_col_shard(idx.as_deref_mut(), &format!("{p}.ffn.shared_experts.w1"), comm)?,
             shared_w2: Exl3Linear::load_row_shard(idx.as_deref_mut(), &format!("{p}.ffn.shared_experts.w2"), comm)?,
             shared_w3: Exl3Linear::load_col_shard(idx.as_deref_mut(), &format!("{p}.ffn.shared_experts.w3"), comm)?,
-            hc_attn_fn: load_bf16_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_attn_fn"), comm)?,
-            hc_attn_base: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_attn_base"), comm)?,
-            hc_attn_scale: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_attn_scale"), comm)?,
-            hc_ffn_fn: load_bf16_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_ffn_fn"), comm)?,
-            hc_ffn_base: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_ffn_base"), comm)?,
-            hc_ffn_scale: load_raw_buf_replicated(idx.as_deref_mut(), &format!("{p}.hc_ffn_scale"), comm)?,
+            hc_attn_fn,
+            hc_attn_fn_i8,
+            hc_attn_fn_sc,
+            hc_attn_base,
+            hc_attn_scale,
+            hc_ffn_fn,
+            hc_ffn_fn_i8,
+            hc_ffn_fn_sc,
+            hc_ffn_base,
+            hc_ffn_scale,
             w1_slab,
             w2_slab,
             w3_slab,
@@ -1978,9 +2232,90 @@ impl LayerWeights {
             wo_a_mxfp8_swz,
             wo_a_mxfp8_i4w,
             wo_a_mxfp8_i4s,
+            wo_a_mxfp8_i4r,
             n_local_experts: n_routed_experts,
             expert_start,
         })
+    }
+
+    pub fn mark_mtp(&mut self) {
+        self.wq_a.is_mtp = true;
+        self.wq_b.is_mtp = true;
+        self.wkv.is_mtp = true;
+        self.wo_b.is_mtp = true;
+        self.shared_w1.is_mtp = true;
+        self.shared_w2.is_mtp = true;
+        self.shared_w3.is_mtp = true;
+        for s in &mut self.wo_a_slices {
+            s.is_mtp = true;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn drop_mxfp8_prefill_weights(&mut self, keep_wkv: bool) -> Result<()> {
+        self.wq_a.drop_mxfp8_prefill_weights()?;
+        self.wq_b.drop_mxfp8_prefill_weights()?;
+        if !keep_wkv {
+            self.wkv.drop_mxfp8_prefill_weights()?;
+        }
+        self.wo_b.drop_mxfp8_prefill_weights()?;
+        self.shared_w1.drop_mxfp8_prefill_weights()?;
+        self.shared_w2.drop_mxfp8_prefill_weights()?;
+        self.shared_w3.drop_mxfp8_prefill_weights()?;
+        for s in &mut self.wo_a_slices {
+            s.drop_mxfp8_prefill_weights()?;
+        }
+        self.d_wo_a_trel = upload_ptr_table(&self.wo_a_slices.iter().map(|s| s.trellis.ptr as u64).collect::<Vec<_>>())?;
+        self.d_wo_a_suh = upload_ptr_table(&self.wo_a_slices.iter().map(|s| s.suh.ptr as u64).collect::<Vec<_>>())?;
+        self.wo_a_mxfp8_w = self.wo_a_slices.iter().map(|s| s.trellis.ptr as *const c_void).collect();
+        self.wo_a_mxfp8_sc = self.wo_a_slices.iter().map(|s| s.suh.ptr as *const c_void).collect();
+        self.wo_a_mxfp8_swz = self.wo_a_slices
+            .iter()
+            .map(|s| s.mxfp8_swz.as_ref().map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null()))
+            .collect();
+        Ok(())
+    }
+
+    pub fn swizzle_mxfp8_mtp_inplace(&mut self, drop_i4: bool) -> Result<()> {
+        self.wq_a.swizzle_mxfp8_n8k64_inplace()?;
+        if drop_i4 { self.wq_a.drop_i4_weights(); }
+        self.wq_b.swizzle_mxfp8_n8k64_inplace()?;
+        if drop_i4 { self.wq_b.drop_i4_weights(); }
+        self.wo_b.swizzle_mxfp8_n8k64_inplace()?;
+        if drop_i4 { self.wo_b.drop_i4_weights(); }
+        self.shared_w1.swizzle_mxfp8_n8k64_inplace()?;
+        if drop_i4 { self.shared_w1.drop_i4_weights(); }
+        self.shared_w2.swizzle_mxfp8_n8k64_inplace()?;
+        if drop_i4 { self.shared_w2.drop_i4_weights(); }
+        self.shared_w3.swizzle_mxfp8_n8k64_inplace()?;
+        if drop_i4 { self.shared_w3.drop_i4_weights(); }
+        for s in &mut self.wo_a_slices {
+            s.swizzle_mxfp8_n8k64_inplace()?;
+            if drop_i4 { s.drop_i4_weights(); }
+        }
+        self.d_wo_a_trel = upload_ptr_table(&self.wo_a_slices.iter().map(|s| s.trellis.ptr as u64).collect::<Vec<_>>())?;
+        self.d_wo_a_suh = upload_ptr_table(&self.wo_a_slices.iter().map(|s| s.suh.ptr as u64).collect::<Vec<_>>())?;
+        self.wo_a_mxfp8_w = self.wo_a_slices.iter().map(|s| s.trellis.ptr as *const c_void).collect();
+        self.wo_a_mxfp8_sc = self.wo_a_slices.iter().map(|s| s.suh.ptr as *const c_void).collect();
+        self.wo_a_mxfp8_swz = self.wo_a_slices
+            .iter()
+            .map(|s| s.mxfp8_swz.as_ref().map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null()))
+            .collect();
+        if drop_i4 {
+            self.wo_a_mxfp8_i4w = self.wo_a_slices
+                .iter()
+                .map(|s| s.i4_w.as_ref().map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null()))
+                .collect();
+            self.wo_a_mxfp8_i4s = self.wo_a_slices
+                .iter()
+                .map(|s| s.i4_s.as_ref().map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null()))
+                .collect();
+            self.wo_a_mxfp8_i4r = self.wo_a_slices
+                .iter()
+                .map(|s| s.i4_r.as_ref().map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null()))
+                .collect();
+        }
+        Ok(())
     }
 }
 

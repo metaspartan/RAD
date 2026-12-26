@@ -2,6 +2,20 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.99.0]
+
+### Added & Improved
+- **2× DGX Spark (`SM121` Blackwell) `DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0` TP=2 Frontier (1M Context, Lossless 6/6 MoE)** (`crates/rad-dsv41/src/{engine,engram,mtp,multi,sched,server,ui,weights,cuda_ops,main}.rs`, `crates/rad-cuda/src/comm.rs`, `kernels/cuda/{rad_rdma,rad_dsv41_janght,rad_dsv41_mqa_multi,rad_dsv41_ops,rad_dsv41_router,rad_dsv41_dsa}.cu`):
+  - **Dedicated 4th RoCEv2 RDMA `cmd_rail` Control Plane**: Replaced TCP control broadcasts with inline RoCEv2 RDMA (`ring=1, ctrl=1, cmd=1`) across dual-rail 200GbE ConnectX-7, plus adaptive idle polling reducing idle CPU usage (`90%/123% -> 18.8%/64.2%`).
+  - **16-Slot Punctuation-Aware Multi-Token Baker `SkeletonSam` Renaming (`mtp.rs`)**: Supports 1..4-token identifier renaming across 16 morphological/punctuation forms (`lower`, `Title`, leading space, plural, `_`, `(`, `[`, `{`, `/`), score-ranked multi-token variant tables, direct same-slot adjacent variant matching, multi-anchor search, and `ngram` miss cooldown.
+  - **Multi-User Speculative Decode & Engram Pre-Warming (`multi.rs`, `sched.rs`, `engine.rs`)**: Unlocked full 5-token DSpark blocks for `Batch x2..x4`, raised `mega_multi_graphs` / `mtp_multi_mega_graphs` capacities (`64` / `32`), added Rank-1 Engram Table 0 pre-warming for all likely-verified multi-user drafted tokens during DSpark, spike-guarded `observe_verify_ms_batch`, and reset `conf_bias` + HFD slots on fresh batch prefills.
+  - **Idle-Only HW Telemetry Poller (`ui.rs`)**: Prevents `nvidia-smi` / `ssh` probes from firing during active inference while keeping live UI metrics and fleet updates smooth.
+  - **Verified on 2× DGX Sparks (`JANGHT3.0`, 100% lossless 6/6 experts, zero `/debug/tune`)**: **`3,923.9 pp/s`** `>1M NIAH Cold` (`1,029,460` tokens, `EXACT_PASS`), **`224.9 ms`** `1M Warm Turn-2` (`EXACT_PASS`, `45.7 tok/s` decode), **`4,766.6 pp/s`** `256K` / **`4,732.6 pp/s`** `64K` / **`4,155.9 pp/s`** `32K` cold prefill (all `EXACT_PASS`), **`166.7 tok/s`** raw JSON, **`67.5 tok/s`** (`Prose_paxos`) / **`61.6 tok/s`** (`Prose_W11`) prose, **`99.7 / 114.9 / 120.9 tok/s`** strict wall-clock `Batch x2/x3/x4` (`108.7 / 128.1 / 140.3 sum_agg`), and clean coherence / uncensored / `[tool_call]`.
+
+### Fixed
+- **Qwen4 / VLM / LLM Multi-Turn Tool-Call Loop & Large-Context Prefill Stability** (`crates/rad-http/src/lib.rs`, `crates/rad-serve/src/std_worker.rs`, `crates/rad-core/src/arch/{standard,standard_tree}.rs`, `kernels/cuda/rad_llm.cu`, `kernels/metal/{rad_ane,rad_metal_rt,rad_nax_flux,rad_ops_bridge,rad_ops_ext,rad_ops_q2u_lm}.*`):
+  - Fixed multi-turn tool-call loop stalls and degenerate repetition after tool calls (e.g., Cybara multi-turn sessions) across ROCm, CUDA, and Metal backends, added prefix/KV checkpoint & prefill policy guards against large-context corruption, and added comprehensive regression tests across `rad-http`, `rad-core`, and `rad-serve`.
+
 ## [v0.98.3]
 
 ### Fixed

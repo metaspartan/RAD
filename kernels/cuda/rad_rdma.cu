@@ -35,8 +35,12 @@ typedef struct {
 
 typedef struct {
     uint32_t n_rails;
-    uint32_t pad;
+    uint32_t has_ctrl;
+    uint32_t has_cmd;
+    uint32_t pad0;
     RadRdmaInfo rail[2];
+    RadRdmaInfo ctrl_rail;
+    RadRdmaInfo cmd_rail;
 } RadRdmaDualInfo;
 
 typedef struct {
@@ -51,16 +55,32 @@ typedef struct {
     uint64_t remote_addr;
     uint8_t gid_index;
     uint64_t seq;
+    uint64_t last_sig_seq;
     uint64_t completed_seq;
     uint64_t slot_seq[4];
+    uint32_t recv_pending;
+    uint32_t recv_ring_idx;
+    uint32_t pending_sig;
 } RadRdmaRail;
 
 typedef struct {
     int n_rails;
     int dual_thresh;
     RadRdmaRail rails[2];
+    RadRdmaRail ctrl_rail;
+    RadRdmaRail cmd_rail;
+    int has_ctrl;
+    int has_cmd;
     uint8_t* send_buf;
     uint8_t* recv_buf;
+    uint8_t* ctrl_send_buf;
+    uint8_t* ctrl_recv_buf;
+    uint8_t* cmd_send_buf;
+    uint8_t* cmd_recv_buf;
+    uint64_t cmd_prod_seq;
+    uint64_t cmd_cons_seq;
+    uint64_t cmd_ack_seq;
+    uint64_t cmd_slot_seq[64];
     void* send_dptr;
     void* recv_dptr;
     size_t buf_bytes;
@@ -113,7 +133,6 @@ __global__ void __launch_bounds__(32, 1) rad_rdma_ring_exchange_k(
             __threadfence_system();
 #endif
             if (done >= next) {
-                __threadfence_system();
                 return;
             }
             if ((spins & 63u) == 0u) {
@@ -171,7 +190,6 @@ __global__ void __launch_bounds__(32, 1) rad_rdma_ring_xchg_inline_k(
             __threadfence_system();
 #endif
             if (done >= next) {
-                __threadfence_system();
                 break;
             }
             if ((spins & 63u) == 0u) {
@@ -276,7 +294,7 @@ static int init_rail(
     qia.recv_cq = rl->rcq;
     qia.qp_type = IBV_QPT_RC;
     qia.cap.max_send_wr = 128;
-    qia.cap.max_recv_wr = 64;
+    qia.cap.max_recv_wr = 128;
     qia.cap.max_send_sge = 1;
     qia.cap.max_recv_sge = 1;
     qia.cap.max_inline_data = 512;
@@ -347,14 +365,34 @@ static int connect_rail(RadRdmaRail* rl, const RadRdmaInfo* remote_info) {
             IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC;
     if (ibv_modify_qp(rl->qp, &attr, flags) != 0) return -3;
 
-    for (int i = 0; i < 32; ++i) {
-        struct ibv_recv_wr rwr;
-        struct ibv_recv_wr* bad_rwr = NULL;
-        memset(&rwr, 0, sizeof(rwr));
-        rwr.wr_id = (uint64_t)i;
-        if (ibv_post_recv(rl->qp, &rwr, &bad_rwr) != 0) return -4;
+    struct ibv_recv_wr rwrs[64];
+    struct ibv_recv_wr* bad_rwr = NULL;
+    memset(rwrs, 0, sizeof(rwrs));
+    for (int i = 0; i < 64; ++i) {
+        rwrs[i].wr_id = (uint64_t)i;
+        rwrs[i].next = (i + 1 < 64) ? &rwrs[i + 1] : NULL;
     }
+    if (ibv_post_recv(rl->qp, &rwrs[0], &bad_rwr) != 0) return -4;
+    rl->recv_pending = 0;
+    rl->recv_ring_idx = 0;
     return 0;
+}
+
+static inline void rail_maybe_refill_recv(RadRdmaRail* rl) {
+    rl->recv_pending++;
+    if (rl->recv_pending >= 16u) {
+        struct ibv_recv_wr rwrs[16];
+        struct ibv_recv_wr* bad_rwr = NULL;
+        memset(rwrs, 0, sizeof(rwrs));
+        uint32_t base = rl->recv_ring_idx;
+        for (int i = 0; i < 16; ++i) {
+            rwrs[i].wr_id = (uint64_t)((base + (uint32_t)i) & 63u);
+            rwrs[i].next = (i + 1 < 16) ? &rwrs[i + 1] : NULL;
+        }
+        ibv_post_recv(rl->qp, &rwrs[0], &bad_rwr);
+        rl->recv_ring_idx = (base + 16u) & 63u;
+        rl->recv_pending = 0;
+    }
 }
 
 static inline size_t rdma_slot_offset(const RadRdmaCtx* r, int slot) {
@@ -370,18 +408,24 @@ static int rail_drain_nonblock(RadRdmaRail* rl) {
     while ((n = ibv_poll_cq(rl->scq, 1, &swc)) > 0) {
         if (swc.status != IBV_WC_SUCCESS) return -3;
         if (swc.wr_id > rl->completed_seq) rl->completed_seq = swc.wr_id;
+        if (rl->pending_sig > 0) rl->pending_sig--;
     }
     return n < 0 ? -3 : 0;
 }
 
 static int rail_drain_until(RadRdmaRail* rl, uint64_t target_seq) {
+    if (target_seq > rl->last_sig_seq) target_seq = rl->last_sig_seq;
     while (rl->completed_seq < target_seq) {
         struct ibv_wc swc;
         int n = ibv_poll_cq(rl->scq, 1, &swc);
         if (n < 0) return -3;
-        if (n == 0) continue;
+        if (n == 0) {
+            rad_cpu_relax();
+            continue;
+        }
         if (swc.status != IBV_WC_SUCCESS) return -3;
         if (swc.wr_id > rl->completed_seq) rl->completed_seq = swc.wr_id;
+        if (rl->pending_sig > 0) rl->pending_sig--;
     }
     return 0;
 }
@@ -428,8 +472,8 @@ static void* rad_rdma_proxy_main(void* arg) {
                 if (idle_spins == 4096u) {
                     last_active_us = rad_now_us();
                 } else if ((idle_spins & 4095u) == 0u) {
-                    if (rad_now_us() - last_active_us > 50000ULL) {
-                        usleep(50);
+                    if (rad_now_us() - last_active_us > 500000ULL) {
+                        usleep(250);
                     }
                 }
             }
@@ -497,6 +541,52 @@ void* rad_rdma_init_dual(const char* dev0, const char* dev1, size_t buf_bytes, R
             close_rail(&r->rails[1]);
         }
     }
+    const size_t ctrl_bytes = 1048576ULL;
+    if (cudaHostAlloc((void**)&r->ctrl_send_buf, ctrl_bytes, cudaHostAllocMapped) == cudaSuccess &&
+        cudaHostAlloc((void**)&r->ctrl_recv_buf, ctrl_bytes, cudaHostAllocMapped) == cudaSuccess) {
+        memset(r->ctrl_send_buf, 0, ctrl_bytes);
+        memset(r->ctrl_recv_buf, 0, ctrl_bytes);
+        if (init_rail(&r->ctrl_rail, d0, r->ctrl_send_buf, r->ctrl_recv_buf, ctrl_bytes, &local_info->ctrl_rail) == 0) {
+            r->has_ctrl = 1;
+            local_info->has_ctrl = 1u;
+        } else {
+            close_rail(&r->ctrl_rail);
+            cudaFreeHost(r->ctrl_send_buf);
+            cudaFreeHost(r->ctrl_recv_buf);
+            r->ctrl_send_buf = NULL;
+            r->ctrl_recv_buf = NULL;
+        }
+    } else {
+        if (r->ctrl_send_buf) cudaFreeHost(r->ctrl_send_buf);
+        if (r->ctrl_recv_buf) cudaFreeHost(r->ctrl_recv_buf);
+        r->ctrl_send_buf = NULL;
+        r->ctrl_recv_buf = NULL;
+    }
+    const char* cmd_env = getenv("RAD_RDMA_CMD");
+    int want_cmd = (cmd_env == NULL) || (atoi(cmd_env) != 0);
+    if (want_cmd) {
+        const size_t cmd_bytes = 262208ULL;
+        if (cudaHostAlloc((void**)&r->cmd_send_buf, cmd_bytes, cudaHostAllocMapped) == cudaSuccess &&
+            cudaHostAlloc((void**)&r->cmd_recv_buf, cmd_bytes, cudaHostAllocMapped) == cudaSuccess) {
+            memset(r->cmd_send_buf, 0, cmd_bytes);
+            memset(r->cmd_recv_buf, 0, cmd_bytes);
+            if (init_rail(&r->cmd_rail, d0, r->cmd_send_buf, r->cmd_recv_buf, cmd_bytes, &local_info->cmd_rail) == 0) {
+                r->has_cmd = 1;
+                local_info->has_cmd = 1u;
+            } else {
+                close_rail(&r->cmd_rail);
+                cudaFreeHost(r->cmd_send_buf);
+                cudaFreeHost(r->cmd_recv_buf);
+                r->cmd_send_buf = NULL;
+                r->cmd_recv_buf = NULL;
+            }
+        } else {
+            if (r->cmd_send_buf) cudaFreeHost(r->cmd_send_buf);
+            if (r->cmd_recv_buf) cudaFreeHost(r->cmd_recv_buf);
+            r->cmd_send_buf = NULL;
+            r->cmd_recv_buf = NULL;
+        }
+    }
     ibv_free_device_list(dev_list);
     local_info->n_rails = (uint32_t)r->n_rails;
     return (void*)r;
@@ -515,6 +605,24 @@ int rad_rdma_connect_dual(void* handle, const RadRdmaDualInfo* remote_info) {
     } else if (r->n_rails == 2) {
         close_rail(&r->rails[1]);
         r->n_rails = 1;
+    }
+    if (r->has_ctrl && remote_info->has_ctrl != 0u) {
+        if (connect_rail(&r->ctrl_rail, &remote_info->ctrl_rail) != 0) {
+            close_rail(&r->ctrl_rail);
+            r->has_ctrl = 0;
+        }
+    } else if (r->has_ctrl) {
+        close_rail(&r->ctrl_rail);
+        r->has_ctrl = 0;
+    }
+    if (r->has_cmd && remote_info->has_cmd != 0u) {
+        if (connect_rail(&r->cmd_rail, &remote_info->cmd_rail) != 0) {
+            close_rail(&r->cmd_rail);
+            r->has_cmd = 0;
+        }
+    } else if (r->has_cmd) {
+        close_rail(&r->cmd_rail);
+        r->has_cmd = 0;
     }
     if (r->n_rails > 0) {
         const char* ring_env = getenv("RAD_ROCE_RING");
@@ -617,7 +725,7 @@ int rad_rdma_drain_send(void* handle) {
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
     if (!r) return 0;
     for (int i = 0; i < r->n_rails; ++i) {
-        int rc = rail_drain_until(&r->rails[i], r->rails[i].seq);
+        int rc = rail_drain_until(&r->rails[i], r->rails[i].last_sig_seq);
         if (rc != 0) return rc;
     }
     return 0;
@@ -639,7 +747,7 @@ int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot) {
     if (!r || slot < 0 || slot >= 4 || n_bytes < 0 || (size_t)n_bytes > max_bytes) return -1;
 
     size_t off = rdma_slot_offset(r, slot);
-    int use_dual = (r->n_rails == 2 && slot < 2 && n_bytes >= r->dual_thresh);
+    int use_dual = (r->n_rails == 2 && n_bytes >= r->dual_thresh);
 
     if (!use_dual) {
         RadRdmaRail* rl = &r->rails[0];
@@ -654,6 +762,12 @@ int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot) {
             if (rc != 0) return rc;
         }
 
+        while (rl->pending_sig >= 8) {
+            rc = rail_drain_nonblock(rl);
+            if (rc != 0) return rc;
+            if (rl->pending_sig >= 8) rad_cpu_relax();
+        }
+
         struct ibv_sge sge;
         sge.addr = (uint64_t)(uintptr_t)(r->send_buf + off);
         sge.length = (uint32_t)n_bytes;
@@ -663,34 +777,33 @@ int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot) {
         struct ibv_send_wr* bad_wr = NULL;
         memset(&wr, 0, sizeof(wr));
         uint64_t seq = ++rl->seq;
+        int is_inline = (n_bytes <= 512);
+        int do_sig = (!is_inline) || ((seq & 7ULL) == 0ULL);
         wr.wr_id = seq;
         wr.sg_list = &sge;
         wr.num_sge = 1;
         wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
-        wr.send_flags = IBV_SEND_SIGNALED | ((n_bytes <= 512) ? IBV_SEND_INLINE : 0);
+        wr.send_flags = (do_sig ? IBV_SEND_SIGNALED : 0u) | (is_inline ? IBV_SEND_INLINE : 0u);
         wr.imm_data = (uint32_t)seq;
         wr.wr.rdma.remote_addr = rl->remote_addr + off;
         wr.wr.rdma.rkey = rl->remote_rkey;
         if (ibv_post_send(rl->qp, &wr, &bad_wr) != 0) return -2;
-        rl->slot_seq[slot] = seq;
+        if (do_sig) {
+            rl->last_sig_seq = seq;
+            rl->pending_sig++;
+        }
+        if (!is_inline) rl->slot_seq[slot] = seq;
 
         struct ibv_wc wc;
-        while (ibv_poll_cq(rl->rcq, 1, &wc) == 0) {}
+        while (ibv_poll_cq(rl->rcq, 1, &wc) == 0) {
+            rad_cpu_relax();
+        }
         if (wc.status != IBV_WC_SUCCESS) return -4;
-        struct ibv_recv_wr rwr;
-        struct ibv_recv_wr* bad_rwr = NULL;
-        memset(&rwr, 0, sizeof(rwr));
-        rwr.wr_id = wc.wr_id;
-        ibv_post_recv(rl->qp, &rwr, &bad_rwr);
+        rail_maybe_refill_recv(rl);
 
-        rc = rail_drain_nonblock(rl);
-        if (rc != 0) return rc;
-        if (slot == 0 || slot == 1) {
-            int other = slot ^ 1;
-            if (rl->slot_seq[other] > rl->completed_seq) {
-                rc = rail_drain_until(rl, rl->slot_seq[other]);
-                if (rc != 0) return rc;
-            }
+        if (rl->pending_sig > 0) {
+            rc = rail_drain_nonblock(rl);
+            if (rc != 0) return rc;
         }
         __sync_synchronize();
         return 0;
@@ -703,6 +816,11 @@ int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot) {
         if (rl->slot_seq[slot] > rl->completed_seq) {
             rc = rail_drain_until(rl, rl->slot_seq[slot]);
             if (rc != 0) return rc;
+        }
+        while (rl->pending_sig >= 8) {
+            rc = rail_drain_nonblock(rl);
+            if (rc != 0) return rc;
+            if (rl->pending_sig >= 8) rad_cpu_relax();
         }
     }
 
@@ -731,6 +849,8 @@ int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot) {
         wr.wr.rdma.remote_addr = rl->remote_addr + offs[i];
         wr.wr.rdma.rkey = rl->remote_rkey;
         if (ibv_post_send(rl->qp, &wr, &bad_wr) != 0) return -2;
+        rl->last_sig_seq = seq;
+        rl->pending_sig++;
         rl->slot_seq[slot] = seq;
     }
 
@@ -742,11 +862,7 @@ int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot) {
             if (n < 0) return -4;
             if (n > 0) {
                 if (wc.status != IBV_WC_SUCCESS) return -4;
-                struct ibv_recv_wr rwr;
-                struct ibv_recv_wr* bad_rwr = NULL;
-                memset(&rwr, 0, sizeof(rwr));
-                rwr.wr_id = wc.wr_id;
-                ibv_post_recv(r->rails[0].qp, &rwr, &bad_rwr);
+                rail_maybe_refill_recv(&r->rails[0]);
                 got0 = 1;
             }
         }
@@ -756,25 +872,15 @@ int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot) {
             if (n < 0) return -4;
             if (n > 0) {
                 if (wc.status != IBV_WC_SUCCESS) return -4;
-                struct ibv_recv_wr rwr;
-                struct ibv_recv_wr* bad_rwr = NULL;
-                memset(&rwr, 0, sizeof(rwr));
-                rwr.wr_id = wc.wr_id;
-                ibv_post_recv(r->rails[1].qp, &rwr, &bad_rwr);
+                rail_maybe_refill_recv(&r->rails[1]);
                 got1 = 1;
             }
         }
     }
 
-    int other = slot ^ 1;
     for (int i = 0; i < 2; ++i) {
-        RadRdmaRail* rl = &r->rails[i];
-        int rc = rail_drain_nonblock(rl);
+        int rc = rail_drain_nonblock(&r->rails[i]);
         if (rc != 0) return rc;
-        if (rl->slot_seq[other] > rl->completed_seq) {
-            rc = rail_drain_until(rl, rl->slot_seq[other]);
-            if (rc != 0) return rc;
-        }
     }
     __sync_synchronize();
     return 0;
@@ -804,6 +910,213 @@ void* rad_rdma_recv_hptr_slot(void* handle, int slot) {
     return r ? (void*)(r->recv_buf + rdma_slot_offset(r, slot)) : NULL;
 }
 
+void* rad_rdma_ctrl_send_hptr(void* handle, int slot) {
+    RadRdmaCtx* r = (RadRdmaCtx*)handle;
+    if (!r || !r->has_ctrl || !r->ctrl_send_buf) return NULL;
+    return (void*)(r->ctrl_send_buf + ((size_t)(slot & 1) * 524288ULL));
+}
+
+void* rad_rdma_ctrl_recv_hptr(void* handle, int slot) {
+    RadRdmaCtx* r = (RadRdmaCtx*)handle;
+    if (!r || !r->has_ctrl || !r->ctrl_recv_buf) return NULL;
+    return (void*)(r->ctrl_recv_buf + ((size_t)(slot & 1) * 524288ULL));
+}
+
+int rad_rdma_ctrl_drain_slot(void* handle, int slot) {
+    RadRdmaCtx* r = (RadRdmaCtx*)handle;
+    if (!r || !r->has_ctrl) return 0;
+    int s = slot & 1;
+    return rail_drain_until(&r->ctrl_rail, r->ctrl_rail.slot_seq[s]);
+}
+
+int rad_rdma_ctrl_exchange_slot(void* handle, int n_bytes, int slot) {
+    RadRdmaCtx* r = (RadRdmaCtx*)handle;
+    if (!r || !r->has_ctrl || n_bytes < 0 || n_bytes > 524288) return -1;
+    int s = slot & 1;
+    size_t off = (size_t)s * 524288ULL;
+    RadRdmaRail* rl = &r->ctrl_rail;
+    int rc = rail_drain_nonblock(rl);
+    if (rc != 0) return rc;
+    if (rl->slot_seq[s] > rl->completed_seq) {
+        rc = rail_drain_until(rl, rl->slot_seq[s]);
+        if (rc != 0) return rc;
+    }
+    while (rl->pending_sig >= 8) {
+        rc = rail_drain_nonblock(rl);
+        if (rc != 0) return rc;
+        if (rl->pending_sig >= 8) rad_cpu_relax();
+    }
+
+    struct ibv_sge sge;
+    sge.addr = (uint64_t)(uintptr_t)(r->ctrl_send_buf + off);
+    sge.length = (uint32_t)n_bytes;
+    sge.lkey = rl->send_mr->lkey;
+
+    struct ibv_send_wr wr;
+    struct ibv_send_wr* bad_wr = NULL;
+    memset(&wr, 0, sizeof(wr));
+    uint64_t seq = ++rl->seq;
+    int is_inline = (n_bytes <= 512);
+    int do_sig = (!is_inline) || ((seq & 7ULL) == 0ULL);
+    wr.wr_id = seq;
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
+    wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+    wr.send_flags = (do_sig ? IBV_SEND_SIGNALED : 0u) | (is_inline ? IBV_SEND_INLINE : 0u);
+    wr.imm_data = (uint32_t)seq;
+    wr.wr.rdma.remote_addr = rl->remote_addr + off;
+    wr.wr.rdma.rkey = rl->remote_rkey;
+    if (ibv_post_send(rl->qp, &wr, &bad_wr) != 0) return -2;
+    if (do_sig) {
+        rl->last_sig_seq = seq;
+        rl->pending_sig++;
+    }
+    if (!is_inline) rl->slot_seq[s] = seq;
+
+    struct ibv_wc wc;
+    while (ibv_poll_cq(rl->rcq, 1, &wc) == 0) {
+        rad_cpu_relax();
+    }
+    if (wc.status != IBV_WC_SUCCESS) return -4;
+    rail_maybe_refill_recv(rl);
+
+    if (rl->pending_sig > 0) {
+        rc = rail_drain_nonblock(rl);
+        if (rc != 0) return rc;
+    }
+    __sync_synchronize();
+    return 0;
+}
+
+int rad_rdma_cmd_active(void* handle) {
+    RadRdmaCtx* r = (RadRdmaCtx*)handle;
+    return (r && r->has_cmd && r->cmd_send_buf && r->cmd_recv_buf) ? 1 : 0;
+}
+
+int rad_rdma_cmd_write(void* handle, const uint8_t* data, int n_bytes) {
+    RadRdmaCtx* r = (RadRdmaCtx*)handle;
+    if (!r || !r->has_cmd || n_bytes < 0) return -1;
+    if (n_bytes == 0) return 0;
+    RadRdmaRail* rl = &r->cmd_rail;
+    volatile uint64_t* remote_cons = (volatile uint64_t*)(r->cmd_recv_buf + 262144ULL);
+    int sent = 0;
+    while (sent < n_bytes) {
+        int ch = n_bytes - sent;
+        if (ch > 4096) ch = 4096;
+        while ((r->cmd_prod_seq - __atomic_load_n(remote_cons, __ATOMIC_ACQUIRE)) >= 40ULL) {
+            rad_cpu_relax();
+        }
+        uint32_t slot = (uint32_t)(r->cmd_prod_seq & 63ULL);
+        int is_inline = (ch <= 512);
+        int rc = rail_drain_nonblock(rl);
+        if (rc != 0) return rc;
+        if (!is_inline && r->cmd_slot_seq[slot] > rl->completed_seq) {
+            rc = rail_drain_until(rl, r->cmd_slot_seq[slot]);
+            if (rc != 0) return rc;
+        }
+        while (rl->pending_sig >= 16u) {
+            rc = rail_drain_nonblock(rl);
+            if (rc != 0) return rc;
+            if (rl->pending_sig >= 16u) rad_cpu_relax();
+        }
+        size_t off = (size_t)slot * 4096ULL;
+        memcpy(r->cmd_send_buf + off, data + sent, (size_t)ch);
+        struct ibv_sge sge;
+        sge.addr = (uint64_t)(uintptr_t)(r->cmd_send_buf + off);
+        sge.length = (uint32_t)ch;
+        sge.lkey = rl->send_mr->lkey;
+
+        struct ibv_send_wr wr;
+        struct ibv_send_wr* bad_wr = NULL;
+        memset(&wr, 0, sizeof(wr));
+        uint64_t seq = ++rl->seq;
+        int do_sig = (!is_inline) || ((seq & 7ULL) == 0ULL);
+        wr.wr_id = seq;
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+        wr.send_flags = (do_sig ? IBV_SEND_SIGNALED : 0u) | (is_inline ? IBV_SEND_INLINE : 0u);
+        wr.imm_data = (uint32_t)ch;
+        wr.wr.rdma.remote_addr = rl->remote_addr + off;
+        wr.wr.rdma.rkey = rl->remote_rkey;
+        if (ibv_post_send(rl->qp, &wr, &bad_wr) != 0) return -2;
+        if (do_sig) {
+            rl->last_sig_seq = seq;
+            rl->pending_sig++;
+        }
+        if (!is_inline) r->cmd_slot_seq[slot] = seq;
+        r->cmd_prod_seq++;
+        sent += ch;
+    }
+    return 0;
+}
+
+int rad_rdma_cmd_recv_chunk(void* handle, uint8_t* out_buf, int max_bytes) {
+    RadRdmaCtx* r = (RadRdmaCtx*)handle;
+    if (!r || !r->has_cmd || !out_buf || max_bytes <= 0) return -1;
+    RadRdmaRail* rl = &r->cmd_rail;
+    struct ibv_wc wc;
+    uint32_t idle_spins = 0;
+    uint64_t last_active_us = 0;
+    for (;;) {
+        int n = ibv_poll_cq(rl->rcq, 1, &wc);
+        if (n < 0) return -4;
+        if (n > 0) break;
+        if (++idle_spins >= 4096u) {
+            if (idle_spins == 4096u) {
+                last_active_us = rad_now_us();
+            } else if ((idle_spins & 4095u) == 0u) {
+                if (rad_now_us() - last_active_us > 500000ULL) {
+                    usleep(250);
+                }
+            }
+        }
+        rad_cpu_relax();
+    }
+    if (wc.status != IBV_WC_SUCCESS) return -4;
+    uint32_t ch = wc.imm_data;
+    if (ch == 0u || ch > 4096u || (int)ch > max_bytes) return -5;
+    uint32_t slot = (uint32_t)(r->cmd_cons_seq & 63ULL);
+    __sync_synchronize();
+    memcpy(out_buf, r->cmd_recv_buf + (size_t)slot * 4096ULL, (size_t)ch);
+    r->cmd_cons_seq++;
+    rail_maybe_refill_recv(rl);
+    if ((r->cmd_cons_seq & 15ULL) == 0ULL) {
+        int rc = rail_drain_nonblock(rl);
+        if (rc != 0) return rc;
+        while (rl->pending_sig >= 16u) {
+            rc = rail_drain_nonblock(rl);
+            if (rc != 0) return rc;
+            if (rl->pending_sig >= 16u) rad_cpu_relax();
+        }
+        uint64_t ack_val = r->cmd_cons_seq;
+        memcpy(r->cmd_send_buf, &ack_val, sizeof(uint64_t));
+        struct ibv_sge sge;
+        sge.addr = (uint64_t)(uintptr_t)r->cmd_send_buf;
+        sge.length = 8u;
+        sge.lkey = rl->send_mr->lkey;
+        struct ibv_send_wr wr;
+        struct ibv_send_wr* bad_wr = NULL;
+        memset(&wr, 0, sizeof(wr));
+        uint64_t seq = ++rl->seq;
+        r->cmd_ack_seq++;
+        int do_sig = ((r->cmd_ack_seq & 3ULL) == 0ULL);
+        wr.wr_id = seq;
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.opcode = IBV_WR_RDMA_WRITE;
+        wr.send_flags = IBV_SEND_INLINE | (do_sig ? IBV_SEND_SIGNALED : 0u);
+        wr.wr.rdma.remote_addr = rl->remote_addr + 262144ULL;
+        wr.wr.rdma.rkey = rl->remote_rkey;
+        if (ibv_post_send(rl->qp, &wr, &bad_wr) != 0) return -2;
+        if (do_sig) {
+            rl->last_sig_seq = seq;
+            rl->pending_sig++;
+        }
+    }
+    return (int)ch;
+}
+
 void rad_rdma_close(void* handle) {
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
     if (!r) return;
@@ -818,9 +1131,22 @@ void rad_rdma_close(void* handle) {
         r->ring_ctrl = NULL;
         r->ring_ctrl_dptr = NULL;
     }
+    if (r->has_cmd) {
+        rail_drain_until(&r->cmd_rail, r->cmd_rail.last_sig_seq);
+        close_rail(&r->cmd_rail);
+        r->has_cmd = 0;
+    }
+    if (r->has_ctrl) {
+        close_rail(&r->ctrl_rail);
+        r->has_ctrl = 0;
+    }
     for (int i = 0; i < r->n_rails; ++i) {
         close_rail(&r->rails[i]);
     }
+    if (r->cmd_send_buf) cudaFreeHost(r->cmd_send_buf);
+    if (r->cmd_recv_buf) cudaFreeHost(r->cmd_recv_buf);
+    if (r->ctrl_send_buf) cudaFreeHost(r->ctrl_send_buf);
+    if (r->ctrl_recv_buf) cudaFreeHost(r->ctrl_recv_buf);
     if (r->send_buf) cudaFreeHost(r->send_buf);
     if (r->recv_buf) cudaFreeHost(r->recv_buf);
     free(r);

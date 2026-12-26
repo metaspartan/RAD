@@ -13,6 +13,7 @@
 #include <vector>
 
 extern "C" int rad_mtl_is_tp_q4(const void* w);
+extern "C" void rad_mtl_clear_f16_out(const void* ptr);
 
 struct AneKey {
     uintptr_t w_ptr;
@@ -1220,6 +1221,7 @@ int rad_ane_llm_swiglu_ffn(
     int need_sync
 ) {
     if (b_ane <= 0) return 0;
+    rad_mtl_clear_f16_out(Y);
     if (need_sync) rad_mtl_sync(s);
     int chunk = ane_llm_chunk_size(n_embd, n_ff);
     AneEntry* ent = get_or_compile_ane_swiglu(w_gate, w_up, w_down, fmt, n_embd, n_ff, chunk, act_kind);

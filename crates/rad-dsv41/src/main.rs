@@ -299,7 +299,7 @@ fn worker_loop(eng: &mut Dsv41Engine, comm: &mut Tp2Comm) -> Result<()> {
             18 => {
                 let mut plan = Vec::new();
                 comm.broadcast_i32_vec(&mut plan)?;
-                eng.start_r1_engram_plan(&plan);
+                eng.start_r1_engram_plan(&plan, comm.rdma_ptrs().is_some());
             }
             19 => {
                 eng.clear_r1_engram_plan();
@@ -369,6 +369,11 @@ fn worker_loop(eng: &mut Dsv41Engine, comm: &mut Tp2Comm) -> Result<()> {
                 let comp_lim_off = &flat[2 + 3 * m..2 + 4 * m];
                 let parent_row = &flat[2 + 4 * m..2 + 5 * m];
                 let _ = eng.step_batch_tree_multi(tokens, main_len, pos_off, &anc_mask, comp_lim_off, parent_row, comm)?;
+            }
+            31 => {
+                let mut vals = Vec::new();
+                comm.broadcast_i32_vec(&mut vals)?;
+                eng.apply_tune_sync(&vals);
             }
             99 => break,
             _ => {}

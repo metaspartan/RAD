@@ -648,6 +648,40 @@ struct StdActiveSlot {
     in_thinking: bool,
     think_toks: usize,
     first_emitted: bool,
+    loop_detector: rad_http::LoopDetector,
+    loop_checked_len: usize,
+}
+
+impl StdActiveSlot {
+    fn record_token(&mut self, tok: i32, think_open_id: Option<i32>, think_close_id: Option<i32>) {
+        if Some(tok) == think_open_id {
+            self.in_thinking = true;
+            self.think_toks = 0;
+        } else if Some(tok) == think_close_id {
+            self.in_thinking = false;
+            self.recent.push(tok);
+            self.loop_detector.reset_segment(self.recent.len());
+            return;
+        } else if self.in_thinking {
+            self.think_toks += 1;
+        }
+        self.recent.push(tok);
+    }
+
+    fn check_loop(&mut self, can_close_thinking: bool) -> rad_http::LoopAction {
+        if self.job.ignore_eos {
+            self.loop_checked_len = self.recent.len();
+            return rad_http::LoopAction::Continue;
+        }
+        let act = self.loop_detector.check_since(
+            &self.recent,
+            self.loop_checked_len,
+            self.in_thinking,
+            can_close_thinking,
+        );
+        self.loop_checked_len = self.recent.len();
+        act
+    }
 }
 
 struct StdPrefillSlot {
@@ -1310,7 +1344,8 @@ pub(crate) fn run_standard_worker(
                             } else {
                                 None
                             };
-                            active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: want_ubt_batch, mtp_synced: false, suffix, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_ema_m: 1.4, spec_ema_t: 2.0, spec_rounds: 0, spec_wide: false, spec_narrow: false, in_thinking: false, think_toks: 0, first_emitted: false });
+                            let in_thinking = think_open_id.is_some() && job.prompt_ids.last().copied() == think_open_id && Some(cur_tok) != think_close_id;
+                            active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: want_ubt_batch, mtp_synced: false, suffix, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_ema_m: 1.4, spec_ema_t: 2.0, spec_rounds: 0, spec_wide: false, spec_narrow: false, in_thinking, think_toks: 0, first_emitted: false, loop_detector: rad_http::LoopDetector::new(), loop_checked_len: 0 });
                         }
                         metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
                         while let Ok(job) = rx.try_recv() { pending.push(job); }
@@ -2485,6 +2520,8 @@ pub(crate) fn run_standard_worker(
                 in_thinking,
                 think_toks: 0,
                 first_emitted: first_already_emitted,
+                loop_detector: rad_http::LoopDetector::new(),
+                loop_checked_len: 0,
             });
             metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
         }
@@ -2569,6 +2606,8 @@ pub(crate) fn run_standard_worker(
                         in_thinking,
                         think_toks: 0,
                         first_emitted: false,
+                        loop_detector: rad_http::LoopDetector::new(),
+                        loop_checked_len: 0,
                     });
                 }
                 Ok(None) => {
@@ -2624,9 +2663,44 @@ pub(crate) fn run_standard_worker(
                     free_seqs.push(slot.seq);
                     continue;
                 }
-                slot.recent.push(slot.cur_tok);
+                slot.record_token(slot.cur_tok, think_open_id, think_close_id);
                 slot.emitted += 1;
                 metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
+            }
+            match slot.check_loop(think_close_id.is_some()) {
+                rad_http::LoopAction::Continue => {}
+                rad_http::LoopAction::CloseThinking => {
+                    if let Some(close_id) = think_close_id {
+                        if slot.job.tx.send(GenEvent::Token(close_id as u32)).is_err() {
+                            let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                            metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
+                            ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
+                            let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
+                            tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
+                            free_seqs.push(slot.seq);
+                            continue;
+                        }
+                        slot.record_token(close_id, think_open_id, think_close_id);
+                        slot.loop_checked_len = slot.recent.len();
+                        slot.emitted += 1;
+                        metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
+                        slot.cur_tok = close_id;
+                        slot.ubtree_synced = false;
+                        slot.mtp_synced = false;
+                        if let Some(ref mut si) = slot.suffix {
+                            si.push(close_id);
+                        }
+                    }
+                }
+                rad_http::LoopAction::Stop => {
+                    let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
+                    metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
+                    ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "stop");
+                    let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "stop", pred_n: slot.emitted, dec_ms });
+                    tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
+                    free_seqs.push(slot.seq);
+                    continue;
+                }
             }
             if slot.emitted % 2 == 0 || slot.emitted == 1 {
                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
@@ -2899,7 +2973,7 @@ pub(crate) fn run_standard_worker(
                                     cancelled = true;
                                     break;
                                 }
-                                slot.recent.push(tok);
+                                slot.record_token(tok, think_open_id, think_close_id);
                                 slot.emitted += 1;
                                 metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
                             }
@@ -2912,14 +2986,6 @@ pub(crate) fn run_standard_worker(
                                 free_seqs.push(slot.seq);
                             } else {
                                 ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
-                                if Some(last_pred) == think_open_id {
-                                    slot.in_thinking = true;
-                                    slot.think_toks = 0;
-                                } else if Some(last_pred) == think_close_id {
-                                    slot.in_thinking = false;
-                                } else if slot.in_thinking {
-                                    slot.think_toks += 1;
-                                }
                                 slot.cur_tok = last_pred;
                                 next_active.push(slot);
                             }
@@ -2941,7 +3007,8 @@ pub(crate) fn run_standard_worker(
                             } else {
                                 None
                             };
-                            next_active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: true, mtp_synced: false, suffix, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_ema_m: 1.4, spec_ema_t: 2.0, spec_rounds: 0, spec_wide: false, spec_narrow: false, in_thinking: false, think_toks: 0, first_emitted: false });
+                            let in_thinking = think_open_id.is_some() && job.prompt_ids.last().copied() == think_open_id && Some(cur_tok) != think_close_id;
+                            next_active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: true, mtp_synced: false, suffix, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_ema_m: 1.4, spec_ema_t: 2.0, spec_rounds: 0, spec_wide: false, spec_narrow: false, in_thinking, think_toks: 0, first_emitted: false, loop_detector: rad_http::LoopDetector::new(), loop_checked_len: 0 });
                         }
                         active = next_active;
                         metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
@@ -3242,15 +3309,7 @@ pub(crate) fn run_standard_worker(
                         metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
                         metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
                         for tok in extra {
-                            if Some(tok) == think_open_id {
-                                slot.in_thinking = true;
-                                slot.think_toks = 0;
-                            } else if Some(tok) == think_close_id {
-                                slot.in_thinking = false;
-                            } else if slot.in_thinking {
-                                slot.think_toks += 1;
-                            }
-                            slot.recent.push(tok);
+                            slot.record_token(tok, think_open_id, think_close_id);
                             slot.emitted += 1;
                             metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
                         }
@@ -3264,17 +3323,9 @@ pub(crate) fn run_standard_worker(
                             active.clear();
                         } else {
                             ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
-                            if Some(last_pred) == think_open_id {
-                                slot.in_thinking = true;
-                                slot.think_toks = 0;
-                            } else if Some(last_pred) == think_close_id {
-                                slot.in_thinking = false;
-                            } else if slot.in_thinking {
-                                slot.think_toks += 1;
-                            }
                             let sent_last = (slot.job.ignore_eos || !engine.is_eos(last_pred)) && slot.emitted < slot.job.max_tokens;
                             if sent_last {
-                                slot.recent.push(last_pred);
+                                slot.record_token(last_pred, think_open_id, think_close_id);
                                 slot.emitted += 1;
                                 metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
                                 slot.first_emitted = true;
@@ -3459,15 +3510,7 @@ pub(crate) fn run_standard_worker(
                         metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
                         metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
                         for tok in extra {
-                            if Some(tok) == think_open_id {
-                                slot.in_thinking = true;
-                                slot.think_toks = 0;
-                            } else if Some(tok) == think_close_id {
-                                slot.in_thinking = false;
-                            } else if slot.in_thinking {
-                                slot.think_toks += 1;
-                            }
-                            slot.recent.push(tok);
+                            slot.record_token(tok, think_open_id, think_close_id);
                             slot.emitted += 1;
                             metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
                         }
@@ -3481,17 +3524,9 @@ pub(crate) fn run_standard_worker(
                             active.clear();
                         } else {
                             ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
-                            if Some(last_pred) == think_open_id {
-                                slot.in_thinking = true;
-                                slot.think_toks = 0;
-                            } else if Some(last_pred) == think_close_id {
-                                slot.in_thinking = false;
-                            } else if slot.in_thinking {
-                                slot.think_toks += 1;
-                            }
                             let sent_last = (slot.job.ignore_eos || !engine.is_eos(last_pred)) && slot.emitted < slot.job.max_tokens;
                             if sent_last {
-                                slot.recent.push(last_pred);
+                                slot.record_token(last_pred, think_open_id, think_close_id);
                                 slot.emitted += 1;
                                 metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
                                 slot.first_emitted = true;
@@ -3597,19 +3632,11 @@ pub(crate) fn run_standard_worker(
                         metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
                         let mut cancelled = false;
                         for tok in extra {
-                            if Some(tok) == think_open_id {
-                                slot.in_thinking = true;
-                                slot.think_toks = 0;
-                            } else if Some(tok) == think_close_id {
-                                slot.in_thinking = false;
-                            } else if slot.in_thinking {
-                                slot.think_toks += 1;
-                            }
                             if slot.job.tx.send(GenEvent::Token(tok as u32)).is_err() {
                                 cancelled = true;
                                 break;
                             }
-                            slot.recent.push(tok);
+                            slot.record_token(tok, think_open_id, think_close_id);
                             slot.emitted += 1;
                             metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
                         }
@@ -3623,14 +3650,6 @@ pub(crate) fn run_standard_worker(
                             active.clear();
                         } else {
                             ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
-                            if Some(last_pred) == think_open_id {
-                                slot.in_thinking = true;
-                                slot.think_toks = 0;
-                            } else if Some(last_pred) == think_close_id {
-                                slot.in_thinking = false;
-                            } else if slot.in_thinking {
-                                slot.think_toks += 1;
-                            }
                             slot.cur_tok = last_pred;
                         }
                     }
@@ -3728,7 +3747,7 @@ pub(crate) fn run_standard_worker(
                                     cancelled = true;
                                     break;
                                 }
-                                slot.recent.push(tok);
+                                slot.record_token(tok, think_open_id, think_close_id);
                                 slot.emitted += 1;
                                 metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
                             }
@@ -4102,7 +4121,7 @@ pub(crate) fn run_standard_worker(
                                 cancelled = true;
                                 break;
                             }
-                            slot.recent.push(tok);
+                            slot.record_token(tok, think_open_id, think_close_id);
                             slot.emitted += 1;
                             metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
                         }
@@ -4115,14 +4134,6 @@ pub(crate) fn run_standard_worker(
                             free_seqs.push(slot.seq);
                         } else {
                             ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
-                            if Some(last_pred) == think_open_id {
-                                slot.in_thinking = true;
-                                slot.think_toks = 0;
-                            } else if Some(last_pred) == think_close_id {
-                                slot.in_thinking = false;
-                            } else if slot.in_thinking {
-                                slot.think_toks += 1;
-                            }
                             slot.cur_tok = last_pred;
                             next_active.push(slot);
                         }
@@ -4480,7 +4491,7 @@ pub(crate) fn run_standard_worker(
                                 cancelled = true;
                                 break;
                             }
-                            slot.recent.push(tok);
+                            slot.record_token(tok, think_open_id, think_close_id);
                             slot.emitted += 1;
                             metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
                         }
@@ -4493,14 +4504,6 @@ pub(crate) fn run_standard_worker(
                             free_seqs.push(slot.seq);
                         } else {
                             ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
-                            if Some(last_pred) == think_open_id {
-                                slot.in_thinking = true;
-                                slot.think_toks = 0;
-                            } else if Some(last_pred) == think_close_id {
-                                slot.in_thinking = false;
-                            } else if slot.in_thinking {
-                                slot.think_toks += 1;
-                            }
                             slot.cur_tok = last_pred;
                             next_active.push(slot);
                         }
@@ -4660,5 +4663,180 @@ pub(crate) fn run_standard_worker(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grammar::SamplingParams;
+
+    fn make_test_slot(in_thinking: bool, ignore_eos: bool) -> StdActiveSlot {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        StdActiveSlot {
+            seq: 0,
+            job: GenJob {
+                req_uid: 1,
+                endpoint: "chat",
+                prompt_ids: vec![1, 2, 3],
+                images: Vec::new(),
+                max_tokens: 256,
+                enable_thinking: in_thinking,
+                json_grammar: false,
+                ignore_eos,
+                cache_salt: 0,
+                echo_logprobs: false,
+                sampling: SamplingParams::greedy(),
+                tx,
+            },
+            cur_tok: 10,
+            emitted: 0,
+            prompt_n: 3,
+            cached_n: 0,
+            pp_ms: 1.0,
+            greedy: true,
+            ubtree_synced: false,
+            mtp_synced: false,
+            suffix: None,
+            grammar: None,
+            recent: Vec::new(),
+            started_at: Instant::now(),
+            spec_acc_ema: 0.0,
+            spec_ema_m: 1.4,
+            spec_ema_t: 2.0,
+            spec_rounds: 0,
+            spec_wide: false,
+            spec_narrow: false,
+            in_thinking,
+            think_toks: 0,
+            first_emitted: false,
+            loop_detector: rad_http::LoopDetector::new(),
+            loop_checked_len: 0,
+        }
+    }
+
+    #[test]
+    fn slot_loop_detector_closes_thinking_once_then_stops_content() {
+        let open_id = Some(248068i32);
+        let close_id = Some(248069i32);
+        let mut slot = make_test_slot(true, false);
+        let phrase: Vec<i32> = (1000..1019).collect();
+        for _ in 0..3 {
+            for &t in &phrase {
+                slot.record_token(t, open_id, close_id);
+            }
+        }
+        assert_eq!(slot.check_loop(true), rad_http::LoopAction::CloseThinking);
+        slot.record_token(248069, open_id, close_id);
+        slot.loop_checked_len = slot.recent.len();
+        assert!(!slot.in_thinking);
+
+        for t in 2000..2020 {
+            slot.record_token(t, open_id, close_id);
+        }
+        assert_eq!(slot.check_loop(true), rad_http::LoopAction::Continue);
+
+        for _ in 0..3 {
+            for &t in &phrase {
+                slot.record_token(t, open_id, close_id);
+            }
+        }
+        slot.record_token(9999, open_id, close_id);
+        assert_eq!(slot.check_loop(true), rad_http::LoopAction::Stop);
+    }
+
+    #[test]
+    fn slot_loop_detector_respects_ignore_eos() {
+        let mut slot = make_test_slot(false, true);
+        for _ in 0..40 {
+            slot.record_token(777, None, None);
+        }
+        assert_eq!(slot.check_loop(false), rad_http::LoopAction::Continue);
+    }
+
+    #[test]
+    fn qwen4_multiturn_tool_prompt_and_prefix_checkpoints() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "exec",
+                "description": "Run a shell command",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "cmd": { "type": "string" } },
+                    "required": ["cmd"]
+                }
+            }
+        })];
+        let msgs = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: serde_json::json!("You are Cybara."),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Check directory"),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: serde_json::json!(""),
+                tool_calls: Some(vec![serde_json::json!({
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "exec", "arguments": "{\"cmd\":\"ls -la\"}" }
+                })]),
+                tool_call_id: None,
+                name: None,
+                reasoning_content: Some("Let me inspect the directory.".to_string()),
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                content: serde_json::json!("Cargo.toml\nsrc/"),
+                tool_calls: None,
+                tool_call_id: Some("call_1".to_string()),
+                name: Some("exec".to_string()),
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Summarize files."),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            },
+        ];
+        let (prompt, imgs, allowed) = format_prompt_for_arch_with_tools_effort(
+            ArchKind::Qwen4Moe,
+            &msgs,
+            Some(&tools),
+            true,
+            Some("high"),
+        );
+        assert!(imgs.is_empty());
+        assert_eq!(allowed, vec!["exec".to_string()]);
+        assert!(prompt.contains("<|im_start|>tool\nCargo.toml\nsrc/\n<|im_end|>\n"));
+        assert!(prompt.ends_with("<|im_start|>assistant\n<think>"));
+
+        let mut ids = vec![100i32; 150];
+        ids[0] = 248045;
+        ids[1] = 8948;
+        ids.push(248046);
+        ids.push(198);
+        ids.push(248045);
+        ids.push(872);
+        ids.extend(vec![101i32; 136]);
+        ids.push(248046);
+        ids.extend(vec![102i32; 20]);
+        assert_eq!(find_system_checkpoint(&ids, &[248046]), Some(151));
+        assert_eq!(find_turn_checkpoint(&ids, &[248046]), Some(291));
     }
 }

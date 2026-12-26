@@ -1090,6 +1090,25 @@ kernel void mtl_nax_f16_to_i8_row(
     }
 }
 
+kernel void mtl_nax_i8_row_to_f16(
+    const device int8_t* src [[buffer(0)]],
+    const device float* sx [[buffer(1)]],
+    device half* dst [[buffer(2)]],
+    constant GemmParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    int m = int(tgid);
+    if (m >= p.B) return;
+    int k4 = p.k >> 2;
+    float sc = sx[m];
+    const device char4* s4 = reinterpret_cast<const device char4*>(src + ulong(m) * ulong(p.k));
+    device half4* d4 = reinterpret_cast<device half4*>(dst + ulong(m) * ulong(p.k));
+    for (int j = int(tid); j < k4; j += 256) {
+        d4[j] = half4(float4(s4[j]) * sc);
+    }
+}
+
 kernel void mtl_nax_gemm_i8_128x128(
     device int8_t* W [[buffer(0)]],
     device int8_t* X [[buffer(1)]],

@@ -1407,7 +1407,10 @@ impl StandardLlm {
                 && matches!(&layer.attn, StdAttn::Gqa(gqa) if gqa.wq.fmt == LinearFormat::Q4_0
                     && gqa.wk.fmt == LinearFormat::Q4_0
                     && gqa.wv.fmt == LinearFormat::Q4_0
-                    && gqa.attn_gate.as_ref().map_or(true, |ag| ag.fmt == LinearFormat::Q4_0));
+                    && gqa.wq.lora.is_empty()
+                    && gqa.wk.lora.is_empty()
+                    && gqa.wv.lora.is_empty()
+                    && gqa.attn_gate.as_ref().map_or(true, |ag| ag.fmt == LinearFormat::Q4_0 && ag.lora.is_empty()));
             let attn_fuse_q8 = if attn_needs_q8 && !attn_rot_in && can_fuse_q8 && !attn_direct_fp8 { 1 } else { 0 };
             let delta_ptr = if has_pending_res { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
             let post_ptr = if has_pending_res { pending_post_ffn } else { std::ptr::null() };
@@ -1904,11 +1907,14 @@ impl StandardLlm {
                     }
                     if !qkv_done {
                         if !cfg!(target_os = "macos")
-                            && b >= 65
-                            && Self::swa_ring_supported()
-                            && gqa.wq.fmt == LinearFormat::Q4_0
-                            && gqa.wk.fmt == LinearFormat::Q4_0
-                            && gqa.wv.fmt == LinearFormat::Q4_0
+                            && super::standard::use_gqa_f32_direct_q4_matmul(
+                                b,
+                                hc_attn_q8_ready,
+                                Self::swa_ring_supported(),
+                                gqa.wq.fmt == LinearFormat::Q4_0
+                                    && gqa.wk.fmt == LinearFormat::Q4_0
+                                    && gqa.wv.fmt == LinearFormat::Q4_0,
+                            )
                         {
                             gqa.wq.matmul(s, attn_x_ptr, self.xq_buf.ptr, q_proj_dst, b)?;
                             gqa.wk.matmul(s, attn_x_ptr, self.xq_buf.ptr, self.k_buf.ptr as *mut f32, b)?;
@@ -1933,7 +1939,14 @@ impl StandardLlm {
                         }
                     } else if !attn_gate_done {
                         if let Some(ref ag) = gqa.attn_gate {
-                            if !cfg!(target_os = "macos") && b >= 65 && Self::swa_ring_supported() && !gqa.rot_in && ag.fmt == LinearFormat::Q4_0 {
+                            if !cfg!(target_os = "macos")
+                                && super::standard::use_gqa_f32_direct_q4_matmul(
+                                    b,
+                                    hc_attn_q8_ready,
+                                    Self::swa_ring_supported(),
+                                    !gqa.rot_in && ag.fmt == LinearFormat::Q4_0,
+                                )
+                            {
                                 ag.matmul(s, attn_x_ptr, self.xq_buf.ptr, self.head_gate_buf.ptr as *mut f32, b)?;
                             } else {
                                 ag.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.head_gate_buf.ptr as *mut f32, b)?;
@@ -2157,11 +2170,14 @@ impl StandardLlm {
                                     );
                                     gqa_wo_q8_ready = true;
                                 } else {
-                                    let gate_b = if !cfg!(target_os = "macos") && b >= 65 && !gqa.rot_o && matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (q_stride_gqa & 63) == 0 {
-                                        -(b as i32)
-                                    } else {
-                                        b as i32
-                                    };
+                                    let gate_b = super::standard::gqa_elem_gate_batch_arg(
+                                        cfg!(target_os = "macos"),
+                                        b,
+                                        gqa.rot_o,
+                                        matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                                        !gqa.wo.lora.is_empty(),
+                                        q_stride_gqa,
+                                    );
                                     ops_ext::rad_llm_elem_gate_mul(
                                         s,
                                         self.attn_out.ptr as *mut f32,
@@ -2200,11 +2216,14 @@ impl StandardLlm {
                                     gqa_wo_q8_ready = true;
                                 }
                                 if !gqa_wo_q8_ready {
-                                    let gate_b = if !cfg!(target_os = "macos") && b >= 65 && !gqa.rot_o && matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (q_stride_gqa & 63) == 0 {
-                                        -(b as i32)
-                                    } else {
-                                        b as i32
-                                    };
+                                    let gate_b = super::standard::gqa_elem_gate_batch_arg(
+                                        cfg!(target_os = "macos"),
+                                        b,
+                                        gqa.rot_o,
+                                        matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                                        !gqa.wo.lora.is_empty(),
+                                        q_stride_gqa,
+                                    );
                                     ops_ext::rad_llm_elem_gate_mul(
                                         s,
                                         self.attn_out.ptr as *mut f32,

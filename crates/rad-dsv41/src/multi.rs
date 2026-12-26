@@ -3,10 +3,10 @@ use core::ffi::c_void;
 use rad_cuda::comm::Tp2Comm;
 use rad_cuda::{CudaCapturedGraph, CudaFail, CudaStream};
 use crate::cuda_ops;
-use crate::engine::{build_sampling_dist, dspark_pos_shift, dspark_qnorm_enabled, sample_from_dist, Dsv41Engine, SamplingParams, MAX_BATCH, MAX_DECODE_BATCH, MAX_KV_SLOTS, SW_SLOT_RING};
+use crate::engine::{build_sampling_dist, dspark_pos_shift, dspark_qnorm_enabled, sample_from_dist, tap_slot_before_layer, tune_use_multi_knapsack, use_i4_for, Dsv41Engine, SamplingParams, MAX_BATCH, MAX_DECODE_BATCH, MAX_DEC_PREFILL, MAX_KV_SLOTS, SW_DEC_SLOT_RING, SW_SLOT_RING};
 use crate::mtp::{build_sam_sp_table, init_sp_ctx, ngram_draft_suffix, sam_soft_prior_lookup, DsparkMtp, RadMarkovMultiState, RadSamSpTable};
 
-fn knapsack_multi_alloc<F: Fn(usize) -> f32>(p_acc: &[Vec<f32>], max_k: usize, tot_cap: usize, draft_ms: f32, ver_ms_at: F) -> Vec<usize> {
+fn knapsack_multi_alloc<F: Fn(usize) -> f32>(p_acc: &[Vec<f32>], rem_tokens: &[usize], max_k: usize, tot_cap: usize, draft_ms: f32, ver_ms_at: F) -> Vec<usize> {
     let n_users = p_acc.len();
     let mut e_tab: Vec<Vec<f32>> = Vec::with_capacity(n_users);
     for u in 0..n_users {
@@ -22,14 +22,18 @@ fn knapsack_multi_alloc<F: Fn(usize) -> f32>(p_acc: &[Vec<f32>], max_k: usize, t
         }
         e_tab.push(row);
     }
+    let min_rem = rem_tokens.iter().copied().filter(|&r| r > 0).min().unwrap_or(1).max(1) as f32;
+    let mut lag_w: Vec<f32> = Vec::with_capacity(n_users);
     let mut cap_u: Vec<usize> = Vec::with_capacity(n_users);
     for u in 0..n_users {
+        let rem = rem_tokens.get(u).copied().unwrap_or(max_k).max(1);
+        lag_w.push(((rem as f32) / min_rem).clamp(1.0f32, 2.2f32).powf(0.75f32));
         let cu = if p_acc[u].first().copied().unwrap_or(0.5f32) < 0.25f32 {
             2usize.min(e_tab[u].len().saturating_sub(1))
         } else {
             e_tab[u].len().saturating_sub(1)
         };
-        cap_u.push(cu.max(1));
+        cap_u.push(cu.min(rem).max(1));
     }
     let cap = tot_cap.clamp(n_users, n_users * max_k);
     let mut ks = vec![1usize; n_users];
@@ -39,12 +43,15 @@ fn knapsack_multi_alloc<F: Fn(usize) -> f32>(p_acc: &[Vec<f32>], max_k: usize, t
     let mut best_rate = cur_e / (draft_ms + ver_ms_at(cur_m));
     while cur_m < cap {
         let mut best_u = None;
+        let mut best_score = -1.0f32;
         let mut best_g = -1.0f32;
         for u in 0..n_users {
             let ku = ks[u];
             if ku < cap_u[u] && ku + 1 < e_tab[u].len() {
                 let g = e_tab[u][ku + 1] - e_tab[u][ku];
-                if g > best_g {
+                let sc = g * lag_w[u];
+                if sc > best_score {
+                    best_score = sc;
                     best_g = g;
                     best_u = Some(u);
                 }
@@ -101,6 +108,8 @@ impl Dsv41Engine {
             let hfd_s = self.kv_raw_base / SW_SLOT_RING;
             comm.broadcast_cmd_u32s(23u32, &[hfd_s as u32])?;
             self.hfd_reset_slot(hfd_s);
+            self.conf_bias = 0.30f32;
+            self.ema_pos_acc = [0.85, 0.80, 0.76, 0.72, 0.68, 0.65, 0.62, 0.60, 0.58, 0.56, 0.54, 0.52, 0.50, 0.48, 0.46, 0.45];
         }
         Ok(())
     }
@@ -129,9 +138,9 @@ impl Dsv41Engine {
             && l > 0
             && !has_engram
             && lw.wq_a.is_mxfp8()
-            && lw.wq_a.i4_w.is_some()
+            && use_i4_for(&lw.wq_a)
             && lw.wkv.is_mxfp8()
-            && lw.wkv.i4_w.is_some();
+            && use_i4_for(&lw.wkv);
         if let Some((b_self_p, b_peer_p)) = prev_mix {
             if fuse_attn_i8 {
                 cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_i8(
@@ -180,7 +189,7 @@ impl Dsv41Engine {
             let dual_ok = self.qkv_a_dual_proj_prequant(self.d_normed.ptr, lw, self.d_q_lora.ptr, self.d_kv.ptr, mi, fuse_attn_i8, stream);
             self.aux_stream.fork(stream);
             if let Some(ref mtp) = self.mtp {
-                if let Some(slot) = tc.dspark_target_layer_ids.iter().position(|&id| id == l) {
+                if let Some(slot) = tap_slot_before_layer(l, &tc.dspark_target_layer_ids) {
                     cuda_ops::rad_cuda_mhc_collapse_mean_to_f16(
                         self.d_streams.ptr,
                         mtp.d_taps_f16.ptr,
@@ -196,6 +205,8 @@ impl Dsv41Engine {
                 cuda_ops::rad_cuda_mhc_coeff_proj_rsqrt_ready(
                     self.d_streams.ptr,
                     lw.hc_attn_fn.ptr,
+                    lw.hc_attn_fn_i8.ptr,
+                    lw.hc_attn_fn_sc.ptr,
                     lw.hc_attn_base.ptr,
                     lw.hc_attn_scale.ptr,
                     self.d_h_coeff.ptr,
@@ -210,6 +221,8 @@ impl Dsv41Engine {
                 cuda_ops::rad_cuda_mhc_coeff_proj_only(
                     self.d_streams.ptr,
                     lw.hc_attn_fn.ptr,
+                    lw.hc_attn_fn_i8.ptr,
+                    lw.hc_attn_fn_sc.ptr,
                     lw.hc_attn_base.ptr,
                     lw.hc_attn_scale.ptr,
                     self.d_h_coeff.ptr,
@@ -232,7 +245,7 @@ impl Dsv41Engine {
                 d_bases,
                 d_pos,
                 slot_ctx as i32,
-                SW_SLOT_RING as i32,
+                Self::layer_sw_ring(l) as i32,
                 tc.head_dim as i32,
                 tc.qk_rope_head_dim as i32,
                 r_theta,
@@ -243,25 +256,24 @@ impl Dsv41Engine {
             if !dual_ok {
                 self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, stream);
             }
-            self.q_norm_and_proj(self.d_q_lora.ptr, lw.q_norm.ptr, &lw.wq_b, self.d_q.ptr, mi, stream);
-            cuda_ops::rad_cuda_rope_yarn_multi_f16(
-                self.d_q.ptr,
-                std::ptr::null_mut(),
+            self.q_norm_and_proj_rope(
+                self.d_q_lora.ptr,
+                lw.q_norm.ptr,
+                &lw.wq_b,
+                self.ptr_q(),
                 mi,
                 n_heads_local as i32,
                 0,
-                tc.head_dim as i32,
-                tc.qk_rope_head_dim as i32,
+                std::ptr::null(),
                 d_pos,
                 r_theta,
                 r_orig,
-                1.0f32,
                 stream,
             );
             self.aux_stream.join(stream);
         } else {
             if let Some(ref mtp) = self.mtp {
-                if let Some(slot) = tc.dspark_target_layer_ids.iter().position(|&id| id == l) {
+                if let Some(slot) = tap_slot_before_layer(l, &tc.dspark_target_layer_ids) {
                     cuda_ops::rad_cuda_mhc_collapse_mean_to_f16(
                         self.d_streams.ptr,
                         mtp.d_taps_f16.ptr,
@@ -277,6 +289,8 @@ impl Dsv41Engine {
             cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(
                 self.d_streams.ptr,
                 lw.hc_attn_fn.ptr,
+                lw.hc_attn_fn_i8.ptr,
+                lw.hc_attn_fn_sc.ptr,
                 lw.hc_attn_base.ptr,
                 lw.hc_attn_scale.ptr,
                 prev_pre,
@@ -303,7 +317,7 @@ impl Dsv41Engine {
                 d_bases,
                 d_pos,
                 slot_ctx as i32,
-                SW_SLOT_RING as i32,
+                Self::layer_sw_ring(l) as i32,
                 tc.head_dim as i32,
                 tc.qk_rope_head_dim as i32,
                 r_theta,
@@ -314,19 +328,18 @@ impl Dsv41Engine {
             if !dual_ok {
                 self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, stream);
             }
-            self.q_norm_and_proj(self.d_q_lora.ptr, lw.q_norm.ptr, &lw.wq_b, self.d_q.ptr, mi, stream);
-            cuda_ops::rad_cuda_rope_yarn_multi_f16(
-                self.d_q.ptr,
-                std::ptr::null_mut(),
+            self.q_norm_and_proj_rope(
+                self.d_q_lora.ptr,
+                lw.q_norm.ptr,
+                &lw.wq_b,
+                self.ptr_q(),
                 mi,
                 n_heads_local as i32,
                 0,
-                tc.head_dim as i32,
-                tc.qk_rope_head_dim as i32,
+                std::ptr::null(),
                 d_pos,
                 r_theta,
                 r_orig,
-                1.0f32,
                 stream,
             );
             self.aux_stream.join(stream);
@@ -406,17 +419,17 @@ impl Dsv41Engine {
             (std::ptr::null(), 0)
         };
         cuda_ops::rad_cuda_mqa_attn_sink_causal_multi_f16(
-            self.d_q.ptr,
+            self.ptr_q(),
             self.kv_caches[l].k_cache.ptr,
             comp_ptr,
             sink_ptr,
-            self.d_attn_out.ptr,
+            self.ptr_attn_out(),
             mi,
             n_heads_local as i32,
             d_bases,
             d_pos,
             slot_ctx as i32,
-            SW_SLOT_RING as i32,
+            Self::layer_sw_ring(l) as i32,
             sw,
             comp_ratio,
             attn_scale,
@@ -446,7 +459,7 @@ impl Dsv41Engine {
                 d_bases,
                 d_pos,
                 slot_ctx,
-                SW_SLOT_RING as i32,
+                SW_DEC_SLOT_RING as i32,
                 tc.head_dim as i32,
                 tc.qk_rope_head_dim as i32,
                 tc.rope_theta,
@@ -497,9 +510,13 @@ impl Dsv41Engine {
                         fallback = tokens.iter().map(|&t| [t, -1, -1, -1]).collect::<Vec<_>>();
                         &fallback
                     };
-                    self.engram_host
-                        .as_ref()
-                        .map(|eh| eh.start_prefetch_ctx(ctx_slice))
+                    self.engram_host.as_ref().map(|eh| {
+                        if m <= 64 {
+                            eh.start_prefetch_ctx_staged(ctx_slice)
+                        } else {
+                            eh.start_prefetch_ctx(ctx_slice)
+                        }
+                    })
                 } else {
                     None
                 }
@@ -531,7 +548,13 @@ impl Dsv41Engine {
                             i32::from_le_bytes([cbuf[off + 12], cbuf[off + 13], cbuf[off + 14], cbuf[off + 15]]),
                         ]);
                     }
-                    self.engram_host.as_ref().map(|eh| eh.start_prefetch_ctx(&ctx_vec))
+                    self.engram_host.as_ref().map(|eh| {
+                        if m <= 64 {
+                            eh.start_prefetch_ctx_staged(&ctx_vec)
+                        } else {
+                            eh.start_prefetch_ctx(&ctx_vec)
+                        }
+                    })
                 }
             }
         } else {
@@ -541,32 +564,36 @@ impl Dsv41Engine {
         let use_ring = graph_ok && comm.rdma_ring_active();
         if use_ring {
             let n_layers = self.layers.len();
-            let mut seg_ranges: Vec<(usize, usize)> = Vec::new();
-            let mut s0 = 0usize;
-            for l in 1..n_layers {
-                if self.engram_layers.iter().any(|e| e.layer_id == l) {
-                    seg_ranges.push((s0, l));
-                    s0 = l;
-                }
-            }
-            seg_ranges.push((s0, n_layers));
+            let segs = self.ring_engram_segments(n_layers);
             let (rs0, rr0) = comm.rdma_ptrs_slot(0).unwrap();
             let (rs1, rr1) = comm.rdma_ptrs_slot(1).unwrap();
             let n_bytes = m * d * 2;
-            for (seg_idx, &(seg_start, seg_end)) in seg_ranges.iter().enumerate() {
-                let seg_e_idx = self.engram_layers.iter().position(|e| e.layer_id == seg_start);
-                if let Some(e_idx) = seg_e_idx {
-                    self.fetch_engram_table_ring(e_idx, m, &mut cur_engram_pf, comm, stream)?;
-                }
-                let mkey = (seg_idx, m, slot_ctx);
-                if !self.mega_multi_graphs.contains_key(&mkey) {
+            let mkey = (0usize, m, slot_ctx);
+            if !self.mega_multi_graphs.contains_key(&mkey) {
+                let mut g_segs = Vec::with_capacity(segs.len());
+                for (si, &(s_beg, s_end, _)) in segs.iter().enumerate() {
+                    let is_last = si + 1 == segs.len();
                     let g = unsafe {
                         CudaCapturedGraph::capture(|gs| {
-                            if let Some(e_idx) = seg_e_idx {
-                                self.enqueue_engram_wkv_gate_from(e_idx, self.d_engram_raw[e_idx].ptr, m, comm, true, gs);
-                            }
-                            for l in seg_start..seg_end {
-                                let prev_mix = if l > seg_start {
+                            for l in s_beg..s_end {
+                                let eng_opt = self.engram_layers.iter().position(|e| e.layer_id == l);
+                                if let Some(e_idx) = eng_opt {
+                                    if l > 0 {
+                                        cuda_ops::rad_cuda_mhc_sinkhorn_mix_f16(
+                                            self.d_streams.ptr,
+                                            rs1 as *const c_void,
+                                            rr1 as *const c_void,
+                                            self.d_h_coeff.ptr as *const f32,
+                                            mi,
+                                            d as i32,
+                                            tc.hc_sinkhorn_iters as i32,
+                                            tc.hc_eps,
+                                            gs,
+                                        );
+                                    }
+                                    self.enqueue_engram_wkv_gate_from(e_idx, self.d_engram_raw[e_idx].ptr, m, comm, true, gs);
+                                }
+                                let prev_mix = if l > 0 && eng_opt.is_none() {
                                     Some((rs1 as *const c_void, rr1 as *const c_void))
                                 } else {
                                     None
@@ -576,19 +603,7 @@ impl Dsv41Engine {
                                 self.enqueue_ffn_half(l, mi, rs0 as *const c_void, rr0 as *const c_void, branch_dst1, gs);
                                 comm.rdma_ring_enqueue(1, n_bytes, gs);
                             }
-                            if seg_end < n_layers {
-                                cuda_ops::rad_cuda_mhc_sinkhorn_mix_f16(
-                                    self.d_streams.ptr,
-                                    rs1 as *const c_void,
-                                    rr1 as *const c_void,
-                                    self.d_h_coeff.ptr as *const f32,
-                                    mi,
-                                    d as i32,
-                                    tc.hc_sinkhorn_iters as i32,
-                                    tc.hc_eps,
-                                    gs,
-                                );
-                            } else {
+                            if is_last {
                                 cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_only(
                                     self.d_streams.ptr,
                                     rs1 as *const c_void,
@@ -604,16 +619,23 @@ impl Dsv41Engine {
                                     tc.hc_eps,
                                     gs,
                                 );
+                                self.maybe_tap_final_layer(mi, gs);
                             }
                         })
                     }
                     .map_err(CudaFail)?;
-                    if self.mega_multi_graphs.len() >= 36 {
-                        self.mega_multi_graphs.clear();
-                    }
-                    self.mega_multi_graphs.insert(mkey, g);
+                    g_segs.push(g);
                 }
-                self.mega_multi_graphs.get(&mkey).unwrap().launch_on(stream).map_err(CudaFail)?;
+                if self.mega_multi_graphs.len() >= 64 {
+                    self.mega_multi_graphs.clear();
+                }
+                self.mega_multi_graphs.insert(mkey, g_segs);
+            }
+            for (si, &(_, _, eng_opt)) in segs.iter().enumerate() {
+                if let Some(e_idx) = eng_opt {
+                    self.fetch_one_engram_table_ring(e_idx, m, &mut cur_engram_pf, comm, stream)?;
+                }
+                self.mega_multi_graphs.get(&mkey).unwrap()[si].launch_on(stream).map_err(CudaFail)?;
             }
         } else {
         for l in 0..self.layers.len() {
@@ -629,23 +651,23 @@ impl Dsv41Engine {
                     if self.world > 1 {
                         let _ = comm.bcast_bytes_rdma(self.engram_host_rank, Some(bytes), bytes.len())?;
                     }
-                    self.d_attn_out.copy_from(bytes, Some(stream)).map_err(CudaFail)?;
+                    self.copy_to_attn_out(bytes, Some(stream))?;
                 } else {
                     let row_bytes = comm.bcast_bytes_rdma(self.engram_host_rank, None, eng_bytes)?;
-                    self.d_attn_out.copy_from(&row_bytes, Some(stream)).map_err(CudaFail)?;
+                    self.copy_to_attn_out(&row_bytes, Some(stream))?;
                 }
                 unsafe {
                     cuda_ops::rad_cuda_engram_decode_fp8_to_f16(
-                        self.d_attn_out.ptr,
-                        self.d_engram_in.ptr,
+                        self.ptr_attn_out(),
+                        self.ptr_engram_in(),
                         (m * 24) as i32,
                         stream,
                     );
                     let ew = &self.engram_layers[e_idx];
-                    self.exl3_proj(self.d_engram_in.ptr, &ew.wkv, self.d_engram_kv.ptr, mi, 0, stream);
+                    self.exl3_proj(self.ptr_engram_in(), &ew.wkv, self.ptr_engram_kv(), mi, 0, stream);
                     cuda_ops::rad_cuda_engram_gate_f32(
                         self.d_streams.ptr,
-                        self.d_engram_kv.ptr,
+                        self.ptr_engram_kv(),
                         ew.q_weight.ptr,
                         ew.k_weight.ptr,
                         mi,
@@ -739,6 +761,9 @@ impl Dsv41Engine {
                             tc.hc_eps,
                             stream,
                         );
+                        if l + 1 == self.layers.len() {
+                            self.maybe_tap_final_layer(mi, stream);
+                        }
                     }
                 }
             }
@@ -767,7 +792,7 @@ impl Dsv41Engine {
 
         let has_mtp = self.mtp.is_some();
         if use_graph {
-            let hkey = (m, slot_ctx);
+            let hkey = (m, slot_ctx, crate::engine::tune_use_cert_head());
             if !self.head_multi_graphs.contains_key(&hkey) {
                 let g = unsafe {
                     CudaCapturedGraph::capture(|gs| {
@@ -777,17 +802,7 @@ impl Dsv41Engine {
                                 self.enqueue_update_mtp_multi_aux(mtp, mi, slot_ctx as i32, self.aux_stream.stream);
                             }
                         }
-                        self.head_proj_cert(self.d_normed.ptr, self.d_logits.ptr, mi, comm, gs);
-                        cuda_ops::rad_cuda_argmax_f16(
-                            self.d_logits.ptr,
-                            self.d_arg_vals.ptr,
-                            self.d_arg_ids.ptr,
-                            self.d_best_val.ptr,
-                            self.d_best_id.ptr,
-                            mi,
-                            self.head.n as i32,
-                            gs,
-                        );
+                        self.head_proj_cert_argmax(self.d_normed.ptr, mi, comm, gs);
                         if has_mtp {
                             self.aux_stream.join(gs);
                         }
@@ -805,17 +820,7 @@ impl Dsv41Engine {
                         self.enqueue_update_mtp_multi_aux(mtp, mi, slot_ctx as i32, self.aux_stream.stream);
                     }
                 }
-                self.head_proj_cert(self.d_normed.ptr, self.d_logits.ptr, mi, comm, stream);
-                cuda_ops::rad_cuda_argmax_f16(
-                    self.d_logits.ptr,
-                    self.d_arg_vals.ptr,
-                    self.d_arg_ids.ptr,
-                    self.d_best_val.ptr,
-                    self.d_best_id.ptr,
-                    mi,
-                    self.head.n as i32,
-                    stream,
-                );
+                self.head_proj_cert_argmax(self.d_normed.ptr, mi, comm, stream);
                 if has_mtp {
                     self.aux_stream.join(stream);
                 }
@@ -843,7 +848,7 @@ impl Dsv41Engine {
     ) -> Result<Vec<i32>> {
         let m = tokens.len();
         let n_out = last_indices.len();
-        anyhow::ensure!(m > 0 && m <= MAX_BATCH && slot_bases.len() == m && slot_pos.len() == m && n_out > 0 && n_out <= MAX_DECODE_BATCH);
+        anyhow::ensure!(m > 0 && m <= MAX_DEC_PREFILL && slot_bases.len() == m && slot_pos.len() == m && n_out > 0 && n_out <= MAX_DECODE_BATCH);
         let d = self.cfg.text_config.hidden_size;
         let stream: CudaStream = std::ptr::null_mut();
         self.forward_multi_layers(tokens, slot_bases, slot_pos, slot_ctx, false, comm)?;
@@ -866,17 +871,7 @@ impl Dsv41Engine {
                 d as i32,
                 stream,
             );
-            self.head_proj_cert(self.d_branch_out.ptr, self.d_logits.ptr, n_out as i32, comm, stream);
-            cuda_ops::rad_cuda_argmax_f16(
-                self.d_logits.ptr,
-                self.d_arg_vals.ptr,
-                self.d_arg_ids.ptr,
-                self.d_best_val.ptr,
-                self.d_best_id.ptr,
-                n_out as i32,
-                self.head.n as i32,
-                stream,
-            );
+            self.head_proj_cert_argmax(self.d_branch_out.ptr, n_out as i32, comm, stream);
             if has_mtp {
                 self.aux_stream.join(stream);
             }
@@ -924,21 +919,33 @@ impl Dsv41Engine {
 
         let qnorm_on = dspark_qnorm_enabled();
         let pos_shift = dspark_pos_shift();
-        let mut draft_in = vec![tc.dspark_noise_token_id; m_tot];
+        let use_ring_mtp = use_graph && comm.rdma_ring_active();
+        let do_l0_dedup_multi = use_ring_mtp && n_users >= 2 && n_users < blk;
         let mut mr_pos = vec![0i32; m_tot];
         for u in 0..n_users {
-            draft_in[u * blk] = anchors[u];
             let rp = (slot_pos[u] + pos_shift).max(0);
             for j in 0..blk {
                 mr_pos[u * blk + j] = rp + j as i32;
             }
         }
-        let tok_bytes = unsafe { std::slice::from_raw_parts(draft_in.as_ptr() as *const u8, m_tot * 4) };
         let base_bytes = unsafe { std::slice::from_raw_parts(slot_bases.as_ptr() as *const u8, n_users * 4) };
         let pos_bytes = unsafe { std::slice::from_raw_parts(mr_pos.as_ptr() as *const u8, m_tot * 4) };
         let pos0_bytes = unsafe { std::slice::from_raw_parts(slot_pos.as_ptr() as *const u8, n_users * 4) };
         let anc_bytes = unsafe { std::slice::from_raw_parts(anchors.as_ptr() as *const u8, n_users * 4) };
-        self.d_tok_ids.copy_from(tok_bytes, Some(stream)).map_err(CudaFail)?;
+        if do_l0_dedup_multi {
+            let mut ded_in = Vec::with_capacity(n_users + 1);
+            ded_in.extend_from_slice(anchors);
+            ded_in.push(tc.dspark_noise_token_id);
+            let tok_bytes = unsafe { std::slice::from_raw_parts(ded_in.as_ptr() as *const u8, (n_users + 1) * 4) };
+            self.d_tok_ids.copy_from(tok_bytes, Some(stream)).map_err(CudaFail)?;
+        } else {
+            let mut draft_in = vec![tc.dspark_noise_token_id; m_tot];
+            for u in 0..n_users {
+                draft_in[u * blk] = anchors[u];
+            }
+            let tok_bytes = unsafe { std::slice::from_raw_parts(draft_in.as_ptr() as *const u8, m_tot * 4) };
+            self.d_tok_ids.copy_from(tok_bytes, Some(stream)).map_err(CudaFail)?;
+        }
         let prev_off = MAX_BATCH * 4;
         let hslot_off = (MAX_BATCH + 32) * 4;
         let sptok_off = (MAX_BATCH + 64) * 4;
@@ -962,16 +969,19 @@ impl Dsv41Engine {
         let d_sptok_ptr = unsafe { (self.d_tok_ids.ptr as *const u8).add(sptok_off) as *const i32 };
         let d_spbst_ptr = unsafe { (self.d_tok_ids.ptr as *const u8).add(spbst_off) as *const f32 };
 
-        unsafe {
-            self.embed_to_mhc(self.d_tok_ids.ptr as *const i32, self.d_streams.ptr, mi, stream);
+        if !do_l0_dedup_multi {
+            unsafe {
+                self.embed_to_mhc(self.d_tok_ids.ptr as *const i32, self.d_streams.ptr, mi, stream);
+            }
         }
 
         let n_steps = n_draft.clamp(1, blk);
         let n_head = n_users * n_steps;
         let has_conf = mtp.conf_head.is_some() && m_tot <= 64;
         let use_shortlist = self.use_draft_shortlist() && n_head <= 32;
-        let use_ring_mtp = use_graph && comm.rdma_ring_active();
         let in_graph_mk_multi = use_ring_mtp && m_rank == 256 && n_users <= 8 && n_steps <= 8;
+        let mut init_sp_ctxs = [[-1i32; 4]; 8];
+        let mut init_sp_lens = [0usize; 8];
         if use_ring_mtp {
             if n_steps < blk {
                 let mut head_idx = Vec::with_capacity(n_head);
@@ -986,42 +996,63 @@ impl Dsv41Engine {
             if in_graph_mk_multi {
                 let tbl_sz = std::mem::size_of::<RadSamSpTable>();
                 let tot_tbl = n_users * tbl_sz;
-                let sp_bytes = &mut mtp.d_sam_sp_table.as_bytes_mut()[..tot_tbl];
-                let mut ctx_pkt = vec![0u8; n_users * 20];
+                let tot_ctx = n_users * 20;
+                let sp_slice = &mut mtp.d_sam_sp_table.as_bytes_mut()[..tot_tbl + tot_ctx];
                 if self.rank == 0 {
                     for u in 0..n_users {
                         let hist = self.multi_histories.get(u).map(|v| v.as_slice()).unwrap_or(&[]);
-                        let tbl = unsafe { &mut *((sp_bytes.as_mut_ptr().add(u * tbl_sz)) as *mut RadSamSpTable) };
+                        let tbl = unsafe { &mut *((sp_slice.as_mut_ptr().add(u * tbl_sz)) as *mut RadSamSpTable) };
                         build_sam_sp_table(tbl, hist);
                         let (sctx, slen) = init_sp_ctx(hist, &[anchors[u]]);
+                        let co = tot_tbl + u * 20;
                         for k in 0..4 {
-                            ctx_pkt[u * 20 + k * 4..u * 20 + k * 4 + 4].copy_from_slice(&sctx[k].to_le_bytes());
+                            sp_slice[co + k * 4..co + k * 4 + 4].copy_from_slice(&sctx[k].to_le_bytes());
                         }
-                        ctx_pkt[u * 20 + 16..u * 20 + 20].copy_from_slice(&slen.to_le_bytes());
+                        sp_slice[co + 16..co + 20].copy_from_slice(&slen.to_le_bytes());
                     }
                 }
-                comm.bcast_small_rdma(0, sp_bytes)?;
-                comm.bcast_small_rdma(0, &mut ctx_pkt)?;
+                comm.bcast_small_rdma(0, sp_slice)?;
                 unsafe {
                     let st = &mut *(mtp.d_mk_state.ptr as *mut RadMarkovMultiState);
                     for u in 0..n_users {
+                        let co = tot_tbl + u * 20;
                         st.cur_tok[u] = anchors[u];
                         st.cur_sp_tok[u] = -1;
                         st.cur_sp_boost[u] = 0.0f32;
                         for k in 0..4 {
-                            st.sp_ctx[u][k] = i32::from_le_bytes([
-                                ctx_pkt[u * 20 + k * 4],
-                                ctx_pkt[u * 20 + k * 4 + 1],
-                                ctx_pkt[u * 20 + k * 4 + 2],
-                                ctx_pkt[u * 20 + k * 4 + 3],
+                            let v = i32::from_le_bytes([
+                                sp_slice[co + k * 4],
+                                sp_slice[co + k * 4 + 1],
+                                sp_slice[co + k * 4 + 2],
+                                sp_slice[co + k * 4 + 3],
                             ]);
+                            st.sp_ctx[u][k] = v;
+                            init_sp_ctxs[u][k] = v;
                         }
-                        st.sp_ctx_len[u] = i32::from_le_bytes([
-                            ctx_pkt[u * 20 + 16],
-                            ctx_pkt[u * 20 + 17],
-                            ctx_pkt[u * 20 + 18],
-                            ctx_pkt[u * 20 + 19],
+                        let sl = i32::from_le_bytes([
+                            sp_slice[co + 16],
+                            sp_slice[co + 17],
+                            sp_slice[co + 18],
+                            sp_slice[co + 19],
                         ]);
+                        st.sp_ctx_len[u] = sl;
+                        init_sp_lens[u] = (sl.max(0) as usize).min(4);
+                    }
+                }
+                if self.rank == self.engram_host_rank {
+                    if let Some(ref eh) = self.engram_host {
+                        let mut w_ctx = Vec::with_capacity(n_users);
+                        for u in 0..n_users {
+                            let slen = init_sp_lens[u];
+                            let mut c = [-1i32; 4];
+                            for back in 0..4usize {
+                                if slen > back {
+                                    c[back] = init_sp_ctxs[u][slen - 1 - back];
+                                }
+                            }
+                            w_ctx.push(c);
+                        }
+                        eh.warm_table0_only_ctx(&w_ctx);
                     }
                 }
             } else {
@@ -1058,43 +1089,119 @@ impl Dsv41Engine {
                 let n_bytes = m_tot * d * 2;
                 let g = unsafe {
                     CudaCapturedGraph::capture(|gs| {
+                        if do_l0_dedup_multi {
+                            self.embed_to_mhc(self.d_tok_ids.ptr as *const i32, self.d_streams.ptr, (n_users + 1) as i32, gs);
+                        }
                         for l in 0..mtp.layers.len() {
                             let lw = &mtp.layers[l];
                             let aux = self.aux_stream.stream;
-                            if l > 0 {
-                                cuda_ops::rad_cuda_mhc_sinkhorn_mix_f16(self.d_streams.ptr, rs1 as *const c_void, rr1 as *const c_void, self.d_h_coeff.ptr as *const f32, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.hc_eps, gs);
+                            let l0_d = l == 0 && do_l0_dedup_multi;
+                            let qkv_mi = if l0_d { (n_users + 1) as i32 } else { mi };
+                            let fuse_i8 = l > 0
+                                && qkv_mi <= 32
+                                && (d & 31) == 0
+                                && lw.wq_a.is_mxfp8()
+                                && use_i4_for(&lw.wq_a)
+                                && lw.wkv.is_mxfp8()
+                                && use_i4_for(&lw.wkv);
+                            if fuse_i8 {
+                                cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_i8(
+                                    self.d_streams.ptr,
+                                    rs1 as *const c_void,
+                                    rr1 as *const c_void,
+                                    self.d_h_coeff.ptr as *const f32,
+                                    self.d_pre_b.ptr,
+                                    lw.attn_norm.ptr,
+                                    self.d_normed.ptr,
+                                    self.d_pre_a.ptr,
+                                    qkv_mi,
+                                    d as i32,
+                                    tc.hc_sinkhorn_iters as i32,
+                                    tc.rms_norm_eps,
+                                    tc.hc_eps,
+                                    gs,
+                                    gs,
+                                );
+                                let dual_ok = self.qkv_a_dual_proj_prequant(self.d_normed.ptr, lw, self.d_q_lora.ptr, self.d_kv.ptr, qkv_mi, true, gs);
+                                self.aux_stream.fork(gs);
+                                cuda_ops::rad_cuda_mhc_coeff_proj_rsqrt_ready(
+                                    self.d_streams.ptr,
+                                    lw.hc_attn_fn.ptr,
+                                    lw.hc_attn_fn_i8.ptr,
+                                    lw.hc_attn_fn_sc.ptr,
+                                    lw.hc_attn_base.ptr,
+                                    lw.hc_attn_scale.ptr,
+                                    self.d_h_coeff.ptr,
+                                    self.d_pre_a.ptr,
+                                    qkv_mi,
+                                    d as i32,
+                                    tc.rms_norm_eps,
+                                    tc.hc_eps,
+                                    aux,
+                                );
+                                if !dual_ok {
+                                    self.exl3_proj_aux(self.d_normed.ptr, &lw.wkv, self.d_kv.ptr, qkv_mi, 0, aux);
+                                }
+                                cuda_ops::rad_cuda_rms_norm_bf16w_f16(self.d_kv.ptr, lw.kv_norm.ptr, self.d_kv_normed.ptr, qkv_mi, tc.head_dim as i32, tc.rms_norm_eps, aux);
+                                if !dual_ok {
+                                    self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, qkv_mi, 0, gs);
+                                }
+                                self.q_norm_and_proj(self.d_q_lora.ptr, lw.q_norm.ptr, &lw.wq_b, self.ptr_q(), qkv_mi, gs);
+                                if qnorm_on {
+                                    cuda_ops::rad_cuda_rms_norm_unit_f16(self.ptr_q(), qkv_mi * n_heads_local as i32, tc.head_dim as i32, tc.rms_norm_eps, gs);
+                                }
+                                self.aux_stream.join(gs);
+                            } else {
+                                if l > 0 {
+                                    cuda_ops::rad_cuda_mhc_sinkhorn_mix_f16(self.d_streams.ptr, rs1 as *const c_void, rr1 as *const c_void, self.d_h_coeff.ptr as *const f32, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.hc_eps, gs);
+                                }
+                                let prev_pre = if l == 0 { std::ptr::null() } else { self.d_pre_b.ptr as *const c_void };
+                                cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_attn_fn.ptr, lw.hc_attn_fn_i8.ptr, lw.hc_attn_fn_sc.ptr, lw.hc_attn_base.ptr, lw.hc_attn_scale.ptr, prev_pre, lw.attn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_a.ptr, self.d_normed.ptr, qkv_mi, d as i32, tc.rms_norm_eps, tc.hc_eps, gs);
+                                let dual_ok = self.qkv_a_dual_proj(self.d_normed.ptr, lw, self.d_q_lora.ptr, self.d_kv.ptr, qkv_mi, gs);
+                                self.aux_stream.fork(gs);
+                                if !dual_ok {
+                                    self.exl3_proj_aux(self.d_normed.ptr, &lw.wkv, self.d_kv.ptr, qkv_mi, 0, aux);
+                                }
+                                cuda_ops::rad_cuda_rms_norm_bf16w_f16(self.d_kv.ptr, lw.kv_norm.ptr, self.d_kv_normed.ptr, qkv_mi, tc.head_dim as i32, tc.rms_norm_eps, aux);
+                                if !dual_ok {
+                                    self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, qkv_mi, 0, gs);
+                                }
+                                self.q_norm_and_proj(self.d_q_lora.ptr, lw.q_norm.ptr, &lw.wq_b, self.ptr_q(), qkv_mi, gs);
+                                if qnorm_on {
+                                    cuda_ops::rad_cuda_rms_norm_unit_f16(self.ptr_q(), qkv_mi * n_heads_local as i32, tc.head_dim as i32, tc.rms_norm_eps, gs);
+                                }
+                                self.aux_stream.join(gs);
                             }
-                            let prev_pre = if l == 0 { std::ptr::null() } else { self.d_pre_b.ptr as *const c_void };
-                            cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_attn_fn.ptr, lw.hc_attn_base.ptr, lw.hc_attn_scale.ptr, prev_pre, lw.attn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_a.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, gs);
-                            let dual_ok = self.qkv_a_dual_proj(self.d_normed.ptr, lw, self.d_q_lora.ptr, self.d_kv.ptr, mi, gs);
-                            self.aux_stream.fork(gs);
-                            if !dual_ok {
-                                self.exl3_proj_aux(self.d_normed.ptr, &lw.wkv, self.d_kv.ptr, mi, 0, aux);
+                            if l0_d {
+                                cuda_ops::rad_cuda_dspark_l0_dedup_multi_scatter_f16(
+                                    self.d_streams.ptr,
+                                    self.ptr_q(),
+                                    self.d_kv_normed.ptr,
+                                    self.d_h_coeff.ptr,
+                                    self.d_pre_a.ptr,
+                                    n_users as i32,
+                                    blk as i32,
+                                    d as i32,
+                                    (n_heads_local * tc.head_dim) as i32,
+                                    tc.head_dim as i32,
+                                    gs,
+                                );
                             }
-                            cuda_ops::rad_cuda_rms_norm_bf16w_f16(self.d_kv.ptr, lw.kv_norm.ptr, self.d_kv_normed.ptr, mi, tc.head_dim as i32, tc.rms_norm_eps, aux);
-                            if !dual_ok {
-                                self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, gs);
-                            }
-                            self.q_norm_and_proj(self.d_q_lora.ptr, lw.q_norm.ptr, &lw.wq_b, self.d_q.ptr, mi, gs);
-                            if qnorm_on {
-                                cuda_ops::rad_cuda_rms_norm_unit_f16(self.d_q.ptr, mi * n_heads_local as i32, tc.head_dim as i32, tc.rms_norm_eps, gs);
-                            }
-                            self.aux_stream.join(gs);
-                            cuda_ops::rad_cuda_rope_yarn_multi_f16(self.d_q.ptr, self.d_kv_normed.ptr, mi, n_heads_local as i32, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, d_pos, tc.rope_theta, 0, 1.0f32, gs);
+                            cuda_ops::rad_cuda_rope_yarn_multi_f16(self.ptr_q(), self.d_kv_normed.ptr, mi, n_heads_local as i32, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, d_pos, tc.rope_theta, 0, 1.0f32, gs);
                             let sink_ptr = (lw.attn_sink.ptr as *const f32).add(self.rank * n_heads_local);
                             cuda_ops::rad_cuda_mqa_attn_sink_dspark_multi_f16(
-                                self.d_q.ptr,
+                                self.ptr_q(),
                                 mtp.kv_caches[l].k_cache.ptr,
                                 self.d_kv_normed.ptr,
                                 sink_ptr,
-                                self.d_attn_out.ptr,
+                                self.ptr_attn_out(),
                                 n_users as i32,
                                 blk as i32,
                                 n_heads_local as i32,
                                 d_bases,
                                 d_pos0,
                                 slot_ctx as i32,
-                                SW_SLOT_RING as i32,
+                                SW_DEC_SLOT_RING as i32,
                                 tc.sliding_window as i32,
                                 attn_scale,
                                 tc.qk_rope_head_dim as i32,
@@ -1104,19 +1211,33 @@ impl Dsv41Engine {
                             );
                             self.wo_ab_proj(lw, branch_dst0, mi, gs);
                             comm.rdma_ring_enqueue(0, n_bytes, gs);
-                            cuda_ops::rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(self.d_streams.ptr, rs0 as *const c_void, rr0 as *const c_void, lw.hc_ffn_fn.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, gs);
+                            let fuse_ffn_i8 = mi <= 32
+                                && (d & 31) == 0
+                                && lw.janght_moe.is_some()
+                                && lw.shared_w1.is_mxfp8()
+                                && use_i4_for(&lw.shared_w1)
+                                && lw.shared_w3.is_mxfp8()
+                                && use_i4_for(&lw.shared_w3);
+                            if fuse_ffn_i8 {
+                                cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_i8(self.d_streams.ptr, rs0 as *const c_void, rr0 as *const c_void, self.d_h_coeff.ptr as *const f32, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_normed.ptr, self.d_pre_b.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, aux, gs);
+                            } else {
+                                cuda_ops::rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(self.d_streams.ptr, rs0 as *const c_void, rr0 as *const c_void, lw.hc_ffn_fn.ptr, lw.hc_ffn_fn_i8.ptr, lw.hc_ffn_fn_sc.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, gs);
+                            }
                             let tk = tc.dspark_num_experts_per_tok as i32;
                             self.aux_stream.fork(gs);
-                            self.shared_gu_swiglu_proj(self.d_normed.ptr, lw, self.d_shared_g.ptr, mi, tc.swiglu_limit, true, aux);
+                            if fuse_ffn_i8 {
+                                cuda_ops::rad_cuda_mhc_coeff_proj_rsqrt_ready(self.d_streams.ptr, lw.hc_ffn_fn.ptr, lw.hc_ffn_fn_i8.ptr, lw.hc_ffn_fn_sc.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, aux);
+                            }
+                            self.shared_gu_swiglu_proj_prequant(self.d_normed.ptr, lw, self.d_shared_g.ptr, mi, tc.swiglu_limit, true, fuse_ffn_i8, aux);
                             self.exl3_proj_prerot_aux(self.d_shared_g.ptr, &lw.shared_w2, self.d_shared_out.ptr, mi, 0, aux);
-                            self.moe_route_layer(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, 1.0f32, 0, gs);
+                            self.moe_route_layer_prequant(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, 1.0f32, 0, fuse_ffn_i8, gs);
                             self.moe_experts_and_combine(lw, tk, mi, true, branch_dst1, gs);
                             comm.rdma_ring_enqueue(1, n_bytes, gs);
                         }
                         cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_only(self.d_streams.ptr, rs1 as *const c_void, rr1 as *const c_void, self.d_h_coeff.ptr as *const f32, self.d_pre_b.ptr, mtp.final_norm.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, gs);
                         if has_conf {
                             if let Some(ref cw) = mtp.conf_head {
-                                cuda_ops::rad_cuda_dspark_conf_base_streams(self.d_streams.ptr, self.d_pre_b.ptr, cw.ptr, mtp.d_conf_base.ptr, mi, d as i32, gs);
+                                self.enqueue_dspark_conf_base(self.d_streams.ptr, self.d_pre_b.ptr, self.d_normed.ptr, cw.ptr, mtp.d_conf_base.ptr, mi, d as i32, gs);
                             }
                         }
                         if n_steps < blk {
@@ -1200,6 +1321,9 @@ impl Dsv41Engine {
                     })
                 }
                 .map_err(CudaFail)?;
+                if self.mtp_multi_mega_graphs.len() >= 32 {
+                    self.mtp_multi_mega_graphs.clear();
+                }
                 self.mtp_multi_mega_graphs.insert(mkey, g);
             }
             self.mtp_multi_mega_graphs.get(&mkey).unwrap().launch_on(stream).map_err(CudaFail)?;
@@ -1217,7 +1341,7 @@ impl Dsv41Engine {
                                 cuda_ops::rad_cuda_mhc_sinkhorn_mix_f16(self.d_streams.ptr, rs, rr, self.d_h_coeff.ptr as *const f32, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.hc_eps, gs);
                             }
                             let prev_pre = if l == 0 { std::ptr::null() } else { self.d_pre_b.ptr as *const c_void };
-                            cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_attn_fn.ptr, lw.hc_attn_base.ptr, lw.hc_attn_scale.ptr, prev_pre, lw.attn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_a.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, gs);
+                            cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_attn_fn.ptr, lw.hc_attn_fn_i8.ptr, lw.hc_attn_fn_sc.ptr, lw.hc_attn_base.ptr, lw.hc_attn_scale.ptr, prev_pre, lw.attn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_a.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, gs);
                             let dual_ok = self.qkv_a_dual_proj(self.d_normed.ptr, lw, self.d_q_lora.ptr, self.d_kv.ptr, mi, gs);
                             self.aux_stream.fork(gs);
                             if !dual_ok {
@@ -1227,26 +1351,26 @@ impl Dsv41Engine {
                             if !dual_ok {
                                 self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, gs);
                             }
-                            self.q_norm_and_proj(self.d_q_lora.ptr, lw.q_norm.ptr, &lw.wq_b, self.d_q.ptr, mi, gs);
+                            self.q_norm_and_proj(self.d_q_lora.ptr, lw.q_norm.ptr, &lw.wq_b, self.ptr_q(), mi, gs);
                             if qnorm_on {
-                                cuda_ops::rad_cuda_rms_norm_unit_f16(self.d_q.ptr, mi * n_heads_local as i32, tc.head_dim as i32, tc.rms_norm_eps, gs);
+                                cuda_ops::rad_cuda_rms_norm_unit_f16(self.ptr_q(), mi * n_heads_local as i32, tc.head_dim as i32, tc.rms_norm_eps, gs);
                             }
                             self.aux_stream.join(gs);
-                            cuda_ops::rad_cuda_rope_yarn_multi_f16(self.d_q.ptr, self.d_kv_normed.ptr, mi, n_heads_local as i32, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, d_pos, tc.rope_theta, 0, 1.0f32, gs);
+                            cuda_ops::rad_cuda_rope_yarn_multi_f16(self.ptr_q(), self.d_kv_normed.ptr, mi, n_heads_local as i32, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, d_pos, tc.rope_theta, 0, 1.0f32, gs);
                             let sink_ptr = (lw.attn_sink.ptr as *const f32).add(self.rank * n_heads_local);
                             cuda_ops::rad_cuda_mqa_attn_sink_dspark_multi_f16(
-                                self.d_q.ptr,
+                                self.ptr_q(),
                                 mtp.kv_caches[l].k_cache.ptr,
                                 self.d_kv_normed.ptr,
                                 sink_ptr,
-                                self.d_attn_out.ptr,
+                                self.ptr_attn_out(),
                                 n_users as i32,
                                 blk as i32,
                                 n_heads_local as i32,
                                 d_bases,
                                 d_pos0,
                                 slot_ctx as i32,
-                                SW_SLOT_RING as i32,
+                                SW_DEC_SLOT_RING as i32,
                                 tc.sliding_window as i32,
                                 attn_scale,
                                 tc.qk_rope_head_dim as i32,
@@ -1265,30 +1389,30 @@ impl Dsv41Engine {
                 unsafe {
                     let lw = &mtp.layers[l];
                     let prev_pre = if l == 0 { std::ptr::null() } else { self.d_pre_b.ptr as *const c_void };
-                    cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_attn_fn.ptr, lw.hc_attn_base.ptr, lw.hc_attn_scale.ptr, prev_pre, lw.attn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_a.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, stream);
+                    cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_attn_fn.ptr, lw.hc_attn_fn_i8.ptr, lw.hc_attn_fn_sc.ptr, lw.hc_attn_base.ptr, lw.hc_attn_scale.ptr, prev_pre, lw.attn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_a.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, stream);
                     self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, stream);
                     cuda_ops::rad_cuda_rms_norm_bf16w_f16(self.d_q_lora.ptr, lw.q_norm.ptr, self.d_q_normed.ptr, mi, tc.q_lora_rank as i32, tc.rms_norm_eps, stream);
-                    self.exl3_proj(self.d_q_normed.ptr, &lw.wq_b, self.d_q.ptr, mi, 0, stream);
+                    self.exl3_proj(self.d_q_normed.ptr, &lw.wq_b, self.ptr_q(), mi, 0, stream);
                     if qnorm_on {
-                        cuda_ops::rad_cuda_rms_norm_unit_f16(self.d_q.ptr, mi * n_heads_local as i32, tc.head_dim as i32, tc.rms_norm_eps, stream);
+                        cuda_ops::rad_cuda_rms_norm_unit_f16(self.ptr_q(), mi * n_heads_local as i32, tc.head_dim as i32, tc.rms_norm_eps, stream);
                     }
                     self.exl3_proj(self.d_normed.ptr, &lw.wkv, self.d_kv.ptr, mi, 0, stream);
                     cuda_ops::rad_cuda_rms_norm_bf16w_f16(self.d_kv.ptr, lw.kv_norm.ptr, self.d_kv_normed.ptr, mi, tc.head_dim as i32, tc.rms_norm_eps, stream);
-                    cuda_ops::rad_cuda_rope_yarn_multi_f16(self.d_q.ptr, self.d_kv_normed.ptr, mi, n_heads_local as i32, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, d_pos, tc.rope_theta, 0, 1.0f32, stream);
+                    cuda_ops::rad_cuda_rope_yarn_multi_f16(self.ptr_q(), self.d_kv_normed.ptr, mi, n_heads_local as i32, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, d_pos, tc.rope_theta, 0, 1.0f32, stream);
                     let sink_ptr = (lw.attn_sink.ptr as *const f32).add(self.rank * n_heads_local);
                     cuda_ops::rad_cuda_mqa_attn_sink_dspark_multi_f16(
-                        self.d_q.ptr,
+                        self.ptr_q(),
                         mtp.kv_caches[l].k_cache.ptr,
                         self.d_kv_normed.ptr,
                         sink_ptr,
-                        self.d_attn_out.ptr,
+                        self.ptr_attn_out(),
                         n_users as i32,
                         blk as i32,
                         n_heads_local as i32,
                         d_bases,
                         d_pos0,
                         slot_ctx as i32,
-                        SW_SLOT_RING as i32,
+                        SW_DEC_SLOT_RING as i32,
                         tc.sliding_window as i32,
                         attn_scale,
                         tc.qk_rope_head_dim as i32,
@@ -1308,7 +1432,7 @@ impl Dsv41Engine {
                         CudaCapturedGraph::capture(|gs| {
                             let lw = &mtp.layers[l];
                             let aux = self.aux_stream.stream;
-                            cuda_ops::rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(self.d_streams.ptr, b_self, b_peer, lw.hc_ffn_fn.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, gs);
+                            cuda_ops::rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(self.d_streams.ptr, b_self, b_peer, lw.hc_ffn_fn.ptr, lw.hc_ffn_fn_i8.ptr, lw.hc_ffn_fn_sc.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, gs);
                             let tk = tc.dspark_num_experts_per_tok as i32;
                             self.aux_stream.fork(gs);
                             self.shared_gu_swiglu_proj(self.d_normed.ptr, lw, self.d_shared_g.ptr, mi, tc.swiglu_limit, true, aux);
@@ -1325,7 +1449,7 @@ impl Dsv41Engine {
                 unsafe {
                     let lw = &mtp.layers[l];
                     cuda_ops::rad_cuda_mhc_sinkhorn_mix_f16(self.d_streams.ptr, b_self, b_peer, self.d_h_coeff.ptr as *const f32, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.hc_eps, stream);
-                    cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_ffn_fn.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, stream);
+                    cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_ffn_fn.ptr, lw.hc_ffn_fn_i8.ptr, lw.hc_ffn_fn_sc.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, stream);
                     let tk = tc.dspark_num_experts_per_tok as i32;
                     cuda_ops::rad_cuda_moe_route_sqrtsoftplus(self.d_normed.ptr, lw.gate_w.ptr, lw.gate_bias.ptr, self.d_gate_raw.ptr, self.d_gate_sel.ptr, self.d_topk_ids.ptr, self.d_topk_weights.ptr, mi, tc.dspark_n_routed_experts as i32, d as i32, tk, tc.routed_scaling_factor, stream);
                     self.exl3_proj(self.d_normed.ptr, &lw.shared_w1, self.d_shared_g.ptr, mi, 0, stream);
@@ -1370,7 +1494,7 @@ impl Dsv41Engine {
                         cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_only(self.d_streams.ptr, rs, rr, self.d_h_coeff.ptr as *const f32, self.d_pre_b.ptr, mtp.final_norm.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, gs);
                         if has_conf {
                             if let Some(ref cw) = mtp.conf_head {
-                                cuda_ops::rad_cuda_dspark_conf_base_streams(self.d_streams.ptr, self.d_pre_b.ptr, cw.ptr, mtp.d_conf_base.ptr, mi, d as i32, gs);
+                                self.enqueue_dspark_conf_base(self.d_streams.ptr, self.d_pre_b.ptr, self.d_normed.ptr, cw.ptr, mtp.d_conf_base.ptr, mi, d as i32, gs);
                             }
                         }
                         if n_steps < blk {
@@ -1397,7 +1521,7 @@ impl Dsv41Engine {
             unsafe {
                 if has_conf {
                     if let Some(ref cw) = mtp.conf_head {
-                        cuda_ops::rad_cuda_dspark_conf_base_streams(self.d_streams.ptr, self.d_pre_b.ptr, cw.ptr, mtp.d_conf_base.ptr, mi, d as i32, stream);
+                        self.enqueue_dspark_conf_base(self.d_streams.ptr, self.d_pre_b.ptr, self.d_normed.ptr, cw.ptr, mtp.d_conf_base.ptr, mi, d as i32, stream);
                     }
                 }
                 if n_steps < blk {
@@ -1428,7 +1552,10 @@ impl Dsv41Engine {
         let conf_bias = self.conf_bias;
         if in_graph_mk_multi {
             rad_cuda::sync_stream(stream).map_err(CudaFail)?;
-            let otok = unsafe { (*(mtp.d_mk_state.ptr as *const RadMarkovMultiState)).out_tok };
+            let otok = unsafe {
+                let st = &*(mtp.d_mk_state.ptr as *const RadMarkovMultiState);
+                st.out_tok
+            };
             let cbase_slice = if has_conf { Some(mtp.d_conf_base.as_f32_slice()) } else { None };
             for j in 0..n_steps {
                 for u in 0..n_users {
@@ -1442,6 +1569,39 @@ impl Dsv41Engine {
                         p_acc[u].push(p);
                     }
                     outs[u].push(otok[u][j]);
+                }
+            }
+            if self.rank == self.engram_host_rank {
+                if let Some(ref eh) = self.engram_host {
+                    let mut d_ctx = Vec::with_capacity(n_users * n_steps);
+                    for u in 0..n_users {
+                        let slen = init_sp_lens[u];
+                        let mut pc = 1.0f32;
+                        for j in 0..n_steps {
+                            if let Some(&pj) = p_acc[u].get(j) {
+                                pc *= pj;
+                                if j >= 2 && pc < 0.25f32 {
+                                    break;
+                                }
+                            }
+                            let idx = j + 1;
+                            let mut c = [-1i32; 4];
+                            for back in 0..4usize {
+                                c[back] = if idx >= back {
+                                    outs[u][idx - back]
+                                } else {
+                                    let hb = back - idx;
+                                    if slen > hb {
+                                        init_sp_ctxs[u][slen - 1 - hb]
+                                    } else {
+                                        -1
+                                    }
+                                };
+                            }
+                            d_ctx.push(c);
+                        }
+                    }
+                    eh.warm_table0_only_ctx(&d_ctx);
                 }
             }
         } else {
@@ -1558,13 +1718,12 @@ impl Dsv41Engine {
         Ok(outs)
     }
 
-    pub fn plan_multi_knapsack(&self, drafts: &mut [Vec<i32>], q_dists: &mut [Vec<Vec<(i32, f32)>>], histories: &[&[i32]], has_ng: &[bool], k_cap: usize, draft_ms: f32) {
+    pub fn plan_multi_knapsack(&mut self, drafts: &mut [Vec<i32>], q_dists: &mut [Vec<Vec<(i32, f32)>>], histories: &[&[i32]], slots: &[usize], has_ng: &[bool], rem_tokens: &[usize], k_cap: usize, draft_ms: f32) {
         let n_users = drafts.len();
         if n_users < 2 {
             return;
         }
-        static NO_KNAPSACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let no_knap = *NO_KNAPSACK.get_or_init(|| std::env::var("RAD_NO_MULTI_KNAPSACK").map(|v| v == "1").unwrap_or(false));
+        let no_knap = !tune_use_multi_knapsack();
         let mut p_all: Vec<Vec<f32>> = Vec::with_capacity(n_users);
         let mut max_k = k_cap.max(2);
         for u in 0..n_users {
@@ -1577,7 +1736,11 @@ impl Dsv41Engine {
             if !has_ng[u] && q_dists[u].is_empty() && drafts[u].len() >= 2 {
                 let ext_lim = 12usize.saturating_sub(drafts[u].len()).min(8);
                 if ext_lim >= 2 {
-                    if let Some((extra, diff_ver)) = ngram_draft_suffix(histories[u], &drafts[u], ext_lim) {
+                    let sl = slots.get(u).copied().unwrap_or(u);
+                    let ext_res = self
+                        .extend_slot_sam(sl, histories[u], &drafts[u], ext_lim, 3)
+                        .or_else(|| ngram_draft_suffix(histories[u], &drafts[u], ext_lim));
+                    if let Some((extra, diff_ver)) = ext_res {
                         let ps = if diff_ver { 0.94f32 } else { 0.80f32 };
                         for &tk in &extra {
                             drafts[u].push(tk);
@@ -1593,13 +1756,14 @@ impl Dsv41Engine {
         }
         if no_knap {
             for u in 0..n_users {
-                drafts[u].truncate(k_cap);
+                let cap_u = k_cap.min(rem_tokens.get(u).copied().unwrap_or(k_cap).max(1));
+                drafts[u].truncate(cap_u);
                 q_dists[u].truncate(drafts[u].len().saturating_sub(1));
             }
             return;
         }
-        let row_cap = 24usize;
-        let best_ks = knapsack_multi_alloc(&p_all, max_k, row_cap, draft_ms.max(1.2f32), |m| self.est_ver_ms_batch(m, n_users));
+        let row_cap = 32usize;
+        let best_ks = knapsack_multi_alloc(&p_all, rem_tokens, max_k, row_cap, draft_ms.max(1.2f32), |m| self.est_ver_ms_batch(m, n_users));
         for u in 0..n_users {
             drafts[u].truncate(best_ks[u]);
             q_dists[u].truncate(drafts[u].len().saturating_sub(1));
@@ -1861,7 +2025,7 @@ impl Dsv41Engine {
                                 cuda_ops::rad_cuda_mhc_sinkhorn_mix_f16(self.d_streams.ptr, rs, rr, self.d_h_coeff.ptr as *const f32, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.hc_eps, gs);
                             }
                             let prev_pre = if l == 0 { std::ptr::null() } else { self.d_pre_b.ptr as *const c_void };
-                            cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_attn_fn.ptr, lw.hc_attn_base.ptr, lw.hc_attn_scale.ptr, prev_pre, lw.attn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_a.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, gs);
+                            cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_attn_fn.ptr, lw.hc_attn_fn_i8.ptr, lw.hc_attn_fn_sc.ptr, lw.hc_attn_base.ptr, lw.hc_attn_scale.ptr, prev_pre, lw.attn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_a.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, gs);
                             let dual_ok = self.qkv_a_dual_proj(self.d_normed.ptr, lw, self.d_q_lora.ptr, self.d_kv.ptr, mi, gs);
                             self.aux_stream.fork(gs);
                             if !dual_ok {
@@ -1871,26 +2035,26 @@ impl Dsv41Engine {
                             if !dual_ok {
                                 self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, gs);
                             }
-                            self.q_norm_and_proj(self.d_q_lora.ptr, lw.q_norm.ptr, &lw.wq_b, self.d_q.ptr, mi, gs);
+                            self.q_norm_and_proj(self.d_q_lora.ptr, lw.q_norm.ptr, &lw.wq_b, self.ptr_q(), mi, gs);
                             if qnorm_on {
-                                cuda_ops::rad_cuda_rms_norm_unit_f16(self.d_q.ptr, mi * n_heads_local as i32, tc.head_dim as i32, tc.rms_norm_eps, gs);
+                                cuda_ops::rad_cuda_rms_norm_unit_f16(self.ptr_q(), mi * n_heads_local as i32, tc.head_dim as i32, tc.rms_norm_eps, gs);
                             }
                             self.aux_stream.join(gs);
-                            cuda_ops::rad_cuda_rope_yarn_multi_f16(self.d_q.ptr, self.d_kv_normed.ptr, mi, n_heads_local as i32, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, d_pos, tc.rope_theta, 0, 1.0f32, gs);
+                            cuda_ops::rad_cuda_rope_yarn_multi_f16(self.ptr_q(), self.d_kv_normed.ptr, mi, n_heads_local as i32, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, d_pos, tc.rope_theta, 0, 1.0f32, gs);
                             let sink_ptr = (lw.attn_sink.ptr as *const f32).add(self.rank * n_heads_local);
                             cuda_ops::rad_cuda_mqa_attn_sink_dspark_multi_f16(
-                                self.d_q.ptr,
+                                self.ptr_q(),
                                 mtp.kv_caches[l].k_cache.ptr,
                                 self.d_kv_normed.ptr,
                                 sink_ptr,
-                                self.d_attn_out.ptr,
+                                self.ptr_attn_out(),
                                 n_users as i32,
                                 blk as i32,
                                 n_heads_local as i32,
                                 d_bases,
                                 d_pos0,
                                 slot_ctx as i32,
-                                SW_SLOT_RING as i32,
+                                SW_DEC_SLOT_RING as i32,
                                 tc.sliding_window as i32,
                                 attn_scale,
                                 tc.qk_rope_head_dim as i32,
@@ -1909,30 +2073,30 @@ impl Dsv41Engine {
                 unsafe {
                     let lw = &mtp.layers[l];
                     let prev_pre = if l == 0 { std::ptr::null() } else { self.d_pre_b.ptr as *const c_void };
-                    cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_attn_fn.ptr, lw.hc_attn_base.ptr, lw.hc_attn_scale.ptr, prev_pre, lw.attn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_a.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, stream);
+                    cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_attn_fn.ptr, lw.hc_attn_fn_i8.ptr, lw.hc_attn_fn_sc.ptr, lw.hc_attn_base.ptr, lw.hc_attn_scale.ptr, prev_pre, lw.attn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_a.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, stream);
                     self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, stream);
                     cuda_ops::rad_cuda_rms_norm_bf16w_f16(self.d_q_lora.ptr, lw.q_norm.ptr, self.d_q_normed.ptr, mi, tc.q_lora_rank as i32, tc.rms_norm_eps, stream);
-                    self.exl3_proj(self.d_q_normed.ptr, &lw.wq_b, self.d_q.ptr, mi, 0, stream);
+                    self.exl3_proj(self.d_q_normed.ptr, &lw.wq_b, self.ptr_q(), mi, 0, stream);
                     if qnorm_on {
-                        cuda_ops::rad_cuda_rms_norm_unit_f16(self.d_q.ptr, mi * n_heads_local as i32, tc.head_dim as i32, tc.rms_norm_eps, stream);
+                        cuda_ops::rad_cuda_rms_norm_unit_f16(self.ptr_q(), mi * n_heads_local as i32, tc.head_dim as i32, tc.rms_norm_eps, stream);
                     }
                     self.exl3_proj(self.d_normed.ptr, &lw.wkv, self.d_kv.ptr, mi, 0, stream);
                     cuda_ops::rad_cuda_rms_norm_bf16w_f16(self.d_kv.ptr, lw.kv_norm.ptr, self.d_kv_normed.ptr, mi, tc.head_dim as i32, tc.rms_norm_eps, stream);
-                    cuda_ops::rad_cuda_rope_yarn_multi_f16(self.d_q.ptr, self.d_kv_normed.ptr, mi, n_heads_local as i32, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, d_pos, tc.rope_theta, 0, 1.0f32, stream);
+                    cuda_ops::rad_cuda_rope_yarn_multi_f16(self.ptr_q(), self.d_kv_normed.ptr, mi, n_heads_local as i32, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, d_pos, tc.rope_theta, 0, 1.0f32, stream);
                     let sink_ptr = (lw.attn_sink.ptr as *const f32).add(self.rank * n_heads_local);
                     cuda_ops::rad_cuda_mqa_attn_sink_dspark_multi_f16(
-                        self.d_q.ptr,
+                        self.ptr_q(),
                         mtp.kv_caches[l].k_cache.ptr,
                         self.d_kv_normed.ptr,
                         sink_ptr,
-                        self.d_attn_out.ptr,
+                        self.ptr_attn_out(),
                         n_users as i32,
                         blk as i32,
                         n_heads_local as i32,
                         d_bases,
                         d_pos0,
                         slot_ctx as i32,
-                        SW_SLOT_RING as i32,
+                        SW_DEC_SLOT_RING as i32,
                         tc.sliding_window as i32,
                         attn_scale,
                         tc.qk_rope_head_dim as i32,
@@ -1952,7 +2116,7 @@ impl Dsv41Engine {
                         CudaCapturedGraph::capture(|gs| {
                             let lw = &mtp.layers[l];
                             let aux = self.aux_stream.stream;
-                            cuda_ops::rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(self.d_streams.ptr, b_self, b_peer, lw.hc_ffn_fn.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, gs);
+                            cuda_ops::rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(self.d_streams.ptr, b_self, b_peer, lw.hc_ffn_fn.ptr, lw.hc_ffn_fn_i8.ptr, lw.hc_ffn_fn_sc.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, gs);
                             let tk = tc.dspark_num_experts_per_tok as i32;
                             self.aux_stream.fork(gs);
                             self.shared_gu_swiglu_proj(self.d_normed.ptr, lw, self.d_shared_g.ptr, mi, tc.swiglu_limit, true, aux);
@@ -1969,7 +2133,7 @@ impl Dsv41Engine {
                 unsafe {
                     let lw = &mtp.layers[l];
                     cuda_ops::rad_cuda_mhc_sinkhorn_mix_f16(self.d_streams.ptr, b_self, b_peer, self.d_h_coeff.ptr as *const f32, mi, d as i32, tc.hc_sinkhorn_iters as i32, tc.hc_eps, stream);
-                    cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_ffn_fn.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, stream);
+                    cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(self.d_streams.ptr, lw.hc_ffn_fn.ptr, lw.hc_ffn_fn_i8.ptr, lw.hc_ffn_fn_sc.ptr, lw.hc_ffn_base.ptr, lw.hc_ffn_scale.ptr, self.d_pre_a.ptr, lw.ffn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_b.ptr, self.d_normed.ptr, mi, d as i32, tc.rms_norm_eps, tc.hc_eps, stream);
                     let tk = tc.dspark_num_experts_per_tok as i32;
                     cuda_ops::rad_cuda_moe_route_sqrtsoftplus(self.d_normed.ptr, lw.gate_w.ptr, lw.gate_bias.ptr, self.d_gate_raw.ptr, self.d_gate_sel.ptr, self.d_topk_ids.ptr, self.d_topk_weights.ptr, mi, tc.dspark_n_routed_experts as i32, d as i32, tk, tc.routed_scaling_factor, stream);
                     self.exl3_proj(self.d_normed.ptr, &lw.shared_w1, self.d_shared_g.ptr, mi, 0, stream);
@@ -2015,7 +2179,7 @@ impl Dsv41Engine {
             }
             if has_conf {
                 if let Some(ref cw) = mtp.conf_head {
-                    cuda_ops::rad_cuda_dspark_conf_base_streams(self.d_streams.ptr, self.d_pre_b.ptr, cw.ptr, mtp.d_conf_base.ptr, mi, d as i32, stream);
+                    self.enqueue_dspark_conf_base(self.d_streams.ptr, self.d_pre_b.ptr, self.d_normed.ptr, cw.ptr, mtp.d_conf_base.ptr, mi, d as i32, stream);
                 }
             }
             if n_steps < blk {

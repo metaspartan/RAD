@@ -2273,7 +2273,10 @@ impl StandardLlm {
                     && matches!(&layer.attn, StdAttn::Gqa(gqa) if gqa.wq.fmt == LinearFormat::Q4_0
                         && gqa.wk.fmt == LinearFormat::Q4_0
                         && gqa.wv.fmt == LinearFormat::Q4_0
-                        && gqa.attn_gate.as_ref().map_or(true, |ag| ag.fmt == LinearFormat::Q4_0));
+                        && gqa.wq.lora.is_empty()
+                        && gqa.wk.lora.is_empty()
+                        && gqa.wv.lora.is_empty()
+                        && gqa.attn_gate.as_ref().map_or(true, |ag| ag.fmt == LinearFormat::Q4_0 && ag.lora.is_empty()));
                 let attn_fuse_q8 = if (b == 1 || cfg!(target_os = "macos")) && attn_needs_q8 && !attn_rot_in && self.hc.is_none() && self.dsv41_mhc.is_none() && (n_embd & 31) == 0 { 1 } else { 0 };
                 let delta_ptr = if has_pending_res { self.proj_out.ptr as *const f32 } else { std::ptr::null() };
                 let post_ptr = if has_pending_res { pending_post_ffn } else { std::ptr::null() };
@@ -2337,7 +2340,30 @@ impl StandardLlm {
                     dsv_mhc.pre_attn(s, li, &layer.attn_norm, &self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps)?;
                 } else if let Some(ref hc) = self.hc {
                     #[cfg(target_os = "macos")]
-                    if hc_bf16_on && b >= 512 && !attn_rot_in && attn_needs_q8 && !use_block_input_tap && capture_layers.is_none() && self.prefill_cap.is_none() && matches!(layer.attn, StdAttn::Gdn(_) | StdAttn::Gqa(_)) {
+                    if mtl_hc_pre_attn_can_skip_f32(
+                        hc_bf16_on,
+                        b,
+                        hc_next_pre_attn_done,
+                        attn_rot_in,
+                        attn_needs_q8,
+                        use_block_input_tap,
+                        capture_layers.is_some(),
+                        self.prefill_cap.is_some(),
+                        classify_next_attn_f32(&layer.attn),
+                        self.qsa.is_some(),
+                        match &layer.attn {
+                            StdAttn::Gdn(gdn) => {
+                                gdn.walpha.fmt == LinearFormat::F32
+                                    && gdn.wbeta.fmt == LinearFormat::F32
+                                    && gdn.walpha.bias.is_none()
+                                    && gdn.wbeta.bias.is_none()
+                                    && (gdn.walpha.n_out & 31) == 0
+                                    && (gdn.wbeta.n_out & 31) == 0
+                                    && (gdn.walpha.n_in & 31) == 0
+                            }
+                            _ => false,
+                        },
+                    ) {
                         unsafe { ops_ext::rad_mtl_expect_f16_out(self.norm_buf.ptr); }
                     }
                     if hc_next_pre_attn_done {
@@ -2678,11 +2704,12 @@ impl StandardLlm {
                             && layer.post_ffn_norm.is_none()
                             && matches!(layer.ffn, StdFfn::MoeStacked(_) | StdFfn::Dense(_));
                         if skip_last_gqa || skip_last_tail1 {
-                            if b >= 65
-                                && Self::swa_ring_supported()
-                                && gqa.wk.fmt == LinearFormat::Q4_0
-                                && gqa.wv.fmt == LinearFormat::Q4_0
-                            {
+                            if use_gqa_f32_direct_q4_matmul(
+                                b,
+                                hc_attn_q8_ready,
+                                Self::swa_ring_supported(),
+                                gqa.wk.fmt == LinearFormat::Q4_0 && gqa.wv.fmt == LinearFormat::Q4_0,
+                            ) {
                                 gqa.wk.matmul(s, attn_x_ptr, self.xq_buf.ptr, self.k_buf.ptr as *mut f32, b)?;
                                 gqa.wv.matmul(s, attn_x_ptr, self.xq_buf.ptr, self.v_buf.ptr as *mut f32, b)?;
                             } else {
@@ -2983,12 +3010,14 @@ impl StandardLlm {
                                 if b >= 512 && gqa.q_has_gate {
                                     unsafe { ops_ext::rad_mtl_expect_f16_out(q_proj_dst as *const core::ffi::c_void); }
                                 }
-                                if b >= 65
-                                    && Self::swa_ring_supported()
-                                    && gqa.wq.fmt == LinearFormat::Q4_0
-                                    && gqa.wk.fmt == LinearFormat::Q4_0
-                                    && gqa.wv.fmt == LinearFormat::Q4_0
-                                {
+                                if use_gqa_f32_direct_q4_matmul(
+                                    b,
+                                    hc_attn_q8_ready,
+                                    Self::swa_ring_supported(),
+                                    gqa.wq.fmt == LinearFormat::Q4_0
+                                        && gqa.wk.fmt == LinearFormat::Q4_0
+                                        && gqa.wv.fmt == LinearFormat::Q4_0,
+                                ) {
                                     gqa.wq.matmul(s, attn_x_ptr, self.xq_buf.ptr, q_proj_dst, b)?;
                                     gqa.wk.matmul(s, attn_x_ptr, self.xq_buf.ptr, self.k_buf.ptr as *mut f32, b)?;
                                     gqa.wv.matmul(s, attn_x_ptr, self.xq_buf.ptr, self.v_buf.ptr as *mut f32, b)?;
@@ -3038,7 +3067,12 @@ impl StandardLlm {
                         }
                         if !attn_gate_done {
                             if let Some(ref ag) = gqa.attn_gate {
-                                if b >= 65 && Self::swa_ring_supported() && !gqa.rot_in && ag.fmt == LinearFormat::Q4_0 {
+                                if use_gqa_f32_direct_q4_matmul(
+                                    b,
+                                    hc_attn_q8_ready,
+                                    Self::swa_ring_supported(),
+                                    !gqa.rot_in && ag.fmt == LinearFormat::Q4_0,
+                                ) {
                                     ag.matmul(s, attn_x_ptr, self.xq_buf.ptr, self.head_gate_buf.ptr as *mut f32, b)?;
                                 } else {
                                     ag.matmul_prequant(s, self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.head_gate_buf.ptr as *mut f32, b)?;
@@ -3104,23 +3138,21 @@ impl StandardLlm {
                                             ops_ext::rad_llm_elem_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, (self.cfg.n_head * self.cfg.head_dim) as i32, b as i32);
                                         }
                                     } else {
-                                        let gate_b = if !cfg!(target_os = "macos")
-                                            && b >= 65
-                                            && !gqa.rot_o
-                                            && matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
-                                            && ((self.cfg.n_head * self.cfg.head_dim) & 63) == 0
-                                        {
-                                            -(b as i32)
-                                        } else {
-                                            b as i32
-                                        };
+                                        let gate_b = gqa_elem_gate_batch_arg(
+                                            cfg!(target_os = "macos"),
+                                            b,
+                                            gqa.rot_o,
+                                            matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                                            !gqa.wo.lora.is_empty(),
+                                            self.cfg.n_head * self.cfg.head_dim,
+                                        );
                                         ops_ext::rad_llm_elem_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, (self.cfg.n_head * self.cfg.head_dim) as i32, gate_b);
                                     }
                                 }
                             } else if let Some(ref ag) = gqa.attn_gate {
                                 if ag.n_out == self.cfg.n_head * self.cfg.head_dim {
                                     #[cfg(target_os = "macos")]
-                                    if !gqa.rot_o && matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
+                                    if !gqa.rot_o && gqa.wo.lora.is_empty() && matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) {
                                         wo_q8_ready = ops_ext::rad_llm_elem_gate_mul_q8(
                                             s,
                                             self.attn_out.ptr as *const f32,
@@ -3131,16 +3163,14 @@ impl StandardLlm {
                                         ) == 0;
                                     }
                                     if !wo_q8_ready {
-                                        let gate_b = if !cfg!(target_os = "macos")
-                                            && b >= 65
-                                            && !gqa.rot_o
-                                            && matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
-                                            && ((self.cfg.n_head * self.cfg.head_dim) & 63) == 0
-                                        {
-                                            -(b as i32)
-                                        } else {
-                                            b as i32
-                                        };
+                                        let gate_b = gqa_elem_gate_batch_arg(
+                                            cfg!(target_os = "macos"),
+                                            b,
+                                            gqa.rot_o,
+                                            matches!(gqa.wo.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                                            !gqa.wo.lora.is_empty(),
+                                            self.cfg.n_head * self.cfg.head_dim,
+                                        );
                                         ops_ext::rad_llm_elem_gate_mul(s, self.attn_out.ptr as *mut f32, self.head_gate_buf.ptr as *const f32, (self.cfg.n_head * self.cfg.head_dim) as i32, gate_b);
                                     }
                                 } else {
@@ -3285,8 +3315,28 @@ impl StandardLlm {
                     dsv_mhc.post_attn_pre_ffn(s, li, &self.proj_out, &layer.ffn_norm, &self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps)?;
                 } else if let Some(ref mut hc) = self.hc {
                     #[cfg(target_os = "macos")]
-                    if hc_bf16_on && b >= 512 && !ffn_rot_in && self.tp_world <= 1 && matches!(&layer.ffn, StdFfn::MoeStacked(m) if m.ssd_stream.is_none()) && li + 1 < self.layers.len() && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none()) {
-                        unsafe { ops_ext::rad_mtl_expect_f16_out(self.norm_buf.ptr); }
+                    {
+                        let next_need_cap = !use_block_input_tap
+                            && (capture_layers.as_ref().map_or(false, |c| c.iter().any(|(idx, _)| *idx == global_li + 1))
+                                || self.prefill_cap.as_ref().map_or(false, |c| c.active && c.layer_ids.contains(&(global_li + 1))));
+                        let is_compact_nax = unsafe { ops_ext::rad_mtl_is_compact_nax() != 0 };
+                        let moe_ok = matches!(&layer.ffn, StdFfn::MoeStacked(m) if m.ssd_stream.is_none() && m.gguf_iq_types.is_none() && m.shared_gate.is_some());
+                        if mtl_hc_pre_ffn_can_skip_f32(
+                            hc_bf16_on,
+                            b,
+                            self.cfg.n_embd,
+                            ffn_rot_in,
+                            self.tp_world,
+                            self.looped.is_some(),
+                            layer.post_ffn_norm.is_some(),
+                            li + 1 < self.layers.len(),
+                            self.ple.as_ref().map_or(false, |p| p.layer_slot_idx(global_li + 1).is_some()),
+                            next_need_cap,
+                            is_compact_nax,
+                            moe_ok,
+                        ) {
+                            unsafe { ops_ext::rad_mtl_expect_f16_out(self.norm_buf.ptr); }
+                        }
                     }
                     let ffn_skip_f32 = b >= 1024 && !ffn_rot_in && matches!(&layer.ffn, StdFfn::MoeStacked(m) if m.shared_gate.is_some() && m.w_gate_s2.is_some());
                     hc_ffn_q8_ready = hc.post_attn_pre_ffn_opt(s, li, &self.proj_out, &mut self.norm_buf, self.xq_buf.ptr, b, self.cfg.rms_eps, self.cfg.norm_weight_offset, want_ffn_q8 && !ffn_rot_in, ffn_skip_f32)?;
@@ -3628,7 +3678,17 @@ impl StandardLlm {
                                 } else { false };
                                 let next_cap_tap = use_block_input_tap && (capture_layers.as_ref().map_or(false, |c| c.iter().any(|(idx, _)| *idx == global_li + 1)) || self.prefill_cap.as_ref().map_or(false, |c| c.active && c.layer_ids.contains(&(global_li + 1))));
                                 let ring_ok = can_fuse_next && li + 1 < self.layers.len() && next_attn_needs_q8;
-                                let need_f32_next = next_cap_tap || (skip_tail == 1 && li + 2 == self.layers.len());
+                                let need_f32_next = if li + 1 < self.layers.len() {
+                                    hc_ring_next_needs_f32(
+                                        classify_next_attn_f32(&self.layers[li + 1].attn),
+                                        self.qsa.is_some(),
+                                        next_cap_tap,
+                                        skip_tail,
+                                        li + 2 == self.layers.len(),
+                                    )
+                                } else {
+                                    true
+                                };
                                 if ring_ok && hc.try_post_ffn_shared_moe_next_pre_attn_ring(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps, true, !need_f32_next) {
                                     hc_post_ffn_done = true;
                                     hc_next_pre_attn_done = true;
@@ -3947,5 +4007,268 @@ impl StandardLlm {
         let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
         dev_copy_to_host(&self.logits_buf, raw)?;
         Ok(out)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NextAttnF32Kind {
+    Gdn,
+    Mla,
+    Dsv41,
+    Gqa { all_q4_or_q8: bool, has_lora: bool },
+    ShortConv { is_q4_or_q8: bool, has_lora: bool },
+}
+
+fn classify_next_attn_f32(attn: &StdAttn) -> NextAttnF32Kind {
+    match attn {
+        StdAttn::Gdn(_) => NextAttnF32Kind::Gdn,
+        StdAttn::Mla(_) => NextAttnF32Kind::Mla,
+        StdAttn::Dsv41(_) => NextAttnF32Kind::Dsv41,
+        StdAttn::Gqa(gqa) => NextAttnF32Kind::Gqa {
+            all_q4_or_q8: matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                && matches!(gqa.wk.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                && matches!(gqa.wv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                && gqa.attn_gate.as_ref().map_or(true, |ag| matches!(ag.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)),
+            has_lora: !gqa.wq.lora.is_empty()
+                || !gqa.wk.lora.is_empty()
+                || !gqa.wv.lora.is_empty()
+                || gqa.attn_gate.as_ref().map_or(false, |ag| !ag.lora.is_empty()),
+        },
+        StdAttn::ShortConv(sc) => NextAttnF32Kind::ShortConv {
+            is_q4_or_q8: matches!(sc.in_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+            has_lora: !sc.in_proj.lora.is_empty(),
+        },
+    }
+}
+
+pub(crate) fn hc_ring_next_needs_f32(
+    kind: NextAttnF32Kind,
+    has_qsa: bool,
+    next_cap_tap: bool,
+    skip_tail: u8,
+    is_last_layer: bool,
+) -> bool {
+    if next_cap_tap || ((skip_tail == 1 || skip_tail == 2) && is_last_layer) {
+        return true;
+    }
+    match kind {
+        NextAttnF32Kind::Gdn | NextAttnF32Kind::Mla | NextAttnF32Kind::Dsv41 => true,
+        NextAttnF32Kind::Gqa { all_q4_or_q8, has_lora } => has_qsa || !all_q4_or_q8 || has_lora,
+        NextAttnF32Kind::ShortConv { is_q4_or_q8, has_lora } => !is_q4_or_q8 || has_lora,
+    }
+}
+
+pub(crate) fn use_gqa_f32_direct_q4_matmul(
+    b: usize,
+    hc_attn_q8_ready: bool,
+    swa_ring_ok: bool,
+    is_q4_only: bool,
+) -> bool {
+    b >= 65 && !hc_attn_q8_ready && swa_ring_ok && is_q4_only
+}
+
+pub(crate) fn gqa_elem_gate_batch_arg(
+    is_macos: bool,
+    b: usize,
+    rot_o: bool,
+    wo_is_q4_or_q8: bool,
+    wo_has_lora: bool,
+    q_stride: usize,
+) -> i32 {
+    if !is_macos && b >= 65 && !rot_o && wo_is_q4_or_q8 && !wo_has_lora && (q_stride & 63) == 0 {
+        -(b as i32)
+    } else {
+        b as i32
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mtl_hc_pre_attn_can_skip_f32(
+    hc_bf16_on: bool,
+    b: usize,
+    hc_next_pre_attn_done: bool,
+    attn_rot_in: bool,
+    attn_needs_q8: bool,
+    use_block_input_tap: bool,
+    has_capture_layers: bool,
+    has_prefill_cap: bool,
+    attn_kind: NextAttnF32Kind,
+    has_qsa: bool,
+    gdn_f16_pair_ok: bool,
+) -> bool {
+    if !hc_bf16_on
+        || b < 512
+        || hc_next_pre_attn_done
+        || attn_rot_in
+        || !attn_needs_q8
+        || use_block_input_tap
+        || has_capture_layers
+        || has_prefill_cap
+    {
+        return false;
+    }
+    match attn_kind {
+        NextAttnF32Kind::Gdn => gdn_f16_pair_ok,
+        NextAttnF32Kind::Gqa { all_q4_or_q8, has_lora } => !has_qsa && all_q4_or_q8 && !has_lora,
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mtl_hc_pre_ffn_can_skip_f32(
+    hc_bf16_on: bool,
+    b: usize,
+    n_embd: usize,
+    ffn_rot_in: bool,
+    tp_world: usize,
+    is_looped: bool,
+    has_post_ffn_norm: bool,
+    has_next_layer: bool,
+    next_has_ple: bool,
+    next_need_cap: bool,
+    is_compact_nax: bool,
+    resident_q4_moe_with_shared_gate: bool,
+) -> bool {
+    hc_bf16_on
+        && b >= 512
+        && (n_embd >> 2) <= 512
+        && !ffn_rot_in
+        && tp_world <= 1
+        && !is_looped
+        && !has_post_ffn_norm
+        && has_next_layer
+        && !next_has_ple
+        && !next_need_cap
+        && !is_compact_nax
+        && resident_q4_moe_with_shared_gate
+}
+
+#[cfg(test)]
+mod prefill_policy_tests {
+    use super::*;
+
+    #[test]
+    fn hc_ring_preserves_f32_for_gdn_and_f32_consumers() {
+        assert!(hc_ring_next_needs_f32(NextAttnF32Kind::Gdn, false, false, 0, false));
+        assert!(hc_ring_next_needs_f32(NextAttnF32Kind::Mla, false, false, 0, false));
+        assert!(hc_ring_next_needs_f32(NextAttnF32Kind::Dsv41, false, false, 0, false));
+        assert!(hc_ring_next_needs_f32(
+            NextAttnF32Kind::Gqa { all_q4_or_q8: true, has_lora: false },
+            true,
+            false,
+            0,
+            false
+        ));
+        assert!(hc_ring_next_needs_f32(
+            NextAttnF32Kind::Gqa { all_q4_or_q8: false, has_lora: false },
+            false,
+            false,
+            0,
+            false
+        ));
+        assert!(hc_ring_next_needs_f32(
+            NextAttnF32Kind::Gqa { all_q4_or_q8: true, has_lora: true },
+            false,
+            false,
+            0,
+            false
+        ));
+        assert!(hc_ring_next_needs_f32(
+            NextAttnF32Kind::Gqa { all_q4_or_q8: true, has_lora: false },
+            false,
+            true,
+            0,
+            false
+        ));
+        assert!(hc_ring_next_needs_f32(
+            NextAttnF32Kind::Gqa { all_q4_or_q8: true, has_lora: false },
+            false,
+            false,
+            1,
+            true
+        ));
+        assert!(hc_ring_next_needs_f32(
+            NextAttnF32Kind::Gqa { all_q4_or_q8: true, has_lora: false },
+            false,
+            false,
+            2,
+            true
+        ));
+        assert!(!hc_ring_next_needs_f32(
+            NextAttnF32Kind::Gqa { all_q4_or_q8: true, has_lora: false },
+            false,
+            false,
+            0,
+            false
+        ));
+        assert!(hc_ring_next_needs_f32(
+            NextAttnF32Kind::ShortConv { is_q4_or_q8: false, has_lora: false },
+            false,
+            false,
+            0,
+            false
+        ));
+        assert!(hc_ring_next_needs_f32(
+            NextAttnF32Kind::ShortConv { is_q4_or_q8: true, has_lora: true },
+            false,
+            false,
+            0,
+            false
+        ));
+        assert!(!hc_ring_next_needs_f32(
+            NextAttnF32Kind::ShortConv { is_q4_or_q8: true, has_lora: false },
+            false,
+            false,
+            0,
+            false
+        ));
+    }
+
+    #[test]
+    fn gqa_direct_q4_never_bypasses_hc_prequant_at_any_batch_size() {
+        for b in [1usize, 32, 64, 65, 96, 128, 234, 512, 4096] {
+            assert!(!use_gqa_f32_direct_q4_matmul(b, true, true, true));
+        }
+        assert!(!use_gqa_f32_direct_q4_matmul(64, false, true, true));
+        assert!(use_gqa_f32_direct_q4_matmul(65, false, true, true));
+        assert!(use_gqa_f32_direct_q4_matmul(234, false, true, true));
+        assert!(!use_gqa_f32_direct_q4_matmul(234, false, false, true));
+        assert!(!use_gqa_f32_direct_q4_matmul(234, false, true, false));
+    }
+
+    #[test]
+    fn gqa_elem_gate_batch_arg_respects_platform_lora_and_batch_threshold() {
+        assert_eq!(gqa_elem_gate_batch_arg(false, 64, false, true, false, 4096), 64);
+        assert_eq!(gqa_elem_gate_batch_arg(false, 65, false, true, false, 4096), -65);
+        assert_eq!(gqa_elem_gate_batch_arg(false, 234, false, true, false, 4096), -234);
+        assert_eq!(gqa_elem_gate_batch_arg(false, 234, false, true, true, 4096), 234);
+        assert_eq!(gqa_elem_gate_batch_arg(true, 234, false, true, false, 4096), 234);
+        assert_eq!(gqa_elem_gate_batch_arg(false, 234, true, true, false, 4096), 234);
+        assert_eq!(gqa_elem_gate_batch_arg(false, 234, false, false, false, 4096), 234);
+        assert_eq!(gqa_elem_gate_batch_arg(false, 234, false, true, false, 4080), 234);
+    }
+
+    #[test]
+    fn mtl_hc_pre_attn_skip_f32_never_leaks_when_next_already_done() {
+        let gqa_ok = NextAttnF32Kind::Gqa { all_q4_or_q8: true, has_lora: false };
+        assert!(mtl_hc_pre_attn_can_skip_f32(true, 512, false, false, true, false, false, false, gqa_ok, false, false));
+        assert!(!mtl_hc_pre_attn_can_skip_f32(true, 512, true, false, true, false, false, false, gqa_ok, false, false));
+        assert!(mtl_hc_pre_attn_can_skip_f32(true, 512, false, false, true, false, false, false, NextAttnF32Kind::Gdn, false, true));
+        assert!(!mtl_hc_pre_attn_can_skip_f32(true, 512, false, false, true, false, false, false, NextAttnF32Kind::Gdn, false, false));
+        assert!(!mtl_hc_pre_attn_can_skip_f32(true, 512, false, false, true, false, false, false, gqa_ok, true, false));
+        assert!(!mtl_hc_pre_attn_can_skip_f32(true, 256, false, false, true, false, false, false, gqa_ok, false, false));
+    }
+
+    #[test]
+    fn mtl_hc_pre_ffn_skip_f32_respects_compact_nax_and_capture() {
+        assert!(mtl_hc_pre_ffn_can_skip_f32(true, 512, 2048, false, 1, false, false, true, false, false, false, true));
+        assert!(!mtl_hc_pre_ffn_can_skip_f32(true, 512, 2048, false, 1, false, false, true, false, false, true, true));
+        assert!(!mtl_hc_pre_ffn_can_skip_f32(true, 512, 2048, false, 1, false, false, true, false, true, false, true));
+        assert!(!mtl_hc_pre_ffn_can_skip_f32(true, 512, 2048, false, 1, false, false, false, false, false, false, true));
+        assert!(!mtl_hc_pre_ffn_can_skip_f32(true, 512, 2048, false, 1, false, false, true, true, false, false, true));
+        assert!(!mtl_hc_pre_ffn_can_skip_f32(true, 512, 4096, false, 1, false, false, true, false, false, false, true));
+        assert!(!mtl_hc_pre_ffn_can_skip_f32(true, 512, 2048, false, 1, false, false, true, false, false, false, false));
     }
 }

@@ -467,10 +467,25 @@ fn extract_xml_attr(attrs: &str, key: &str) -> Option<String> {
 
 fn find_tag_gt(s: &str) -> Option<usize> {
     let mut quote: Option<u8> = None;
-    for (i, &b) in s.as_bytes().iter().enumerate() {
+    let mut quoted_gt: Option<usize> = None;
+    let bytes = s.as_bytes();
+    let dsml_open = "<｜DSML｜".as_bytes();
+    let dsml_close = "</｜DSML｜".as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
         match quote {
             Some(q) => {
                 if b == q {
+                    quote = None;
+                    quoted_gt = None;
+                } else if b == b'>' && quoted_gt.is_none() {
+                    quoted_gt = Some(i);
+                } else if b == b'\n'
+                    || bytes[i..].starts_with(dsml_open)
+                    || bytes[i..].starts_with(dsml_close)
+                {
+                    if let Some(gt) = quoted_gt {
+                        return Some(gt);
+                    }
                     quote = None;
                 }
             }
@@ -483,7 +498,7 @@ fn find_tag_gt(s: &str) -> Option<usize> {
             }
         }
     }
-    None
+    quoted_gt
 }
 
 fn find_dsml_tag(haystack: &str, tag_names: &[&str]) -> Option<(usize, usize, String)> {
@@ -807,11 +822,26 @@ pub fn split_think_and_dsml(raw: &str) -> (Option<String>, String, Vec<Value>) {
                     pcur = &pa[pgt + 1..];
                     continue;
                 };
-                let str_attr = extract_xml_attr(pattrs, "string");
+                let str_attr = extract_xml_attr(pattrs, "string").map(|sv| {
+                    let cut = sv
+                        .find("</｜DSML｜")
+                        .or_else(|| sv.find("<｜DSML｜"))
+                        .unwrap_or(sv.len());
+                    sv[..cut].to_string()
+                });
                 let is_str = str_attr.as_deref().map(|v| v != "false").unwrap_or(true);
                 let self_closing = pattrs.trim_end().ends_with('/');
                 let val_start = &pa[pgt + 1..];
-                let (vraw, np) = if self_closing {
+                let (vraw, np) = if let Some(cut) = pattrs.find("</｜DSML｜") {
+                    let close_m = find_dsml_close(&pa[cut..], &["parameter", "param"]);
+                    let after_close = close_m.map(|(_, pe)| &pa[cut + pe..]).unwrap_or(&pa[pgt + 1..]);
+                    let inline_val = pattrs[..cut]
+                        .split("string=")
+                        .nth(1)
+                        .map(|r| r.trim_start().trim_start_matches(['"', '\'']))
+                        .unwrap_or("");
+                    (inline_val, after_close)
+                } else if self_closing {
                     ("", val_start)
                 } else {
                     let close_m = find_dsml_close(val_start, &["parameter", "param"]);
@@ -1486,6 +1516,24 @@ pub(crate) async fn completions(
     .into_response()
 }
 
+async fn debug_tune_get(State(st): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    if !(st.security.check_ui_access(&headers, None) || st.security.check_api_headers(&headers)) {
+        return unauthorized_response();
+    }
+    Json(crate::engine::tune_json()).into_response()
+}
+
+async fn debug_tune_post(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !(st.security.check_ui_access(&headers, None) || st.security.check_api_headers(&headers)) {
+        return unauthorized_response();
+    }
+    Json(crate::engine::tune_update_json(&body)).into_response()
+}
+
 pub fn build_router(state: Arc<ServerState>) -> Router {
     apply_common_layers(
         Router::new()
@@ -1495,6 +1543,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             .route("/live", get(ping_handler))
             .route("/version", get(version_handler))
             .route("/metrics", get(metrics))
+            .route("/debug/tune", get(debug_tune_get).post(debug_tune_post))
             .route("/models", get(models))
             .route("/v1/models", get(models))
             .route("/v1/models/:id", get(model_by_id))
@@ -1531,6 +1580,23 @@ mod tests {
         let args: Value = serde_json::from_str(tcs[0]["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(args["workdir"], "/tmp/work");
         assert_eq!(args["command"], "echo ok");
+    }
+
+    #[test]
+    fn parses_unclosed_quote_in_dsml_param_header() {
+        let raw1 = "</think><｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_cluster_telemetry\">\n<｜DSML｜ parameter name=\"node\" string=\"spark-1</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"metric\" string=\"true\">all</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let (_, _, tcs1) = split_think_and_dsml(raw1);
+        assert_eq!(tcs1.len(), 1);
+        let a1: Value = serde_json::from_str(tcs1[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a1["node"], "spark-1");
+        assert_eq!(a1["metric"], "all");
+
+        let raw2 = "</think><｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_cluster_telemetry\">\n<｜DSML｜ parameter name=\"node\" string=\"true>spark-1</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"metric\" string=\"true\">all</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let (_, _, tcs2) = split_think_and_dsml(raw2);
+        assert_eq!(tcs2.len(), 1);
+        let a2: Value = serde_json::from_str(tcs2[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a2["node"], "spark-1");
+        assert_eq!(a2["metric"], "all");
     }
 
     #[test]
