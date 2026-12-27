@@ -27,7 +27,7 @@ fn knapsack_multi_alloc<F: Fn(usize) -> f32>(p_acc: &[Vec<f32>], rem_tokens: &[u
     let mut cap_u: Vec<usize> = Vec::with_capacity(n_users);
     for u in 0..n_users {
         let rem = rem_tokens.get(u).copied().unwrap_or(max_k).max(1);
-        lag_w.push(((rem as f32) / min_rem).clamp(1.0f32, 2.2f32).powf(0.75f32));
+        lag_w.push(((rem as f32) / min_rem).clamp(1.0f32, 2.5f32).powf(0.85f32));
         let cu = if p_acc[u].first().copied().unwrap_or(0.5f32) < 0.25f32 {
             2usize.min(e_tab[u].len().saturating_sub(1))
         } else {
@@ -98,6 +98,17 @@ impl Dsv41Engine {
         Ok(())
     }
 
+    pub fn reset_slot_spec_state_synced(&mut self, comm: &mut Tp2Comm) -> Result<()> {
+        let hfd_s = self.kv_raw_base / SW_SLOT_RING;
+        comm.broadcast_cmd_u32s(23u32, &[hfd_s as u32])?;
+        self.hfd_reset_slot(hfd_s);
+        self.conf_bias = 0.30f32;
+        self.last_acc = 0;
+        self.dspark_blocks = 1;
+        self.ema_pos_acc = [0.85, 0.80, 0.76, 0.72, 0.68, 0.65, 0.62, 0.60, 0.58, 0.56, 0.54, 0.52, 0.50, 0.48, 0.46, 0.45];
+        Ok(())
+    }
+
     pub fn set_pos_synced(&mut self, pos: usize, ctx_row: usize, comm: &mut Tp2Comm) -> Result<()> {
         comm.broadcast_cmd_u32s(3u32, &[pos as u32, ctx_row as u32])?;
         self.pos = pos;
@@ -105,11 +116,7 @@ impl Dsv41Engine {
             mtp.last_ctx_row = ctx_row;
         }
         if pos == 0 {
-            let hfd_s = self.kv_raw_base / SW_SLOT_RING;
-            comm.broadcast_cmd_u32s(23u32, &[hfd_s as u32])?;
-            self.hfd_reset_slot(hfd_s);
-            self.conf_bias = 0.30f32;
-            self.ema_pos_acc = [0.85, 0.80, 0.76, 0.72, 0.68, 0.65, 0.62, 0.60, 0.58, 0.56, 0.54, 0.52, 0.50, 0.48, 0.46, 0.45];
+            self.reset_slot_spec_state_synced(comm)?;
         }
         Ok(())
     }
@@ -920,7 +927,7 @@ impl Dsv41Engine {
         let qnorm_on = dspark_qnorm_enabled();
         let pos_shift = dspark_pos_shift();
         let use_ring_mtp = use_graph && comm.rdma_ring_active();
-        let do_l0_dedup_multi = use_ring_mtp && n_users >= 2 && n_users < blk;
+        let do_l0_dedup_multi = use_ring_mtp && n_users >= 1 && n_users < blk && blk >= 3;
         let mut mr_pos = vec![0i32; m_tot];
         for u in 0..n_users {
             let rp = (slot_pos[u] + pos_shift).max(0);
@@ -1052,7 +1059,7 @@ impl Dsv41Engine {
                             }
                             w_ctx.push(c);
                         }
-                        eh.warm_table0_only_ctx(&w_ctx);
+                        eh.warm_table0_ctx(&w_ctx);
                     }
                 }
             } else {
@@ -1173,19 +1180,34 @@ impl Dsv41Engine {
                                 self.aux_stream.join(gs);
                             }
                             if l0_d {
-                                cuda_ops::rad_cuda_dspark_l0_dedup_multi_scatter_f16(
-                                    self.d_streams.ptr,
-                                    self.ptr_q(),
-                                    self.d_kv_normed.ptr,
-                                    self.d_h_coeff.ptr,
-                                    self.d_pre_a.ptr,
-                                    n_users as i32,
-                                    blk as i32,
-                                    d as i32,
-                                    (n_heads_local * tc.head_dim) as i32,
-                                    tc.head_dim as i32,
-                                    gs,
-                                );
+                                if n_users == 1 {
+                                    cuda_ops::rad_cuda_dspark_l0_dedup_scatter_f16(
+                                        self.d_streams.ptr,
+                                        self.ptr_q(),
+                                        self.d_kv_normed.ptr,
+                                        self.d_h_coeff.ptr,
+                                        self.d_pre_a.ptr,
+                                        blk as i32,
+                                        d as i32,
+                                        (n_heads_local * tc.head_dim) as i32,
+                                        tc.head_dim as i32,
+                                        gs,
+                                    );
+                                } else {
+                                    cuda_ops::rad_cuda_dspark_l0_dedup_multi_scatter_f16(
+                                        self.d_streams.ptr,
+                                        self.ptr_q(),
+                                        self.d_kv_normed.ptr,
+                                        self.d_h_coeff.ptr,
+                                        self.d_pre_a.ptr,
+                                        n_users as i32,
+                                        blk as i32,
+                                        d as i32,
+                                        (n_heads_local * tc.head_dim) as i32,
+                                        tc.head_dim as i32,
+                                        gs,
+                                    );
+                                }
                             }
                             cuda_ops::rad_cuda_rope_yarn_multi_f16(self.ptr_q(), self.d_kv_normed.ptr, mi, n_heads_local as i32, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, d_pos, tc.rope_theta, 0, 1.0f32, gs);
                             let sink_ptr = (lw.attn_sink.ptr as *const f32).add(self.rank * n_heads_local);
@@ -1734,7 +1756,11 @@ impl Dsv41Engine {
                 vec![p_def; drafts[u].len().saturating_sub(1)]
             };
             if !has_ng[u] && q_dists[u].is_empty() && drafts[u].len() >= 2 {
-                let ext_lim = 12usize.saturating_sub(drafts[u].len()).min(8);
+                let ext_lim = if n_users <= 3 {
+                    16usize.saturating_sub(drafts[u].len()).min(10)
+                } else {
+                    12usize.saturating_sub(drafts[u].len()).min(8)
+                };
                 if ext_lim >= 2 {
                     let sl = slots.get(u).copied().unwrap_or(u);
                     let ext_res = self

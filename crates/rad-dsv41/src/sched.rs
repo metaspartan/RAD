@@ -946,6 +946,9 @@ pub fn run_scheduler_loop(
             }
             let _ = eng.set_kv_slot_synced_dsa(base, ctx_limit, dsa_valid, &mut comm);
             let _ = eng.set_pos_synced(lcp, 0, &mut comm);
+            if lcp > 0 {
+                let _ = eng.reset_slot_spec_state_synced(&mut comm);
+            }
             let need_vis = pj.vis_spans.iter().any(|&(s, _, l)| s + l > lcp);
             if need_vis {
                 if let Err(e) = send_vision_spans(&mut eng, &mut comm, pj.vis_spans.clone(), &pj.vis_bytes) {
@@ -1197,11 +1200,11 @@ pub fn run_scheduler_loop(
             let mut all_ng = true;
             for r in active.iter() {
                 let ng = prediction_draft(&r.pred_ids, &r.history, r.next_tok, 12)
-                    .filter(|v| v.len() >= 4)
+                    .filter(|v| v.len() >= 6)
                     .or_else(|| {
                         eng.probe_slot_sam(r.slot, &r.history, r.next_tok, 12)
                             .or_else(|| crate::mtp::sam_probe_with_dv(&r.history, r.next_tok, 12, false))
-                            .filter(|(v, dv)| *dv && v.len() >= 4)
+                            .filter(|(v, dv)| *dv && v.len() >= 6)
                             .map(|(v, _)| v)
                     });
                 if ng.is_none() {
@@ -1212,26 +1215,29 @@ pub fn run_scheduler_loop(
             let any_sampled = active.iter().any(|r| r.job.sampling.needs_sampling());
             let t_mdraft = Instant::now();
             let has_ng: Vec<bool> = pre_ngrams.iter().map(|ng| ng.is_some()).collect();
+            let dspark_idx: Vec<usize> = (0..m).filter(|&u| pre_ngrams[u].is_none()).collect();
             let (mut drafts, mut _q_dists): (Vec<Vec<i32>>, Vec<Vec<Vec<(i32, f32)>>>) = if all_ng {
                 (
                     pre_ngrams.into_iter().map(|ng| ng.unwrap()).collect(),
                     vec![Vec::new(); m],
                 )
             } else if any_sampled {
-                let anchors: Vec<i32> = active.iter().map(|r| r.next_tok).collect();
-                let user_params: Vec<SamplingParams> = active.iter().map(|r| r.job.sampling.clone()).collect();
-                let user_seeds: Vec<u64> = active.iter().map(|r| r.seed).collect();
+                let anchors: Vec<i32> = dspark_idx.iter().map(|&u| active[u].next_tok).collect();
+                let sub_bases: Vec<i32> = dspark_idx.iter().map(|&u| bases[u]).collect();
+                let sub_poss: Vec<i32> = dspark_idx.iter().map(|&u| poss[u]).collect();
+                let user_params: Vec<SamplingParams> = dspark_idx.iter().map(|&u| active[u].job.sampling.clone()).collect();
+                let user_seeds: Vec<u64> = dspark_idx.iter().map(|&u| active[u].seed).collect();
                 let draft_res = eng.draft_dspark_multi_sampled_synced(
                     &anchors,
-                    &bases,
-                    &poss,
+                    &sub_bases,
+                    &sub_poss,
                     &user_params,
                     &user_seeds,
                     step_ctx,
                     k_ver - 1,
                     &mut comm,
                 );
-                let (mut d, mut q) = match draft_res {
+                let (d_sub, q_sub) = match draft_res {
                     Ok(res) => res,
                     Err(e) => {
                         let msg = format!("{e}");
@@ -1242,24 +1248,44 @@ pub fn run_scheduler_loop(
                         continue;
                     }
                 };
-                for (u, ng) in pre_ngrams.into_iter().enumerate() {
-                    if let Some(v) = ng {
-                        d[u] = v;
-                        q[u].clear();
+                let mut d_full: Vec<Vec<i32>> = pre_ngrams.into_iter().map(|ng| ng.unwrap_or_default()).collect();
+                let mut q_full: Vec<Vec<Vec<(i32, f32)>>> = vec![Vec::new(); m];
+                let old_p = std::mem::take(&mut eng.last_multi_p_acc);
+                let old_l = std::mem::take(&mut eng.last_multi_logits);
+                let mut full_p = vec![Vec::new(); m];
+                let mut full_l = vec![Vec::new(); m];
+                for (si, &u) in dspark_idx.iter().enumerate() {
+                    if let Some(v) = d_sub.get(si) {
+                        d_full[u] = v.clone();
+                    }
+                    if let Some(q) = q_sub.get(si) {
+                        q_full[u] = q.clone();
+                    }
+                    if let Some(p) = old_p.get(si) {
+                        full_p[u] = p.clone();
+                    }
+                    if let Some(l) = old_l.get(si) {
+                        full_l[u] = l.clone();
                     }
                 }
-                (d, q)
+                eng.last_multi_p_acc = full_p;
+                eng.last_multi_logits = full_l;
+                (d_full, q_full)
             } else {
-                let anchors: Vec<i32> = active.iter().map(|r| r.next_tok).collect();
-                eng.multi_histories.resize_with(active.len(), Vec::new);
-                for (u, r) in active.iter().enumerate() {
+                let anchors: Vec<i32> = dspark_idx.iter().map(|&u| active[u].next_tok).collect();
+                let sub_bases: Vec<i32> = dspark_idx.iter().map(|&u| bases[u]).collect();
+                let sub_poss: Vec<i32> = dspark_idx.iter().map(|&u| poss[u]).collect();
+                eng.multi_histories.resize_with(dspark_idx.len(), Vec::new);
+                eng.multi_histories.truncate(dspark_idx.len());
+                for (si, &u) in dspark_idx.iter().enumerate() {
+                    let r = &active[u];
                     let st = r.history.len().saturating_sub(4096);
-                    let dst = &mut eng.multi_histories[u];
+                    let dst = &mut eng.multi_histories[si];
                     dst.clear();
                     dst.extend_from_slice(&r.history[st..]);
                 }
-                let draft_res = eng.draft_dspark_multi_synced(&anchors, &bases, &poss, step_ctx, k_ver - 1, &mut comm);
-                let mut d = match draft_res {
+                let draft_res = eng.draft_dspark_multi_synced(&anchors, &sub_bases, &sub_poss, step_ctx, k_ver - 1, &mut comm);
+                let d_sub = match draft_res {
                     Ok(d) => d,
                     Err(e) => {
                         let msg = format!("{e}");
@@ -1270,12 +1296,25 @@ pub fn run_scheduler_loop(
                         continue;
                     }
                 };
-                for (u, ng) in pre_ngrams.into_iter().enumerate() {
-                    if let Some(v) = ng {
-                        d[u] = v;
+                let mut d_full: Vec<Vec<i32>> = pre_ngrams.into_iter().map(|ng| ng.unwrap_or_default()).collect();
+                let old_p = std::mem::take(&mut eng.last_multi_p_acc);
+                let old_l = std::mem::take(&mut eng.last_multi_logits);
+                let mut full_p = vec![Vec::new(); m];
+                let mut full_l = vec![Vec::new(); m];
+                for (si, &u) in dspark_idx.iter().enumerate() {
+                    if let Some(v) = d_sub.get(si) {
+                        d_full[u] = v.clone();
+                    }
+                    if let Some(p) = old_p.get(si) {
+                        full_p[u] = p.clone();
+                    }
+                    if let Some(l) = old_l.get(si) {
+                        full_l[u] = l.clone();
                     }
                 }
-                (d, vec![Vec::new(); m])
+                eng.last_multi_p_acc = full_p;
+                eng.last_multi_logits = full_l;
+                (d_full, vec![Vec::new(); m])
             };
             let mdraft_ms = t_mdraft.elapsed().as_secs_f32() * 1000.0;
             if !all_ng && crate::engine::tune_multi_k_ver().is_none() {

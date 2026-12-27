@@ -1781,6 +1781,20 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_dspark_l0_prefix_dedup_scatter_f16(
+        streams: *mut c_void,
+        q: *mut c_void,
+        kv_normed: *mut c_void,
+        h_coeff: *mut c_void,
+        pre_a: *mut c_void,
+        head_off: i32,
+        cur_blk: i32,
+        d_hidden: i32,
+        q_dim: i32,
+        head_dim: i32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_dspark_l0_dedup_multi_scatter_f16(
         streams: *mut c_void,
         q: *mut c_void,

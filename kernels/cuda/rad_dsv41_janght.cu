@@ -13432,79 +13432,92 @@ __global__ void __launch_bounds__(128, 4) k_cert_head_rescore_union_f32(
 
 __global__ void __launch_bounds__(256, 4) k_cert_head_argmax_f32(
     const float* __restrict__ logits,
+    const int32_t* __restrict__ d_seed_id,
+    const int32_t* __restrict__ d_union_cnt,
+    const int32_t* __restrict__ d_union_ids,
+    const uint32_t* __restrict__ d_union_mask,
     float* __restrict__ best_val,
     int32_t* __restrict__ best_id,
-    float* __restrict__ d_part_v,
-    int32_t* __restrict__ d_part_i,
-    uint32_t* __restrict__ d_row_done,
     int M,
     int N
 ) {
     int m = blockIdx.x;
-    int p = blockIdx.y;
-    int P = gridDim.y;
     if (m >= M) return;
     int tid = threadIdx.x;
     const float* row = logits + (size_t)m * N;
+    int ucnt = d_union_cnt[0];
     float bv = -1e30f;
     int32_t bi = 0;
-    int n4 = N >> 2;
-    int chunk4 = (n4 + P - 1) / P;
-    int i_beg = p * chunk4;
-    int i_end = min(n4, i_beg + chunk4);
-    const float4* row4 = reinterpret_cast<const float4*>(row);
-    for (int i = i_beg + tid; i < i_end; i += 256) {
-        float4 f = __ldg(row4 + i);
-        int32_t base = i << 2;
-        if (f.x > bv || (f.x == bv && base + 0 < bi)) { bv = f.x; bi = base + 0; }
-        if (f.y > bv || (f.y == bv && base + 1 < bi)) { bv = f.y; bi = base + 1; }
-        if (f.z > bv || (f.z == bv && base + 2 < bi)) { bv = f.z; bi = base + 2; }
-        if (f.w > bv || (f.w == bv && base + 3 < bi)) { bv = f.w; bi = base + 3; }
-    }
-    if (p == P - 1) {
+
+    if (ucnt < kRadCertHeadMaxUnion) {
+        if (tid < 4) {
+            int32_t sv = __ldg(d_seed_id + m * 4 + tid);
+            if (sv >= 0 && sv < N) {
+                bv = __ldg(row + sv);
+                bi = sv;
+            }
+        }
+        uint32_t bit = 1u << m;
+        for (int idx = tid; idx < ucnt; idx += 256) {
+            int32_t v = __ldg(d_union_ids + idx);
+            if (v >= 0 && v < N && (__ldg(d_union_mask + v) & bit) != 0u) {
+                float val = __ldg(row + v);
+                if (val > bv || (val == bv && v < bi)) {
+                    bv = val;
+                    bi = v;
+                }
+            }
+        }
+    } else {
+        int n4 = N >> 2;
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (int i = tid; i < n4; i += 256) {
+            float4 f = __ldg(row4 + i);
+            int32_t base = i << 2;
+            if (f.x > bv || (f.x == bv && base + 0 < bi)) { bv = f.x; bi = base + 0; }
+            if (f.y > bv || (f.y == bv && base + 1 < bi)) { bv = f.y; bi = base + 1; }
+            if (f.z > bv || (f.z == bv && base + 2 < bi)) { bv = f.z; bi = base + 2; }
+            if (f.w > bv || (f.w == bv && base + 3 < bi)) { bv = f.w; bi = base + 3; }
+        }
         for (int i = (n4 << 2) + tid; i < N; i += 256) {
             float v = __ldg(row + i);
             if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
         }
     }
-    __shared__ float s_v[256];
-    __shared__ int32_t s_i[256];
-    s_v[tid] = bv;
-    s_i[tid] = bi;
+
+    int lane = tid & 31;
+    int warp = tid >> 5;
+#pragma unroll
+    for (int st = 16; st > 0; st >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, bv, st);
+        int32_t oi = __shfl_xor_sync(0xffffffffu, bi, st);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    if (lane == 0) {
+        s_v[warp] = bv;
+        s_i[warp] = bi;
+    }
     __syncthreads();
-    for (int st = 128; st > 0; st >>= 1) {
-        if (tid < st) {
-            if (s_v[tid + st] > s_v[tid] || (s_v[tid + st] == s_v[tid] && s_i[tid + st] < s_i[tid])) {
-                s_v[tid] = s_v[tid + st];
-                s_i[tid] = s_i[tid + st];
+    if (warp == 0) {
+        float gv = (lane < 8) ? s_v[lane] : -1e30f;
+        int32_t gi = (lane < 8) ? s_i[lane] : 0;
+#pragma unroll
+        for (int st = 4; st > 0; st >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, gv, st);
+            int32_t oi = __shfl_xor_sync(0xffffffffu, gi, st);
+            if (ov > gv || (ov == gv && oi < gi)) {
+                gv = ov;
+                gi = oi;
             }
         }
-        __syncthreads();
-    }
-    if (tid == 0) {
-        if (P == 1) {
-            best_val[m] = s_v[0];
-            best_id[m] = s_i[0];
-        } else {
-            d_part_v[m * P + p] = s_v[0];
-            d_part_i[m * P + p] = s_i[0];
-            __threadfence();
-            uint32_t done = atom_inc_acq_rel_gpu(&d_row_done[m]) + 1u;
-            if (done == (uint32_t)P) {
-                d_row_done[m] = 0u;
-                float gv = -1e30f;
-                int32_t gi = 0;
-                for (int q = 0; q < P; ++q) {
-                    float v = ld_cg_f32(d_part_v + m * P + q);
-                    int32_t idx = ld_cg_i32(d_part_i + m * P + q);
-                    if (v > gv || (v == gv && idx < gi)) {
-                        gv = v;
-                        gi = idx;
-                    }
-                }
-                best_val[m] = gv;
-                best_id[m] = gi;
-            }
+        if (lane == 0) {
+            best_val[m] = gv;
+            best_id[m] = gi;
         }
     }
 }
@@ -15928,10 +15941,9 @@ void rad_cuda_janght_cert_head_argmax_f32(
 ) {
     if (M <= 0 || M > 32 || N <= 0) return;
     CertHeadScratch& scr = get_cert_head_scratch();
-    int arg_p = (N >= 8192 && M <= 16) ? 8 : 1;
-    k_cert_head_argmax_f32<<<dim3(M, arg_p), 256, 0, stream>>>(
-        scr.d_logits_f32, (float*)best_val, (int32_t*)best_id,
-        scr.d_part_v, scr.d_part_i, scr.d_row_done, M, N
+    k_cert_head_argmax_f32<<<M, 256, 0, stream>>>(
+        scr.d_logits_f32, scr.d_seed_id, scr.d_union_cnt, scr.d_union_ids, scr.d_union_mask,
+        (float*)best_val, (int32_t*)best_id, M, N
     );
 }
 

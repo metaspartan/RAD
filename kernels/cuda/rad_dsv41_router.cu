@@ -1964,46 +1964,35 @@ __global__ void mhc_sinkhorn_mix_pre_rmsnorm_f16_k(
     __shared__ float s_pre[4];
     __shared__ float sm[8];
     __shared__ float sm4[8];
-    if (t == 0) {
+    if (t < 16) {
         const float* hc = h_coeff + (size_t)mr * 24;
-        for (int i = 0; i < 4; ++i) {
-            s_post[i] = 2.0f / (1.0f + expf(-hc[4 + i]));
+        if (t < 4) {
+            s_post[t] = 2.0f / (1.0f + expf(-hc[4 + t]));
         }
-        float m[4][4];
-        for (int r = 0; r < 4; ++r) {
-            float rmax = hc[8 + r * 4 + 0];
-            for (int c = 1; c < 4; ++c) {
-                float v = hc[8 + r * 4 + c];
-                if (v > rmax) rmax = v;
-            }
-            float rs = 0.0f;
-            for (int c = 0; c < 4; ++c) {
-                m[r][c] = expf(hc[8 + r * 4 + c] - rmax);
-                rs += m[r][c];
-            }
-            float inv = 1.0f / rs;
-            for (int c = 0; c < 4; ++c) m[r][c] = m[r][c] * inv + hc_eps;
-        }
-        for (int c = 0; c < 4; ++c) {
-            float cs = m[0][c] + m[1][c] + m[2][c] + m[3][c] + hc_eps;
-            float inv = 1.0f / cs;
-            for (int r = 0; r < 4; ++r) m[r][c] *= inv;
-        }
+        float v = hc[8 + t];
+        float rmax = v;
+        rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFu, rmax, 1));
+        rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFu, rmax, 2));
+        v = expf(v - rmax);
+        float rs = v;
+        rs += __shfl_xor_sync(0xFFFFu, rs, 1);
+        rs += __shfl_xor_sync(0xFFFFu, rs, 2);
+        v = v / rs + hc_eps;
+        float cs = v;
+        cs += __shfl_xor_sync(0xFFFFu, cs, 4);
+        cs += __shfl_xor_sync(0xFFFFu, cs, 8);
+        v = v / (cs + hc_eps);
         for (int it = 1; it < sinkhorn_iters; ++it) {
-            for (int r = 0; r < 4; ++r) {
-                float rs = m[r][0] + m[r][1] + m[r][2] + m[r][3] + hc_eps;
-                float inv = 1.0f / rs;
-                for (int c = 0; c < 4; ++c) m[r][c] *= inv;
-            }
-            for (int c = 0; c < 4; ++c) {
-                float cs = m[0][c] + m[1][c] + m[2][c] + m[3][c] + hc_eps;
-                float inv = 1.0f / cs;
-                for (int r = 0; r < 4; ++r) m[r][c] *= inv;
-            }
+            float rsum = v;
+            rsum += __shfl_xor_sync(0xFFFFu, rsum, 1);
+            rsum += __shfl_xor_sync(0xFFFFu, rsum, 2);
+            v = v / (rsum + hc_eps);
+            float csum = v;
+            csum += __shfl_xor_sync(0xFFFFu, csum, 4);
+            csum += __shfl_xor_sync(0xFFFFu, csum, 8);
+            v = v / (csum + hc_eps);
         }
-        for (int r = 0; r < 4; ++r) {
-            for (int c = 0; c < 4; ++c) s_res[r * 4 + c] = m[r][c];
-        }
+        s_res[t] = v;
     }
     if (t < 4) {
         s_pre[t] = prev_pre ? prev_pre[(size_t)mr * 4 + t] : ((t == 0) ? 1.0f : 0.0f);
@@ -2150,46 +2139,35 @@ __global__ void mhc_sinkhorn_mix_pre_rmsnorm_i8_f16_k(
     __shared__ float s_pre[4];
     __shared__ float sm[8];
     __shared__ float sm4[8];
-    if (t == 0) {
+    if (t < 16) {
         const float* hc = h_coeff + (size_t)mr * 24;
-        for (int i = 0; i < 4; ++i) {
-            s_post[i] = 2.0f / (1.0f + expf(-hc[4 + i]));
+        if (t < 4) {
+            s_post[t] = 2.0f / (1.0f + expf(-hc[4 + t]));
         }
-        float m[4][4];
-        for (int r = 0; r < 4; ++r) {
-            float rmax = hc[8 + r * 4 + 0];
-            for (int c = 1; c < 4; ++c) {
-                float v = hc[8 + r * 4 + c];
-                if (v > rmax) rmax = v;
-            }
-            float rs = 0.0f;
-            for (int c = 0; c < 4; ++c) {
-                m[r][c] = expf(hc[8 + r * 4 + c] - rmax);
-                rs += m[r][c];
-            }
-            float inv = 1.0f / rs;
-            for (int c = 0; c < 4; ++c) m[r][c] = m[r][c] * inv + hc_eps;
-        }
-        for (int c = 0; c < 4; ++c) {
-            float cs = m[0][c] + m[1][c] + m[2][c] + m[3][c] + hc_eps;
-            float inv = 1.0f / cs;
-            for (int r = 0; r < 4; ++r) m[r][c] *= inv;
-        }
+        float v = hc[8 + t];
+        float rmax = v;
+        rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFu, rmax, 1));
+        rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFu, rmax, 2));
+        v = expf(v - rmax);
+        float rs = v;
+        rs += __shfl_xor_sync(0xFFFFu, rs, 1);
+        rs += __shfl_xor_sync(0xFFFFu, rs, 2);
+        v = v / rs + hc_eps;
+        float cs = v;
+        cs += __shfl_xor_sync(0xFFFFu, cs, 4);
+        cs += __shfl_xor_sync(0xFFFFu, cs, 8);
+        v = v / (cs + hc_eps);
         for (int it = 1; it < sinkhorn_iters; ++it) {
-            for (int r = 0; r < 4; ++r) {
-                float rs = m[r][0] + m[r][1] + m[r][2] + m[r][3] + hc_eps;
-                float inv = 1.0f / rs;
-                for (int c = 0; c < 4; ++c) m[r][c] *= inv;
-            }
-            for (int c = 0; c < 4; ++c) {
-                float cs = m[0][c] + m[1][c] + m[2][c] + m[3][c] + hc_eps;
-                float inv = 1.0f / cs;
-                for (int r = 0; r < 4; ++r) m[r][c] *= inv;
-            }
+            float rsum = v;
+            rsum += __shfl_xor_sync(0xFFFFu, rsum, 1);
+            rsum += __shfl_xor_sync(0xFFFFu, rsum, 2);
+            v = v / (rsum + hc_eps);
+            float csum = v;
+            csum += __shfl_xor_sync(0xFFFFu, csum, 4);
+            csum += __shfl_xor_sync(0xFFFFu, csum, 8);
+            v = v / (csum + hc_eps);
         }
-        for (int r = 0; r < 4; ++r) {
-            for (int c = 0; c < 4; ++c) s_res[r * 4 + c] = m[r][c];
-        }
+        s_res[t] = v;
     }
     if (t < 4) {
         s_pre[t] = prev_pre ? prev_pre[(size_t)mr * 4 + t] : ((t == 0) ? 1.0f : 0.0f);

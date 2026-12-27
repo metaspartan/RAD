@@ -402,46 +402,35 @@ __global__ void mhc_sinkhorn_mix_f16_k(
     __shared__ float s_post[4];
     __shared__ float s_res[16];
     int t = threadIdx.x;
-    if (t == 0) {
+    if (t < 16) {
         const float* hc = h_coeff + (size_t)mr * 24;
-        for (int i = 0; i < 4; ++i) {
-            s_post[i] = 2.0f / (1.0f + expf(-hc[4 + i]));
+        if (t < 4) {
+            s_post[t] = 2.0f / (1.0f + expf(-hc[4 + t]));
         }
-        float m[4][4];
-        for (int r = 0; r < 4; ++r) {
-            float rmax = hc[8 + r * 4 + 0];
-            for (int c = 1; c < 4; ++c) {
-                float v = hc[8 + r * 4 + c];
-                if (v > rmax) rmax = v;
-            }
-            float rs = 0.0f;
-            for (int c = 0; c < 4; ++c) {
-                m[r][c] = expf(hc[8 + r * 4 + c] - rmax);
-                rs += m[r][c];
-            }
-            float inv = 1.0f / rs;
-            for (int c = 0; c < 4; ++c) m[r][c] = m[r][c] * inv + eps;
-        }
-        for (int c = 0; c < 4; ++c) {
-            float cs = m[0][c] + m[1][c] + m[2][c] + m[3][c] + eps;
-            float inv = 1.0f / cs;
-            for (int r = 0; r < 4; ++r) m[r][c] *= inv;
-        }
+        float v = hc[8 + t];
+        float rmax = v;
+        rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFu, rmax, 1));
+        rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFu, rmax, 2));
+        v = expf(v - rmax);
+        float rs = v;
+        rs += __shfl_xor_sync(0xFFFFu, rs, 1);
+        rs += __shfl_xor_sync(0xFFFFu, rs, 2);
+        v = v / rs + eps;
+        float cs = v;
+        cs += __shfl_xor_sync(0xFFFFu, cs, 4);
+        cs += __shfl_xor_sync(0xFFFFu, cs, 8);
+        v = v / (cs + eps);
         for (int it = 1; it < sinkhorn_iters; ++it) {
-            for (int r = 0; r < 4; ++r) {
-                float rs = m[r][0] + m[r][1] + m[r][2] + m[r][3] + eps;
-                float inv = 1.0f / rs;
-                for (int c = 0; c < 4; ++c) m[r][c] *= inv;
-            }
-            for (int c = 0; c < 4; ++c) {
-                float cs = m[0][c] + m[1][c] + m[2][c] + m[3][c] + eps;
-                float inv = 1.0f / cs;
-                for (int r = 0; r < 4; ++r) m[r][c] *= inv;
-            }
+            float rsum = v;
+            rsum += __shfl_xor_sync(0xFFFFu, rsum, 1);
+            rsum += __shfl_xor_sync(0xFFFFu, rsum, 2);
+            v = v / (rsum + eps);
+            float csum = v;
+            csum += __shfl_xor_sync(0xFFFFu, csum, 4);
+            csum += __shfl_xor_sync(0xFFFFu, csum, 8);
+            v = v / (csum + eps);
         }
-        for (int r = 0; r < 4; ++r) {
-            for (int c = 0; c < 4; ++c) s_res[r * 4 + c] = m[r][c];
-        }
+        s_res[t] = v;
     }
     __syncthreads();
     int i4 = blockIdx.x * blockDim.x + t;
@@ -2731,6 +2720,67 @@ void rad_cuda_dspark_l0_dedup_scatter_f16(
     dim3 grid((tot + 255) / 256, blk - 1);
     dspark_l0_dedup_scatter_f16_k<<<grid, 256, 0, stream>>>(
         streams, q, kv_normed, h_coeff, pre_a, blk, d_hidden, q_dim, head_dim
+    );
+}
+
+__global__ void dspark_l0_prefix_dedup_scatter_f16_k(
+    __nv_bfloat16* __restrict__ streams,
+    half* __restrict__ q,
+    half* __restrict__ kv_normed,
+    float* __restrict__ h_coeff,
+    float* __restrict__ pre_a,
+    int src_r,
+    int cur_blk,
+    int d_hidden,
+    int q_dim,
+    int head_dim
+) {
+    int r = src_r + 1 + (int)blockIdx.y;
+    if (r >= cur_blk) return;
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int s_u4 = (4 * d_hidden) >> 3;
+    int q_u4 = q_dim >> 3;
+    int k_u4 = head_dim >> 3;
+    if (tid < s_u4) {
+        const uint4* src = reinterpret_cast<const uint4*>(streams + (size_t)src_r * 4 * d_hidden);
+        uint4* dst = reinterpret_cast<uint4*>(streams + (size_t)r * 4 * d_hidden);
+        dst[tid] = src[tid];
+    } else if (tid < s_u4 + q_u4) {
+        int qi = tid - s_u4;
+        const uint4* src = reinterpret_cast<const uint4*>(q + (size_t)src_r * q_dim);
+        uint4* dst = reinterpret_cast<uint4*>(q + (size_t)r * q_dim);
+        dst[qi] = src[qi];
+    } else if (tid < s_u4 + q_u4 + k_u4) {
+        int ki = tid - s_u4 - q_u4;
+        const uint4* src = reinterpret_cast<const uint4*>(kv_normed + (size_t)src_r * head_dim);
+        uint4* dst = reinterpret_cast<uint4*>(kv_normed + (size_t)r * head_dim);
+        dst[ki] = src[ki];
+    } else if (tid == s_u4 + q_u4 + k_u4) {
+        for (int c = 0; c < 24; ++c) h_coeff[(size_t)r * 24 + c] = h_coeff[(size_t)src_r * 24 + c];
+        for (int c = 0; c < 4; ++c) pre_a[(size_t)r * 4 + c] = pre_a[(size_t)src_r * 4 + c];
+    }
+}
+
+void rad_cuda_dspark_l0_prefix_dedup_scatter_f16(
+    __nv_bfloat16* streams,
+    half* q,
+    half* kv_normed,
+    float* h_coeff,
+    float* pre_a,
+    int head_off,
+    int cur_blk,
+    int d_hidden,
+    int q_dim,
+    int head_dim,
+    cudaStream_t stream
+) {
+    int src_r = head_off + 1;
+    int n_dst = cur_blk - (src_r + 1);
+    if (n_dst <= 0) return;
+    int tot = ((4 * d_hidden + q_dim + head_dim) >> 3) + 1;
+    dim3 grid((tot + 255) / 256, n_dst);
+    dspark_l0_prefix_dedup_scatter_f16_k<<<grid, 256, 0, stream>>>(
+        streams, q, kv_normed, h_coeff, pre_a, src_r, cur_blk, d_hidden, q_dim, head_dim
     );
 }
 

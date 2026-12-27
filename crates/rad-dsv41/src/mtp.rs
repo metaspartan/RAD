@@ -1369,6 +1369,7 @@ pub struct SkeletonSam {
     index_gap: std::collections::HashMap<u64, SamEntry>,
     tok_freq: std::collections::HashMap<i32, u32>,
     index_lit2: std::collections::HashMap<u64, Lit2Entry>,
+    last_match_end: std::cell::Cell<usize>,
     tok_succ: std::sync::Arc<Vec<i32>>,
     tok_variants: std::sync::Arc<Vec<VariantRow>>,
     tok_seq_variants: std::sync::Arc<std::collections::HashMap<TokSeq, VariantRow>>,
@@ -1489,6 +1490,7 @@ impl SkeletonSam {
         self.index_gap.clear();
         self.tok_freq.clear();
         self.index_lit2.clear();
+        self.last_match_end.set(0);
     }
 
     #[inline]
@@ -1691,8 +1693,27 @@ impl SkeletonSam {
                     nc += 1;
                 }
             }
+            let cursor = self.last_match_end.get();
+            let near_cur = |p_i: i32| -> bool {
+                cursor > 0 && p_i > 0 && (p_i as usize) > cursor && (p_i as usize) <= cursor + 64
+            };
             for c in 0..nc {
-                if cand_l[c] > best_len || (cand_l[c] == best_len && cand_p[c] > best_pos) {
+                let better = if cand_l[c] > best_len {
+                    true
+                } else if cand_l[c] == best_len {
+                    let c_near = near_cur(cand_p[c]);
+                    let b_near = best_pos >= 0 && near_cur(best_pos);
+                    if c_near != b_near {
+                        c_near
+                    } else if c_near && b_near {
+                        cand_p[c] < best_pos
+                    } else {
+                        cand_p[c] > best_pos
+                    }
+                } else {
+                    false
+                };
+                if better {
                     best_len = cand_l[c];
                     best_pos = cand_p[c];
                 }
@@ -1752,6 +1773,9 @@ impl SkeletonSam {
                 let (p_rec, p_old) = if bp >= pp { (bp, pp) } else { (pp, bp) };
                 let out = extend_diff_verified(&self.hist, hist_end, p_rec, p_old, max_k, &self.tok_succ);
                 if out.len() >= 6 {
+                    if extra_len <= 1 {
+                        self.last_match_end.set(bp + out.len());
+                    }
                     return Some((out, best_len.max(6), true));
                 }
                 if !out.is_empty() {
@@ -1780,6 +1804,9 @@ impl SkeletonSam {
                 if avail > 0 {
                     let v = self.hist[bp + 1..bp + 1 + avail].to_vec();
                     if promote {
+                        if extra_len <= 1 {
+                            self.last_match_end.set(bp + avail);
+                        }
                         return Some((v, best_len, true));
                     }
                     weak_single = Some((v, best_len));
@@ -1909,6 +1936,7 @@ impl SkeletonSam {
                 let mut best_baker: Vec<i32> = Vec::new();
                 let mut best_baker_dv = false;
                 let mut best_baker_mapped_mask: u32 = 0;
+                let mut best_baker_hend: usize = 0;
                 let cap = max_k.min(31);
                 let mut tried_hend = [0usize; 32];
                 let mut n_tried = 0usize;
@@ -2341,6 +2369,7 @@ impl SkeletonSam {
                             best_baker_dv = is_cand_dv;
                             best_baker = cand;
                             best_baker_mapped_mask = cand_mapped_mask;
+                            best_baker_hend = h_end;
                         }
                     }
                     if best_baker_dv && best_baker.len() >= cap {
@@ -2359,21 +2388,63 @@ impl SkeletonSam {
                             && ((best_baker_mapped_mask >> (slen - 1)) & 1) != 0
                             && best_baker.starts_with(&sout[..slen - 1]);
                         if best_baker_dv && (div_at_end || div_merged_last) && best_baker.len() > slen + 2 {
+                            if extra_len <= 1 && best_baker_hend > 0 {
+                                self.last_match_end.set(best_baker_hend + best_baker.len());
+                            }
                             return Some((best_baker, 8, true));
                         }
                     } else if best_baker_dv && (!exact_div_zero || (best_baker_mapped_mask & 1) != 0) {
+                        if extra_len <= 1 && best_baker_hend > 0 {
+                            self.last_match_end.set(best_baker_hend + best_baker.len());
+                        }
                         return Some((best_baker, 7, true));
                     } else if !exact_div_zero && weak_single.is_none() {
+                        if extra_len <= 1 && best_baker_hend > 0 {
+                            self.last_match_end.set(best_baker_hend + best_baker.len());
+                        }
                         return Some((best_baker, 7, false));
                     }
                 }
             }
         }
         if let Some((sout, smlen)) = short_dv {
+            if extra_len <= 1 && best_pos >= 0 {
+                self.last_match_end.set(best_pos as usize + sout.len());
+            }
             return Some((sout, smlen, true));
         }
         if let Some((wout, wmlen)) = weak_single {
+            if extra_len <= 1 && best_pos >= 0 {
+                self.last_match_end.set(best_pos as usize + wout.len());
+            }
             return Some((wout, wmlen, false));
+        }
+        let cursor = self.last_match_end.get();
+        if !exact_div_zero && cursor > 0 && cursor + 2 < stop_p && vtail >= 1 {
+            let p_lo = cursor.saturating_sub(2).max(1);
+            let p_hi = (cursor + 18).min(stop_p);
+            let t_prev = at_v(vtail - 1);
+            let t_cur = at_v(vtail);
+            for p in p_lo..p_hi {
+                if self.hist[p] == t_cur && self.hist[p - 1] == t_prev {
+                    let lim = max_k.min(8).min(hist_end.saturating_sub(p + 1));
+                    let mut cand = Vec::with_capacity(lim);
+                    for d in 0..lim {
+                        let ht = self.hist[p + 1 + d];
+                        if self.tok_freq.get(&ht).copied().unwrap_or(0) >= 2 {
+                            cand.push(ht);
+                        } else {
+                            break;
+                        }
+                    }
+                    if cand.len() >= 2 {
+                        if extra_len <= 1 {
+                            self.last_match_end.set(p + cand.len());
+                        }
+                        return Some((cand, 4, false));
+                    }
+                }
+            }
         }
         None
     }
@@ -2424,6 +2495,22 @@ mod tests {
         let (draft2, is_dv2) = sam_probe_with_dv(&h, 50, 31, false).expect("stateless gap should match");
         assert!(is_dv2);
         assert_eq!(&draft2, &[50, 51, 52, 53, 54, 55, 56, 100, 101, 102]);
+    }
+
+    #[test]
+    fn skeleton_sam_forward_cursor_realigns_after_small_mismatch() {
+        let mut sam = SkeletonSam::new();
+        let mut h = Vec::new();
+        h.extend_from_slice(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]);
+        h.extend_from_slice(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]);
+        h.extend_from_slice(&[10, 11, 12]);
+        sam.feed(&h);
+        let (d1, dv1) = sam.probe_anchor(13, 6).expect("initial match");
+        assert!(dv1);
+        assert_eq!(d1, vec![13, 14, 15, 16, 17, 18]);
+        let (d2, _ml2, dv2) = sam.probe_extra_streak(&[999, 20, 21], 6, 4, false).expect("realign after 1-tok edit");
+        assert!(!dv2);
+        assert_eq!(&d2[..4], &[22, 23, 24, 25]);
     }
 
     #[test]

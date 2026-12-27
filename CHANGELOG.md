@@ -2,6 +2,28 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.100.0]
+
+### Added & Improved
+- **2× DGX Spark (`SM121` Blackwell) `dStreamer`-on-DSpark Speculative Engine & Kernel Frontier (`DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0`, 1M Context, Lossless 6/6 MoE)** (`crates/rad-dsv41/src/{engine,mtp,multi,sched,cuda_ops}.rs`, `kernels/cuda/{rad_dsv41_janght,rad_dsv41_ops,rad_dsv41_router,rad_rdma}.cu`):
+  - **Zero-Cost `dStreamer` Tree + Baker Tree-Leaf SAM Grafting (`RAD_USE_YTREE` enabled by default)**: Grafts `SkeletonSam` / Baker identifier-renaming continuations directly onto free DSpark rank-2 `fork_cands` (`jd <= 9`) and `sam_fork_branch` candidates with zero extra GPU draft passes and sibling-expert-sharing DP cost modeling (`dm = 0.72`), dispatching into captured `mega_tree_graphs` whenever expected tokens/sec beats linear verify.
+  - **SAM-to-DSpark Divergence Chaining & Forward Cursor Realignment (`mtp.rs`, `engine.rs`)**: Chains unsaturated `SkeletonSam` / Baker prefixes (`sam_k = 1..14`, bucketed to `{1..6, 8, 10, 12, 14}` to minimize CUDA graph pool churn) directly into `draft_dspark_prefix` so DSpark bridges novel identifiers and Baker tail grafting attaches the next scaffold in a single verify pass; added monotonic `last_match_end` forward cursor tie-breaking and post-mismatch realignment carry in `SkeletonSam`.
+  - **L0 Prefix Noise Deduplication, Dual-Table Engram Pre-Warming & SAM-Aware Partial-Batch DSpark (`rad_dsv41_ops.cu`, `engine.rs`, `multi.rs`, `sched.rs`)**: Added `rad_cuda_dspark_l0_prefix_dedup_scatter_f16` eliminating 3 redundant Layer-0 noise rows in `mtp_prefix_mega_graphs`, upgraded draft pre-warming to warm both Engram tables (`warm_table0_ctx`) including final drafted blocks, partitioned active multi-user batches so DSpark only drafts non-SAM users (`n_users >= 1` L0 dedup), raised `n_users <= 3` batch SAM tail extension limits, and strengthened straggler-weighted knapsack allocation.
+  - **SM121 Kernel & RoCEv2 RDMA Micro-Optimizations (`rad_dsv41_janght.cu`, `rad_dsv41_ops.cu`, `rad_dsv41_router.cu`, `rad_rdma.cu`)**: Replaced full-vocab `M * 64,640` FP32 `k_cert_head_argmax_f32` scans with 0-ULP exact sparse argmax over seed + certified union rows (`ucnt < kRadCertHeadMaxUnion`), parallelized 4×4 Sinkhorn across 16 warp lanes via `__shfl_xor_sync` in all 3 mHC Sinkhorn kernels (`80×/step`), and eliminated duplicate memory barriers in the RoCEv2 RDMA ring proxy.
+  - **Verified 9/9 Zero-`/debug/tune` Sweep on 2× DGX Sparks (`JANGHT3.0`, 100% lossless 6/6 experts, exact greedy parity)**:
+    - **`>1M NIAH Cold` (`1,030,015` tok)**: **`4,086.2 pp/s`** (`EXACT_PASS`)
+    - **`1M Warm Turn-2` (`1,030,052` tok)**: **`218.6 ms`** (`EXACT_PASS`, `44.9 tok/s` decode)
+    - **`Cold Prefill 256K / 64K / 32K`**: **`5,106.5 / 5,109.4 / 4,390.9 pp/s`** (all `EXACT_PASS`)
+    - **`Structured JSON x1` (`512` tok)**: **`169.8 tok/s`**
+    - **`Code Decode x1` (FastAPI REST `3072` / `1536` tok)**: **`112.4 tok/s`** (`397` rounds) / **`110.0 tok/s`**
+    - **`Prose Decode x1` (`512` tok)**: **`66.3 tok/s`** (`Prose_paxos`) / **`63.5 tok/s`** (`Prose_W11`)
+    - **`Batch x2 / x3 / x4` (`256` tok/req, strict wall)**: **`115.9 / 133.5 / 142.4 tok/s`** (`128.9 / 153.8 / 167.4 sum_agg`, Code/REST); Mixed `107.0 / 109.0 / 116.9 tok/s` (`135.5 / 149.4 / 151.3 sum_agg`).
+
+### Fixed
+- **Release CI macOS Runner Reliability (`.github/workflows/release.yml`)**: Switched `build-macos-arm64` from capacity-constrained `macos-26` to `macos-15` (preserving full runtime Metal 4 NAX shader compilation on macOS 26+ hosts) to prevent hosted-runner acquisition timeouts during release publishing.
+- **Windows Web UI CUDA Auto-Updater `vcvars64.bat` Quoting (`crates/rad-http/src/updater.rs`)**: Replaced MSVC-escaped `cmd.exe /C` arguments with `CommandExt::raw_arg` outer-quoted invocation (`build_windows_vcvars_ps_cmd`) so Visual Studio `vcvars64.bat` and PowerShell build script paths containing spaces execute cleanly during one-click Web UI updates, with a new Windows unit test.
+- **Fresh-Request Speculative State Reset (`crates/rad-dsv41/src/{engine,multi,sched}.rs`)**: Reset `last_acc`, `dspark_blocks`, HFD slot weights, and calibrated verify bounds on fresh requests including prefix-cache (`lcp > 0`) hits.
+
 ## [v0.99.0]
 
 ### Added & Improved

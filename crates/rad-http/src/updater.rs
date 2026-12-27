@@ -460,6 +460,18 @@ fn ps_start_process_arg(s: &str) -> String {
 }
 
 #[cfg(windows)]
+fn build_windows_vcvars_ps_cmd(vcvars: &Path, ps_script: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = Command::new("cmd.exe");
+    c.arg("/D").arg("/C").raw_arg(format!(
+        "\"call \"{}\" && powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\"",
+        vcvars.display(),
+        ps_script.display()
+    ));
+    c
+}
+
+#[cfg(windows)]
 fn spawn_windows_detached_ps(script: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let enc = encode_ps_utf16_b64(script);
@@ -997,16 +1009,7 @@ impl UpdateManager {
                     let ps_script = cuda_dir.join("build_rad_ops.ps1");
                     let mut cmd = if let Some(vcvars) = find_windows_vcvars64() {
                         self.push_log(format!("$ vcvars64 && powershell -File {}", ps_script.display()));
-                        let mut c = Command::new("cmd.exe");
-                        c.args([
-                            "/C",
-                            &format!(
-                                "call \"{}\" && powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
-                                vcvars.display(),
-                                ps_script.display()
-                            ),
-                        ]);
-                        c
+                        build_windows_vcvars_ps_cmd(&vcvars, &ps_script)
                     } else {
                         self.push_log(format!("$ powershell -File {}", ps_script.display()));
                         let mut c = Command::new("powershell.exe");
@@ -1336,5 +1339,20 @@ mod tests {
         assert!(spawn_windows_detached_ps("exit 0").is_ok());
         assert_eq!(ps_start_process_arg("--port"), "'--port'");
         assert_eq!(ps_start_process_arg("C:\\My Models\\a.gguf"), "'\"C:\\My Models\\a.gguf\"'");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_vcvars_cmd_handles_spaces_in_paths() {
+        let dir = std::env::temp_dir().join(format!("rad updater test {}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let bat = dir.join("fake vcvars.bat");
+        let ps1 = dir.join("fake build.ps1");
+        std::fs::write(&bat, "@echo off\r\nset RAD_VCVARS_TEST=ok123\r\n").unwrap();
+        std::fs::write(&ps1, "Write-Output $env:RAD_VCVARS_TEST\r\n").unwrap();
+        let out = build_windows_vcvars_ps_cmd(&bat, &ps1).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok123");
     }
 }

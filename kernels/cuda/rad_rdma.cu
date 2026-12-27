@@ -432,6 +432,8 @@ static int rail_drain_until(RadRdmaRail* rl, uint64_t target_seq) {
 
 extern "C" int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot);
 
+extern "C" int rad_rdma_exchange_mapped_slot_impl(void* handle, int n_bytes, int slot, int do_barrier);
+
 static void* rad_rdma_proxy_main(void* arg) {
     RadRdmaCtx* r = (RadRdmaCtx*)arg;
     RadRdmaRingCtrl* ctrl = r->ring_ctrl;
@@ -456,9 +458,11 @@ static void* rad_rdma_proxy_main(void* arg) {
         if (ready > cur_seq) {
             int slot = (int)ctrl->gpu_slot;
             int nbytes = (int)ctrl->gpu_nbytes;
-            int rc = rad_rdma_exchange_mapped_slot(r, nbytes, slot);
+            int rc = rad_rdma_exchange_mapped_slot_impl(r, nbytes, slot, 0);
 #if defined(__aarch64__)
             asm volatile("dsb sy" ::: "memory");
+#else
+            __sync_synchronize();
 #endif
             if (rc != 0) {
                 __atomic_store_n(&ctrl->fault, 2u, __ATOMIC_RELEASE);
@@ -741,7 +745,7 @@ int rad_rdma_drain_slot(void* handle, int slot) {
     return 0;
 }
 
-int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot) {
+int rad_rdma_exchange_mapped_slot_impl(void* handle, int n_bytes, int slot, int do_barrier) {
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
     size_t max_bytes = (slot >= 2) ? 524288 : r->buf_bytes;
     if (!r || slot < 0 || slot >= 4 || n_bytes < 0 || (size_t)n_bytes > max_bytes) return -1;
@@ -805,7 +809,7 @@ int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot) {
             rc = rail_drain_nonblock(rl);
             if (rc != 0) return rc;
         }
-        __sync_synchronize();
+        if (do_barrier) __sync_synchronize();
         return 0;
     }
 
@@ -882,8 +886,12 @@ int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot) {
         int rc = rail_drain_nonblock(&r->rails[i]);
         if (rc != 0) return rc;
     }
-    __sync_synchronize();
+    if (do_barrier) __sync_synchronize();
     return 0;
+}
+
+int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot) {
+    return rad_rdma_exchange_mapped_slot_impl(handle, n_bytes, slot, 1);
 }
 
 int rad_rdma_exchange_mapped(void* handle, int n_bytes) {
