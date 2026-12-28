@@ -2494,7 +2494,7 @@ impl Dsv41Engine {
         }
         let adj_ms = ver_ms.max(12.0f32);
         if m_len == 1 {
-            self.ver_base_ms = (0.85f32 * self.ver_base_ms + 0.15f32 * adj_ms).clamp(12.0f32, 42.0f32);
+            self.ver_base_ms = (0.85f32 * self.ver_base_ms + 0.15f32 * adj_ms).clamp(14.0f32, 27.0f32);
             return;
         }
         let u = Self::eff_moe_units(m_len, 1);
@@ -2504,12 +2504,12 @@ impl Dsv41Engine {
             return;
         }
         let err = (adj_ms - pred).clamp(-12.0f32, 12.0f32);
-        let base_alpha = if m_len <= 3 { 0.12f32 } else if m_len <= 5 { 0.04f32 } else { 0.06f32 };
-        self.ver_base_ms = (self.ver_base_ms + base_alpha * err).clamp(12.0f32, 42.0f32);
+        let base_alpha = if m_len <= 2 { 0.14f32 } else if m_len <= 4 { 0.05f32 } else { 0.01f32 };
+        self.ver_base_ms = (self.ver_base_ms + base_alpha * err).clamp(14.0f32, 27.0f32);
         if m_len >= 2 && m_len <= 32 {
-            let obs_slope = ((adj_ms - self.ver_base_ms - cliff) / u.max(0.8f32)).clamp(0.5f32, 8.0f32);
+            let obs_slope = ((adj_ms - self.ver_base_ms - cliff) / u.max(0.8f32)).clamp(2.0f32, 7.5f32);
             let slope_alpha = if m_len <= 12 { 0.14f32 } else { 0.10f32 };
-            self.ver_slope_ms = ((1.0f32 - slope_alpha) * self.ver_slope_ms + slope_alpha * obs_slope).clamp(0.5f32, 8.0f32);
+            self.ver_slope_ms = ((1.0f32 - slope_alpha) * self.ver_slope_ms + slope_alpha * obs_slope).clamp(2.0f32, 7.5f32);
         }
     }
 
@@ -10752,6 +10752,9 @@ impl Dsv41Engine {
                                 if warmed_n == 0 && polled_n >= early_target && polled_n < blk {
                                     eh.warm_table0_only_ctx(&w_ctx[..polled_n]);
                                     warmed_n = polled_n;
+                                } else if blk >= 5 && warmed_n < 4 && polled_n >= 4 && polled_n < blk {
+                                    eh.warm_table0_only_ctx(&w_ctx[warmed_n..polled_n]);
+                                    warmed_n = polled_n;
                                 }
                                 if polled_n >= blk {
                                     break;
@@ -10765,11 +10768,12 @@ impl Dsv41Engine {
                                 }
                                 std::hint::spin_loop();
                             }
-                            if polled_n > warmed_n {
+                            if polled_n > warmed_n && (warmed_n == 0 || b_idx + 1 < n_blk) {
                                 eh.warm_table0_only_ctx(&w_ctx[warmed_n..polled_n]);
+                                warmed_n = polled_n;
                             }
-                            if polled_n > 0 && engram_warmed == base_len {
-                                engram_warmed = base_len + polled_n;
+                            if warmed_n > 0 && engram_warmed == base_len {
+                                engram_warmed = base_len + warmed_n;
                             }
                         }
                     }

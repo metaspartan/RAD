@@ -678,7 +678,7 @@ pub fn run_scheduler_loop(
         .or_else(|_| std::env::var("RAD_PREFILL_INTERLEAVE"))
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(9728)
+        .unwrap_or(11264)
         .clamp(1024, interleave_enc_cap)
         & !63usize;
     let interleave_dec_chunk = std::env::var("RAD_PREFILL_INTERLEAVE_DEC")

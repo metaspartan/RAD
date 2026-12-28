@@ -2,6 +2,14 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.101.1]
+
+### Improved & Fixed
+- **Lossless Verify-Latency Estimator Calibration (`crates/rad-dsv41/src/engine.rs`)**: Clamped single-user `ver_base_ms` to `[14.0, 27.0] ms` and `ver_slope_ms` to `[2.0, 7.5] ms/unit` with reduced high-`M` base-drift weight (`base_alpha = 0.01` for `M > 4`), preventing high-`M` observations from inflating `ver_base_ms` and disabling truncation on low-confidence decode steps.
+- **Two-Stage Table-0 Engram Pre-Warming (`crates/rad-dsv41/src/engine.rs`)**: Added mid-block `j = 4` Table-0 Engram warming during DSpark drafting while avoiding late end-of-block `Warm` queueing right before `PrefetchReq::Table`.
+- **Staggered C4 Prefill Chunk Tuning (`crates/rad-dsv41/src/sched.rs`)**: Raised default `interleave_enc_chunk` from `9728` to `11264` (256-aligned, preserving `< 1.7s` max visible stream gaps well below `2.0s`).
+- **CI macOS Runner Alignment (`.github/workflows/ci.yml`)**: Aligned `macos-metal-build` runner with `release.yml` (`macos-15`).
+
 ## [v0.101.0]
 
 ### Added & Improved
