@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include <errno.h>
 #include <infiniband/verbs.h>
 #include <linux/io_uring.h>
 #include <pthread.h>
@@ -15,7 +16,15 @@
 
 typedef struct __attribute__((aligned(128))) {
     volatile uint64_t dev_seq;
-    uint64_t pad0[15];
+    uint32_t gpu_poll;
+    uint32_t n_rails;
+    uint32_t dual_thresh;
+    uint32_t pad_cfg;
+    uint64_t recv_footer_base;
+    uint64_t send_base;
+    uint64_t recv_base;
+    uint64_t buf_bytes;
+    uint64_t pad0[9];
     volatile uint64_t gpu_ready_seq;
     volatile uint32_t gpu_slot;
     volatile uint32_t gpu_nbytes;
@@ -23,6 +32,8 @@ typedef struct __attribute__((aligned(128))) {
     volatile uint64_t cpu_done_seq;
     volatile uint32_t fault;
     uint32_t pad2;
+    uint64_t pad3[14];
+    volatile uint64_t entries[16];
 } RadRdmaRingCtrl;
 
 typedef struct {
@@ -61,6 +72,7 @@ typedef struct {
     uint32_t recv_pending;
     uint32_t recv_ring_idx;
     uint32_t pending_sig;
+    uint32_t max_inline;
 } RadRdmaRail;
 
 typedef struct {
@@ -84,6 +96,8 @@ typedef struct {
     void* send_dptr;
     void* recv_dptr;
     size_t buf_bytes;
+    size_t footer_off;
+    int gpu_poll;
     RadRdmaRingCtrl* ring_ctrl;
     RadRdmaRingCtrl* ring_ctrl_dptr;
     pthread_t proxy_thread;
@@ -106,6 +120,92 @@ static inline uint64_t rad_now_us(void) {
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
 }
 
+__device__ __forceinline__ uint64_t rad_rdma_dev_slot_off(const RadRdmaRingCtrl* ctrl, uint32_t slot) {
+    if (slot == 1u) return ctrl->buf_bytes;
+    if (slot == 2u) return ctrl->buf_bytes * 2ULL;
+    if (slot == 3u) return ctrl->buf_bytes * 2ULL + 524288ULL;
+    return 0ULL;
+}
+
+__device__ __forceinline__ void rad_rdma_gpu_submit_and_wait(
+    RadRdmaRingCtrl* ctrl,
+    uint32_t slot,
+    uint32_t nbytes,
+    uint64_t next
+) {
+    const uint64_t tag = next ^ 0xA55A5AA513579BDFULL;
+    const uint64_t off = rad_rdma_dev_slot_off(ctrl, slot);
+    const uint64_t max_bytes = (slot >= 2u) ? 524288ULL : ctrl->buf_bytes;
+    const uint32_t foff = (nbytes + 7u) & ~7u;
+    const int inline_f = ((uint64_t)foff + 8ULL <= max_bytes) ? 1 : 0;
+    const int use_dual = (ctrl->n_rails == 2u && nbytes >= ctrl->dual_thresh) ? 1 : 0;
+
+    const uint32_t eidx = (uint32_t)((next - 1ULL) & 15ULL);
+    ctrl->entries[eidx] = (uint64_t)slot | ((uint64_t)nbytes << 32);
+    __threadfence_system();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
+#else
+    ctrl->gpu_ready_seq = next;
+    __threadfence_system();
+#endif
+
+    uint64_t* f0;
+    uint64_t* f1;
+    if (!use_dual) {
+        f0 = inline_f
+            ? reinterpret_cast<uint64_t*>(ctrl->recv_base + off + (uint64_t)foff)
+            : reinterpret_cast<uint64_t*>(ctrl->recv_footer_base + ((uint64_t)slot * 2ULL) * 128ULL);
+        f1 = f0;
+    } else {
+        f0 = reinterpret_cast<uint64_t*>(ctrl->recv_footer_base + ((uint64_t)slot * 2ULL) * 128ULL);
+        f1 = inline_f
+            ? reinterpret_cast<uint64_t*>(ctrl->recv_base + off + (uint64_t)foff)
+            : reinterpret_cast<uint64_t*>(ctrl->recv_footer_base + ((uint64_t)slot * 2ULL + 1ULL) * 128ULL);
+    }
+
+    uint32_t spins = 0u;
+    for (;;) {
+        uint64_t v0 = 0ULL;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v0) : "l"(f0) : "memory");
+#else
+        v0 = *(const volatile uint64_t*)f0;
+        __threadfence_system();
+#endif
+        if (v0 == tag) {
+            if (!use_dual) {
+                return;
+            }
+            uint64_t v1 = 0ULL;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v1) : "l"(f1) : "memory");
+#else
+            v1 = *(const volatile uint64_t*)f1;
+            __threadfence_system();
+#endif
+            if (v1 == tag) {
+                return;
+            }
+        }
+        if ((spins & 63u) == 0u) {
+            uint32_t flt = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(flt) : "l"(&ctrl->fault) : "memory");
+#else
+            flt = ctrl->fault;
+#endif
+            if (flt != 0u) return;
+        }
+        if (++spins >= 120000000u) {
+            atomicOr_system((uint32_t*)&ctrl->fault, 1u);
+            __threadfence_system();
+            return;
+        }
+        if (spins > 8192u) __nanosleep(32u);
+    }
+}
+
 __global__ void __launch_bounds__(32, 1) rad_rdma_ring_exchange_k(
     RadRdmaRingCtrl* __restrict__ ctrl,
     uint32_t slot,
@@ -114,6 +214,10 @@ __global__ void __launch_bounds__(32, 1) rad_rdma_ring_exchange_k(
     if (threadIdx.x == 0) {
         const uint64_t next = ctrl->dev_seq + 1ULL;
         ctrl->dev_seq = next;
+        if (ctrl->gpu_poll != 0u) {
+            rad_rdma_gpu_submit_and_wait(ctrl, slot, nbytes, next);
+            return;
+        }
         ctrl->gpu_slot = slot;
         ctrl->gpu_nbytes = nbytes;
         __threadfence_system();
@@ -154,7 +258,21 @@ __global__ void __launch_bounds__(32, 1) rad_rdma_ring_exchange_k(
     }
 }
 
-__global__ void __launch_bounds__(32, 1) rad_rdma_ring_xchg_inline_k(
+template <int NT>
+__device__ __forceinline__ uint32_t rad_bcast_u32_0(uint32_t val) {
+    __shared__ uint32_t s_val;
+    if (threadIdx.x == 0) s_val = val;
+    __syncthreads();
+    return s_val;
+}
+
+template <>
+__device__ __forceinline__ uint32_t rad_bcast_u32_0<32>(uint32_t val) {
+    return __shfl_sync(0xFFFFFFFFu, val, 0);
+}
+
+template <int NT>
+__global__ void __launch_bounds__(NT, 1) rad_rdma_ring_xchg_inline_k(
     RadRdmaRingCtrl* __restrict__ ctrl,
     uint32_t* __restrict__ send_slot,
     const uint32_t* __restrict__ recv_slot,
@@ -163,55 +281,105 @@ __global__ void __launch_bounds__(32, 1) rad_rdma_ring_xchg_inline_k(
     uint32_t slot,
     uint32_t nbytes
 ) {
-    uint32_t n_u32 = (nbytes + 3u) >> 2;
-    for (uint32_t i = threadIdx.x; i < n_u32; i += 32u) {
-        send_slot[i] = src_u32[i];
+    uint32_t gp = ctrl->gpu_poll;
+    uint32_t dyn_slot = slot;
+    uint32_t u32_off = 0u;
+    uint64_t next = 0ULL;
+    if (gp != 0u) {
+        if (threadIdx.x == 0) {
+            next = ctrl->dev_seq + 1ULL;
+        }
+        uint32_t next_lo = rad_bcast_u32_0<NT>((uint32_t)next);
+        dyn_slot = 2u + (next_lo & 1u);
+        u32_off = (dyn_slot == 3u) ? 131072u : 0u;
     }
-    __syncwarp();
-    if (threadIdx.x == 0) {
-        const uint64_t next = ctrl->dev_seq + 1ULL;
-        ctrl->dev_seq = next;
-        ctrl->gpu_slot = slot;
-        ctrl->gpu_nbytes = nbytes;
-        __threadfence_system();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-        asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
-#else
-        ctrl->gpu_ready_seq = next;
-        __threadfence_system();
-#endif
-        uint32_t spins = 0u;
-        for (;;) {
-            uint64_t done = 0ULL;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-            asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
-#else
-            done = ctrl->cpu_done_seq;
-            __threadfence_system();
-#endif
-            if (done >= next) {
-                break;
-            }
-            if ((spins & 63u) == 0u) {
-                uint32_t flt = 0u;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-                asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(flt) : "l"(&ctrl->fault) : "memory");
-#else
-                flt = ctrl->fault;
-#endif
-                if (flt != 0u) break;
-            }
-            if (++spins >= 120000000u) {
-                atomicOr_system((uint32_t*)&ctrl->fault, 1u);
-                __threadfence_system();
-                break;
-            }
-            if (spins > 8192u) __nanosleep(32u);
+    uint32_t* s_dst = send_slot + u32_off;
+    const uint32_t* r_src = recv_slot + u32_off;
+    uint32_t n_u32 = (nbytes + 3u) >> 2;
+    uint32_t n_u4 = nbytes >> 4;
+    if ((((uintptr_t)s_dst | (uintptr_t)src_u32) & 15u) == 0u) {
+        uint4* s_dst4 = reinterpret_cast<uint4*>(s_dst);
+        const uint4* src4 = reinterpret_cast<const uint4*>(src_u32);
+        for (uint32_t i = threadIdx.x; i < n_u4; i += (uint32_t)NT) {
+            s_dst4[i] = src4[i];
+        }
+        for (uint32_t i = (n_u4 << 2) + threadIdx.x; i < n_u32; i += (uint32_t)NT) {
+            s_dst[i] = src_u32[i];
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < n_u32; i += (uint32_t)NT) {
+            s_dst[i] = src_u32[i];
         }
     }
-    __syncwarp();
-    for (uint32_t i = threadIdx.x; i < n_u32; i += 32u) {
-        dst_u32[i] = __ldcv(recv_slot + i);
+    if constexpr (NT > 32) {
+        __syncthreads();
+    } else {
+        __syncwarp();
+    }
+    if (threadIdx.x == 0) {
+        if (gp != 0u) {
+            ctrl->dev_seq = next;
+            rad_rdma_gpu_submit_and_wait(ctrl, dyn_slot, nbytes, next);
+        } else {
+            next = ctrl->dev_seq + 1ULL;
+            ctrl->dev_seq = next;
+            ctrl->gpu_slot = slot;
+            ctrl->gpu_nbytes = nbytes;
+            __threadfence_system();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
+#else
+            ctrl->gpu_ready_seq = next;
+            __threadfence_system();
+#endif
+            uint32_t spins = 0u;
+            for (;;) {
+                uint64_t done = 0ULL;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
+#else
+                done = ctrl->cpu_done_seq;
+                __threadfence_system();
+#endif
+                if (done >= next) {
+                    break;
+                }
+                if ((spins & 63u) == 0u) {
+                    uint32_t flt = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(flt) : "l"(&ctrl->fault) : "memory");
+#else
+                    flt = ctrl->fault;
+#endif
+                    if (flt != 0u) break;
+                }
+                if (++spins >= 120000000u) {
+                    atomicOr_system((uint32_t*)&ctrl->fault, 1u);
+                    __threadfence_system();
+                    break;
+                }
+                if (spins > 8192u) __nanosleep(32u);
+            }
+        }
+    }
+    if constexpr (NT > 32) {
+        __syncthreads();
+    } else {
+        __syncwarp();
+    }
+    if ((((uintptr_t)r_src | (uintptr_t)dst_u32) & 15u) == 0u) {
+        const uint4* r_src4 = reinterpret_cast<const uint4*>(r_src);
+        uint4* dst4 = reinterpret_cast<uint4*>(dst_u32);
+        for (uint32_t i = threadIdx.x; i < n_u4; i += (uint32_t)NT) {
+            dst4[i] = __ldcv(r_src4 + i);
+        }
+        for (uint32_t i = (n_u4 << 2) + threadIdx.x; i < n_u32; i += (uint32_t)NT) {
+            dst_u32[i] = __ldcv(r_src + i);
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < n_u32; i += (uint32_t)NT) {
+            dst_u32[i] = __ldcv(r_src + i);
+        }
     }
 }
 
@@ -297,9 +465,14 @@ static int init_rail(
     qia.cap.max_recv_wr = 128;
     qia.cap.max_send_sge = 1;
     qia.cap.max_recv_sge = 1;
-    qia.cap.max_inline_data = 512;
+    qia.cap.max_inline_data = 528;
     rl->qp = ibv_create_qp(rl->pd, &qia);
+    if (!rl->qp) {
+        qia.cap.max_inline_data = 512;
+        rl->qp = ibv_create_qp(rl->pd, &qia);
+    }
     if (!rl->qp) return -4;
+    rl->max_inline = qia.cap.max_inline_data;
 
     struct ibv_qp_attr attr;
     memset(&attr, 0, sizeof(attr));
@@ -414,7 +587,25 @@ static int rail_drain_nonblock(RadRdmaRail* rl) {
 }
 
 static int rail_drain_until(RadRdmaRail* rl, uint64_t target_seq) {
-    if (target_seq > rl->last_sig_seq) target_seq = rl->last_sig_seq;
+    if (target_seq > rl->last_sig_seq) {
+        if (rl->qp != NULL && rl->seq > rl->last_sig_seq) {
+            struct ibv_send_wr fwr;
+            struct ibv_send_wr* bad_wr = NULL;
+            memset(&fwr, 0, sizeof(fwr));
+            uint64_t fseq = ++rl->seq;
+            fwr.wr_id = fseq;
+            fwr.opcode = IBV_WR_RDMA_WRITE;
+            fwr.send_flags = IBV_SEND_SIGNALED;
+            fwr.wr.rdma.remote_addr = rl->remote_addr;
+            fwr.wr.rdma.rkey = rl->remote_rkey;
+            if (ibv_post_send(rl->qp, &fwr, &bad_wr) != 0) return -2;
+            rl->last_sig_seq = fseq;
+            rl->pending_sig++;
+            target_seq = fseq;
+        } else {
+            target_seq = rl->last_sig_seq;
+        }
+    }
     while (rl->completed_seq < target_seq) {
         struct ibv_wc swc;
         int n = ibv_poll_cq(rl->scq, 1, &swc);
@@ -428,6 +619,151 @@ static int rail_drain_until(RadRdmaRail* rl, uint64_t target_seq) {
         if (rl->pending_sig > 0) rl->pending_sig--;
     }
     return 0;
+}
+
+static inline void rad_rdma_sync_proxy(RadRdmaCtx* r) {
+    if (!r || !r->ring_active || !r->ring_ctrl) return;
+    RadRdmaRingCtrl* ctrl = r->ring_ctrl;
+    uint64_t target = __atomic_load_n(&ctrl->gpu_ready_seq, __ATOMIC_ACQUIRE);
+    while (__atomic_load_n(&ctrl->cpu_done_seq, __ATOMIC_ACQUIRE) < target) {
+        if (__atomic_load_n(&ctrl->fault, __ATOMIC_ACQUIRE) != 0u) break;
+        rad_cpu_relax();
+    }
+}
+
+static int rad_rdma_post_gpu_poll_1wr(
+    RadRdmaCtx* r,
+    RadRdmaRail* rl,
+    size_t data_off,
+    size_t total_len,
+    int slot
+) {
+    int rc = rail_drain_nonblock(rl);
+    if (rc != 0) return rc;
+    while (rl->pending_sig >= 4u) {
+        rc = rail_drain_nonblock(rl);
+        if (rc != 0) return rc;
+        if (rl->pending_sig >= 4u) rad_cpu_relax();
+    }
+    uint64_t seq = ++rl->seq;
+    int is_inline = (total_len <= (size_t)rl->max_inline);
+    int do_sig = ((seq & 15ULL) == 0ULL);
+
+    struct ibv_sge sge;
+    sge.addr = (uint64_t)(uintptr_t)(r->send_buf + data_off);
+    sge.length = (uint32_t)total_len;
+    sge.lkey = rl->send_mr->lkey;
+
+    struct ibv_send_wr wr;
+    struct ibv_send_wr* bad_wr = NULL;
+    memset(&wr, 0, sizeof(wr));
+    wr.wr_id = seq;
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
+    wr.opcode = IBV_WR_RDMA_WRITE;
+    wr.send_flags = (is_inline ? IBV_SEND_INLINE : 0u) | (do_sig ? IBV_SEND_SIGNALED : 0u);
+    wr.wr.rdma.remote_addr = rl->remote_addr + data_off;
+    wr.wr.rdma.rkey = rl->remote_rkey;
+    if (ibv_post_send(rl->qp, &wr, &bad_wr) != 0) return -2;
+    if (do_sig) {
+        rl->last_sig_seq = seq;
+        rl->pending_sig++;
+    }
+    if (!is_inline) rl->slot_seq[slot] = seq;
+    return 0;
+}
+
+static int rad_rdma_post_gpu_poll_rail(
+    RadRdmaCtx* r,
+    RadRdmaRail* rl,
+    size_t data_off,
+    size_t data_len,
+    int slot,
+    int rail_idx,
+    uint64_t tag
+) {
+    int rc = rail_drain_nonblock(rl);
+    if (rc != 0) return rc;
+    while (rl->pending_sig >= 4u) {
+        rc = rail_drain_nonblock(rl);
+        if (rc != 0) return rc;
+        if (rl->pending_sig >= 4u) rad_cpu_relax();
+    }
+    size_t foff = r->footer_off + ((size_t)slot * 2ULL + (size_t)rail_idx) * 128ULL;
+    *(uint64_t*)(r->send_buf + foff) = tag;
+
+    uint64_t seq = ++rl->seq;
+    int do_sig = ((seq & 15ULL) == 0ULL);
+
+    struct ibv_sge sge1;
+    sge1.addr = (uint64_t)(uintptr_t)(r->send_buf + foff);
+    sge1.length = 8u;
+    sge1.lkey = rl->send_mr->lkey;
+
+    struct ibv_send_wr wr1;
+    memset(&wr1, 0, sizeof(wr1));
+    wr1.wr_id = seq;
+    wr1.sg_list = &sge1;
+    wr1.num_sge = 1;
+    wr1.opcode = IBV_WR_RDMA_WRITE;
+    wr1.send_flags = IBV_SEND_INLINE | (do_sig ? IBV_SEND_SIGNALED : 0u);
+    wr1.wr.rdma.remote_addr = rl->remote_addr + foff;
+    wr1.wr.rdma.rkey = rl->remote_rkey;
+
+    struct ibv_send_wr* bad_wr = NULL;
+    if (data_len > 0) {
+        struct ibv_sge sge0;
+        sge0.addr = (uint64_t)(uintptr_t)(r->send_buf + data_off);
+        sge0.length = (uint32_t)data_len;
+        sge0.lkey = rl->send_mr->lkey;
+
+        struct ibv_send_wr wr0;
+        memset(&wr0, 0, sizeof(wr0));
+        wr0.wr_id = seq;
+        wr0.next = &wr1;
+        wr0.sg_list = &sge0;
+        wr0.num_sge = 1;
+        wr0.opcode = IBV_WR_RDMA_WRITE;
+        wr0.send_flags = (data_len <= (size_t)rl->max_inline) ? IBV_SEND_INLINE : 0u;
+        wr0.wr.rdma.remote_addr = rl->remote_addr + data_off;
+        wr0.wr.rdma.rkey = rl->remote_rkey;
+        if (ibv_post_send(rl->qp, &wr0, &bad_wr) != 0) return -2;
+    } else {
+        if (ibv_post_send(rl->qp, &wr1, &bad_wr) != 0) return -2;
+    }
+    if (do_sig) {
+        rl->last_sig_seq = seq;
+        rl->pending_sig++;
+    }
+    if (data_len > (size_t)rl->max_inline) rl->slot_seq[slot] = seq;
+    return 0;
+}
+
+static int rad_rdma_post_gpu_poll(RadRdmaCtx* r, int n_bytes, int slot, uint64_t next) {
+    size_t max_bytes = (slot >= 2) ? 524288 : r->buf_bytes;
+    if (!r || slot < 0 || slot >= 4 || n_bytes < 0 || (size_t)n_bytes > max_bytes) return -1;
+    uint64_t tag = next ^ 0xA55A5AA513579BDFULL;
+    size_t off = rdma_slot_offset(r, slot);
+    size_t foff = ((size_t)n_bytes + 7ULL) & ~7ULL;
+    int inline_f = (foff + 8ULL <= max_bytes);
+    if (inline_f) {
+        *(uint64_t*)(r->send_buf + off + foff) = tag;
+    }
+    int use_dual = (r->n_rails == 2 && n_bytes >= r->dual_thresh);
+    if (!use_dual) {
+        if (inline_f) {
+            return rad_rdma_post_gpu_poll_1wr(r, &r->rails[0], off, foff + 8ULL, slot);
+        }
+        return rad_rdma_post_gpu_poll_rail(r, &r->rails[0], off, (size_t)n_bytes, slot, 0, tag);
+    }
+    size_t half0 = ((size_t)n_bytes >> 1) & ~(size_t)63;
+    size_t half1 = (size_t)n_bytes - half0;
+    int rc = rad_rdma_post_gpu_poll_rail(r, &r->rails[0], off, half0, slot, 0, tag);
+    if (rc != 0) return rc;
+    if (inline_f) {
+        return rad_rdma_post_gpu_poll_1wr(r, &r->rails[1], off + half0, (foff + 8ULL) - half0, slot);
+    }
+    return rad_rdma_post_gpu_poll_rail(r, &r->rails[1], off + half0, half1, slot, 1, tag);
 }
 
 extern "C" int rad_rdma_exchange_mapped_slot(void* handle, int n_bytes, int slot);
@@ -456,6 +792,23 @@ static void* rad_rdma_proxy_main(void* arg) {
     while (!__atomic_load_n(&r->proxy_stop, __ATOMIC_ACQUIRE)) {
         uint64_t ready = __atomic_load_n(&ctrl->gpu_ready_seq, __ATOMIC_ACQUIRE);
         if (ready > cur_seq) {
+            if (r->gpu_poll) {
+                while (cur_seq < ready) {
+                    uint64_t next = cur_seq + 1ULL;
+                    uint64_t ent = ctrl->entries[(next - 1ULL) & 15ULL];
+                    int slot = (int)(ent & 0xFFFFFFFFULL);
+                    int nbytes = (int)(ent >> 32);
+                    int rc = rad_rdma_post_gpu_poll(r, nbytes, slot, next);
+                    if (rc != 0) {
+                        __atomic_store_n(&ctrl->fault, 2u, __ATOMIC_RELEASE);
+                        return NULL;
+                    }
+                    cur_seq = next;
+                    __atomic_store_n(&ctrl->cpu_done_seq, cur_seq, __ATOMIC_RELEASE);
+                }
+                idle_spins = 0;
+                continue;
+            }
             int slot = (int)ctrl->gpu_slot;
             int nbytes = (int)ctrl->gpu_nbytes;
             int rc = rad_rdma_exchange_mapped_slot_impl(r, nbytes, slot, 0);
@@ -515,7 +868,9 @@ void* rad_rdma_init_dual(const char* dev0, const char* dev1, size_t buf_bytes, R
         int tv = atoi(th_env);
         if (tv >= 4096) r->dual_thresh = tv;
     }
-    size_t total_bytes = buf_bytes * 2 + 1048576;
+    size_t footer_off = buf_bytes * 2 + 1048576;
+    size_t total_bytes = footer_off + 4096;
+    r->footer_off = footer_off;
     if (cudaHostAlloc((void**)&r->send_buf, total_bytes, cudaHostAllocMapped) != cudaSuccess ||
         cudaHostAlloc((void**)&r->recv_buf, total_bytes, cudaHostAllocMapped) != cudaSuccess) {
         ibv_free_device_list(dev_list);
@@ -632,8 +987,18 @@ int rad_rdma_connect_dual(void* handle, const RadRdmaDualInfo* remote_info) {
         const char* ring_env = getenv("RAD_ROCE_RING");
         int want_ring = (ring_env == NULL) || (atoi(ring_env) != 0);
         if (want_ring) {
+            const char* gpoll_env = getenv("RAD_RDMA_GPU_POLL");
+            int want_gpoll = (gpoll_env != NULL) ? (atoi(gpoll_env) != 0) : 0;
             if (cudaHostAlloc((void**)&r->ring_ctrl, sizeof(RadRdmaRingCtrl), cudaHostAllocMapped) == cudaSuccess) {
                 memset(r->ring_ctrl, 0, sizeof(RadRdmaRingCtrl));
+                r->gpu_poll = want_gpoll;
+                r->ring_ctrl->gpu_poll = (uint32_t)want_gpoll;
+                r->ring_ctrl->n_rails = (uint32_t)r->n_rails;
+                r->ring_ctrl->dual_thresh = (uint32_t)r->dual_thresh;
+                r->ring_ctrl->recv_footer_base = (uint64_t)(uintptr_t)((uint8_t*)r->recv_dptr + r->footer_off);
+                r->ring_ctrl->send_base = (uint64_t)(uintptr_t)r->send_dptr;
+                r->ring_ctrl->recv_base = (uint64_t)(uintptr_t)r->recv_dptr;
+                r->ring_ctrl->buf_bytes = (uint64_t)r->buf_bytes;
                 cudaHostGetDevicePointer((void**)&r->ring_ctrl_dptr, r->ring_ctrl, 0);
                 r->proxy_stop = 0;
                 if (pthread_create(&r->proxy_thread, NULL, rad_rdma_proxy_main, r) == 0) {
@@ -673,15 +1038,27 @@ void rad_rdma_ring_exchange_inline(
     size_t off = rdma_slot_offset(r, 2);
     uint32_t* s_slot = (uint32_t*)((uint8_t*)r->send_dptr + off);
     const uint32_t* r_slot = (const uint32_t*)((const uint8_t*)r->recv_dptr + off);
-    rad_rdma_ring_xchg_inline_k<<<1, 32, 0, stream>>>(
-        r->ring_ctrl_dptr,
-        s_slot,
-        r_slot,
-        (const uint32_t*)src_dptr,
-        (uint32_t*)dst_dptr,
-        2u,
-        (uint32_t)n_bytes
-    );
+    if (n_bytes >= 4096) {
+        rad_rdma_ring_xchg_inline_k<128><<<1, 128, 0, stream>>>(
+            r->ring_ctrl_dptr,
+            s_slot,
+            r_slot,
+            (const uint32_t*)src_dptr,
+            (uint32_t*)dst_dptr,
+            2u,
+            (uint32_t)n_bytes
+        );
+    } else {
+        rad_rdma_ring_xchg_inline_k<32><<<1, 32, 0, stream>>>(
+            r->ring_ctrl_dptr,
+            s_slot,
+            r_slot,
+            (const uint32_t*)src_dptr,
+            (uint32_t*)dst_dptr,
+            2u,
+            (uint32_t)n_bytes
+        );
+    }
 }
 
 int rad_rdma_num_rails(void* handle) {
@@ -728,8 +1105,9 @@ void* rad_rdma_recv_dptr_slot(void* handle, int slot) {
 int rad_rdma_drain_send(void* handle) {
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
     if (!r) return 0;
+    rad_rdma_sync_proxy(r);
     for (int i = 0; i < r->n_rails; ++i) {
-        int rc = rail_drain_until(&r->rails[i], r->rails[i].last_sig_seq);
+        int rc = rail_drain_until(&r->rails[i], r->rails[i].seq);
         if (rc != 0) return rc;
     }
     return 0;
@@ -738,6 +1116,7 @@ int rad_rdma_drain_send(void* handle) {
 int rad_rdma_drain_slot(void* handle, int slot) {
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
     if (!r || slot < 0 || slot >= 4) return 0;
+    rad_rdma_sync_proxy(r);
     for (int i = 0; i < r->n_rails; ++i) {
         int rc = rail_drain_until(&r->rails[i], r->rails[i].slot_seq[slot]);
         if (rc != 0) return rc;
@@ -749,6 +1128,7 @@ int rad_rdma_exchange_mapped_slot_impl(void* handle, int n_bytes, int slot, int 
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
     size_t max_bytes = (slot >= 2) ? 524288 : r->buf_bytes;
     if (!r || slot < 0 || slot >= 4 || n_bytes < 0 || (size_t)n_bytes > max_bytes) return -1;
+    if (do_barrier) rad_rdma_sync_proxy(r);
 
     size_t off = rdma_slot_offset(r, slot);
     int use_dual = (r->n_rails == 2 && n_bytes >= r->dual_thresh);
@@ -1197,7 +1577,7 @@ void rad_uring_close(void* handle) {
     free(u);
 }
 
-void* rad_uring_open(uint32_t max_entries, size_t buf_bytes) {
+static void* rad_uring_open_impl(uint32_t max_entries, size_t buf_bytes, int single_issuer) {
     RadIoUringCtx* u = (RadIoUringCtx*)calloc(1, sizeof(RadIoUringCtx));
     if (!u) return NULL;
     u->ring_fd = -1;
@@ -1205,13 +1585,30 @@ void* rad_uring_open(uint32_t max_entries, size_t buf_bytes) {
 
     struct io_uring_params p;
     memset(&p, 0, sizeof(p));
-#ifdef IORING_SETUP_COOP_TASKRUN
-    p.flags = IORING_SETUP_COOP_TASKRUN;
+    if (single_issuer) {
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
+        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+#elif defined(IORING_SETUP_COOP_TASKRUN)
+        p.flags = IORING_SETUP_COOP_TASKRUN;
 #endif
+    } else {
+#ifdef IORING_SETUP_COOP_TASKRUN
+        p.flags = IORING_SETUP_COOP_TASKRUN;
+#endif
+    }
     u->ring_fd = (int)syscall(__NR_io_uring_setup, max_entries, &p);
     if (u->ring_fd < 0 && p.flags != 0) {
         memset(&p, 0, sizeof(p));
-        u->ring_fd = (int)syscall(__NR_io_uring_setup, max_entries, &p);
+#ifdef IORING_SETUP_COOP_TASKRUN
+        if (single_issuer) {
+            p.flags = IORING_SETUP_COOP_TASKRUN;
+            u->ring_fd = (int)syscall(__NR_io_uring_setup, max_entries, &p);
+        }
+#endif
+        if (u->ring_fd < 0) {
+            memset(&p, 0, sizeof(p));
+            u->ring_fd = (int)syscall(__NR_io_uring_setup, max_entries, &p);
+        }
     }
     if (u->ring_fd < 0) {
         rad_uring_close(u);
@@ -1276,6 +1673,14 @@ void* rad_uring_open(uint32_t max_entries, size_t buf_bytes) {
     return (void*)u;
 }
 
+void* rad_uring_open(uint32_t max_entries, size_t buf_bytes) {
+    return rad_uring_open_impl(max_entries, buf_bytes, 0);
+}
+
+void* rad_uring_open_single(uint32_t max_entries, size_t buf_bytes) {
+    return rad_uring_open_impl(max_entries, buf_bytes, 1);
+}
+
 uint8_t* rad_uring_buf_ptr(void* handle) {
     RadIoUringCtx* u = (RadIoUringCtx*)handle;
     return u ? u->reg_buf : NULL;
@@ -1310,9 +1715,15 @@ int rad_uring_read_fixed_batch(
     }
     __atomic_store_n(u->sq_tail, tail, __ATOMIC_RELEASE);
 
-    long ret = syscall(__NR_io_uring_enter, u->ring_fd, count, count, IORING_ENTER_GETEVENTS, NULL, 0);
-    if (ret < 0) return -2;
+    long ret;
+    for (;;) {
+        ret = syscall(__NR_io_uring_enter, u->ring_fd, count, count, IORING_ENTER_GETEVENTS, NULL, 0);
+        if (ret >= 0) break;
+        if (errno == EINTR) continue;
+        return -2;
+    }
 
+    int err = 0;
     uint32_t completed = 0;
     uint32_t c_head = *u->cq_head;
     const uint32_t c_mask = *u->cq_mask;
@@ -1320,18 +1731,167 @@ int rad_uring_read_fixed_batch(
         uint32_t c_tail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
         if (c_head == c_tail) {
             long r2 = syscall(__NR_io_uring_enter, u->ring_fd, 0, count - completed, IORING_ENTER_GETEVENTS, NULL, 0);
-            if (r2 < 0) return -3;
+            if (r2 < 0) {
+                if (errno == EINTR) continue;
+                return -3;
+            }
             continue;
         }
         while (c_head != c_tail && completed < count) {
             struct io_uring_cqe* cqe = &u->cqes[c_head & c_mask];
-            if (cqe->res < 0) return -4;
+            if (cqe->res < 0 && err == 0) err = -4;
             ++c_head;
             ++completed;
         }
         __atomic_store_n(u->cq_head, c_head, __ATOMIC_RELEASE);
     }
-    return 0;
+    return err;
+}
+
+int rad_uring_read_fixed_stream(
+    void* handle,
+    const int* fds,
+    const uint64_t* offsets,
+    const uint32_t* lens,
+    const uint32_t* op_copy_beg,
+    const uint32_t* op_copy_end,
+    const uint64_t* copy_dst_offs,
+    const uint16_t* copy_leads,
+    const uint16_t* copy_lens,
+    uint8_t* dst_base,
+    uint32_t total_ops,
+    uint32_t max_inflight,
+    uint32_t slot_bytes
+) {
+    RadIoUringCtx* u = (RadIoUringCtx*)handle;
+    if (!u || total_ops == 0u) return 0;
+    if (slot_bytes == 0u || (slot_bytes & 511u) != 0u) return -1;
+    uint32_t max_slots = (uint32_t)(u->reg_buf_bytes / (size_t)slot_bytes);
+    if (max_slots == 0u) return -1;
+    uint32_t sq_cap = (*u->sq_mask) + 1u;
+    uint32_t qd = max_inflight;
+    if (qd == 0u) qd = 1u;
+    if (qd > u->max_entries) qd = u->max_entries;
+    if (qd > sq_cap) qd = sq_cap;
+    if (qd > max_slots) qd = max_slots;
+    if (qd > 1024u) qd = 1024u;
+    if (qd > total_ops) qd = total_ops;
+
+    uint32_t free_slots[1024];
+    for (uint32_t i = 0; i < qd; ++i) {
+        free_slots[i] = qd - 1u - i;
+    }
+    uint32_t free_top = qd;
+
+    uint32_t sq_tail = *u->sq_tail;
+    const uint32_t sq_mask = *u->sq_mask;
+    uint32_t cq_head = *u->cq_head;
+    const uint32_t cq_mask = *u->cq_mask;
+
+    uint32_t next_op = 0;
+    uint32_t inflight = 0;
+    uint32_t pending_submits = 0;
+    int err = 0;
+    const uint32_t min_batch = (qd >= 64u) ? 16u : ((qd >= 8u) ? (qd / 4u) : 1u);
+
+    while ((next_op < total_ops && err == 0) || inflight > 0) {
+        while (err == 0 && next_op < total_ops && free_top > 0) {
+            uint32_t op = next_op;
+            if (lens[op] > slot_bytes) {
+                err = -5;
+                break;
+            }
+            uint32_t slot = free_slots[--free_top];
+            uint32_t sq_idx = sq_tail & sq_mask;
+            struct io_uring_sqe* sqe = &u->sqes[sq_idx];
+            memset(sqe, 0, sizeof(*sqe));
+            sqe->opcode = u->registered ? IORING_OP_READ_FIXED : IORING_OP_READ;
+            sqe->fd = fds[op];
+            sqe->off = offsets[op];
+            sqe->addr = (uint64_t)(uintptr_t)(u->reg_buf + (size_t)slot * (size_t)slot_bytes);
+            sqe->len = lens[op];
+            sqe->buf_index = 0;
+            sqe->user_data = ((uint64_t)op << 16) | (uint64_t)slot;
+            u->sq_array[sq_idx] = sq_idx;
+            ++sq_tail;
+            ++next_op;
+            ++inflight;
+            ++pending_submits;
+        }
+
+        if (pending_submits > 0) {
+            __atomic_store_n(u->sq_tail, sq_tail, __ATOMIC_RELEASE);
+        }
+
+        uint32_t want_min = 0;
+        if (inflight > 0) {
+            want_min = (inflight < min_batch) ? inflight : min_batch;
+        }
+        uint32_t c_tail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
+        uint32_t avail = c_tail - cq_head;
+        uint32_t enter_min = (avail >= want_min) ? 0u : want_min;
+
+        if (pending_submits > 0 || enter_min > 0) {
+            unsigned int eflags = (enter_min > 0 || inflight > 0) ? IORING_ENTER_GETEVENTS : 0u;
+            for (;;) {
+                long r = syscall(__NR_io_uring_enter, u->ring_fd, pending_submits, enter_min, eflags, NULL, 0);
+                if (r >= 0) {
+                    uint32_t sub = (uint32_t)r;
+                    if (sub >= pending_submits) {
+                        pending_submits = 0;
+                    } else {
+                        pending_submits -= sub;
+                    }
+                    break;
+                }
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EBUSY) {
+                    c_tail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
+                    if (c_tail != cq_head) {
+                        break;
+                    }
+                    sched_yield();
+                    continue;
+                }
+                return -2;
+            }
+        }
+
+        c_tail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
+        if (cq_head != c_tail) {
+            while (cq_head != c_tail) {
+                struct io_uring_cqe* cqe = &u->cqes[cq_head & cq_mask];
+                uint64_t ud = cqe->user_data;
+                int32_t res = cqe->res;
+                ++cq_head;
+                uint32_t op = (uint32_t)(ud >> 16);
+                uint32_t slot = (uint32_t)(ud & 0xffffu);
+                if (inflight > 0) --inflight;
+                if (res < 0) {
+                    if (err == 0) err = -4;
+                } else if (err == 0) {
+                    const uint8_t* slot_ptr = u->reg_buf + (size_t)slot * (size_t)slot_bytes;
+                    uint32_t beg = op_copy_beg[op];
+                    uint32_t end = op_copy_end[op];
+                    uint32_t ures = (uint32_t)res;
+                    for (uint32_t k = beg; k < end; ++k) {
+                        uint32_t lead = (uint32_t)copy_leads[k];
+                        uint32_t clen = (uint32_t)copy_lens[k];
+                        if (lead + clen > ures) {
+                            err = -6;
+                            break;
+                        }
+                        memcpy(dst_base + copy_dst_offs[k], slot_ptr + lead, clen);
+                    }
+                }
+                free_slots[free_top++] = slot;
+            }
+            __atomic_store_n(u->cq_head, cq_head, __ATOMIC_RELEASE);
+        }
+    }
+    return err;
 }
 
 }

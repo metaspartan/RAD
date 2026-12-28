@@ -418,7 +418,7 @@ fn baker_renaming_probe(history: &[i32], extra: &[i32], max_k: usize) -> Option<
     None
 }
 
-pub fn sam_probe_with_dv(history: &[i32], anchor: i32, max_k: usize, in_edit: bool) -> Option<(Vec<i32>, bool)> {
+pub fn sam_probe_with_dv_mlen(history: &[i32], anchor: i32, max_k: usize, in_edit: bool) -> Option<(Vec<i32>, usize, bool)> {
     let n = history.len();
     if n < 8 || max_k < 2 {
         return None;
@@ -461,17 +461,17 @@ pub fn sam_probe_with_dv(history: &[i32], anchor: i32, max_k: usize, in_edit: bo
     }
     if let (Some(p1), Some(p2)) = (r1, r2) {
         if !(best_len >= 16 && second_best_len * 2 < best_len) {
-            let lim = max_k.saturating_sub(1).min(n.saturating_sub(p1 + 1)).min(n.saturating_sub(p2 + 1)).min(31);
+            let lim = max_k.saturating_sub(1).min(n.saturating_sub(p1 + 1)).min(n.saturating_sub(p2 + 1)).min(63);
             let mut dlen = 0usize;
             while dlen < lim && history[p1 + 1 + dlen] == history[p2 + 1 + dlen] {
                 dlen += 1;
             }
             if dlen >= 1 {
-                let take_d = dlen.min(31);
+                let take_d = dlen.min(63);
                 let mut out = Vec::with_capacity(take_d + 1);
                 out.push(anchor);
                 out.extend_from_slice(&history[(p1 + 1)..(p1 + 1 + take_d)]);
-                return Some((out, true));
+                return Some((out, best_len.max(4), true));
             }
             return None;
         }
@@ -519,7 +519,7 @@ pub fn sam_probe_with_dv(history: &[i32], anchor: i32, max_k: usize, in_edit: bo
                 let mut out = Vec::with_capacity(take);
                 out.push(anchor);
                 out.extend_from_slice(&history[(pos + 1)..(pos + take)]);
-                return Some((out, in_edit && best_len >= 12));
+                return Some((out, best_len, in_edit && best_len >= 12));
             }
         }
     }
@@ -585,7 +585,7 @@ pub fn sam_probe_with_dv(history: &[i32], anchor: i32, max_k: usize, in_edit: bo
             let mut out = Vec::with_capacity(take_d + 1);
             out.push(anchor);
             out.extend_from_slice(&history[(best_gap3_pos + 1)..(best_gap3_pos + 1 + take_d)]);
-            return Some((out, true));
+            return Some((out, 8, true));
         }
         let mut best_gap_pos = 0usize;
         let mut best_gap_len = 0usize;
@@ -632,16 +632,20 @@ pub fn sam_probe_with_dv(history: &[i32], anchor: i32, max_k: usize, in_edit: bo
             let mut out = Vec::with_capacity(take_d + 1);
             out.push(anchor);
             out.extend_from_slice(&history[(best_gap_pos + 1)..(best_gap_pos + 1 + take_d)]);
-            return Some((out, true));
+            return Some((out, 8, true));
         }
     }
     if let Some(baker) = baker_renaming_probe(history, &[anchor], max_k.saturating_sub(1)) {
         let mut out = Vec::with_capacity(baker.len() + 1);
         out.push(anchor);
         out.extend_from_slice(&baker);
-        return Some((out, false));
+        return Some((out, 7, false));
     }
     None
+}
+
+pub fn sam_probe_with_dv(history: &[i32], anchor: i32, max_k: usize, in_edit: bool) -> Option<(Vec<i32>, bool)> {
+    sam_probe_with_dv_mlen(history, anchor, max_k, in_edit).map(|(v, _, dv)| (v, dv))
 }
 
 pub fn ngram_draft_cfg(history: &[i32], anchor: i32, max_k: usize, in_edit: bool) -> Option<Vec<i32>> {
@@ -887,9 +891,9 @@ pub fn sam_soft_prior_lookup(history: &[i32], extra: &[i32]) -> (i32, f32) {
 
 #[repr(C)]
 pub struct RadSamSpTable {
-    pub keys: [u64; 512],
-    pub toks: [i32; 512],
-    pub boosts: [f32; 512],
+    pub keys: [u64; 4096],
+    pub toks: [i32; 4096],
+    pub boosts: [f32; 4096],
     pub scale: f32,
     pub pad: i32,
 }
@@ -946,13 +950,13 @@ pub fn build_sam_sp_table(out: &mut RadSamSpTable, history: &[i32]) {
         return;
     }
     out.scale = 1.0f32;
-    let mut cnt = [0u8; 512];
+    let mut cnt = [0u8; 4096];
     let mut insert_gram = |order: i32, a: i32, b: i32, c: i32, d: i32, nxt: i32| {
         let k = sp_hash_gram(order, a, b, c, d);
-        let base = (k & 511u64) as usize;
+        let base = (k & 4095u64) as usize;
         let mut slot = base;
         for p in 0..4usize {
-            let idx = (base + p) & 511;
+            let idx = (base + p) & 4095;
             if out.keys[idx] == 0u64 || out.keys[idx] == k {
                 slot = idx;
                 break;
@@ -1016,7 +1020,7 @@ pub fn init_sp_ctx(history: &[i32], extra: &[i32]) -> ([i32; 4], i32) {
 
 #[derive(Clone, Copy)]
 struct SamEntry {
-    pos: [i32; 4],
+    pos: [i32; 8],
     next_idx: u8,
     hits: u8,
 }
@@ -1024,7 +1028,24 @@ struct SamEntry {
 impl Default for SamEntry {
     fn default() -> Self {
         Self {
-            pos: [-1; 4],
+            pos: [-1; 8],
+            next_idx: 0,
+            hits: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GapEntry {
+    pos: [i32; 16],
+    next_idx: u8,
+    hits: u8,
+}
+
+impl Default for GapEntry {
+    fn default() -> Self {
+        Self {
+            pos: [-1; 16],
             next_idx: 0,
             hits: 0,
         }
@@ -1314,65 +1335,378 @@ pub fn build_tok_case_variants(
     (variants, seq_variants)
 }
 
-fn extend_diff_verified(
-    hist: &[i32],
-    hist_end: usize,
-    p_recent: usize,
-    p_older: usize,
-    lim: usize,
-    tok_succ: &[i32],
-) -> Vec<i32> {
-    let mut out = Vec::with_capacity(lim.min(32));
-    let max_d = lim
-        .min(hist_end.saturating_sub(p_recent + 1))
-        .min(hist_end.saturating_sub(p_older + 1));
-    let mut d = 0usize;
-    while d < max_d {
-        let b = hist[p_recent + 1 + d];
-        let a = hist[p_older + 1 + d];
-        if a == b {
-            out.push(b);
-            d += 1;
-            continue;
+#[derive(Clone, Default)]
+struct FastBuildHasher;
+
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(1099511628211u64);
         }
-        if a >= 0
-            && b >= 0
-            && (a as usize) < tok_succ.len()
-            && (b as usize) < tok_succ.len()
-            && tok_succ[a as usize] == b
-        {
-            let nxt = tok_succ[b as usize];
-            let post_match = if p_recent + 3 + d < hist_end && p_older + 3 + d < hist_end {
-                hist[p_recent + 2 + d] == hist[p_older + 2 + d]
-                    && hist[p_recent + 3 + d] == hist[p_older + 3 + d]
-            } else if p_recent + 2 + d < hist_end && p_older + 2 + d < hist_end {
-                hist[p_recent + 2 + d] == hist[p_older + 2 + d]
-            } else {
-                d >= 1
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = self.0.wrapping_mul(0x9e3779b97f4a7c15) ^ i;
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.0 = self.0.wrapping_mul(0x9e3779b97f4a7c15) ^ ((i as u32) as u64);
+    }
+}
+
+impl std::hash::BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(0)
+    }
+}
+
+type FastHashMap<K, V> = std::collections::HashMap<K, V, FastBuildHasher>;
+
+#[derive(Clone, Debug)]
+pub struct DigitCodec {
+    pub tok_digits: Vec<Option<String>>,
+    pub digit_tok: [i32; 10],
+    pub minus_tok: Option<i32>,
+    multi_map: std::collections::HashMap<String, i32>,
+    max_chunk_len: usize,
+}
+
+impl Default for DigitCodec {
+    fn default() -> Self {
+        Self {
+            tok_digits: Vec::new(),
+            digit_tok: [-1; 10],
+            minus_tok: None,
+            multi_map: std::collections::HashMap::new(),
+            max_chunk_len: 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ParsedNum {
+    val: i128,
+    tok_len: usize,
+    all_single_digit: bool,
+    digit_width: usize,
+    leading_zero: bool,
+}
+
+impl DigitCodec {
+    #[inline]
+    pub fn digits_of(&self, tok: i32) -> Option<&str> {
+        if tok >= 0 && (tok as usize) < self.tok_digits.len() {
+            self.tok_digits[tok as usize].as_deref()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn is_digit_tok(&self, tok: i32) -> bool {
+        self.digits_of(tok).is_some()
+    }
+
+    #[inline]
+    pub fn is_minus_tok(&self, tok: i32) -> bool {
+        self.minus_tok == Some(tok)
+    }
+
+    pub fn encode_i64(&self, val: i64, out: &mut Vec<i32>) -> bool {
+        self.encode_i64_with_style(val, false, 0, out)
+    }
+
+    fn encode_i64_with_style(
+        &self,
+        val: i64,
+        single_only: bool,
+        zero_pad_width: usize,
+        out: &mut Vec<i32>,
+    ) -> bool {
+        let start_len = out.len();
+        let abs_v = (val as i128).unsigned_abs();
+        if val < 0 {
+            let Some(mt) = self.minus_tok else {
+                return false;
             };
-            if nxt >= 0 && post_match {
-                out.push(nxt);
-                d += 1;
-                continue;
+            out.push(mt);
+        }
+        let s = if zero_pad_width > 1 {
+            format!("{:0width$}", abs_v, width = zero_pad_width)
+        } else {
+            abs_v.to_string()
+        };
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let mut matched = false;
+            if !single_only && self.max_chunk_len > 1 {
+                let max_l = self.max_chunk_len.min(bytes.len() - i);
+                for l in (2..=max_l).rev() {
+                    if let Some(&tid) = self.multi_map.get(&s[i..i + l]) {
+                        out.push(tid);
+                        i += l;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                let d = (bytes[i] - b'0') as usize;
+                let tid = self.digit_tok[d];
+                if tid < 0 {
+                    out.truncate(start_len);
+                    return false;
+                }
+                out.push(tid);
+                i += 1;
             }
         }
-        break;
+        true
     }
-    out
+
+    #[inline]
+    fn is_num_start<F: Fn(usize) -> i32>(&self, at: &F, stream_end: usize, pos: usize) -> bool {
+        if pos >= stream_end {
+            return false;
+        }
+        if pos > 0 && self.is_digit_tok(at(pos - 1)) {
+            return false;
+        }
+        let t = at(pos);
+        if self.is_digit_tok(t) {
+            return true;
+        }
+        self.is_minus_tok(t) && pos + 1 < stream_end && self.is_digit_tok(at(pos + 1))
+    }
+
+    fn parse_num_span<F: Fn(usize) -> i32>(&self, at: &F, stream_end: usize, pos: usize) -> Option<ParsedNum> {
+        if !self.is_num_start(at, stream_end, pos) {
+            return None;
+        }
+        let mut cur = pos;
+        let mut neg = false;
+        if self.is_minus_tok(at(cur)) {
+            neg = true;
+            cur += 1;
+        }
+        let mut val: i128 = 0;
+        let mut tok_len = if neg { 1usize } else { 0usize };
+        let mut digit_width = 0usize;
+        let mut all_single_digit = true;
+        let mut first_digit = 0u8;
+        let mut n_dig_toks = 0usize;
+        while cur < stream_end && tok_len < 12 {
+            let Some(ds) = self.digits_of(at(cur)) else {
+                break;
+            };
+            if ds.len() != 1 {
+                all_single_digit = false;
+            }
+            for &b in ds.as_bytes() {
+                if digit_width == 0 {
+                    first_digit = b;
+                }
+                digit_width += 1;
+                if digit_width > 18 {
+                    return None;
+                }
+                val = val.checked_mul(10)?.checked_add((b - b'0') as i128)?;
+            }
+            cur += 1;
+            tok_len += 1;
+            n_dig_toks += 1;
+        }
+        if n_dig_toks == 0 {
+            return None;
+        }
+        if cur < stream_end && self.is_digit_tok(at(cur)) {
+            return None;
+        }
+        let signed_val = if neg { -val } else { val };
+        Some(ParsedNum {
+            val: signed_val,
+            tok_len,
+            all_single_digit,
+            digit_width,
+            leading_zero: digit_width > 1 && first_digit == b'0',
+        })
+    }
+}
+
+pub fn build_digit_codec(vocab_pieces: &[String]) -> DigitCodec {
+    let n = vocab_pieces.len();
+    let mut tok_digits = vec![None; n];
+    let mut digit_tok = [-1i32; 10];
+    let mut minus_tok = None;
+    let mut multi_map = std::collections::HashMap::new();
+    let mut max_chunk_len = 1usize;
+    for (id, s) in vocab_pieces.iter().enumerate() {
+        if s == "-" {
+            if minus_tok.is_none() {
+                minus_tok = Some(id as i32);
+            }
+        } else if !s.is_empty() && s.len() <= 8 && s.bytes().all(|b| b.is_ascii_digit()) {
+            tok_digits[id] = Some(s.clone());
+            if s.len() == 1 {
+                let d = (s.as_bytes()[0] - b'0') as usize;
+                if digit_tok[d] < 0 {
+                    digit_tok[d] = id as i32;
+                }
+            } else {
+                multi_map.entry(s.clone()).or_insert(id as i32);
+                if s.len() > max_chunk_len {
+                    max_chunk_len = s.len();
+                }
+            }
+        }
+    }
+    DigitCodec {
+        tok_digits,
+        digit_tok,
+        minus_tok,
+        multi_map,
+        max_chunk_len,
+    }
+}
+
+pub fn build_digit_codec_from_tokenizer(tok: &tokenizers::Tokenizer, vocab_size: usize) -> DigitCodec {
+    let mut pieces = vec![String::new(); vocab_size];
+    for (s, id_u32) in tok.get_vocab(false) {
+        let id = id_u32 as usize;
+        if id < vocab_size {
+            pieces[id] = s;
+        }
+    }
+    build_digit_codec(&pieces)
+}
+
+fn extrapolate_numeric_sequence(
+    v1: i128,
+    v2: i128,
+    v3_opt: Option<i128>,
+    v4_opt: Option<i128>,
+) -> Option<i64> {
+    if v1 == v2 {
+        return None;
+    }
+    let pred = if let Some(v3) = v3_opt {
+        let d1 = v1 - v2;
+        let d2 = v2 - v3;
+        if d1 == d2 {
+            Some(v1 + d1)
+        } else {
+            let dd = d1 - d2;
+            if dd != 0 {
+                let quad_ok = if let Some(v4) = v4_opt {
+                    (v2 - v3) - (v3 - v4) == dd
+                } else {
+                    dd.abs() <= 16 && ((d1 > 0 && d2 > 0) || (d1 < 0 && d2 < 0))
+                };
+                if quad_ok {
+                    Some(v1 + d1 + dd)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    } else {
+        let d = v1 - v2;
+        if (1..=16).contains(&d.abs()) || (d != 0 && d % 10 == 0 && d.abs() <= 1000) {
+            Some(v1 + d)
+        } else {
+            None
+        }
+    };
+    pred.and_then(|v| i64::try_from(v).ok())
+}
+
+fn collect_cadence_occs(cands_desc: &[usize], r1: usize, r2: usize) -> ([usize; 4], usize) {
+    let mut out = [0usize; 4];
+    out[0] = r1;
+    out[1] = r2;
+    let mut cnt = 2usize;
+    let mut prev_stride = r1.saturating_sub(r2);
+    let mut prev = r2;
+    while cnt < 4 && prev_stride > 0 {
+        let mut found: Option<usize> = None;
+        for &c in cands_desc {
+            if c >= prev {
+                continue;
+            }
+            let diff = ((prev - c) as isize - prev_stride as isize).abs();
+            if diff <= 6 {
+                found = Some(c);
+                break;
+            }
+        }
+        if let Some(c) = found {
+            prev_stride = prev - c;
+            prev = c;
+            out[cnt] = c;
+            cnt += 1;
+        } else {
+            break;
+        }
+    }
+    (out, cnt)
+}
+
+#[derive(Clone, Copy)]
+struct LockstepBakerRule {
+    src1: TokSeq,
+    src2: TokSeq,
+    dst: TokSeq,
+    confirmed: bool,
+}
+
+impl Default for LockstepBakerRule {
+    fn default() -> Self {
+        Self {
+            src1: TokSeq::EMPTY,
+            src2: TokSeq::EMPTY,
+            dst: TokSeq::EMPTY,
+            confirmed: false,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct SkeletonSam {
     hist: Vec<i32>,
-    index4: std::collections::HashMap<u64, SamEntry>,
-    index3: std::collections::HashMap<u64, SamEntry>,
-    index_gap: std::collections::HashMap<u64, SamEntry>,
-    tok_freq: std::collections::HashMap<i32, u32>,
-    index_lit2: std::collections::HashMap<u64, Lit2Entry>,
+    indexed_len: usize,
+    index4: FastHashMap<u64, SamEntry>,
+    index3: FastHashMap<u64, SamEntry>,
+    index_gap: FastHashMap<u64, GapEntry>,
+    tok_freq: FastHashMap<i32, u32>,
+    index_lit2: FastHashMap<u64, Lit2Entry>,
     last_match_end: std::cell::Cell<usize>,
     tok_succ: std::sync::Arc<Vec<i32>>,
     tok_variants: std::sync::Arc<Vec<VariantRow>>,
     tok_seq_variants: std::sync::Arc<std::collections::HashMap<TokSeq, VariantRow>>,
+    digit_codec: Option<std::sync::Arc<DigitCodec>>,
 }
 
 impl SkeletonSam {
@@ -1398,6 +1732,15 @@ impl SkeletonSam {
             tok_seq_variants,
             ..Self::default()
         }
+    }
+
+    pub fn set_digit_codec(&mut self, codec: std::sync::Arc<DigitCodec>) {
+        self.digit_codec = Some(codec);
+    }
+
+    pub fn with_digit_codec(mut self, codec: std::sync::Arc<DigitCodec>) -> Self {
+        self.digit_codec = Some(codec);
+        self
     }
 
     #[inline]
@@ -1485,6 +1828,7 @@ impl SkeletonSam {
 
     pub fn reset(&mut self) {
         self.hist.clear();
+        self.indexed_len = 0;
         self.index4.clear();
         self.index3.clear();
         self.index_gap.clear();
@@ -1526,6 +1870,21 @@ impl SkeletonSam {
 
     pub fn sync_to_history(&mut self, history: &[i32]) {
         let cur = self.hist.len();
+        if self.indexed_len == 0 && cur == 0 {
+            let idx_start = history.len().saturating_sub(65536);
+            let gap_start = history.len().saturating_sub(4096);
+            self.hist.reserve(history.len());
+            if idx_start > 0 {
+                self.hist.extend_from_slice(&history[..idx_start]);
+            }
+            for &t in &history[idx_start..gap_start] {
+                self.feed_one(t, false);
+            }
+            for &t in &history[gap_start..] {
+                self.feed_one(t, true);
+            }
+            return;
+        }
         if cur <= history.len()
             && (cur == 0
                 || (self.hist[0] == history[0]
@@ -1534,28 +1893,48 @@ impl SkeletonSam {
         {
             if cur < history.len() {
                 let tail = &history[cur..];
+                let idx_start = tail.len().saturating_sub(65536);
                 let gap_start = tail.len().saturating_sub(4096);
-                for (i, &t) in tail.iter().enumerate() {
-                    self.feed_one(t, i >= gap_start);
+                self.hist.reserve(tail.len());
+                if idx_start > 0 {
+                    self.hist.extend_from_slice(&tail[..idx_start]);
+                }
+                for &t in &tail[idx_start..gap_start] {
+                    self.feed_one(t, false);
+                }
+                for &t in &tail[gap_start..] {
+                    self.feed_one(t, true);
                 }
             }
         } else {
             self.reset();
-            self.feed(history);
+            let idx_start = history.len().saturating_sub(65536);
+            let gap_start = history.len().saturating_sub(4096);
+            self.hist.reserve(history.len());
+            if idx_start > 0 {
+                self.hist.extend_from_slice(&history[..idx_start]);
+            }
+            for &t in &history[idx_start..gap_start] {
+                self.feed_one(t, false);
+            }
+            for &t in &history[gap_start..] {
+                self.feed_one(t, true);
+            }
         }
     }
 
     pub fn feed_one(&mut self, tok: i32, index_gap: bool) {
         let pos = self.hist.len();
         self.hist.push(tok);
+        self.indexed_len = self.hist.len();
         let freq = self.tok_freq.entry(tok).or_insert(0);
         *freq = freq.saturating_add(1);
         let pos_i32 = pos as i32;
         if pos >= 2 {
             let k3 = Self::hash3(self.hist[pos - 2], self.hist[pos - 1], self.hist[pos]);
             let e3 = self.index3.entry(k3).or_default();
-            e3.pos[(e3.next_idx & 3) as usize] = pos_i32;
-            e3.next_idx = (e3.next_idx + 1) & 3;
+            e3.pos[(e3.next_idx & 7) as usize] = pos_i32;
+            e3.next_idx = (e3.next_idx + 1) & 7;
             if e3.hits < 255 {
                 e3.hits += 1;
             }
@@ -1568,8 +1947,8 @@ impl SkeletonSam {
                 self.hist[pos],
             );
             let e4 = self.index4.entry(k4).or_default();
-            e4.pos[(e4.next_idx & 3) as usize] = pos_i32;
-            e4.next_idx = (e4.next_idx + 1) & 3;
+            e4.pos[(e4.next_idx & 7) as usize] = pos_i32;
+            e4.next_idx = (e4.next_idx + 1) & 7;
             if e4.hits < 255 {
                 e4.hits += 1;
             }
@@ -1596,16 +1975,713 @@ impl SkeletonSam {
                     self.hist[pos],
                 );
                 let eg = self.index_gap.entry(kg).or_default();
-                let last_s = ((eg.next_idx + 3) & 3) as usize;
+                let last_s = ((eg.next_idx + 15) & 15) as usize;
                 if !(eg.hits > 0 && eg.pos[last_s] == pos_i32) {
-                    eg.pos[(eg.next_idx & 3) as usize] = pos_i32;
-                    eg.next_idx = (eg.next_idx + 1) & 3;
+                    eg.pos[(eg.next_idx & 15) as usize] = pos_i32;
+                    eg.next_idx = (eg.next_idx + 1) & 15;
                     if eg.hits < 255 {
                         eg.hits += 1;
                     }
                 }
             }
         }
+    }
+
+    fn expand_lockstep_baker_variants(
+        &self,
+        rules: &mut [LockstepBakerRule; 48],
+        n_rm: &mut usize,
+        src1: TokSeq,
+        src2: TokSeq,
+        dst: TokSeq,
+        base_confirmed: bool,
+    ) {
+        let (Some(sv1), Some(dv)) = (
+            self.lookup_variant_row(src1),
+            self.lookup_variant_row(dst),
+        ) else {
+            return;
+        };
+        let sv2_opt = if src2.len > 0 {
+            self.lookup_variant_row(src2)
+        } else {
+            None
+        };
+        let mut h_slot = VARIANT_SLOTS;
+        let mut q_slot = VARIANT_SLOTS;
+        for s in 0..VARIANT_SLOTS {
+            if sv1[s] == src1 {
+                h_slot = s;
+            }
+            if dv[s] == dst {
+                q_slot = s;
+            }
+        }
+        if h_slot >= VARIANT_SLOTS || h_slot != q_slot {
+            return;
+        }
+        let sv2_aligned = sv2_opt.filter(|r2| r2[h_slot] == src2);
+        for s in 0..VARIANT_SLOTS {
+            if s == h_slot || *n_rm >= 48 {
+                continue;
+            }
+            let vs1 = sv1[s];
+            let vd = dv[s];
+            if vs1.len == 0 || vd.len == 0 || vs1 == vd {
+                continue;
+            }
+            let vs2 = sv2_aligned.map(|r2| r2[s]).unwrap_or(TokSeq::EMPTY);
+            let mut clash = false;
+            for r in 0..*n_rm {
+                if rules[r].src1 == vs1 || rules[r].dst == vd {
+                    clash = true;
+                    break;
+                }
+            }
+            if !clash {
+                rules[*n_rm] = LockstepBakerRule {
+                    src1: vs1,
+                    src2: vs2,
+                    dst: vd,
+                    confirmed: vs2.len > 0 || base_confirmed,
+                };
+                *n_rm += 1;
+            }
+        }
+    }
+
+    fn extract_lockstep_baker_rules(
+        &self,
+        extra: &[i32],
+        r1: usize,
+        r2: usize,
+        vtail: usize,
+    ) -> ([LockstepBakerRule; 48], usize) {
+        const MULTI_PAIRS: &[(usize, usize)] = &[
+            (1, 1), (1, 2), (2, 1), (1, 3), (3, 1), (2, 2),
+            (1, 4), (4, 1), (2, 3), (3, 2), (2, 4), (4, 2),
+            (3, 3), (3, 4), (4, 3), (4, 4),
+        ];
+        let mut rules = [LockstepBakerRule::default(); 48];
+        let mut n_rm = 0usize;
+        let mut n_sem = 0usize;
+        let mut rm_hits = 0usize;
+        let mut n_lit = 1usize;
+        let n = self.hist.len();
+        let at_v = |idx: usize| -> i32 {
+            if idx < n {
+                self.hist[idx]
+            } else {
+                extra[idx - n]
+            }
+        };
+        let max_back = vtail.saturating_sub(r1).min(40);
+        if max_back < 2 {
+            return (rules, 0);
+        }
+        let q_lo = vtail.saturating_sub(max_back);
+        let mut hi1 = r1;
+        let mut hi2 = r2;
+        let mut hi2_valid = r2 < r1;
+        let mut qi = vtail;
+        while qi > q_lo && hi1 > 0 {
+            let t1 = self.hist[hi1 - 1];
+            let tq = at_v(qi - 1);
+            if t1 == tq {
+                if hi2_valid {
+                    if hi2 > 0 && self.hist[hi2 - 1] == tq {
+                        hi2 -= 1;
+                    } else {
+                        hi2_valid = false;
+                    }
+                }
+                n_lit += 1;
+                hi1 -= 1;
+                qi -= 1;
+                continue;
+            }
+            if let Some(ref dc) = self.digit_codec {
+                if dc.is_digit_tok(t1) && dc.is_digit_tok(tq) {
+                    let mut c1 = hi1;
+                    let mut cq = qi;
+                    while c1 > 0 && dc.is_digit_tok(self.hist[c1 - 1]) && hi1 - c1 < 12 {
+                        c1 -= 1;
+                    }
+                    if c1 > 0 && dc.is_minus_tok(self.hist[c1 - 1]) {
+                        c1 -= 1;
+                    }
+                    while cq > q_lo && dc.is_digit_tok(at_v(cq - 1)) && qi - cq < 12 {
+                        cq -= 1;
+                    }
+                    if cq > q_lo && dc.is_minus_tok(at_v(cq - 1)) {
+                        cq -= 1;
+                    }
+                    if hi2_valid {
+                        let mut c2 = hi2;
+                        while c2 > 0 && dc.is_digit_tok(self.hist[c2 - 1]) && hi2 - c2 < 12 {
+                            c2 -= 1;
+                        }
+                        if c2 > 0 && dc.is_minus_tok(self.hist[c2 - 1]) {
+                            c2 -= 1;
+                        }
+                        if c2 < hi2 {
+                            hi2 = c2;
+                        } else {
+                            hi2_valid = false;
+                        }
+                    }
+                    hi1 = c1;
+                    qi = cq;
+                    continue;
+                }
+            }
+            let mut matched_r: i32 = -1;
+            let mut conflict = false;
+            for &want_sl in &[4u8, 3u8, 2u8, 1u8] {
+                for r in 0..n_rm {
+                    let rr = rules[r];
+                    if rr.src1.len != want_sl {
+                        continue;
+                    }
+                    let sl = rr.src1.len as usize;
+                    let dl = rr.dst.len as usize;
+                    let mut src_m = hi1 >= sl;
+                    if src_m {
+                        for k in 0..sl {
+                            if self.hist[hi1 - sl + k] != rr.src1.ids[k] {
+                                src_m = false;
+                                break;
+                            }
+                        }
+                    }
+                    let mut dst_m = qi >= q_lo + dl;
+                    if dst_m {
+                        for k in 0..dl {
+                            if at_v(qi - dl + k) != rr.dst.ids[k] {
+                                dst_m = false;
+                                break;
+                            }
+                        }
+                    }
+                    if src_m && dst_m {
+                        matched_r = r as i32;
+                        break;
+                    }
+                    if src_m || dst_m {
+                        conflict = true;
+                    }
+                }
+                if matched_r >= 0 {
+                    break;
+                }
+            }
+            if matched_r >= 0 {
+                let rr = rules[matched_r as usize];
+                hi1 -= rr.src1.len as usize;
+                qi -= rr.dst.len as usize;
+                if hi2_valid {
+                    if rr.src2.len > 0 && hi2 >= rr.src2.len as usize {
+                        let sl2 = rr.src2.len as usize;
+                        let mut m2 = true;
+                        for k in 0..sl2 {
+                            if self.hist[hi2 - sl2 + k] != rr.src2.ids[k] {
+                                m2 = false;
+                                break;
+                            }
+                        }
+                        if m2 {
+                            hi2 -= sl2;
+                        } else {
+                            hi2_valid = false;
+                        }
+                    } else {
+                        hi2_valid = false;
+                    }
+                }
+                rules[matched_r as usize].confirmed = true;
+                rm_hits += 1;
+                continue;
+            }
+            if conflict || n_sem >= 4 || n_rm >= 48 {
+                break;
+            }
+            let mut picked: Option<(usize, usize)> = None;
+            for &(sl, dl) in MULTI_PAIRS {
+                if hi1 > sl && qi > q_lo + dl && self.hist[hi1 - sl - 1] == at_v(qi - dl - 1) {
+                    if (sl == 1 && dl == 1)
+                        || (hi1 > sl + 1
+                            && qi > q_lo + dl + 1
+                            && self.hist[hi1 - sl - 2] == at_v(qi - dl - 2))
+                    {
+                        picked = Some((sl, dl));
+                        break;
+                    }
+                }
+            }
+            let Some((sl, dl)) = picked else {
+                break;
+            };
+            let src1 = TokSeq::from_slice(&self.hist[hi1 - sl..hi1]);
+            let mut darr = [-1i32; 4];
+            for k in 0..dl {
+                darr[k] = at_v(qi - dl + k);
+            }
+            let dst = TokSeq { ids: darr, len: dl as u8 };
+            if let Some(ref dc) = self.digit_codec {
+                let s1_all_dig = (0..sl).all(|k| dc.is_digit_tok(src1.ids[k]));
+                let d_all_dig = (0..dl).all(|k| dc.is_digit_tok(dst.ids[k]));
+                if s1_all_dig || d_all_dig {
+                    break;
+                }
+            }
+            let mut src2 = TokSeq::EMPTY;
+            if hi2_valid && hi1 > sl {
+                let left_lit = self.hist[hi1 - sl - 1];
+                let mut found_sl2: Option<usize> = None;
+                for sl2 in 1..=4usize {
+                    if hi2 > sl2 && self.hist[hi2 - sl2 - 1] == left_lit {
+                        found_sl2 = Some(sl2);
+                        break;
+                    }
+                }
+                if let Some(sl2) = found_sl2 {
+                    let cand2 = TokSeq::from_slice(&self.hist[hi2 - sl2..hi2]);
+                    if cand2 != src1 {
+                        src2 = cand2;
+                    }
+                    hi2 -= sl2;
+                } else {
+                    hi2_valid = false;
+                }
+            }
+            let triple_confirmed = src2.len > 0 && src2 != src1 && src1 != dst;
+            rules[n_rm] = LockstepBakerRule {
+                src1,
+                src2,
+                dst,
+                confirmed: triple_confirmed,
+            };
+            n_rm += 1;
+            n_sem += 1;
+            rm_hits += 1;
+            self.expand_lockstep_baker_variants(&mut rules, &mut n_rm, src1, src2, dst, triple_confirmed);
+            hi1 -= sl;
+            qi -= dl;
+        }
+        if n_rm == 0 || n_lit < 3 {
+            return (rules, 0);
+        }
+        if rm_hits >= n_sem + 1 && n_lit >= 6 {
+            for r in 0..n_rm {
+                rules[r].confirmed = true;
+            }
+        }
+        (rules, n_rm)
+    }
+
+    fn extend_diff_verified_multi(
+        &self,
+        extra: &[i32],
+        hist_end: usize,
+        occ_anchor: &[usize],
+        vtail: usize,
+        lim: usize,
+    ) -> Vec<i32> {
+        if occ_anchor.len() < 2 || lim == 0 {
+            return Vec::new();
+        }
+        let n = self.hist.len();
+        let vlen = n + extra.len();
+        let mut p = [0usize; 4];
+        let mut n_occ = occ_anchor.len().min(4);
+        for k in 0..n_occ {
+            p[k] = occ_anchor[k] + 1;
+        }
+        if self.digit_codec.is_some() {
+            while n_occ < 4 {
+                let pa = p[n_occ - 2];
+                let pb = p[n_occ - 1];
+                if pa <= pb {
+                    break;
+                }
+                let stride = pa - pb;
+                if stride < 4 {
+                    break;
+                }
+                let lo = pb.saturating_sub(stride + 6);
+                let hi = pb.saturating_sub(stride.saturating_sub(6));
+                let mut best_c: Option<(usize, isize)> = None;
+                for cand in lo..=hi {
+                    if cand + 3 > pb || pb + 3 > hist_end {
+                        continue;
+                    }
+                    let diff = ((pb - cand) as isize - stride as isize).abs();
+                    if diff > 6 {
+                        continue;
+                    }
+                    let m3 = self.hist[cand] == self.hist[pb]
+                        && self.hist[cand + 1] == self.hist[pb + 1]
+                        && self.hist[cand + 2] == self.hist[pb + 2];
+                    let m2_prev = cand > 0
+                        && pb > 0
+                        && self.hist[cand - 1] == self.hist[pb - 1]
+                        && self.hist[cand] == self.hist[pb]
+                        && self.hist[cand + 1] == self.hist[pb + 1];
+                    if m3 || m2_prev {
+                        let better = match best_c {
+                            None => true,
+                            Some((_, bd)) => diff < bd,
+                        };
+                        if better {
+                            best_c = Some((cand, diff));
+                        }
+                    }
+                }
+                if let Some((cand, _)) = best_c {
+                    p[n_occ] = cand;
+                    n_occ += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(lim.min(64));
+        let mut enc_buf: Vec<i32> = Vec::with_capacity(16);
+        let mut used_numeric_extrap = false;
+        let mut baker_loaded = false;
+        let mut baker_rules = [LockstepBakerRule::default(); 48];
+        let mut n_baker = 0usize;
+        let mut lit_run = 0usize;
+        while out.len() < lim {
+            let stream_end = if used_numeric_extrap {
+                vlen + out.len()
+            } else {
+                hist_end
+            };
+            if p[0] >= stream_end || p[1] >= stream_end {
+                break;
+            }
+            while n_occ > 2 && p[n_occ - 1] >= stream_end {
+                n_occ -= 1;
+            }
+            let at_s = |idx: usize| -> i32 {
+                if idx < n {
+                    self.hist[idx]
+                } else if idx < vlen {
+                    extra[idx - n]
+                } else {
+                    out[idx - vlen]
+                }
+            };
+            if let Some(ref dc) = self.digit_codec {
+                if dc.is_num_start(&at_s, stream_end, p[0]) && dc.is_num_start(&at_s, stream_end, p[1]) {
+                    if let (Some(m0), Some(m1)) = (
+                        dc.parse_num_span(&at_s, stream_end, p[0]),
+                        dc.parse_num_span(&at_s, stream_end, p[1]),
+                    ) {
+                        let end0 = p[0] + m0.tok_len;
+                        let end1 = p[1] + m1.tok_len;
+                        if m0.val == m1.val {
+                            let same_toks = m0.tok_len == m1.tok_len
+                                && (0..m0.tok_len).all(|k| at_s(p[0] + k) == at_s(p[1] + k));
+                            if same_toks {
+                                let take_k = m0.tok_len;
+                                let mut k_emit = 0usize;
+                                while k_emit < take_k && out.len() < lim {
+                                    let tok_v = if p[0] + k_emit < n {
+                                        self.hist[p[0] + k_emit]
+                                    } else if p[0] + k_emit < vlen {
+                                        extra[p[0] + k_emit - n]
+                                    } else {
+                                        out[p[0] + k_emit - vlen]
+                                    };
+                                    out.push(tok_v);
+                                    k_emit += 1;
+                                }
+                                let at_s2 = |idx: usize| -> i32 {
+                                    if idx < n {
+                                        self.hist[idx]
+                                    } else if idx < vlen {
+                                        extra[idx - n]
+                                    } else {
+                                        out[idx - vlen]
+                                    }
+                                };
+                                for k in 2..n_occ {
+                                    if let Some(mk) = dc.parse_num_span(&at_s2, stream_end, p[k]) {
+                                        if mk.val == m0.val {
+                                            p[k] += mk.tok_len;
+                                        } else {
+                                            n_occ = k;
+                                            break;
+                                        }
+                                    } else {
+                                        n_occ = k;
+                                        break;
+                                    }
+                                }
+                                p[0] += take_k;
+                                p[1] += m1.tok_len;
+                                lit_run = 0;
+                                continue;
+                            }
+                        } else {
+                            if end0 >= stream_end || end1 >= stream_end {
+                                break;
+                            }
+                            let delim0 = at_s(end0);
+                            let delim1 = at_s(end1);
+                            if delim0 != delim1 || dc.is_digit_tok(delim0) {
+                                break;
+                            }
+                            let mut m2_opt: Option<ParsedNum> = None;
+                            let mut m3_opt: Option<ParsedNum> = None;
+                            if n_occ >= 3 {
+                                if let Some(m2) = dc.parse_num_span(&at_s, stream_end, p[2]) {
+                                    let end2 = p[2] + m2.tok_len;
+                                    if end2 < stream_end && at_s(end2) == delim0 {
+                                        m2_opt = Some(m2);
+                                        if n_occ >= 4 {
+                                            if let Some(m3) = dc.parse_num_span(&at_s, stream_end, p[3]) {
+                                                let end3 = p[3] + m3.tok_len;
+                                                if end3 < stream_end && at_s(end3) == delim0 {
+                                                    m3_opt = Some(m3);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let v3_opt = m2_opt.map(|m| m.val);
+                            let v4_opt = m3_opt.map(|m| m.val);
+                            let Some(v_next) = extrapolate_numeric_sequence(m0.val, m1.val, v3_opt, v4_opt) else {
+                                break;
+                            };
+                            let single_only = m0.all_single_digit && m1.all_single_digit;
+                            let pad_w = if m0.leading_zero && m1.leading_zero && m0.digit_width == m1.digit_width {
+                                m0.digit_width
+                            } else {
+                                0
+                            };
+                            enc_buf.clear();
+                            if !dc.encode_i64_with_style(v_next, single_only, pad_w, &mut enc_buf) || enc_buf.is_empty() {
+                                break;
+                            }
+                            for &tid in &enc_buf {
+                                if out.len() >= lim {
+                                    break;
+                                }
+                                out.push(tid);
+                            }
+                            used_numeric_extrap = true;
+                            p[0] += m0.tok_len;
+                            p[1] += m1.tok_len;
+                            if let Some(m2) = m2_opt {
+                                p[2] += m2.tok_len;
+                                if let Some(m3) = m3_opt {
+                                    p[3] += m3.tok_len;
+                                } else if n_occ > 3 {
+                                    n_occ = 3;
+                                }
+                            } else if n_occ > 2 {
+                                n_occ = 2;
+                            }
+                            lit_run = 0;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let t0 = at_s(p[0]);
+            let t1 = at_s(p[1]);
+            if t0 == t1 {
+                let mut keep_occ = n_occ;
+                for k in 2..n_occ {
+                    if at_s(p[k]) != t0 {
+                        keep_occ = k;
+                        break;
+                    }
+                }
+                out.push(t0);
+                p[0] += 1;
+                p[1] += 1;
+                for k in 2..keep_occ {
+                    p[k] += 1;
+                }
+                n_occ = keep_occ;
+                lit_run += 1;
+                continue;
+            }
+            if t1 >= 0
+                && t0 >= 0
+                && (t1 as usize) < self.tok_succ.len()
+                && (t0 as usize) < self.tok_succ.len()
+                && self.tok_succ[t1 as usize] == t0
+            {
+                let nxt = self.tok_succ[t0 as usize];
+                let post_match = if p[0] + 2 < stream_end && p[1] + 2 < stream_end {
+                    at_s(p[0] + 1) == at_s(p[1] + 1) && at_s(p[0] + 2) == at_s(p[1] + 2)
+                } else if p[0] + 1 < stream_end && p[1] + 1 < stream_end {
+                    at_s(p[0] + 1) == at_s(p[1] + 1)
+                } else {
+                    !out.is_empty()
+                };
+                if nxt >= 0 && post_match {
+                    let post_tok = if p[0] + 1 < stream_end { Some(at_s(p[0] + 1)) } else { None };
+                    let mut keep_occ = n_occ;
+                    for k in 2..n_occ {
+                        if let Some(pt) = post_tok {
+                            if !(p[k] + 1 < stream_end && at_s(p[k] + 1) == pt) {
+                                keep_occ = k;
+                                break;
+                            }
+                        } else {
+                            keep_occ = k;
+                            break;
+                        }
+                    }
+                    out.push(nxt);
+                    p[0] += 1;
+                    p[1] += 1;
+                    for k in 2..keep_occ {
+                        p[k] += 1;
+                    }
+                    n_occ = keep_occ;
+                    lit_run = 0;
+                    continue;
+                }
+            }
+            if !baker_loaded {
+                baker_loaded = true;
+                let (br, nb) = self.extract_lockstep_baker_rules(extra, occ_anchor[0], occ_anchor[1], vtail);
+                baker_rules = br;
+                n_baker = nb;
+            }
+            if n_baker > 0 {
+                let mut matched_rule: Option<(usize, usize, usize)> = None;
+                let max_back = lit_run.min(3).min(out.len());
+                for &want_sl in &[4u8, 3u8, 2u8, 1u8] {
+                    let sl1 = want_sl as usize;
+                    let max_b = max_back.min(sl1.saturating_sub(1));
+                    for back in (0..=max_b).rev() {
+                        if p[0] < back || p[1] < back {
+                            continue;
+                        }
+                        let bp0 = p[0] - back;
+                        let bp1 = p[1] - back;
+                        if bp0 + sl1 > stream_end {
+                            continue;
+                        }
+                        for r in 0..n_baker {
+                            let rr = baker_rules[r];
+                            if rr.src1.len != want_sl {
+                                continue;
+                            }
+                            let mut m1 = true;
+                            for k in 0..sl1 {
+                                if at_s(bp0 + k) != rr.src1.ids[k] {
+                                    m1 = false;
+                                    break;
+                                }
+                            }
+                            if !m1 {
+                                continue;
+                            }
+                            if rr.src2.len > 0 {
+                                let sl2 = rr.src2.len as usize;
+                                if bp1 + sl2 <= stream_end {
+                                    let mut m2 = true;
+                                    for k in 0..sl2 {
+                                        if at_s(bp1 + k) != rr.src2.ids[k] {
+                                            m2 = false;
+                                            break;
+                                        }
+                                    }
+                                    let boundary_ok = bp0 + sl1 == stream_end
+                                        || (bp1 + sl2 < stream_end && at_s(bp0 + sl1) == at_s(bp1 + sl2));
+                                    if m2 && boundary_ok {
+                                        matched_rule = Some((r, sl2, back));
+                                        break;
+                                    }
+                                }
+                            } else if rr.confirmed && bp0 + sl1 < stream_end {
+                                let next_lit = at_s(bp0 + sl1);
+                                for sl2 in 1..=4usize {
+                                    if bp1 + sl2 < stream_end && at_s(bp1 + sl2) == next_lit {
+                                        let extra_ok = sl2 == sl1
+                                            || bp0 + sl1 + 1 >= stream_end
+                                            || (bp1 + sl2 + 1 < stream_end
+                                                && at_s(bp0 + sl1 + 1) == at_s(bp1 + sl2 + 1));
+                                        if extra_ok {
+                                            matched_rule = Some((r, sl2, back));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if matched_rule.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                        if matched_rule.is_some() {
+                            break;
+                        }
+                    }
+                    if matched_rule.is_some() {
+                        break;
+                    }
+                }
+                if let Some((ri, sl2, back)) = matched_rule {
+                    let rr = baker_rules[ri];
+                    let sl1 = rr.src1.len as usize;
+                    let dl = rr.dst.len as usize;
+                    let bp0 = p[0] - back;
+                    let bp1 = p[1] - back;
+                    let next_lit = if bp0 + sl1 < stream_end { Some(at_s(bp0 + sl1)) } else { None };
+                    let mut adv_k = [0usize; 4];
+                    let mut keep_occ = n_occ;
+                    for k in 2..n_occ {
+                        let mut found_sk = None;
+                        if p[k] >= back {
+                            let bpk = p[k] - back;
+                            if let Some(nl) = next_lit {
+                                for sk in 1..=4usize {
+                                    if bpk + sk < stream_end && at_s(bpk + sk) == nl {
+                                        found_sk = Some(sk);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(sk) = found_sk {
+                            adv_k[k] = sk;
+                        } else {
+                            keep_occ = k;
+                            break;
+                        }
+                    }
+                    if back > 0 {
+                        out.truncate(out.len() - back);
+                    }
+                    for k in 0..dl {
+                        if out.len() >= lim {
+                            break;
+                        }
+                        out.push(rr.dst.ids[k]);
+                    }
+                    p[0] = bp0 + sl1;
+                    p[1] = bp1 + sl2;
+                    for k in 2..keep_occ {
+                        p[k] = (p[k] - back) + adv_k[k];
+                    }
+                    n_occ = keep_occ;
+                    lit_run = 0;
+                    continue;
+                }
+            }
+            break;
+        }
+        out
     }
 
     pub fn probe_extra(
@@ -1653,6 +2729,8 @@ impl SkeletonSam {
         let mut prev_pos: i32 = -1;
         let mut best_len: usize = 0;
         let mut exact_multi_hit = false;
+        let mut exact_cands_desc = [0usize; 8];
+        let mut exact_nc = 0usize;
 
         let key4 = Self::hash4(
             at_v(vtail - 3),
@@ -1661,8 +2739,8 @@ impl SkeletonSam {
             at_v(vtail),
         );
         if let Some(ent4) = self.index4.get(&key4) {
-            let mut cand_p = [0i32; 4];
-            let mut cand_l = [0usize; 4];
+            let mut cand_p = [0i32; 8];
+            let mut cand_l = [0usize; 8];
             let mut nc = 0usize;
             for &p_i in &ent4.pos {
                 if p_i < 3 || (p_i as usize) >= stop_p {
@@ -1721,6 +2799,7 @@ impl SkeletonSam {
             if nc >= 2 {
                 let mut second_best_len = 0usize;
                 for c in 0..nc {
+                    exact_cands_desc[c] = cand_p[c] as usize;
                     if cand_p[c] == best_pos {
                         continue;
                     }
@@ -1731,6 +2810,8 @@ impl SkeletonSam {
                         prev_pos = cand_p[c];
                     }
                 }
+                exact_nc = nc;
+                exact_cands_desc[..exact_nc].sort_unstable_by(|a, b| b.cmp(a));
                 if prev_pos >= 0 && !(best_len >= 16 && second_best_len * 2 < best_len) {
                     exact_multi_hit = true;
                 }
@@ -1771,7 +2852,8 @@ impl SkeletonSam {
             if exact_multi_hit && prev_pos >= 0 {
                 let pp = prev_pos as usize;
                 let (p_rec, p_old) = if bp >= pp { (bp, pp) } else { (pp, bp) };
-                let out = extend_diff_verified(&self.hist, hist_end, p_rec, p_old, max_k, &self.tok_succ);
+                let (occs, n_occs) = collect_cadence_occs(&exact_cands_desc[..exact_nc], p_rec, p_old);
+                let out = self.extend_diff_verified_multi(extra, hist_end, &occs[..n_occs], vtail, max_k);
                 if out.len() >= 6 {
                     if extra_len <= 1 {
                         self.last_match_end.set(bp + out.len());
@@ -1833,9 +2915,10 @@ impl SkeletonSam {
                     continue;
                 }
                 let g_lo = g.saturating_sub(4).max(1);
-                let g_hi = (g + 4).min(12);
-                let mut r1 = -1i32;
-                let mut r2 = -1i32;
+                let g_hi = (g + 4).min(20);
+                let mut raw_gap = [(0usize, usize::MAX, false); 16];
+                let mut n_raw = 0usize;
+                let prev_tok_v = if vtail >= 1 { Some(at_v(vtail - 1)) } else { None };
                 for &p_i in &ent.pos {
                     if p_i < 4 || (p_i as usize) >= stop_p {
                         continue;
@@ -1844,36 +2927,62 @@ impl SkeletonSam {
                     if self.hist[pu] != pd {
                         continue;
                     }
-                    let mut gap_ok = false;
+                    let mut best_err = usize::MAX;
                     for gp in g_lo..=g_hi {
                         if pu >= gp + 3
                             && self.hist[pu - gp - 3] == pa
                             && self.hist[pu - gp - 2] == pb
                             && self.hist[pu - gp - 1] == pc
                         {
-                            gap_ok = true;
+                            let err = gp.abs_diff(g);
+                            if err < best_err {
+                                best_err = err;
+                            }
+                        }
+                    }
+                    if best_err == usize::MAX {
+                        continue;
+                    }
+                    let mut dup = false;
+                    for r in 0..n_raw {
+                        if raw_gap[r].0 == pu {
+                            dup = true;
                             break;
                         }
                     }
-                    if !gap_ok {
+                    if dup {
                         continue;
                     }
-                    if p_i == r1 || p_i == r2 {
-                        continue;
-                    }
-                    if p_i > r1 {
-                        r2 = r1;
-                        r1 = p_i;
-                    } else if p_i > r2 {
-                        r2 = p_i;
-                    }
+                    let prev_eq = prev_tok_v.map(|pt| self.hist[pu - 1] == pt).unwrap_or(false);
+                    raw_gap[n_raw] = (pu, best_err, prev_eq);
+                    n_raw += 1;
                 }
-                if r1 >= 0 && r2 >= 0 {
-                    let p1 = r1 as usize;
-                    let p2 = r2 as usize;
-                    let cand = extend_diff_verified(&self.hist, hist_end, p1, p2, max_k, &self.tok_succ);
-                    if cand.len() > best_gap_out.len() {
-                        best_gap_out = cand;
+                if n_raw >= 2 {
+                    let prev_eq_cnt = (0..n_raw).filter(|&i| raw_gap[i].2).count();
+                    let use_prev_eq = prev_eq_cnt >= 2;
+                    let tight_cnt = (0..n_raw)
+                        .filter(|&i| (!use_prev_eq || raw_gap[i].2) && raw_gap[i].1 <= 2)
+                        .count();
+                    let use_tight = tight_cnt >= 2;
+                    let mut gap_p = [0usize; 16];
+                    let mut ng = 0usize;
+                    for i in 0..n_raw {
+                        if use_prev_eq && !raw_gap[i].2 {
+                            continue;
+                        }
+                        if use_tight && raw_gap[i].1 > 2 {
+                            continue;
+                        }
+                        gap_p[ng] = raw_gap[i].0;
+                        ng += 1;
+                    }
+                    if ng >= 2 {
+                        gap_p[..ng].sort_unstable_by(|a, b| b.cmp(a));
+                        let (occs, n_occs) = collect_cadence_occs(&gap_p[..ng], gap_p[0], gap_p[1]);
+                        let cand = self.extend_diff_verified_multi(extra, hist_end, &occs[..n_occs], vtail, max_k);
+                        if cand.len() > best_gap_out.len() {
+                            best_gap_out = cand;
+                        }
                     }
                 }
             }
@@ -1935,9 +3044,9 @@ impl SkeletonSam {
                 }
                 let mut best_baker: Vec<i32> = Vec::new();
                 let mut best_baker_dv = false;
-                let mut best_baker_mapped_mask: u32 = 0;
+                let mut best_baker_mapped_mask: u64 = 0;
                 let mut best_baker_hend: usize = 0;
-                let cap = max_k.min(31);
+                let cap = max_k.min(48);
                 let mut tried_hend = [0usize; 32];
                 let mut n_tried = 0usize;
                 for ai in 0..n_anc {
@@ -2308,8 +3417,39 @@ impl SkeletonSam {
                         let allow_rare_lit = is_strong_ctx && has_variant_rule;
                         let mut cand = Vec::with_capacity(cap);
                         let mut cand_rm_hits = 0usize;
-                        let mut cand_mapped_mask: u32 = 0;
+                        let mut cand_mapped_mask: u64 = 0;
                         let mut hp = h_end;
+                        let mut hp2_opt: Option<usize> = if self.digit_codec.is_some() {
+                            let mut prev_pu: Option<usize> = None;
+                            for &op_i in &aent.pos {
+                                if op_i >= 1 && (op_i as usize) < pu {
+                                    let opu = op_i as usize;
+                                    if self.hist[opu] == self.hist[pu] && self.hist[opu - 1] == self.hist[pu - 1] {
+                                        if prev_pu.map(|x| opu > x).unwrap_or(true) {
+                                            prev_pu = Some(opu);
+                                        }
+                                    }
+                                }
+                            }
+                            prev_pu.and_then(|opu| {
+                                let delta = h_end.saturating_sub(pu);
+                                let cand_h2 = opu + delta;
+                                if delta == 1 && cand_h2 < pu {
+                                    Some(cand_h2)
+                                } else if cand_h2 > 0
+                                    && cand_h2 < pu
+                                    && h_end > 0
+                                    && self.hist[cand_h2 - 1] == self.hist[h_end - 1]
+                                {
+                                    Some(cand_h2)
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        let mut baker_enc_buf: Vec<i32> = Vec::new();
                         while cand.len() < cap && hp < hist_end {
                             let mut mapped: i32 = -1;
                             for &want_sl in &[4u8, 3u8, 2u8, 1u8] {
@@ -2339,6 +3479,7 @@ impl SkeletonSam {
                             }
                             if mapped >= 0 {
                                 let rr = rules[mapped as usize];
+                                let sl = rr.src.len as usize;
                                 let dl = rr.dst.len as usize;
                                 if cand.len() + dl > cap {
                                     break;
@@ -2346,20 +3487,84 @@ impl SkeletonSam {
                                 for k in 0..dl {
                                     let bit_i = cand.len();
                                     cand.push(rr.dst.ids[k]);
-                                    if bit_i < 32 {
-                                        cand_mapped_mask |= 1u32 << bit_i;
+                                    if bit_i < 64 {
+                                        cand_mapped_mask |= 1u64 << bit_i;
                                     }
                                 }
                                 cand_rm_hits += 1;
-                                hp += rr.src.len as usize;
-                            } else {
-                                let ht = self.hist[hp];
-                                if allow_rare_lit || self.tok_freq.get(&ht).copied().unwrap_or(0) >= 2 {
-                                    cand.push(ht);
-                                    hp += 1;
-                                } else {
-                                    break;
+                                hp += sl;
+                                if let Some(hp2) = hp2_opt {
+                                    let mut realigned = None;
+                                    if hp < hist_end {
+                                        let nl = self.hist[hp];
+                                        for sl2 in 1..=4usize {
+                                            if hp2 + sl2 < hist_end && self.hist[hp2 + sl2] == nl {
+                                                realigned = Some(hp2 + sl2);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    hp2_opt = realigned;
                                 }
+                                continue;
+                            }
+                            if let (Some(ref dc), Some(hp2)) = (&self.digit_codec, hp2_opt) {
+                                let at_h = |idx: usize| -> i32 { self.hist[idx] };
+                                if dc.is_num_start(&at_h, hist_end, hp) && dc.is_num_start(&at_h, hist_end, hp2) {
+                                    if let (Some(m1), Some(m2)) = (
+                                        dc.parse_num_span(&at_h, hist_end, hp),
+                                        dc.parse_num_span(&at_h, hist_end, hp2),
+                                    ) {
+                                        if m1.val != m2.val
+                                            && hp + m1.tok_len < hist_end
+                                            && hp2 + m2.tok_len < hist_end
+                                            && self.hist[hp + m1.tok_len] == self.hist[hp2 + m2.tok_len]
+                                            && !dc.is_digit_tok(self.hist[hp + m1.tok_len])
+                                        {
+                                            if let Some(vn) = extrapolate_numeric_sequence(m1.val, m2.val, None, None) {
+                                                let single_only = m1.all_single_digit && m2.all_single_digit;
+                                                let pad_w = if m1.leading_zero && m2.leading_zero && m1.digit_width == m2.digit_width {
+                                                    m1.digit_width
+                                                } else {
+                                                    0
+                                                };
+                                                baker_enc_buf.clear();
+                                                if dc.encode_i64_with_style(vn, single_only, pad_w, &mut baker_enc_buf)
+                                                    && !baker_enc_buf.is_empty()
+                                                {
+                                                    for &tid in &baker_enc_buf {
+                                                        if cand.len() >= cap {
+                                                            break;
+                                                        }
+                                                        let bit_i = cand.len();
+                                                        cand.push(tid);
+                                                        if bit_i < 64 {
+                                                            cand_mapped_mask |= 1u64 << bit_i;
+                                                        }
+                                                    }
+                                                    cand_rm_hits += 1;
+                                                    hp += m1.tok_len;
+                                                    hp2_opt = Some(hp2 + m2.tok_len);
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let ht = self.hist[hp];
+                            if allow_rare_lit || self.tok_freq.get(&ht).copied().unwrap_or(0) >= 2 {
+                                cand.push(ht);
+                                hp += 1;
+                                if let Some(hp2) = hp2_opt {
+                                    if hp2 < hist_end && self.hist[hp2] == ht {
+                                        hp2_opt = Some(hp2 + 1);
+                                    } else {
+                                        hp2_opt = None;
+                                    }
+                                }
+                            } else {
+                                break;
                             }
                         }
                         let is_cand_dv = is_strong_ctx
@@ -2380,11 +3585,11 @@ impl SkeletonSam {
                 if best_baker.len() >= min_baker {
                     if let Some((ref sout, _)) = short_dv {
                         let slen = sout.len();
-                        let div_at_end = slen < 32
+                        let div_at_end = slen < 64
                             && ((best_baker_mapped_mask >> slen) & 1) != 0
                             && best_baker.starts_with(sout);
                         let div_merged_last = slen >= 1
-                            && slen <= 32
+                            && slen <= 64
                             && ((best_baker_mapped_mask >> (slen - 1)) & 1) != 0
                             && best_baker.starts_with(&sout[..slen - 1]);
                         if best_baker_dv && (div_at_end || div_merged_last) && best_baker.len() > slen + 2 {
@@ -2453,18 +3658,22 @@ impl SkeletonSam {
         self.probe_anchor_streak(anchor, max_k, false)
     }
 
-    pub fn probe_anchor_streak(&self, anchor: i32, max_k: usize, in_streak: bool) -> Option<(Vec<i32>, bool)> {
+    pub fn probe_anchor_streak_mlen(&self, anchor: i32, max_k: usize, in_streak: bool) -> Option<(Vec<i32>, usize, bool)> {
         if max_k < 2 {
             return None;
         }
-        let (tail, _mlen, is_dv) = self.probe_extra_streak(&[anchor], max_k - 1, 4, in_streak)?;
+        let (tail, mlen, is_dv) = self.probe_extra_streak(&[anchor], max_k - 1, 4, in_streak)?;
         if tail.is_empty() {
             return None;
         }
         let mut out = Vec::with_capacity(tail.len() + 1);
         out.push(anchor);
         out.extend_from_slice(&tail);
-        Some((out, is_dv))
+        Some((out, mlen, is_dv))
+    }
+
+    pub fn probe_anchor_streak(&self, anchor: i32, max_k: usize, in_streak: bool) -> Option<(Vec<i32>, bool)> {
+        self.probe_anchor_streak_mlen(anchor, max_k, in_streak).map(|(v, _, dv)| (v, dv))
     }
 }
 
@@ -2569,6 +3778,14 @@ mod tests {
         assert!(dv1);
         assert_eq!(d1.len(), 17);
         assert_eq!(&d1[..5], &[20, 21, 22, 23, 24]);
+        let mut sam2 = SkeletonSam::new();
+        let mut h2: Vec<i32> = (10..60).collect();
+        h2.extend_from_slice(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]);
+        sam2.feed(&h2);
+        let (d2, dv2) = sam2.probe_anchor_streak(25, 20, false).expect("len>=16 single hit should promote");
+        assert!(dv2);
+        assert_eq!(d2.len(), 20);
+        assert_eq!(&d2[..5], &[25, 26, 27, 28, 29]);
     }
 
     #[test]
@@ -2767,5 +3984,305 @@ mod tests {
         let (draft, is_dv) = sam.probe_anchor_streak(20, 20, false).expect("diff stop should match");
         assert!(is_dv);
         assert_eq!(&draft, &[20, 21, 22]);
+    }
+
+    fn test_digit_codec() -> std::sync::Arc<DigitCodec> {
+        let mut pieces = vec![String::new(); 1024];
+        for d in 0..10usize {
+            pieces[100 + d] = d.to_string();
+        }
+        pieces[110] = "-".to_string();
+        std::sync::Arc::new(build_digit_codec(&pieces))
+    }
+
+    fn enc_digits(n: i64) -> Vec<i32> {
+        let mut v = Vec::new();
+        let s = n.to_string();
+        for b in s.bytes() {
+            if b == b'-' {
+                v.push(110);
+            } else {
+                v.push(100 + (b - b'0') as i32);
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn skeleton_sam_multidigit_carry_and_step() {
+        let dc = test_digit_codec();
+        let mut multi_pieces = vec![String::new(); 256];
+        for d in 0..10usize {
+            multi_pieces[10 + d] = d.to_string();
+        }
+        multi_pieces[20] = "-".to_string();
+        multi_pieces[30] = "100".to_string();
+        multi_pieces[31] = "20".to_string();
+        let multi_dc = build_digit_codec(&multi_pieces);
+        let mut enc_out = Vec::new();
+        assert!(multi_dc.encode_i64(-10020, &mut enc_out));
+        assert_eq!(enc_out, vec![20, 30, 31]);
+
+        let mut sam = SkeletonSam::new().with_digit_codec(std::sync::Arc::clone(&dc));
+        let mut h = Vec::new();
+        for n in [18i64, 19] {
+            h.extend_from_slice(&[200, 201, 202, 203]);
+            h.extend_from_slice(&enc_digits(n));
+            h.push(204);
+        }
+        h.extend_from_slice(&[200, 201, 202]);
+        sam.feed(&h);
+        let (draft, is_dv) = sam.probe_anchor(203, 16).expect("19->20 carry should match");
+        assert!(is_dv);
+        assert_eq!(
+            &draft[..11],
+            &[203, 102, 100, 204, 200, 201, 202, 203, 102, 101, 204]
+        );
+
+        let mut sam2 = SkeletonSam::new().with_digit_codec(std::sync::Arc::clone(&dc));
+        let mut h2 = Vec::new();
+        for n in [98i64, 99] {
+            h2.extend_from_slice(&[210, 211, 212, 213]);
+            h2.extend_from_slice(&enc_digits(n));
+            h2.push(214);
+        }
+        h2.extend_from_slice(&[210, 211, 212]);
+        sam2.feed(&h2);
+        let (draft2, is_dv2) = sam2.probe_anchor(213, 18).expect("99->100 carry should match");
+        assert!(is_dv2);
+        assert_eq!(
+            &draft2[..13],
+            &[213, 101, 100, 100, 214, 210, 211, 212, 213, 101, 100, 101, 214]
+        );
+
+        let mut sam3 = SkeletonSam::new().with_digit_codec(std::sync::Arc::clone(&dc));
+        let mut h3 = Vec::new();
+        for n in [10i64, 20, 30] {
+            h3.extend_from_slice(&[220, 221, 222, 223]);
+            h3.extend_from_slice(&enc_digits(n));
+            h3.push(224);
+        }
+        h3.extend_from_slice(&[220, 221, 222]);
+        sam3.feed(&h3);
+        let (draft3, is_dv3) = sam3.probe_anchor(223, 18).expect("step +10 should match");
+        assert!(is_dv3);
+        assert_eq!(
+            &draft3[..11],
+            &[223, 104, 100, 224, 220, 221, 222, 223, 105, 100, 224]
+        );
+
+        let mut sam4 = SkeletonSam::new().with_digit_codec(std::sync::Arc::clone(&dc));
+        let mut h4 = Vec::new();
+        for n in [-2i64, -1, 0] {
+            h4.extend_from_slice(&[230, 231, 232, 233]);
+            h4.extend_from_slice(&enc_digits(n));
+            h4.push(234);
+        }
+        h4.extend_from_slice(&[230, 231, 232]);
+        sam4.feed(&h4);
+        let (draft4, is_dv4) = sam4.probe_anchor(233, 16).expect("negative-to-positive carry should match");
+        assert!(is_dv4);
+        assert_eq!(&draft4[..9], &[233, 101, 234, 230, 231, 232, 233, 102, 234]);
+
+        let mut sam5 = SkeletonSam::new().with_digit_codec(dc);
+        let mut h5 = Vec::new();
+        for n in [2i64, 1, 0] {
+            h5.extend_from_slice(&[240, 241, 242, 243]);
+            h5.extend_from_slice(&enc_digits(n));
+            h5.push(244);
+        }
+        h5.extend_from_slice(&[240, 241, 242]);
+        sam5.feed(&h5);
+        let (draft5, is_dv5) = sam5.probe_anchor(243, 16).expect("positive-to-negative should match");
+        assert!(is_dv5);
+        assert_eq!(&draft5[..11], &[243, 110, 101, 244, 240, 241, 242, 243, 110, 102, 244]);
+    }
+
+    #[test]
+    fn skeleton_sam_quadratic_json_multi_object() {
+        let dc = test_digit_codec();
+        let make_obj = |size: i64, area: i64| -> Vec<i32> {
+            let mut v = vec![300, 301, 302, 303];
+            v.extend_from_slice(&enc_digits(size));
+            v.extend_from_slice(&[304, 305, 302, 303]);
+            v.extend_from_slice(&enc_digits(area));
+            v.extend_from_slice(&[306, 304, 303]);
+            v
+        };
+
+        let mut sam = SkeletonSam::new().with_digit_codec(std::sync::Arc::clone(&dc));
+        let mut h = Vec::new();
+        h.extend_from_slice(&make_obj(12, 144));
+        h.extend_from_slice(&make_obj(13, 169));
+        h.extend_from_slice(&make_obj(14, 196));
+        sam.feed(&h);
+        let (draft, is_dv) = sam.probe_anchor(300, 64).expect("quadratic multi-object should match");
+        assert!(is_dv);
+        let mut want = Vec::new();
+        want.extend_from_slice(&make_obj(15, 225));
+        want.extend_from_slice(&make_obj(16, 256));
+        want.extend_from_slice(&make_obj(17, 289));
+        assert!(draft.len() >= want.len());
+        assert_eq!(&draft[..want.len()], &want[..]);
+
+        let (draft_tail, _ml, is_dv_tail) = sam.probe_extra(&[], 64, 4).expect("quadratic tail probe should match");
+        assert!(is_dv_tail);
+        assert!(draft_tail.len() >= want.len());
+        assert_eq!(&draft_tail[..want.len()], &want[..]);
+
+        let mut sam_w = SkeletonSam::new().with_digit_codec(std::sync::Arc::clone(&dc));
+        let mut hw = Vec::new();
+        hw.extend_from_slice(&make_obj(7, 49));
+        hw.extend_from_slice(&make_obj(8, 64));
+        hw.extend_from_slice(&make_obj(9, 81));
+        sam_w.feed(&hw);
+        let (draft_w, is_dv_w) = sam_w.probe_anchor(300, 64).expect("9/81 -> 10/100 width transition should match");
+        assert!(is_dv_w);
+        let mut want_w = Vec::new();
+        want_w.extend_from_slice(&make_obj(10, 100));
+        want_w.extend_from_slice(&make_obj(11, 121));
+        want_w.extend_from_slice(&make_obj(12, 144));
+        assert!(draft_w.len() >= want_w.len());
+        assert_eq!(&draft_w[..want_w.len()], &want_w[..]);
+
+        let mut sam_4d = SkeletonSam::new().with_digit_codec(std::sync::Arc::clone(&dc));
+        let mut h4d = Vec::new();
+        h4d.extend_from_slice(&make_obj(29, 841));
+        h4d.extend_from_slice(&make_obj(30, 900));
+        h4d.extend_from_slice(&make_obj(31, 961));
+        sam_4d.feed(&h4d);
+        let (draft_4d, is_dv_4d) = sam_4d.probe_anchor(300, 64).expect("961 -> 1024 width transition should match");
+        assert!(is_dv_4d);
+        let mut want_4d = Vec::new();
+        want_4d.extend_from_slice(&make_obj(32, 1024));
+        want_4d.extend_from_slice(&make_obj(33, 1089));
+        assert!(draft_4d.len() >= want_4d.len());
+        assert_eq!(&draft_4d[..want_4d.len()], &want_4d[..]);
+
+        let mut sam_exp = SkeletonSam::new().with_digit_codec(dc);
+        let mut hexp = Vec::new();
+        for (sz, pow2) in [(1i64, 1i64), (2, 2), (3, 4), (4, 8)] {
+            hexp.extend_from_slice(&make_obj(sz, pow2));
+        }
+        sam_exp.feed(&hexp);
+        let (draft_exp, is_dv_exp) = sam_exp.probe_anchor(300, 32).expect("exponential should stop before area");
+        assert!(is_dv_exp);
+        let mut prefix_only = vec![300, 301, 302, 303];
+        prefix_only.extend_from_slice(&enc_digits(5));
+        prefix_only.extend_from_slice(&[304, 305, 302, 303]);
+        assert_eq!(draft_exp, prefix_only);
+    }
+
+    #[test]
+    fn skeleton_sam_baker_with_numeric_increment() {
+        let dc = test_digit_codec();
+        let mut variants = vec![[TokSeq::EMPTY; VARIANT_SLOTS]; 1024];
+        let set_pair = |v: &mut Vec<VariantRow>, lo: i32, ti: i32| {
+            let mut row = [TokSeq::EMPTY; VARIANT_SLOTS];
+            row[0] = TokSeq::one(lo);
+            row[1] = TokSeq::one(ti);
+            v[lo as usize] = row;
+            v[ti as usize] = row;
+        };
+        set_pair(&mut variants, 800, 801);
+        set_pair(&mut variants, 810, 811);
+        set_pair(&mut variants, 820, 821);
+
+        let make_case = |lo: i32, ti: i32, min_v: i64, max_v: i64| -> Vec<i32> {
+            let mut v = vec![400, 401, 402, 403, lo, 403, 404, 405, 402];
+            v.extend_from_slice(&enc_digits(min_v));
+            v.extend_from_slice(&[404, 406, 402]);
+            v.extend_from_slice(&enc_digits(max_v));
+            v.extend_from_slice(&[404, 407, 402, 408, ti, 409]);
+            v.extend_from_slice(&enc_digits(min_v));
+            v.extend_from_slice(&[404]);
+            v.extend_from_slice(&enc_digits(max_v));
+            v.extend_from_slice(&[410, 411, 404]);
+            v
+        };
+
+        let mut sam = SkeletonSam::with_tables(
+            std::sync::Arc::new(Vec::new()),
+            std::sync::Arc::new(variants),
+            std::sync::Arc::new(std::collections::HashMap::new()),
+        )
+        .with_digit_codec(dc);
+
+        let mut h = Vec::new();
+        h.extend_from_slice(&make_case(800, 801, 10, 100));
+        h.extend_from_slice(&make_case(810, 811, 20, 200));
+        h.extend_from_slice(&[400, 401, 402, 403, 820, 403]);
+        sam.feed(&h);
+        let (draft, is_dv) = sam.probe_anchor(404, 48).expect("go table case should rename and increment");
+        assert!(is_dv);
+        let mut want = vec![404, 405, 402];
+        want.extend_from_slice(&enc_digits(30));
+        want.extend_from_slice(&[404, 406, 402]);
+        want.extend_from_slice(&enc_digits(300));
+        want.extend_from_slice(&[404, 407, 402, 408, 821, 409]);
+        want.extend_from_slice(&enc_digits(30));
+        want.extend_from_slice(&[404]);
+        want.extend_from_slice(&enc_digits(300));
+        want.extend_from_slice(&[410, 411, 404]);
+        assert!(draft.len() >= want.len());
+        assert_eq!(&draft[..want.len()], &want[..]);
+    }
+
+    #[test]
+    fn skeleton_sam_cold_sync_to_history_window() {
+        let dc = test_digit_codec();
+        let mut sam = SkeletonSam::new().with_digit_codec(dc);
+        let mut h: Vec<i32> = (1000..11000).collect();
+        for n in [18i64, 19] {
+            h.extend_from_slice(&[500, 501, 502, 503]);
+            h.extend_from_slice(&enc_digits(n));
+            h.push(504);
+        }
+        h.extend_from_slice(&[500, 501, 502]);
+        sam.sync_to_history(&h);
+        assert_eq!(sam.indexed_len, h.len());
+        assert_eq!(sam.hist.len(), h.len());
+        let (draft, is_dv) = sam.probe_anchor(503, 12).expect("cold sync tail should match");
+        assert!(is_dv);
+        assert_eq!(&draft[..4], &[503, 102, 100, 504]);
+        h.extend_from_slice(&[503, 102, 100, 504, 500, 501, 502]);
+        sam.sync_to_history(&h);
+        assert_eq!(sam.indexed_len, h.len());
+        let (draft2, is_dv2) = sam.probe_anchor(503, 12).expect("incremental sync should match");
+        assert!(is_dv2);
+        assert_eq!(&draft2[..4], &[503, 102, 101, 504]);
+    }
+
+    #[test]
+    fn skeleton_sam_sync_to_history_full_prompt_early_offset() {
+        let mut sam = SkeletonSam::new();
+        let mut h: Vec<i32> = (100_000..116_000).collect();
+        let needle: Vec<i32> = (70_001..70_025).collect();
+        for (i, &t) in needle.iter().enumerate() {
+            h[100 + i] = t;
+            h[300 + i] = t;
+        }
+        h.extend_from_slice(&needle[..6]);
+        sam.sync_to_history(&h);
+        assert_eq!(sam.hist.len(), h.len());
+        assert_eq!(sam.indexed_len, h.len());
+        let (draft, is_dv) = sam
+            .probe_anchor(needle[6], 16)
+            .expect("full-prompt sync should match tokens at offset 100");
+        assert!(is_dv);
+        assert_eq!(&draft[..10], &needle[6..16]);
+
+        let mut sam_single = SkeletonSam::new();
+        let mut h2: Vec<i32> = (200_000..216_000).collect();
+        let single_needle: Vec<i32> = (80_001..80_025).collect();
+        for (i, &t) in single_needle.iter().enumerate() {
+            h2[100 + i] = t;
+        }
+        h2.extend_from_slice(&single_needle[..8]);
+        sam_single.sync_to_history(&h2);
+        let (draft2, _) = sam_single
+            .probe_anchor(single_needle[8], 12)
+            .expect("single-hit early offset match should succeed");
+        assert_eq!(&draft2[..8], &single_needle[8..16]);
     }
 }

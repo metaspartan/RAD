@@ -26,6 +26,8 @@ pub struct ChatTemplateKwargs {
     #[serde(alias = "thinking")]
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<Value>,
+    #[serde(alias = "reasoning_budget")]
+    pub thinking_budget: Option<usize>,
 }
 
 pub fn check_api_key(headers: &HeaderMap, keys: &[String]) -> bool {

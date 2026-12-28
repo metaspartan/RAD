@@ -1158,6 +1158,7 @@ static cublasLtHandle_t g_lt_main = nullptr;
 static cublasLtHandle_t g_lt_aux = nullptr;
 static void* g_cublas_ws_main = nullptr;
 static void* g_cublas_ws_aux = nullptr;
+static cudaStream_t g_exl3_aux_stream = nullptr;
 
 struct Fp8StreamBufs {
     half* x_rot;
@@ -1245,8 +1246,9 @@ static Fp8StreamBufs* get_fp8_bufs(cudaStream_t stream, size_t x_elems, size_t z
 }
 
 static cublasHandle_t get_cublas_handle(cudaStream_t stream) {
-    cublasHandle_t* slot = (stream == nullptr) ? &g_cublas_main : &g_cublas_aux;
-    void** ws = (stream == nullptr) ? &g_cublas_ws_main : &g_cublas_ws_aux;
+    bool is_aux = (g_exl3_aux_stream != nullptr && stream == g_exl3_aux_stream);
+    cublasHandle_t* slot = is_aux ? &g_cublas_aux : &g_cublas_main;
+    void** ws = is_aux ? &g_cublas_ws_aux : &g_cublas_ws_main;
     if (*slot == nullptr) {
         cublasCreate(slot);
         if (*ws == nullptr && cudaMalloc(ws, 32u * 1024u * 1024u) == cudaSuccess) {
@@ -1260,8 +1262,9 @@ static cublasHandle_t get_cublas_handle(cudaStream_t stream) {
 }
 
 static cublasLtHandle_t get_lt_handle(cudaStream_t stream, void** out_ws) {
-    cublasLtHandle_t* slot = (stream == nullptr) ? &g_lt_main : &g_lt_aux;
-    void** ws = (stream == nullptr) ? &g_cublas_ws_main : &g_cublas_ws_aux;
+    bool is_aux = (g_exl3_aux_stream != nullptr && stream == g_exl3_aux_stream);
+    cublasLtHandle_t* slot = is_aux ? &g_lt_aux : &g_lt_main;
+    void** ws = is_aux ? &g_cublas_ws_aux : &g_cublas_ws_main;
     if (*slot == nullptr) {
         cublasLtCreate(slot);
     }
@@ -1405,6 +1408,10 @@ static int lt_fp8_gemm(
     }
 
 extern "C" {
+
+void rad_cuda_exl3_set_aux_stream(cudaStream_t aux_stream) {
+    g_exl3_aux_stream = aux_stream;
+}
 
 void rad_cuda_exl3_cublas_warmup(cudaStream_t stream) {
     cublasHandle_t h = get_cublas_handle(stream);

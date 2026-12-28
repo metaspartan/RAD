@@ -131,7 +131,7 @@ impl Tp2Comm {
             rad_rdma_init_dual(
                 dev0.as_ptr() as *const c_char,
                 dev1.as_ptr() as *const c_char,
-                44 * 1024 * 1024,
+                52 * 1024 * 1024,
                 &mut local_info,
             )
         };
@@ -376,7 +376,7 @@ impl Tp2Comm {
                 crate::sync_stream(std::ptr::null_mut())
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("cuda sync: {e:?}")))?;
                 let mut out = if self.rank != src_rank { vec![0u8; total_bytes] } else { Vec::new() };
-                let chunk_max = 42 * 1024 * 1024usize;
+                let chunk_max = 50 * 1024 * 1024usize;
                 let mut off = 0usize;
                 let mut used_rdma = false;
                 while off < total_bytes {
@@ -446,6 +446,118 @@ impl Tp2Comm {
             None
         } else {
             Some((s, r))
+        }
+    }
+
+    pub fn rdma_hptrs_slot(&self, slot: usize) -> Option<(*mut c_void, *mut c_void)> {
+        if self.rdma.is_null() {
+            return None;
+        }
+        let s = unsafe { rad_rdma_send_hptr_slot(self.rdma, slot as i32) };
+        let r = unsafe { rad_rdma_recv_hptr_slot(self.rdma, slot as i32) };
+        if s.is_null() || r.is_null() {
+            None
+        } else {
+            Some((s, r))
+        }
+    }
+
+    pub fn rdma_drain_slot(&self, slot: usize) {
+        if !self.rdma.is_null() {
+            unsafe {
+                rad_rdma_drain_slot(self.rdma, slot as i32);
+            }
+        }
+    }
+
+    pub fn bcast_bytes_rdma_to_dptr(
+        &mut self,
+        src_rank: usize,
+        send_data: Option<&[u8]>,
+        total_bytes: usize,
+        stream: crate::CudaStream,
+    ) -> std::io::Result<Option<*const c_void>> {
+        if self.world_size() != 2 || self.rdma.is_null() || total_bytes == 0 || total_bytes > 50 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let cslot = self.arg_seq & 1;
+        let csh = unsafe { rad_rdma_ctrl_send_hptr(self.rdma, cslot as i32) };
+        let crh = unsafe { rad_rdma_ctrl_recv_hptr(self.rdma, cslot as i32) };
+        if csh.is_null() || crh.is_null() {
+            return Ok(None);
+        }
+        let slot = 1usize;
+        let (Some((sd, rd)), Some((sh, _rh))) = (self.rdma_ptrs_slot(slot), self.rdma_hptrs_slot(slot)) else {
+            return Ok(None);
+        };
+        crate::sync_stream(stream)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("cuda sync: {e:?}")))?;
+        self.arg_seq = self.arg_seq.wrapping_add(1);
+        unsafe {
+            rad_rdma_ctrl_drain_slot(self.rdma, cslot as i32);
+        }
+        self.rdma_ctrl_exchange_slot(4, cslot)?;
+        unsafe {
+            rad_rdma_drain_slot(self.rdma, slot as i32);
+            if self.rank == src_rank {
+                let src = send_data.unwrap();
+                std::ptr::copy_nonoverlapping(src.as_ptr(), sh as *mut u8, total_bytes);
+            }
+        }
+        self.rdma_exchange_mapped_slot(total_bytes, slot)?;
+        unsafe {
+            rad_rdma_drain_slot(self.rdma, slot as i32);
+        }
+        if self.rank == src_rank {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            Ok(Some(sd as *const c_void))
+        } else {
+            Ok(Some(rd as *const c_void))
+        }
+    }
+
+    pub fn exchange_half_engram_rdma_dptr(
+        &mut self,
+        src_rank: usize,
+        peer_data: Option<&[u8]>,
+        my_data: Option<&[u8]>,
+        half_bytes: usize,
+        _stream: crate::CudaStream,
+    ) -> std::io::Result<Option<*const c_void>> {
+        if self.world_size() != 2 || self.rdma.is_null() || half_bytes == 0 || half_bytes > 50 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let slot = self.next_rs_slot();
+        let other_slot = slot ^ 1;
+        let (Some((_sd, rd)), Some((sh, _rh))) = (self.rdma_ptrs_slot(slot), self.rdma_hptrs_slot(slot)) else {
+            return Ok(None);
+        };
+        let (Some((sd_other, _rd_other)), Some((sh_other, _rh_other))) = (self.rdma_ptrs_slot(other_slot), self.rdma_hptrs_slot(other_slot)) else {
+            return Ok(None);
+        };
+        if self.rank == src_rank {
+            let peer_sl = peer_data.unwrap();
+            let mine_sl = my_data.unwrap();
+            unsafe {
+                rad_rdma_drain_slot(self.rdma, slot as i32);
+                rad_rdma_drain_slot(self.rdma, other_slot as i32);
+                std::ptr::copy_nonoverlapping(peer_sl.as_ptr(), sh as *mut u8, half_bytes);
+            }
+            let dst_other = sh_other as usize;
+            let ex_res = std::thread::scope(|s| {
+                s.spawn(move || {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(mine_sl.as_ptr(), dst_other as *mut u8, half_bytes);
+                    }
+                });
+                self.rdma_exchange_mapped_slot(half_bytes, slot)
+            });
+            ex_res?;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            Ok(Some(sd_other as *const c_void))
+        } else {
+            self.rdma_exchange_mapped_slot(half_bytes, slot)?;
+            Ok(Some(rd as *const c_void))
         }
     }
 
@@ -541,7 +653,7 @@ impl Tp2Comm {
         let peer_off = if self.rank == 0 { local_bytes } else { 0 };
         let my_dst_base = unsafe { (full_dst as *mut u8).add(my_off) };
         let same_my = (local_src as *const u8) == (my_dst_base as *const u8);
-        let max_ch = 42 * 1024 * 1024;
+        let max_ch = 50 * 1024 * 1024;
         let mut off = 0usize;
         while off < local_bytes {
             let cur_slot = self.next_rs_slot();
@@ -584,7 +696,7 @@ impl Tp2Comm {
         if total_bytes == 0 {
             return Ok(());
         }
-        let max_ch = 42 * 1024 * 1024;
+        let max_ch = 50 * 1024 * 1024;
         if total_bytes > max_ch {
             for &(local_src, full_dst, nb) in items {
                 self.rdma_allgather_bytes(local_src, full_dst, nb, 0, stream)?;

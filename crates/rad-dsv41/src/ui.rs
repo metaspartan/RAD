@@ -377,16 +377,39 @@ fn probe_remote_node(rank: usize, peer_host: &str, rdma: &str) -> NodeHwTelemetr
 pub fn spawn_hw_poller(st: Arc<ServerState>) {
     std::thread::spawn(move || {
         let mut have_sample = false;
-        let mut last_active_seen = std::time::Instant::now() - Duration::from_secs(30);
-        let mut last_probe = std::time::Instant::now() - Duration::from_secs(120);
+        let mut idle_since: Option<Instant> = None;
+        let mut last_active_seen = Instant::now() - Duration::from_secs(30);
+        let mut last_probe = Instant::now() - Duration::from_secs(120);
+        let mut prev_reqs_ok = st.metrics.requests_completed.load(Ordering::Relaxed);
+        let mut prev_gen_tot = st.metrics.generated_tokens.load(Ordering::Relaxed);
+        let mut prev_prompt_tot = st.metrics.prompt_tokens.load(Ordering::Relaxed);
         let mut cached_nodes: Vec<NodeHwTelemetry> = Vec::new();
         loop {
+            let now = Instant::now();
             let active = st.metrics.requests_active.load(Ordering::Relaxed).max(0) as u64;
-            if active > 0 {
-                last_active_seen = std::time::Instant::now();
+            let queued = st.metrics.requests_queued.load(Ordering::Relaxed).max(0) as u64;
+            let reqs_ok = st.metrics.requests_completed.load(Ordering::Relaxed);
+            let gen_now = st.metrics.generated_tokens.load(Ordering::Relaxed);
+            let prompt_now = st.metrics.prompt_tokens.load(Ordering::Relaxed);
+            let had_activity = active > 0
+                || queued > 0
+                || reqs_ok != prev_reqs_ok
+                || gen_now != prev_gen_tot
+                || prompt_now != prev_prompt_tot;
+            prev_reqs_ok = reqs_ok;
+            prev_gen_tot = gen_now;
+            prev_prompt_tot = prompt_now;
+            if had_activity {
+                last_active_seen = now;
+                idle_since = None;
+            } else if idle_since.is_none() {
+                idle_since = Some(now);
             }
-            let allow_probe = !have_sample
-                || (active == 0
+            let continuously_idle = idle_since
+                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                .unwrap_or(false);
+            let allow_probe = (!have_sample && active == 0 && queued == 0)
+                || (continuously_idle
                     && last_active_seen.elapsed() >= Duration::from_secs(10)
                     && last_probe.elapsed() >= Duration::from_secs(15));
             if allow_probe {
@@ -401,7 +424,13 @@ pub fn spawn_hw_poller(st: Arc<ServerState>) {
                 let mut nodes = vec![n0];
                 if st.world_size > 1 {
                     if let Some(ref peer) = st.peer_host {
-                        nodes.push(probe_remote_node(1, peer, &rdma));
+                        let still_idle = st.metrics.requests_active.load(Ordering::Relaxed) <= 0
+                            && st.metrics.requests_queued.load(Ordering::Relaxed) <= 0;
+                        if still_idle {
+                            nodes.push(probe_remote_node(1, peer, &rdma));
+                        } else if let Some(prev_peer) = cached_nodes.get(1) {
+                            nodes.push(prev_peer.clone());
+                        }
                     }
                 }
                 if let Ok(mut g) = st.ui_state.hw_cache.write() {
@@ -414,7 +443,7 @@ pub fn spawn_hw_poller(st: Arc<ServerState>) {
                 }
                 cached_nodes = nodes;
                 have_sample = true;
-                last_probe = std::time::Instant::now();
+                last_probe = Instant::now();
             }
             let nodes = &cached_nodes;
             let gen_tot = st.metrics.generated_tokens.load(Ordering::Relaxed);

@@ -2,6 +2,33 @@
 
 All notable changes to RAD are documented in this file.
 
+## [v0.101.0]
+
+### Added & Improved
+- **2× DGX Spark (`SM121` Blackwell) DeepSeek-V4.1-Flash TP=2 Frontier (`2.965 bpw` `JANGHT3.0`, `1,048,576` Context, Vision ON, Full 6/6 Quality & Optional Decode `--expert-top-p` Turbo)** (`crates/rad-dsv41/src/{engine,engram,mtp,multi,sched,server,ui,cuda_ops,main}.rs`, `crates/rad-http/src/lib.rs`, `crates/rad-cuda/src/{comm,lib}.rs`, `kernels/cuda/{rad_dsv41_dsa,rad_dsv41_janght,rad_dsv41_mqa_multi,rad_dsv41_ops,rad_dsv41_router,rad_exl3_prefill,rad_rdma}.cu`):
+  - **7,170+ tok/s Cold Prefill & 6/6 Exact Fidelity Pipeline (`rad_dsv41_janght.cu`, `rad_dsv41_dsa.cu`, `rad_dsv41_ops.cu`, `engine.rs`, `engram.rs`)**:
+    - Added cached cuBLASLt MXFP8 matmul selection (`cublaslt_mxfp8_matmul_cached`) with expanded `sb.x_cap = 16384 * 4096` and `slots[1]` aux prewarming, bucketed prefill MoE sort/tile (`launch_pf_sort_and_tile_bucketed`), `BM=256` tail splitting, vectorized `csa2_compress_pair_u2_f16_k`, `half2` SwiGLU, `idx_score_mma_fp8_256_k` (`STACK: 0`), `NH_BLK=4` prefill/solo sparse MQA, and `rad_cuda_set_exact_pf_mode` for block-32 MXFP8 fidelity scoring.
+    - 256-aligned `m_pad` restoring `can_split_wo_a` RDMA overlap across all encoder layers, causal-area-balanced encoder DSA sharding, extended `dec_tail_rs` through layer 35, `O_DIRECT` 4-lane `io_uring` Engram reads (`QD=4096`, `8 MB`, `RAD_ENGRAM_SCALE_DIRECT=true`), async parallel `BulkReq::Seq` hashing, and background `TableRowCache::insert_batch`.
+  - **Dense INT4 `USE_SMEM_X`, `cert_head` `USE_CPASYNC`, & Hybrid Scalar+TC MoE Decode (`rad_dsv41_janght.cu`, `rad_dsv41_router.cu`, `rad_dsv41_dsa.cu`, `rad_dsv41_mqa_multi.cu`, `engine.rs`, `multi.rs`, `sched.rs`)**:
+    - Eliminated `M = 2..48` Dense INT4 bandwidth cliffs via padded 2-stage SMEM `X` (`USE_SMEM_X`, vectorized `uint4`/`float4` loads, `STACK: 0`), upgraded `k_affine_cert_p1_s8_tc_f32` (`W_STRIDE=48`, 4 CTAs/SM, `USE_CPASYNC` across `M = 1..64`, `STACK: 0`), single-pass 512t `mhc_sinkhorn_mix_pre_rmsnorm_proj_r_f16_k<4>`, early `wq_b(q_normed_peer)` overlap on `aux_stream`, hoisted RoPE across MTP & tree verify, and sorted hybrid scalar+TC MoE decode (`RAD_MOE_HYBRID_MIN_M=8`, `tc_min_cnt = (M >= 16 ? 2 : 5)`, tapered `k_jangt_down_dbuf_w9_spark`).
+    - Implemented CUDA-graph-safe multi-user DSA candidate block pooling (`rad_cuda_idx_score_topk512_cand_multi_f16`, `P_eff` dynamic Stage-2 SMEM caching, `3.6×–4.3×` faster downstream index layers at 15.5K+ context), `NH_BLK=4` multi-user MQA (`MM_SPLIT_CAP=8192`), clean-prefix `RAD_MULTI_B2`, C4 pending-queue Engram lookahead, and compact UMA-friendly graph cache caps + Linux `malloc_trim(0)` keeping 1.1–3.6 GiB UMA headroom with zero swap thrashing.
+  - **Optional Decode-Only `--expert-top-p` (`min_k = 3`, Fused INT8 Router) & Full Reasoning Controls (`rad_dsv41_janght.cu`, `rad_dsv41_router.cu`, `engine.rs`, `server.rs`, `sched.rs`, `rad-http/src/lib.rs`)**:
+    - Enabled `--expert-top-p <f32>` on JANGHT3.0 decode (`M <= 48`, default `1.0` = 100% unpruned 6/6 Quality mode) fused directly into `k_moe_router_tc_i8_fused_topk` (`STACK: 0`, zero extra kernel launches, configurable `RAD_EXPERT_TOPP_MIN_K` default `3`, NaN-safe pruned-slot guards across prep/combine kernels) while keeping prefill (`M > 48`), fidelity (`scoring_exact_mode`), and DSpark MTP 100% 6/6 exact.
+    - Added full DeepSeek-V4.1-Flash reasoning controls (`chat_template_kwargs.enable_thinking`, `reasoning_effort` presets & numeric `1..100`, `thinking_budget` token cap, and `usage.completion_tokens_details.reasoning_tokens`).
+  - **General Lossless Multi-Token Numeric & 2nd-Order Finite-Difference `SkeletonSam` (`mtp.rs`, `engine.rs`)**:
+    - Added tokenizer-derived `DigitCodec` and multi-occurrence lock-stepped template cursors supporting arbitrary-width carry, Order-1 arithmetic steps, Order-2 quadratic finite differences (`Δ²y = const`), full-prompt `sync_to_history` (`65,536` token window), warm Platt priors (`0.55`), and standalone SAM Table-0 Engram pre-warming.
+  - **Verified on 2× DGX Spark (`SM121`, `DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0`, exact `2.965 bpw`, `1,048,576` ctx, Vision ON, zero custom env vars)**:
+    - **Cold Prefill (100% 6/6 exact)**: `8K = 5,375–5,388 tok/s`, `32K = 6,941–6,983 tok/s`, `64K = 7,152–7,173 tok/s` (peak `7,180`), `131K = 7,093–7,124 tok/s`, `262K = 6,816–6,838 tok/s` (warm replay up to `6.87M tok/s`)
+    - **Fidelity (100% 6/6 exact)**: `short = 1.3153–1.3158`, `long_32k = 0.5666–0.5673` (`0` non-finite)
+    - **2-Hop Needles (16K–128K)**: `24/24` (`100.0%`)
+    - **Concurrency**: `C4 = 147.7` / `C8 = 217.6 tok/s` (6/6 unpruned); `C4 = 164.7–181.9` / `C8 = 250.6–252.0 tok/s` (Turbo `--expert-top-p`)
+    - **Staggered C4 (`4 × 15.5K`)**: `26.17s` wall (6/6 unpruned); `22.94–24.62s` wall, `1.53–1.55s` max visible gap (Turbo `--expert-top-p`)
+    - **Decode**: `79.0–85.0` code / `59.2–63.7` prose / `143.0–195.8` structured tok/s (Turbo `--expert-top-p`, `15/15` gates)
+
+### Fixed
+- **Idle HW Poller Grace Window (`crates/rad-dsv41/src/ui.rs`)**: Added a 2.0-second continuous idle grace period and activity delta check before `spawn_hw_poller` runs `nvidia-smi` or peer `ssh`, eliminating inter-round driver lock contention.
+- **Platt Cross-Prompt Reset & Slot Spec Seeding (`crates/rad-dsv41/src/{engine,multi,sched}.rs`)**: Fixed cross-prompt `platt_apg`/`platt_bpg` state leaks and seeded `slot_spec` with warm blended priors instead of cold zeroes on fresh requests.
+
 ## [v0.100.0]
 
 ### Added & Improved

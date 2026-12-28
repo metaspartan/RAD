@@ -328,9 +328,11 @@ fn worker_loop(eng: &mut Dsv41Engine, comm: &mut Tp2Comm) -> Result<()> {
                 eng.hfd_reset_slot(hargs[0] as usize);
             }
             24 => {
-                let mut hargs = [0u32; 4];
-                comm.broadcast_u32_array(&mut hargs)?;
-                eng.hfd_update_miss(hargs[0] as usize, hargs[1] as i32, hargs[2] as i32, hargs[3] as i32);
+                let mut flat = Vec::new();
+                comm.broadcast_i32_vec(&mut flat)?;
+                for ch in flat.chunks_exact(4) {
+                    eng.hfd_update_miss(ch[0] as usize, ch[1], ch[2], ch[3]);
+                }
             }
             25 => {
                 let mut flat = Vec::new();
@@ -374,6 +376,17 @@ fn worker_loop(eng: &mut Dsv41Engine, comm: &mut Tp2Comm) -> Result<()> {
                 let mut vals = Vec::new();
                 comm.broadcast_i32_vec(&mut vals)?;
                 eng.apply_tune_sync(&vals);
+            }
+            32 => {
+                let mut seq = Vec::new();
+                comm.broadcast_i32_vec(&mut seq)?;
+                eng.start_inflight_engram_chunk(&seq);
+            }
+            33 => {
+                eng.clear_inflight_engram();
+            }
+            34 => {
+                eng.activate_inflight_engram();
             }
             99 => break,
             _ => {}
@@ -690,6 +703,7 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
         cli.enable_mtp,
     )?;
     let n_layers = eng.layers.len();
+    trim_heap();
     println!(
         "rad-dsv41 serve ready in {:.2}s (rank={}/{}, layers={}, ctx={}, port={})",
         t_load.elapsed().as_secs_f64(),
@@ -835,7 +849,35 @@ fn run_serve(cli: &Cli, mut comm: Tp2Comm) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn mallopt(param: i32, value: i32) -> i32;
+    fn malloc_trim(pad: usize) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+fn configure_allocator() {
+    unsafe {
+        mallopt(-8, 2);
+        mallopt(-3, 256 * 1024);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_allocator() {}
+
+#[cfg(target_os = "linux")]
+fn trim_heap() {
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn trim_heap() {}
+
 fn main() -> Result<()> {
+    configure_allocator();
     let cli = Cli::parse();
     if let Some(etp) = cli.expert_top_p {
         std::env::set_var("RAD_DSV41_EXPERT_TOPP", format!("{etp}"));

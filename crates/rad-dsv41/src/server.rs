@@ -54,6 +54,7 @@ pub struct ServeJob {
     pub prediction: Option<String>,
     pub max_tokens: usize,
     pub enable_thinking: bool,
+    pub thinking_budget: Option<usize>,
     pub ignore_eos: bool,
     pub cache_salt: Option<String>,
     pub want_prompt_logprobs: bool,
@@ -84,6 +85,8 @@ pub struct ChatReq {
     pub stream_options: Option<StreamOptions>,
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<Value>,
+    #[serde(alias = "reasoning_budget")]
+    pub thinking_budget: Option<usize>,
     pub chat_template_kwargs: Option<ChatTemplateKwargs>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
@@ -1058,6 +1061,9 @@ async fn chat_completions_inner(
             None
         }
     });
+    let thinking_budget = req
+        .thinking_budget
+        .or_else(|| req.chat_template_kwargs.as_ref().and_then(|k| k.thinking_budget));
     let ignore_eos = req.ignore_eos.unwrap_or(false);
     let cache_salt = req.cache_salt;
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1072,6 +1078,7 @@ async fn chat_completions_inner(
             prediction,
             max_tokens,
             enable_thinking,
+            thinking_budget,
             ignore_eos,
             cache_salt,
             want_prompt_logprobs: false,
@@ -1267,6 +1274,11 @@ async fn chat_completions_inner(
     if !tool_calls.is_empty() {
         finish_reason = "tool_calls";
     }
+    let reasoning_tokens = reasoning
+        .as_deref()
+        .and_then(|r| st.tokenizer.encode(r, false).ok())
+        .map(|e| e.len())
+        .unwrap_or(0usize);
     let mut msg = json!({"role": "assistant", "content": content});
     if let Some(rc) = reasoning {
         msg["reasoning_content"] = json!(rc);
@@ -1288,7 +1300,13 @@ async fn chat_completions_inner(
             "prompt_tokens": prompt_n,
             "completion_tokens": pred_n,
             "total_tokens": prompt_n + pred_n,
-            "prompt_tokens_details": {"cached_tokens": cached_n}
+            "prompt_tokens_details": {"cached_tokens": cached_n},
+            "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}
+        },
+        "rad": {
+            "enable_thinking": enable_thinking,
+            "reasoning_effort": reasoning_effort,
+            "thinking_budget": thinking_budget
         }
     }))
     .into_response()
@@ -1379,6 +1397,7 @@ pub(crate) async fn completions(
             prediction: None,
             max_tokens,
             enable_thinking: false,
+            thinking_budget: None,
             ignore_eos,
             cache_salt: req.cache_salt,
             want_prompt_logprobs,

@@ -801,6 +801,90 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_mqa_attn_sink_sparse_multi_f16(
+        q: *const c_void,
+        k_cache: *const c_void,
+        comp_kv: *const c_void,
+        topk_idx: *const i32,
+        attn_sink: *const f32,
+        out: *mut c_void,
+        m: i32,
+        n_heads: i32,
+        d_slot_base: *const i32,
+        d_pos: *const i32,
+        slot_ctx: i32,
+        raw_ring: i32,
+        sliding_window: i32,
+        comp_ratio: i32,
+        topk: i32,
+        scale: f32,
+        rope_dim: i32,
+        rope_theta: f32,
+        rope_orig: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_idx_gather_comp_multi_f16(
+        comp_kv: *const c_void,
+        out_tmp: *mut c_void,
+        d_bases: *const i32,
+        d_pos: *const i32,
+        m: i32,
+        comp_ratio: i32,
+        slot_ctx: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_idx_k_norm_rope_scatter_multi_f16(
+        k_in: *const c_void,
+        norm_w: *const c_void,
+        k_cache: *mut c_void,
+        d_bases: *const i32,
+        d_pos: *const i32,
+        m: i32,
+        comp_ratio: i32,
+        slot_ctx: i32,
+        rope_dim: i32,
+        theta: f32,
+        orig_len: i32,
+        eps: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_idx_score_topk512_multi_f16(
+        q_idx: *const c_void,
+        k_cache: *const c_void,
+        w_idx: *const c_void,
+        scores_scratch: *mut c_void,
+        topk_out: *mut c_void,
+        d_bases: *const i32,
+        d_pos: *const i32,
+        m: i32,
+        slot_ctx: i32,
+        comp_ratio: i32,
+        topk: i32,
+        stream: CudaStream,
+    );
+
+    #[allow(dead_code)]
+    pub fn rad_cuda_idx_score_topk512_cand_multi_f16(
+        q_idx: *const c_void,
+        k_cache: *const c_void,
+        w_idx: *const f32,
+        scores_scratch: *mut f32,
+        topk_out: *mut i32,
+        cand_blks: *mut i32,
+        d_bases: *const i32,
+        d_pos: *const i32,
+        m: i32,
+        slot_ctx: i32,
+        comp_ratio: i32,
+        topk: i32,
+        cand_mode: i32,
+        cand_topk: i32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_gather_rows_f16(
         src: *const c_void,
         dst: *mut c_void,
@@ -2207,6 +2291,19 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn rad_cuda_janght_precompute_rope_cs(
+        m: i32,
+        start_pos: i32,
+        d_start_pos: *const i32,
+        d_pos: *const i32,
+        rope_dim: i32,
+        rope_theta: f32,
+        rope_orig: i32,
+        rope_sign: f32,
+        slot_idx: i32,
+        stream: CudaStream,
+    );
+
     pub fn rad_cuda_janght_wq_b_rope_prequant_i8_f16(
         w_i4: *const c_void,
         s_i4: *const c_void,
@@ -2423,6 +2520,89 @@ extern "C" {
         k_a: i32,
         n_a: i32,
         n_b: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_quant_f16_to_i8_blk32(
+        src_f16: *const c_void,
+        dst_blk32: *mut c_void,
+        n_elems: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_dequant_i8_blk32_to_f16(
+        src_blk32: *const c_void,
+        dst_f16: *mut c_void,
+        n_elems: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_moe_combine_rows_f16(
+        moe_outs_f16: *const c_void,
+        inv_sorted_pos: *const i32,
+        topk_wts: *const f32,
+        shared_out_f16: *const c_void,
+        y_out_f16: *mut c_void,
+        row_off: i32,
+        m_rows: i32,
+        k: i32,
+        topk: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_moe_combine_i8_blk32_rows(
+        moe_outs_f16: *const c_void,
+        inv_sorted_pos: *const i32,
+        topk_wts: *const f32,
+        shared_out_f16: *const c_void,
+        dst_i8_blk32: *mut c_void,
+        row_off: i32,
+        m_rows: i32,
+        k: i32,
+        topk: i32,
+        stream: CudaStream,
+    );
+
+    #[allow(dead_code)]
+    pub fn rad_cuda_janght_mxfp8_gemm_prequant_i8_rowoff_f16(
+        w_i4: *const c_void,
+        s_i4: *const c_void,
+        r_i4: *const c_void,
+        gate_in: *const c_void,
+        y_f16: *mut c_void,
+        row_off: i32,
+        m: i32,
+        k: i32,
+        n: i32,
+        add_to_y: i32,
+        swiglu_lim: f32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_mxfp8_batched_group_prequant_slice_f16(
+        x_fp8_and_sc: *const c_void,
+        w_fp8_arr: *const *const c_void,
+        w_sc_swz_arr: *const *const c_void,
+        y_f16: *mut c_void,
+        m_tot: i32,
+        row_off: i32,
+        m_sub: i32,
+        g: i32,
+        k: i32,
+        n: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_set_exact_pf_mode(enabled: i32);
+
+    pub fn rad_cuda_janght_mxfp8_gemm_reuse_slot0_f16(
+        w_fp8: *const c_void,
+        w_sc_swz: *const c_void,
+        y_f16: *mut c_void,
+        m: i32,
+        k: i32,
+        n: i32,
+        add_to_y: i32,
         stream: CudaStream,
     );
 }

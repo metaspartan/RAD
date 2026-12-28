@@ -4,6 +4,11 @@ pub mod comm;
 
 include!(concat!(env!("OUT_DIR"), "/cuda_ffi.rs"));
 
+extern "C" {
+    pub fn cudaDeviceGetStreamPriorityRange(least: *mut i32, greatest: *mut i32) -> CudaError;
+    pub fn cudaStreamCreateWithPriority(s: *mut CudaStream, flags: u32, priority: i32) -> CudaError;
+}
+
 #[derive(Debug)]
 pub struct CudaFail(pub CudaError);
 
@@ -208,7 +213,24 @@ unsafe impl Sync for CudaAuxStream {}
 impl CudaAuxStream {
     pub fn new() -> Result<Self, CudaError> {
         let mut stream = std::ptr::null_mut();
-        let rc = unsafe { cudaStreamCreateWithFlags(&mut stream, CUDA_STREAM_NON_BLOCKING) };
+        let hi_prio = std::env::var("RAD_AUX_HI_PRIO").map(|v| v == "1").unwrap_or(false);
+        let rc = if hi_prio {
+            let mut lo: i32 = 0;
+            let mut hi: i32 = 0;
+            let prc = unsafe { cudaDeviceGetStreamPriorityRange(&mut lo, &mut hi) };
+            if prc == CUDA_SUCCESS && hi != lo {
+                let r = unsafe { cudaStreamCreateWithPriority(&mut stream, CUDA_STREAM_NON_BLOCKING, hi) };
+                if r == CUDA_SUCCESS {
+                    r
+                } else {
+                    unsafe { cudaStreamCreateWithFlags(&mut stream, CUDA_STREAM_NON_BLOCKING) }
+                }
+            } else {
+                unsafe { cudaStreamCreateWithFlags(&mut stream, CUDA_STREAM_NON_BLOCKING) }
+            }
+        } else {
+            unsafe { cudaStreamCreateWithFlags(&mut stream, CUDA_STREAM_NON_BLOCKING) }
+        };
         if rc != CUDA_SUCCESS {
             return Err(rc);
         }

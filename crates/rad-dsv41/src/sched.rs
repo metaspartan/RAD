@@ -37,10 +37,128 @@ struct InflightPrefill {
     base: usize,
     ctx_limit: usize,
     lcp: usize,
-    next_idx: usize,
+    plan: Vec<(usize, usize, u8)>,
+    plan_idx: usize,
     dsa_valid: bool,
     req_seed: u64,
     t_pre: Instant,
+}
+
+fn trigger_inflight_engram(eng: &mut Dsv41Engine, comm: &mut Tp2Comm, p_ids: &[i32], abs_start: usize, len: usize) {
+    if eng.engram_layers.is_empty() || len == 0 {
+        return;
+    }
+    let mut seq = Vec::with_capacity(3 + len);
+    for k in 0..3 {
+        let back = 3 - k;
+        let tok = if abs_start >= back { p_ids[abs_start - back] } else { -1 };
+        seq.push(tok);
+    }
+    seq.extend_from_slice(&p_ids[abs_start..abs_start + len]);
+    if eng.engram_host_rank == 0 {
+        eng.start_inflight_engram_chunk(&seq);
+    } else {
+        let _ = comm.broadcast_cmd_i32_vec(32u32, &seq);
+    }
+}
+
+fn clear_inflight_engram_synced(eng: &mut Dsv41Engine, comm: &mut Tp2Comm) {
+    if eng.engram_layers.is_empty() {
+        return;
+    }
+    if eng.engram_host_rank == 0 {
+        eng.clear_inflight_engram();
+    } else {
+        let mut c33 = 33u32;
+        let _ = comm.broadcast_u32(&mut c33);
+    }
+}
+
+fn activate_inflight_engram_synced(eng: &mut Dsv41Engine, comm: &mut Tp2Comm) {
+    if eng.engram_layers.is_empty() {
+        return;
+    }
+    if eng.engram_host_rank == 0 {
+        eng.activate_inflight_engram();
+    } else {
+        let mut c34 = 34u32;
+        let _ = comm.broadcast_u32(&mut c34);
+    }
+}
+
+fn prefetch_pending_front_engram(
+    eng: &mut Dsv41Engine,
+    comm: &mut Tp2Comm,
+    pending: &mut VecDeque<PreparedJob>,
+    active: &[ActiveReq<'_>],
+    extra_busy_slot: Option<usize>,
+    slot_caches: &[SlotCache],
+    max_slots: usize,
+    slot_ctx: usize,
+    sw_ring: usize,
+    sliding_window: usize,
+    interleave_enc_chunk: usize,
+    interleave_dec_chunk: usize,
+    prefetched_pending_engram: &mut bool,
+) {
+    if eng.engram_layers.is_empty() || pending.is_empty() || *prefetched_pending_engram {
+        return;
+    }
+    let mut busy = vec![false; max_slots];
+    for r in active {
+        let spans = if r.exclusive {
+            ((r.pos + 256) / slot_ctx).max(1).min(max_slots)
+        } else {
+            1
+        };
+        for s in r.slot..(r.slot + spans).min(max_slots) {
+            busy[s] = true;
+        }
+    }
+    if let Some(es) = extra_busy_slot {
+        if es < max_slots {
+            busy[es] = true;
+        }
+    }
+    let free_slots = busy.iter().filter(|&&b| !b).count();
+    if free_slots == 0 {
+        return;
+    }
+    if let Some(front) = pending.front_mut() {
+        let need_exc = front.p_ids.len() + 64 >= slot_ctx || max_slots == 1;
+        if !front.job.tx.is_closed()
+            && !front.job.want_prompt_logprobs
+            && front.vis_spans.is_empty()
+            && !need_exc
+            && front.prefetched_engram.is_none()
+        {
+            if let Some(chosen) = pick_slot_for_job(front, &busy, slot_caches, false, sw_ring, sliding_window) {
+                let raw_lcp = compute_lcp(
+                    &slot_caches[chosen].seq,
+                    &slot_caches[chosen].img_sigs,
+                    slot_caches[chosen].cache_salt.as_deref(),
+                    &front.p_ids,
+                    &front.img_sigs,
+                    front.job.cache_salt.as_deref(),
+                );
+                let mut lcp0 = valid_ring_lcp(raw_lcp, slot_caches[chosen].seq.len(), sw_ring, sliding_window)
+                    .min(slot_ctx.saturating_sub(2));
+                if lcp0 > 0 && !slot_caches[chosen].dsa_valid && front.p_ids.len() >= LONG_SLOT_THRESHOLD && lcp0 < LONG_SLOT_THRESHOLD {
+                    lcp0 = 0;
+                }
+                let rem0 = front.p_ids.len().saturating_sub(lcp0);
+                if rem0 > 1024 {
+                    let eff_enc = interleave_enc_chunk.min(eng.prefill_chunk_sizes(comm.rdma_ptrs().is_some()).0.max(1024)) & !63usize;
+                    let plan0 = crate::engine::prefill_chunk_plan(rem0, eff_enc.max(1024), interleave_dec_chunk);
+                    if let Some(&(cs0, cl0, _)) = plan0.first() {
+                        trigger_inflight_engram(eng, comm, &front.p_ids, lcp0 + cs0, cl0);
+                        front.prefetched_engram = Some((lcp0 + cs0, cl0));
+                        *prefetched_pending_engram = true;
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct PreparedJob {
@@ -50,6 +168,7 @@ struct PreparedJob {
     vis_spans: Vec<(usize, usize, usize)>,
     img_sigs: Vec<(usize, usize, u64)>,
     vis_bytes: Vec<u8>,
+    prefetched_engram: Option<(usize, usize)>,
 }
 
 struct ActiveReq<'a> {
@@ -258,6 +377,7 @@ fn prepare_job(job: ServeJob, tok: &Tokenizer, tok_cache: &mut TokPrefixCache, e
         vis_spans,
         img_sigs,
         vis_bytes,
+        prefetched_engram: None,
     })
 }
 
@@ -508,6 +628,24 @@ fn build_active_req<'a>(
     (req, done_reason)
 }
 
+fn seed_slot_spec(eng: &mut Dsv41Engine, slot: usize) {
+    if slot < eng.slot_spec.len() {
+        let mut st = crate::engine::SlotSpecState::default();
+        st.platt_a0 = 0.50f32 * eng.global_platt_a0 + 0.50f32 * 1.0f32;
+        st.platt_b0 = 0.50f32 * eng.global_platt_b0 + 0.50f32 * 0.55f32;
+        st.platt_a1 = 0.50f32 * eng.global_platt_a1 + 0.50f32 * 1.0f32;
+        st.platt_b1 = 0.50f32 * eng.global_platt_b1 + 0.50f32 * 0.55f32;
+        st.platt_apg = 0.50f32 * eng.global_platt_apg + 0.50f32 * 1.0f32;
+        st.platt_bpg = 0.50f32 * eng.global_platt_bpg + 0.50f32 * 1.65f32;
+        st.platt_ab2 = 0.50f32 * eng.global_platt_ab2 + 0.50f32 * 1.0f32;
+        st.platt_bb2 = 0.50f32 * eng.global_platt_bb2 + 0.50f32 * 1.50f32;
+        st.conf_bias = st.platt_b0;
+        st.conf_bias_pg = st.platt_bpg;
+        st.conf_bias_b2 = st.platt_bb2;
+        eng.slot_spec[slot] = st;
+    }
+}
+
 pub fn run_scheduler_loop(
     mut eng: Dsv41Engine,
     mut comm: Tp2Comm,
@@ -515,6 +653,10 @@ pub fn run_scheduler_loop(
     metrics: Arc<RadMetrics>,
     mut job_rx: mpsc::UnboundedReceiver<ServeJob>,
 ) {
+    let digit_codec = Arc::clone(&eng.digit_codec);
+    for sam in &mut eng.slot_sams {
+        sam.set_digit_codec(Arc::clone(&digit_codec));
+    }
     let eos = eng.cfg.eos_token_id;
     let sw_ring = crate::engine::SW_DEC_SLOT_RING;
     let sliding_window = eng.cfg.text_config.sliding_window.max(2048).min(sw_ring);
@@ -530,16 +672,26 @@ pub fn run_scheduler_loop(
     };
     let max_slots = (eng.max_ctx / slot_ctx).clamp(1, crate::engine::MAX_KV_SLOTS);
     let disable_multi_mtp = std::env::var("RAD_NO_MULTI_MTP").map(|v| v == "1").unwrap_or(false);
-    let interleave_chunk = std::env::var("RAD_PREFILL_INTERLEAVE")
+    let interleave_enc_cap = eng.prefill_chunk_sizes(comm.rdma_ptrs().is_some()).0.max(1024);
+    let interleave_enc_chunk = std::env::var("RAD_INTERLEAVE_ENC_CHUNK")
+        .or_else(|_| std::env::var("RAD_PREFILL_INTERLEAVE_ENC"))
+        .or_else(|_| std::env::var("RAD_PREFILL_INTERLEAVE"))
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1024)
-        .clamp(256, MAX_DEC_PREFILL);
+        .unwrap_or(9728)
+        .clamp(1024, interleave_enc_cap)
+        & !63usize;
+    let interleave_dec_chunk = std::env::var("RAD_PREFILL_INTERLEAVE_DEC")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(2560)
+        .clamp(512, MAX_DEC_PREFILL);
     let mut slot_caches: Vec<SlotCache> = (0..max_slots).map(|_| SlotCache::new()).collect();
     let mut tok_cache = TokPrefixCache::new();
     let mut pending: VecDeque<PreparedJob> = VecDeque::new();
     let mut active: Vec<ActiveReq<'_>> = Vec::new();
     let mut inflight: Option<InflightPrefill> = None;
+    let mut prefetched_pending_engram = false;
     let mut tick = 0u64;
     let mut applied_tune_gen = crate::engine::tune_gen();
 
@@ -603,24 +755,58 @@ pub fn run_scheduler_loop(
 
         if let Some(mut ip) = inflight.take() {
             if ip.pj.job.tx.is_closed() {
+                clear_inflight_engram_synced(&mut eng, &mut comm);
                 slot_caches[ip.slot].seq.clear();
                 slot_caches[ip.slot].img_sigs.clear();
                 slot_caches[ip.slot].cache_salt = None;
                 slot_caches[ip.slot].dsa_valid = false;
                 metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
             } else {
-                let n = ip.pj.p_ids.len();
-                let chunk_end = (ip.next_idx + interleave_chunk).min(n);
-                let chunk = &ip.pj.p_ids[ip.next_idx..chunk_end];
-                let is_last = chunk_end >= n;
+                let (cs, cl, mode) = ip.plan[ip.plan_idx];
+                let abs_start = ip.lcp + cs;
+                let chunk = &ip.pj.p_ids[abs_start..abs_start + cl];
+                let is_last = ip.plan_idx + 1 >= ip.plan.len();
                 let _ = eng.set_kv_slot_synced_dsa(ip.base, ip.ctx_limit, ip.dsa_valid, &mut comm);
-                let _ = eng.set_pos_synced(ip.next_idx, 0, &mut comm);
+                let _ = eng.set_pos_synced_preserve(abs_start, 0, !active.is_empty(), &mut comm);
+                if ip.plan_idx == 0 && ip.lcp > 0 {
+                    let _ = eng.reset_only_slot_spec_state_synced(ip.slot, !active.is_empty(), &mut comm);
+                }
                 if !eng.engram_layers.is_empty() {
                     eng.tok_history.clear();
-                    eng.tok_history.extend_from_slice(&ip.pj.p_ids[..ip.next_idx]);
+                    eng.tok_history.extend_from_slice(&ip.pj.p_ids[..abs_start]);
+                }
+                activate_inflight_engram_synced(&mut eng, &mut comm);
+                if !is_last {
+                    let (ncs, ncl, _) = ip.plan[ip.plan_idx + 1];
+                    trigger_inflight_engram(&mut eng, &mut comm, &ip.pj.p_ids, ip.lcp + ncs, ncl);
+                } else {
+                    prefetch_pending_front_engram(
+                        &mut eng,
+                        &mut comm,
+                        &mut pending,
+                        &active,
+                        Some(ip.slot),
+                        &slot_caches,
+                        max_slots,
+                        slot_ctx,
+                        sw_ring,
+                        sliding_window,
+                        interleave_enc_chunk,
+                        interleave_dec_chunk,
+                        &mut prefetched_pending_engram,
+                    );
                 }
                 if is_last {
-                    let pre_res = eng.prefill_tokens_sampled(chunk, &ip.pj.job.sampling, ip.req_seed, &mut comm);
+                    let pre_res = if ip.pj.job.sampling.needs_sampling() {
+                        comm.broadcast_cmd_i32_vec(14u32, chunk)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|_| eng.step_batch_last_topk(chunk, &mut comm))
+                            .map(|cands| crate::engine::sample_from_candidates(&cands, &[], None, &ip.pj.job.sampling, ip.req_seed))
+                    } else {
+                        comm.broadcast_cmd_i32_vec(6u32, chunk)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|_| eng.step_batch_last(chunk, &mut comm))
+                    };
                     match pre_res {
                         Ok(first_tok) => {
                             metrics.ttft_us_sum.fetch_add(ip.t_pre.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -657,6 +843,18 @@ pub fn run_scheduler_loop(
                             }
                         }
                         Err(e) => {
+                            clear_inflight_engram_synced(&mut eng, &mut comm);
+                            eng.pending_engram.clear();
+                            if eng.engram_host_rank != 0 {
+                                let mut c19 = 19u32;
+                                let _ = comm.broadcast_u32(&mut c19);
+                            }
+                            if prefetched_pending_engram {
+                                prefetched_pending_engram = false;
+                                for p in &mut pending {
+                                    p.prefetched_engram = None;
+                                }
+                            }
                             slot_caches[ip.slot].seq.clear();
                             slot_caches[ip.slot].img_sigs.clear();
                             slot_caches[ip.slot].cache_salt = None;
@@ -666,19 +864,35 @@ pub fn run_scheduler_loop(
                         }
                     }
                 } else {
-                    let sw = 2560usize;
-                    let need_mtp = n.saturating_sub(chunk_end) < sw;
-                    let cmd = if need_mtp { 1u32 } else { 7u32 };
-                    let step_res = comm
-                        .broadcast_cmd_i32_vec(cmd, chunk)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|_| eng.step_batch_no_head(chunk, &mut comm, need_mtp));
+                    let step_res = if mode == 2 {
+                        comm.broadcast_cmd_i32_vec(26u32, chunk)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|_| eng.step_batch_no_head_shrink(chunk, &mut comm))
+                    } else {
+                        let need_mtp = mode == 0;
+                        let cmd = if need_mtp { 1u32 } else { 7u32 };
+                        comm.broadcast_cmd_i32_vec(cmd, chunk)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|_| eng.step_batch_no_head(chunk, &mut comm, need_mtp))
+                    };
                     match step_res {
                         Ok(()) => {
-                            ip.next_idx = chunk_end;
+                            ip.plan_idx += 1;
                             inflight = Some(ip);
                         }
                         Err(e) => {
+                            clear_inflight_engram_synced(&mut eng, &mut comm);
+                            eng.pending_engram.clear();
+                            if eng.engram_host_rank != 0 {
+                                let mut c19 = 19u32;
+                                let _ = comm.broadcast_u32(&mut c19);
+                            }
+                            if prefetched_pending_engram {
+                                prefetched_pending_engram = false;
+                                for p in &mut pending {
+                                    p.prefetched_engram = None;
+                                }
+                            }
                             slot_caches[ip.slot].seq.clear();
                             slot_caches[ip.slot].img_sigs.clear();
                             slot_caches[ip.slot].cache_salt = None;
@@ -691,6 +905,7 @@ pub fn run_scheduler_loop(
             }
         }
 
+        let mut yielded_for_decode = false;
         while !pending.is_empty() && inflight.is_none() {
             if pending.front().map(|p| p.job.want_prompt_logprobs).unwrap_or(false) {
                 if !active.is_empty() {
@@ -750,10 +965,14 @@ pub fn run_scheduler_loop(
                 break;
             }
 
-            if !need_exclusive && pending.len() >= 2 && free_slots >= 2 && active.is_empty() {
+            if !need_exclusive && pending.len() >= 2 && free_slots >= 2 {
                 let mut batch: Vec<(PreparedJob, usize, usize, usize)> = Vec::new();
                 let mut total_toks = 0usize;
-                let max_pack_toks = 4096usize.min(SW_DEC_SLOT_RING.saturating_sub(256));
+                let max_pack_toks = if active.is_empty() {
+                    4096usize.min(SW_DEC_SLOT_RING.saturating_sub(256))
+                } else {
+                    2048usize.min(SW_DEC_SLOT_RING.saturating_sub(256))
+                };
                 while let Some(front) = pending.front() {
                     if batch.len() >= free_slots
                         || front.job.want_prompt_logprobs
@@ -773,9 +992,15 @@ pub fn run_scheduler_loop(
                         &front.img_sigs,
                         front.job.cache_salt.as_deref(),
                     );
-                    let lcp = valid_ring_lcp(raw_lcp, slot_caches[chosen].seq.len(), sw_ring, sliding_window)
+                    let mut lcp = valid_ring_lcp(raw_lcp, slot_caches[chosen].seq.len(), sw_ring, sliding_window)
                         .min(slot_ctx.saturating_sub(2));
+                    if lcp > 0 && !slot_caches[chosen].dsa_valid {
+                        lcp = 0;
+                    }
                     let rem = front.p_ids.len().saturating_sub(lcp).max(1);
+                    if !active.is_empty() && rem > 1024 {
+                        break;
+                    }
                     if !batch.is_empty() && total_toks + rem > max_pack_toks {
                         break;
                     }
@@ -817,9 +1042,19 @@ pub fn run_scheduler_loop(
                         last_idx.push((flat_toks.len() - 1) as i32);
                     }
                     if active.is_empty() {
-                        eng.conf_bias = 0.30f32;
+                        eng.conf_bias = eng.global_conf_bias * 0.90f32 + 0.65f32 * 0.10f32;
+                        eng.conf_bias_pg = 1.65f32;
+                        eng.conf_bias_b2 = 1.50f32;
+                    }
+                    if prefetched_pending_engram {
+                        clear_inflight_engram_synced(&mut eng, &mut comm);
+                        prefetched_pending_engram = false;
+                        for p in &mut pending {
+                            p.prefetched_engram = None;
+                        }
                     }
                     for (_, chosen, _, lcp) in &batch {
+                        seed_slot_spec(&mut eng, *chosen);
                         if *lcp == 0 {
                             let _ = comm.broadcast_cmd_u32s(23u32, &[*chosen as u32]);
                             eng.hfd_reset_slot(*chosen);
@@ -852,7 +1087,7 @@ pub fn run_scheduler_loop(
                                     first_toks[u],
                                     false,
                                     has_mtp,
-                                    false,
+                                    true,
                                     req_seed,
                                     eos,
                                     think_close_id,
@@ -891,6 +1126,13 @@ pub fn run_scheduler_loop(
 
             let pj = pending.pop_front().unwrap();
             if pj.job.tx.is_closed() {
+                if pj.prefetched_engram.is_some() && prefetched_pending_engram {
+                    clear_inflight_engram_synced(&mut eng, &mut comm);
+                    prefetched_pending_engram = false;
+                    for p in &mut pending {
+                        p.prefetched_engram = None;
+                    }
+                }
                 continue;
             }
             let solo_start = active.is_empty() && pending.is_empty();
@@ -930,28 +1172,58 @@ pub fn run_scheduler_loop(
                 metrics.cached_prompt_tokens.fetch_add(lcp as u64, Ordering::Relaxed);
             }
             let rem_toks = prompt_n.saturating_sub(lcp);
-            if !active.is_empty() && !exclusive && pj.vis_spans.is_empty() && rem_toks > interleave_chunk {
-                inflight = Some(InflightPrefill {
-                    pj,
-                    slot: chosen_slot,
-                    base,
-                    ctx_limit,
-                    lcp,
-                    next_idx: lcp,
-                    dsa_valid,
-                    req_seed,
-                    t_pre: Instant::now(),
-                });
-                break;
+            if !active.is_empty() && !exclusive && pj.vis_spans.is_empty() && rem_toks > interleave_dec_chunk {
+                let eff_enc = interleave_enc_chunk.min(eng.prefill_chunk_sizes(comm.rdma_ptrs().is_some()).0.max(1024)) & !63usize;
+                let plan = crate::engine::prefill_chunk_plan(rem_toks, eff_enc.max(1024), interleave_dec_chunk);
+                if plan.len() > 1 {
+                    let (cs0, cl0, _) = plan[0];
+                    if pj.prefetched_engram != Some((lcp + cs0, cl0)) {
+                        trigger_inflight_engram(&mut eng, &mut comm, &pj.p_ids, lcp + cs0, cl0);
+                    }
+                    prefetched_pending_engram = false;
+                    inflight = Some(InflightPrefill {
+                        pj,
+                        slot: chosen_slot,
+                        base,
+                        ctx_limit,
+                        lcp,
+                        plan,
+                        plan_idx: 0,
+                        dsa_valid,
+                        req_seed,
+                        t_pre: Instant::now(),
+                    });
+                    break;
+                }
             }
+            let use_lookahead_prefill = !eng.engram_layers.is_empty()
+                && pj.vis_spans.is_empty()
+                && rem_toks > 0
+                && (pj.prefetched_engram.is_some() || !pending.is_empty());
+            if !use_lookahead_prefill && prefetched_pending_engram {
+                clear_inflight_engram_synced(&mut eng, &mut comm);
+                prefetched_pending_engram = false;
+                for p in &mut pending {
+                    p.prefetched_engram = None;
+                }
+            }
+            let preserve_active = !active.is_empty();
+            let saved_spec = if preserve_active {
+                Some(eng.snapshot_spec_state())
+            } else {
+                None
+            };
             let _ = eng.set_kv_slot_synced_dsa(base, ctx_limit, dsa_valid, &mut comm);
-            let _ = eng.set_pos_synced(lcp, 0, &mut comm);
+            let _ = eng.set_pos_synced_preserve(lcp, 0, preserve_active, &mut comm);
             if lcp > 0 {
-                let _ = eng.reset_slot_spec_state_synced(&mut comm);
+                let _ = eng.reset_only_slot_spec_state_synced(chosen_slot, preserve_active, &mut comm);
             }
             let need_vis = pj.vis_spans.iter().any(|&(s, _, l)| s + l > lcp);
             if need_vis {
                 if let Err(e) = send_vision_spans(&mut eng, &mut comm, pj.vis_spans.clone(), &pj.vis_bytes) {
+                    if let Some(st) = saved_spec {
+                        eng.restore_spec_state(st);
+                    }
                     slot_caches[chosen_slot].seq.clear();
                     slot_caches[chosen_slot].img_sigs.clear();
                     slot_caches[chosen_slot].dsa_valid = false;
@@ -965,7 +1237,138 @@ pub fn run_scheduler_loop(
                 eng.tok_history.clear();
                 eng.tok_history.extend_from_slice(&pj.p_ids[..lcp]);
             }
-            let pre_res = eng.prefill_tokens_sampled(&pj.p_ids[lcp..], &pj.job.sampling, req_seed, &mut comm);
+            let pre_res = if use_lookahead_prefill {
+                if !preserve_active {
+                    eng.sam_dv_cap = 16;
+                    eng.sam_hit_streak = 0;
+                    eng.sam_miss_cooldown = 0;
+                    eng.last_draft_had_sam_dv = false;
+                    eng.last_acc = 0;
+                    eng.dspark_blocks = 1;
+                    eng.ver_base_ms = eng.ver_base_ms.clamp(18.0f32, 28.0f32);
+                    eng.ver_slope_ms = eng.ver_slope_ms.clamp(2.5f32, 5.5f32);
+                    eng.platt_a0 = 0.50f32 * eng.global_platt_a0 + 0.50f32 * 1.0f32;
+                    eng.platt_b0 = 0.50f32 * eng.global_platt_b0 + 0.50f32 * 0.55f32;
+                    eng.platt_a1 = 0.50f32 * eng.global_platt_a1 + 0.50f32 * 1.0f32;
+                    eng.platt_b1 = 0.50f32 * eng.global_platt_b1 + 0.50f32 * 0.55f32;
+                    eng.platt_apg = 0.50f32 * eng.global_platt_apg + 0.50f32 * 1.0f32;
+                    eng.platt_bpg = 0.50f32 * eng.global_platt_bpg + 0.50f32 * 1.65f32;
+                    eng.platt_ab2 = 0.50f32 * eng.global_platt_ab2 + 0.50f32 * 1.0f32;
+                    eng.platt_bb2 = 0.50f32 * eng.global_platt_bb2 + 0.50f32 * 0.45f32;
+                    eng.platt_obs = 0;
+                    eng.platt_steps = 0;
+                    eng.conf_bias = eng.platt_b0;
+                    eng.conf_bias_pg = eng.platt_bpg;
+                    eng.conf_bias_b2 = eng.platt_bb2;
+                    eng.ema_pos_acc = crate::engine::NEUTRAL_EMA_POS_ACC;
+                    eng.ema_pos_obs = 0;
+                }
+                let (enc_sz, dec_sz) = if !active.is_empty() && !exclusive {
+                    let eff_enc = interleave_enc_chunk.min(eng.prefill_chunk_sizes(comm.rdma_ptrs().is_some()).0.max(1024)) & !63usize;
+                    (eff_enc.max(1024), interleave_dec_chunk)
+                } else {
+                    eng.prefill_chunk_sizes(comm.rdma_ptrs().is_some())
+                };
+                let plan_chunks = crate::engine::prefill_chunk_plan(rem_toks, enc_sz.max(1024), dec_sz);
+                let n_chunks = plan_chunks.len();
+                let mut res_out: anyhow::Result<i32> = Ok(eng.cfg.bos_token_id);
+                for (ci, &(cs, cl, mode)) in plan_chunks.iter().enumerate() {
+                    let abs_start = lcp + cs;
+                    let chunk = &pj.p_ids[abs_start..abs_start + cl];
+                    let is_last = ci + 1 == n_chunks;
+                    if ci == 0 {
+                        if pj.prefetched_engram == Some((abs_start, cl)) {
+                            activate_inflight_engram_synced(&mut eng, &mut comm);
+                            prefetched_pending_engram = false;
+                        } else {
+                            if prefetched_pending_engram {
+                                clear_inflight_engram_synced(&mut eng, &mut comm);
+                                prefetched_pending_engram = false;
+                                for p in &mut pending {
+                                    p.prefetched_engram = None;
+                                }
+                            }
+                            if cl > 64 || !pending.is_empty() {
+                                trigger_inflight_engram(&mut eng, &mut comm, &pj.p_ids, abs_start, cl);
+                                activate_inflight_engram_synced(&mut eng, &mut comm);
+                            }
+                        }
+                    } else {
+                        activate_inflight_engram_synced(&mut eng, &mut comm);
+                    }
+                    if !is_last {
+                        let (ncs, ncl, _) = plan_chunks[ci + 1];
+                        trigger_inflight_engram(&mut eng, &mut comm, &pj.p_ids, lcp + ncs, ncl);
+                    } else {
+                        prefetch_pending_front_engram(
+                            &mut eng,
+                            &mut comm,
+                            &mut pending,
+                            &active,
+                            Some(chosen_slot),
+                            &slot_caches,
+                            max_slots,
+                            slot_ctx,
+                            sw_ring,
+                            sliding_window,
+                            interleave_enc_chunk,
+                            interleave_dec_chunk,
+                            &mut prefetched_pending_engram,
+                        );
+                    }
+                    if is_last {
+                        res_out = if pj.job.sampling.needs_sampling() {
+                            comm.broadcast_cmd_i32_vec(14u32, chunk)
+                                .map_err(anyhow::Error::from)
+                                .and_then(|_| eng.step_batch_last_topk(chunk, &mut comm))
+                                .map(|cands| crate::engine::sample_from_candidates(&cands, &[], None, &pj.job.sampling, req_seed))
+                        } else {
+                            comm.broadcast_cmd_i32_vec(6u32, chunk)
+                                .map_err(anyhow::Error::from)
+                                .and_then(|_| eng.step_batch_last(chunk, &mut comm))
+                        };
+                    } else {
+                        let step_r = if mode == 2 {
+                            comm.broadcast_cmd_i32_vec(26u32, chunk)
+                                .map_err(anyhow::Error::from)
+                                .and_then(|_| eng.step_batch_no_head_shrink(chunk, &mut comm))
+                        } else {
+                            let need_mtp = mode == 0;
+                            let cmd = if need_mtp { 1u32 } else { 7u32 };
+                            comm.broadcast_cmd_i32_vec(cmd, chunk)
+                                .map_err(anyhow::Error::from)
+                                .and_then(|_| eng.step_batch_no_head(chunk, &mut comm, need_mtp))
+                        };
+                        if let Err(e) = step_r {
+                            res_out = Err(e);
+                            break;
+                        }
+                    }
+                }
+                if res_out.is_err() {
+                    clear_inflight_engram_synced(&mut eng, &mut comm);
+                    eng.pending_engram.clear();
+                    if eng.engram_host_rank != 0 {
+                        let mut c19 = 19u32;
+                        let _ = comm.broadcast_u32(&mut c19);
+                    }
+                    if prefetched_pending_engram {
+                        prefetched_pending_engram = false;
+                        for p in &mut pending {
+                            p.prefetched_engram = None;
+                        }
+                    }
+                }
+                res_out
+            } else {
+                eng.prefill_tokens_sampled(&pj.p_ids[lcp..], &pj.job.sampling, req_seed, &mut comm)
+            };
+            seed_slot_spec(&mut eng, chosen_slot);
+            if let Some(st) = saved_spec {
+                eng.restore_spec_state(st);
+            } else {
+                eng.active_spec_slot = chosen_slot;
+            }
             if need_vis {
                 let _ = send_vision_spans(&mut eng, &mut comm, Vec::new(), &[]);
             }
@@ -1013,6 +1416,18 @@ pub fn run_scheduler_loop(
                     }
                 }
                 active.push(req);
+                if preserve_active && rem_toks >= 512 {
+                    yielded_for_decode = true;
+                    break;
+                }
+            }
+        }
+
+        if prefetched_pending_engram && inflight.is_none() && !yielded_for_decode {
+            clear_inflight_engram_synced(&mut eng, &mut comm);
+            prefetched_pending_engram = false;
+            for p in &mut pending {
+                p.prefetched_engram = None;
             }
         }
 
@@ -1020,17 +1435,24 @@ pub fn run_scheduler_loop(
             continue;
         }
 
-        if active.len() == 1 && active[0].mtp_synced {
+        let keep_multi_tail = active.len() == 1
+            && active[0].slot != 0
+            && active[0].job.max_tokens.saturating_sub(active[0].gen_ids.len()) <= 160
+            && !disable_multi_mtp
+            && eng.mtp.is_some()
+            && active[0].pos + 8 < active[0].ctx_limit;
+        if active.len() == 1 && active[0].mtp_synced && !keep_multi_tail {
             let req = &mut active[0];
             if req.slot == 0 && !req.exclusive && inflight.is_none() {
                 req.exclusive = true;
                 req.ctx_limit = eng.max_ctx;
             }
+            eng.switch_active_spec_slot(req.slot);
             if eng.kv_slot_base != req.base || eng.kv_slot_ctx != req.ctx_limit || eng.dsa_slot_valid != req.dsa_valid {
                 let _ = eng.set_kv_slot_synced_dsa(req.base, req.ctx_limit, req.dsa_valid, &mut comm);
             }
             if eng.pos != req.pos {
-                let _ = eng.set_pos_synced(req.pos, eng.mtp.as_ref().map(|m| m.last_ctx_row).unwrap_or(0), &mut comm);
+                let _ = eng.set_pos_synced_preserve(req.pos, eng.mtp.as_ref().map(|m| m.last_ctx_row).unwrap_or(0), true, &mut comm);
             }
             if !eng.engram_layers.is_empty() && (eng.tok_history.len() < req.history.len() || eng.tok_history.last() != req.history.last()) {
                 eng.tok_history.clear();
@@ -1061,7 +1483,11 @@ pub fn run_scheduler_loop(
                     }
                     let last = *accepted.last().unwrap_or(&eos);
                     let ign_eos = req.job.ignore_eos;
-                    let think_budget = if req.job.enable_thinking && !ign_eos && req.job.max_tokens >= 256 {
+                    let think_budget = if !req.job.enable_thinking || ign_eos {
+                        usize::MAX
+                    } else if let Some(b) = req.job.thinking_budget {
+                        b.max(1)
+                    } else if req.job.max_tokens >= 256 {
                         (req.job.max_tokens * 3) / 4
                     } else {
                         usize::MAX
@@ -1187,25 +1613,21 @@ pub fn run_scheduler_loop(
             && active.iter().all(|r| r.mtp_synced && r.pos + 8 < r.ctx_limit);
         if can_multi_mtp {
             let blk = eng.cfg.text_config.dspark_block_size.max(2).min(8);
-            let default_k = if m <= 4 {
-                (blk + 1).min(6)
-            } else {
-                (blk + 1).min(4)
-            };
+            let default_k = (blk + 1).min(6);
             let env_multi_k = crate::engine::tune_multi_k_ver();
             let k_ver = env_multi_k.unwrap_or(default_k).clamp(2, blk + 1);
             let bases: Vec<i32> = active.iter().map(|r| r.base as i32).collect();
             let poss: Vec<i32> = active.iter().map(|r| r.pos as i32).collect();
             let mut pre_ngrams: Vec<Option<Vec<i32>>> = Vec::with_capacity(m);
             let mut all_ng = true;
+            let sam_lim_u = if m <= 4 { 24usize } else { 12usize };
             for r in active.iter() {
-                let ng = prediction_draft(&r.pred_ids, &r.history, r.next_tok, 12)
-                    .filter(|v| v.len() >= 6)
+                let ng = prediction_draft(&r.pred_ids, &r.history, r.next_tok, sam_lim_u)
+                    .filter(|v| v.len() >= 5)
                     .or_else(|| {
-                        eng.probe_slot_sam(r.slot, &r.history, r.next_tok, 12)
-                            .or_else(|| crate::mtp::sam_probe_with_dv(&r.history, r.next_tok, 12, false))
-                            .filter(|(v, dv)| *dv && v.len() >= 6)
-                            .map(|(v, _)| v)
+                        eng.probe_slot_sam_streak_mlen(r.slot, &r.history, r.next_tok, sam_lim_u, false)
+                            .filter(|(v, mlen, dv)| (*dv && v.len() >= 5) || (*mlen >= 10 && v.len() >= 6))
+                            .map(|(v, _, _)| v)
                     });
                 if ng.is_none() {
                     all_ng = false;
@@ -1216,6 +1638,7 @@ pub fn run_scheduler_loop(
             let t_mdraft = Instant::now();
             let has_ng: Vec<bool> = pre_ngrams.iter().map(|ng| ng.is_some()).collect();
             let dspark_idx: Vec<usize> = (0..m).filter(|&u| pre_ngrams[u].is_none()).collect();
+            let mut full_l_pg: Vec<Vec<f32>> = vec![Vec::new(); m];
             let (mut drafts, mut _q_dists): (Vec<Vec<i32>>, Vec<Vec<Vec<(i32, f32)>>>) = if all_ng {
                 (
                     pre_ngrams.into_iter().map(|ng| ng.unwrap()).collect(),
@@ -1277,14 +1700,30 @@ pub fn run_scheduler_loop(
                 let sub_poss: Vec<i32> = dspark_idx.iter().map(|&u| poss[u]).collect();
                 eng.multi_histories.resize_with(dspark_idx.len(), Vec::new);
                 eng.multi_histories.truncate(dspark_idx.len());
+                let ring_on = comm.rdma_ring_active();
+                let sp_cap_toks = (512usize.saturating_sub(4 + dspark_idx.len() * 28)) / 4;
+                let mut sp_used_toks = 0usize;
                 for (si, &u) in dspark_idx.iter().enumerate() {
                     let r = &active[u];
-                    let st = r.history.len().saturating_sub(4096);
+                    let su = (r.base / step_ctx.max(1)).min(crate::engine::MAX_KV_SLOTS - 1);
+                    let dup = dspark_idx[..si].iter().any(|&pu| (active[pu].base / step_ctx.max(1)).min(crate::engine::MAX_KV_SLOTS - 1) == su);
+                    let tail_keep = if ring_on && !dup {
+                        let cur_len = r.pos.max(r.history.len());
+                        if let Some(delta) = eng.sam_sp_slots.get(su).and_then(|s| s.can_apply_delta(&r.history, cur_len, sp_cap_toks.saturating_sub(sp_used_toks))) {
+                            sp_used_toks += delta;
+                            (delta + 32).min(771)
+                        } else {
+                            771usize
+                        }
+                    } else {
+                        771usize
+                    };
+                    let st = r.history.len().saturating_sub(tail_keep);
                     let dst = &mut eng.multi_histories[si];
                     dst.clear();
                     dst.extend_from_slice(&r.history[st..]);
                 }
-                let draft_res = eng.draft_dspark_multi_synced(&anchors, &sub_bases, &sub_poss, step_ctx, k_ver - 1, &mut comm);
+                let draft_res = eng.draft_dspark_multi_synced(&anchors, &sub_bases, &sub_poss, step_ctx, k_ver - 1, false, &mut comm);
                 let d_sub = match draft_res {
                     Ok(d) => d,
                     Err(e) => {
@@ -1312,37 +1751,282 @@ pub fn run_scheduler_loop(
                         full_l[u] = l.clone();
                     }
                 }
+                static MULTI_B2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let multi_b2 = *MULTI_B2.get_or_init(|| {
+                    std::env::var("RAD_MULTI_B2")
+                        .map(|v| v != "0" && v.to_lowercase() != "false")
+                        .unwrap_or(true)
+                });
+                if multi_b2
+                    && m >= 1
+                    && m <= 4
+                    && !dspark_idx.is_empty()
+                    && dspark_idx.len() <= 4
+                    && k_ver == blk + 1
+                    && crate::engine::dspark_pos_shift() == 0
+                    && env_multi_k.is_none()
+                {
+                    let mdraft_b1_ms = t_mdraft.elapsed().as_secs_f32() * 1000.0;
+                    let cur_max_pos = poss.iter().copied().max().unwrap_or(0).max(0) as usize;
+                    let topk_n = eng.cfg.text_config.index_topk;
+                    let dsa_mode = if topk_n == 0 || cur_max_pos + 1 <= topk_n {
+                        0
+                    } else if cur_max_pos + 1 <= topk_n * 2 {
+                        1
+                    } else {
+                        2
+                    };
+                    let min_rem = active
+                        .iter()
+                        .map(|r| r.job.max_tokens.saturating_sub(r.gen_ids.len()).max(1))
+                        .min()
+                        .unwrap_or(1)
+                        .max(1);
+                    let lag_w_for = |rem_u: usize| -> f32 {
+                        ((rem_u as f32) / (min_rem as f32)).clamp(1.0f32, 3.5f32).powf(1.25f32)
+                    };
+                    let mut cur_e_w = 0.0f32;
+                    for u in 0..m {
+                        let rem_u = active[u].job.max_tokens.saturating_sub(active[u].gen_ids.len()).max(1);
+                        let mut pc = 1.0f32;
+                        let mut ee = 1.0f32;
+                        if !has_ng[u] {
+                            for &p in &full_p[u] {
+                                pc *= p.clamp(0.05f32, 0.99f32);
+                                ee += pc;
+                            }
+                        } else {
+                            for _ in 0..d_full[u].len().saturating_sub(1) {
+                                pc *= 0.90f32;
+                                ee += pc;
+                            }
+                        }
+                        cur_e_w += ee * lag_w_for(rem_u);
+                    }
+                    let mut b2_cands: Vec<(f32, f32, usize)> = Vec::with_capacity(dspark_idx.len());
+                    for &u in &dspark_idx {
+                        let r = &active[u];
+                        let rem_u = r.job.max_tokens.saturating_sub(r.gen_ids.len()).max(1);
+                        if r.pos + 2 * blk + 2 >= r.ctx_limit || rem_u <= blk + 1 {
+                            continue;
+                        }
+                        if d_full[u].len() != blk + 1 || full_p[u].len() != blk {
+                            continue;
+                        }
+                        if *d_full[u].last().unwrap() == eos {
+                            continue;
+                        }
+                        let mut r1_u = 1.0f32;
+                        for &p in &full_p[u] {
+                            r1_u *= p.clamp(0.05f32, 0.99f32);
+                        }
+                        let p_blk_u = r1_u.powf(1.0f32 / (blk as f32));
+                        let is_straggler = rem_u * 4 >= min_rem * 5;
+                        let b2_ok = (r1_u >= 0.36f32 && p_blk_u >= 0.78f32)
+                            || (is_straggler && r1_u >= 0.28f32 && p_blk_u >= 0.74f32);
+                        if b2_ok {
+                            let lag_w_b2 = lag_w_for(rem_u);
+                            let mut p2_acc = 1.0f32;
+                            let mut b2_terms = 0.0f32;
+                            let max_b2_u = rem_u.saturating_sub(blk + 1).min(blk);
+                            for _ in 0..max_b2_u {
+                                b2_terms += p2_acc;
+                                p2_acc *= p_blk_u;
+                            }
+                            let marg_e = r1_u * b2_terms * lag_w_b2;
+                            b2_cands.push((marg_e, r1_u * lag_w_b2, u));
+                        }
+                    }
+                    b2_cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    b2_cands.truncate(4);
+                    let any_straggler_b2 = b2_cands.iter().any(|&(_, _, u)| {
+                        let ru = active[u].job.max_tokens.saturating_sub(active[u].gen_ids.len()).max(1);
+                        ru * 4 >= min_rem * 5
+                    });
+                    let b2_e_w: f32 = b2_cands.iter().map(|&(me, _, _)| me).sum();
+                    let cur_m: usize = d_full.iter().map(|v| v.len()).sum();
+                    let extra_rows = b2_cands.len() * blk;
+                    let est_ver = eng.est_ver_ms_batch_dsa(cur_m, m, dsa_mode);
+                    let t_cur = (mdraft_b1_ms.max(1.0f32) + est_ver).max(1.0f32);
+                    let b2_ver_delta = (eng.est_ver_ms_batch_dsa(cur_m + extra_rows, m, dsa_mode) - est_ver).max(0.5f32);
+                    let dt_b2 = eng.multi_draft_b2_ms_ema.max(5.0f32) + b2_ver_delta;
+                    let b2_thresh = if any_straggler_b2 { 0.99f32 } else { 1.02f32 };
+                    if !b2_cands.is_empty() && (cur_e_w + b2_e_w) / (t_cur + dt_b2) > (cur_e_w / t_cur) * b2_thresh {
+                        let b2_idx: Vec<usize> = b2_cands.into_iter().map(|(_, _, u)| u).collect();
+                        let b2_anchors: Vec<i32> = b2_idx.iter().map(|&u| *d_full[u].last().unwrap()).collect();
+                        let b2_bases: Vec<i32> = b2_idx.iter().map(|&u| bases[u]).collect();
+                        let b2_poss: Vec<i32> = b2_idx.iter().map(|&u| poss[u] + blk as i32).collect();
+                        eng.multi_histories.resize_with(b2_idx.len(), Vec::new);
+                        eng.multi_histories.truncate(b2_idx.len());
+                        let b2_hist_keep = if comm.rdma_ring_active() { 4usize } else { 768usize };
+                        for (bi, &u) in b2_idx.iter().enumerate() {
+                            let r = &active[u];
+                            let st = r.history.len().saturating_sub(b2_hist_keep);
+                            let dst = &mut eng.multi_histories[bi];
+                            dst.clear();
+                            dst.extend_from_slice(&r.history[st..]);
+                            dst.extend_from_slice(&d_full[u][..blk]);
+                        }
+                        let g_b2_before = eng.total_graph_count();
+                        let t_b2 = Instant::now();
+                        match eng.draft_dspark_multi_synced(&b2_anchors, &b2_bases, &b2_poss, step_ctx, blk, true, &mut comm) {
+                            Ok(d_b2) => {
+                                let b2_el_ms = t_b2.elapsed().as_secs_f32() * 1000.0;
+                                if eng.total_graph_count() == g_b2_before && b2_el_ms > 0.5f32 && b2_el_ms < 40.0f32 {
+                                    eng.multi_draft_b2_ms_ema = (0.80f32 * eng.multi_draft_b2_ms_ema + 0.20f32 * b2_el_ms).clamp(4.0f32, 20.0f32);
+                                }
+                                let b2_l = std::mem::take(&mut eng.last_multi_logits);
+                                for (bi, &u) in b2_idx.iter().enumerate() {
+                                    if let Some(v2) = d_b2.get(bi) {
+                                        if v2.len() > 1 {
+                                            d_full[u].extend_from_slice(&v2[1..]);
+                                        }
+                                    }
+                                    if let Some(l2) = b2_l.get(bi) {
+                                        let cb_b2 = eng.slot_spec.get(active[u].slot).map(|s| s.conf_bias_b2).unwrap_or(eng.conf_bias_b2);
+                                        for &z in l2 {
+                                            let p2 = ((1.0f32 / (1.0f32 + (-(z + cb_b2)).exp())) * 0.90f32).clamp(0.05f32, 0.96f32);
+                                            full_p[u].push(p2);
+                                        }
+                                        full_l_pg[u] = l2.clone();
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("{e}");
+                                for req in active.drain(..) {
+                                    let _ = req.job.tx.send(ServeEvent::Error(msg.clone()));
+                                    metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
                 eng.last_multi_p_acc = full_p;
                 eng.last_multi_logits = full_l;
                 (d_full, vec![Vec::new(); m])
             };
             let mdraft_ms = t_mdraft.elapsed().as_secs_f32() * 1000.0;
-            if !all_ng && crate::engine::tune_multi_k_ver().is_none() {
+            let cur_max_pos = poss.iter().copied().max().unwrap_or(0).max(0) as usize;
+            let topk_n = eng.cfg.text_config.index_topk;
+            eng.last_multi_dsa_mode = if topk_n == 0 || cur_max_pos + 1 <= topk_n {
+                0
+            } else if cur_max_pos + 1 <= topk_n * 2 {
+                1
+            } else {
+                2
+            };
+            if !all_ng && crate::engine::tune_multi_k_ver().is_none() && m >= 1 {
                 let hists: Vec<&[i32]> = active.iter().map(|r| r.history.as_slice()).collect();
                 let slots: Vec<usize> = active.iter().map(|r| r.slot).collect();
-                let rem_toks: Vec<usize> = active.iter().map(|r| r.job.max_tokens.saturating_sub(r.gen_ids.len()).max(1)).collect();
+                let any_obs = active
+                    .iter()
+                    .any(|r| eng.slot_spec.get(r.slot).map(|s| s.ema_pos_obs >= 8).unwrap_or(false));
+                let rem_toks: Vec<usize> = active
+                    .iter()
+                    .map(|r| {
+                        let rem_u = r.job.max_tokens.saturating_sub(r.gen_ids.len()).max(1);
+                        if !any_obs {
+                            return rem_u;
+                        }
+                        let mean_acc = eng
+                            .slot_spec
+                            .get(r.slot)
+                            .filter(|s| s.ema_pos_obs >= 8)
+                            .map(|s| {
+                                let mut pc = 1.0f32;
+                                let mut acc = 1.0f32;
+                                for &p in &s.ema_pos_acc[..8] {
+                                    pc *= p.clamp(0.05f32, 0.98f32);
+                                    acc += pc;
+                                }
+                                acc
+                            })
+                            .unwrap_or(2.5f32);
+                        let eff_rem = ((rem_u as f32) / mean_acc.clamp(1.0f32, 6.0f32)).ceil() as usize;
+                        eff_rem.max(rem_u.min(k_ver)).min(rem_u).max(1)
+                    })
+                    .collect();
                 eng.plan_multi_knapsack(&mut drafts, &mut _q_dists, &hists, &slots, &has_ng, &rem_toks, k_ver, mdraft_ms);
             } else {
                 for u in 0..m {
                     let rem = active[u].job.max_tokens.saturating_sub(active[u].gen_ids.len()).max(1);
-                    drafts[u].truncate(k_ver.min(rem));
+                    let lim = if m == 1 && drafts[u].len() >= 4 && active[u].pos + 4 < active[u].ctx_limit {
+                        k_ver.min(rem.max(4))
+                    } else {
+                        k_ver.min(rem)
+                    };
+                    drafts[u].truncate(lim);
                     _q_dists[u].truncate(drafts[u].len().saturating_sub(1));
                 }
             }
-            let mut ver_offs = Vec::with_capacity(m);
             let mut ver_lens = Vec::with_capacity(m);
             let mut tot_ver = 0usize;
             for u in 0..m {
-                ver_offs.push(tot_ver);
                 let ku = drafts[u].len().max(1);
                 ver_lens.push(ku);
                 tot_ver += ku;
+            }
+            const PREWARMED_MULTI_MS: [usize; 16] = [4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 44, 48];
+            if tot_ver >= 4 && !PREWARMED_MULTI_MS.contains(&tot_ver) {
+                if let Some(target) = PREWARMED_MULTI_MS.iter().rev().copied().find(|&b| b <= tot_ver && b >= m) {
+                    while tot_ver > target {
+                        let mut drop_u: Option<usize> = None;
+                        let mut best_key = (usize::MAX, 0usize);
+                        for u in 0..m {
+                            if ver_lens[u] > 1 {
+                                let rem_u = active[u].job.max_tokens.saturating_sub(active[u].gen_ids.len()).max(1);
+                                let key = (rem_u, usize::MAX - ver_lens[u]);
+                                if key < best_key {
+                                    best_key = key;
+                                    drop_u = Some(u);
+                                }
+                            }
+                        }
+                        let Some(u) = drop_u else {
+                            break;
+                        };
+                        ver_lens[u] -= 1;
+                        drafts[u].truncate(ver_lens[u]);
+                        _q_dists[u].truncate(ver_lens[u].saturating_sub(1));
+                        tot_ver -= 1;
+                    }
+                }
+            }
+            let pack_order: Vec<usize> = if m == 4 {
+                let h0 = ((tot_ver + 1) / 2) as isize;
+                let splits: [[usize; 4]; 3] = [[0, 1, 2, 3], [0, 2, 1, 3], [0, 3, 1, 2]];
+                let mut best = splits[0];
+                let mut best_diff = ((ver_lens[best[0]] + ver_lens[best[1]]) as isize - h0).abs();
+                for cand in splits.iter().skip(1) {
+                    let diff = ((ver_lens[cand[0]] + ver_lens[cand[1]]) as isize - h0).abs();
+                    if diff < best_diff {
+                        best_diff = diff;
+                        best = *cand;
+                    }
+                }
+                if (tot_ver & 1) == 1 {
+                    let rev_sum = tot_ver - (ver_lens[best[0]] + ver_lens[best[1]]);
+                    if (rev_sum as isize - h0).abs() < best_diff {
+                        best = [best[2], best[3], best[0], best[1]];
+                    }
+                }
+                best.to_vec()
+            } else {
+                (0..m).collect()
+            };
+            let mut ver_offs = vec![0usize; m];
+            let mut cur_off = 0usize;
+            for &u in &pack_order {
+                ver_offs[u] = cur_off;
+                cur_off += ver_lens[u];
             }
             let mut ver_toks = Vec::with_capacity(tot_ver);
             let mut ver_bases = Vec::with_capacity(tot_ver);
             let mut ver_pos = Vec::with_capacity(tot_ver);
             let mut ver_ctx: Vec<[i32; 4]> = Vec::with_capacity(tot_ver);
-            for u in 0..m {
+            for &u in &pack_order {
                 let h = &active[u].history;
                 let hl = h.len();
                 let ku = ver_lens[u];
@@ -1422,17 +2106,21 @@ pub fn run_scheduler_loop(
             }
             let mut max_pos = 0usize;
             let mut done_list: Vec<(usize, &'static str)> = Vec::new();
+            let mut hfd_batch: Vec<i32> = Vec::new();
             let mut tot_drafted = 0u64;
             let mut tot_accepted = 0u64;
             for (u, r) in active.iter_mut().enumerate() {
-                r.dsa_valid = false;
                 let off = ver_offs[u];
                 let ku = ver_lens[u];
                 let rem_emit = r.job.max_tokens.saturating_sub(r.gen_ids.len()).max(1);
                 let acc_lim = ku.min(rem_emit);
                 let mut n_acc = 1usize;
                 let ign_eos = r.job.ignore_eos;
-                let think_budget = if r.job.enable_thinking && !ign_eos && r.job.max_tokens >= 256 {
+                let think_budget = if !r.job.enable_thinking || ign_eos {
+                    usize::MAX
+                } else if let Some(b) = r.job.thinking_budget {
+                    b.max(1)
+                } else if r.job.max_tokens >= 256 {
                     (r.job.max_tokens * 3) / 4
                 } else {
                     usize::MAX
@@ -1452,16 +2140,22 @@ pub fn run_scheduler_loop(
                 if !any_sampled && !has_ng[u] {
                     if let Some(logits) = eng.last_multi_logits.get(u).cloned() {
                         if !logits.is_empty() && ku > 1 {
-                            eng.observe_platt_conf(&logits, ku - 1, n_acc);
+                            eng.observe_platt_conf_slot(r.slot, &logits, (ku - 1).min(blk), n_acc);
                         }
+                    }
+                    if ku > 1 {
+                        eng.observe_pos_acc_slot(r.slot, ku - 1, n_acc);
+                    }
+                    if !full_l_pg[u].is_empty() && ku > blk + 1 && n_acc >= blk + 1 {
+                        eng.observe_platt_conf_b2_slot(r.slot, &full_l_pg[u], blk, ku - 1, n_acc);
                     }
                 }
                 if !any_sampled && !has_ng[u] && n_acc < ku {
                     let mi_m = n_acc - 1;
                     let pt = drafts[u][mi_m];
                     let dt = drafts[u][mi_m + 1];
-                    let hfd_s = (r.base / step_ctx.max(1)).min(3);
-                    let _ = comm.broadcast_cmd_u32s(24u32, &[hfd_s as u32, pt as u32, last_pred as u32, dt as u32]);
+                    let hfd_s = (r.base / step_ctx.max(1)).min(crate::engine::MAX_KV_SLOTS - 1);
+                    hfd_batch.extend_from_slice(&[hfd_s as i32, pt, last_pred, dt]);
                     eng.hfd_update_miss(hfd_s, pt, last_pred, dt);
                 }
                 tot_drafted += (ku - 1) as u64;
@@ -1551,6 +2245,9 @@ pub fn run_scheduler_loop(
                     done_list.push((u, reason));
                 }
             }
+            if !hfd_batch.is_empty() {
+                let _ = comm.broadcast_cmd_i32_vec(24u32, &hfd_batch);
+            }
             if crate::engine::tune_trace_spec() {
                 println!(
                     "[mspec] m={m} tot_ver={tot_ver} lens={ver_lens:?} acc={tot_accepted}/{tot_drafted} draft_ms={mdraft_ms:.1} ver_ms={ver_el_ms:.1} vb={:.1} vs={:.2} bs={:.2}",
@@ -1616,7 +2313,6 @@ pub fn run_scheduler_loop(
         let mut max_pos = 0usize;
         let mut done_list: Vec<(usize, &'static str)> = Vec::new();
         for (i, r) in active.iter_mut().enumerate() {
-            r.dsa_valid = false;
             r.history.push(r.next_tok);
             r.pos += 1;
             if r.pos > max_pos {
@@ -1754,5 +2450,8 @@ mod tests {
         let max_dec_safe = SW_DEC_SLOT_RING.saturating_sub(256);
         assert!(4096 <= max_dec_safe);
         assert!(max_dec_safe + 128 < SW_DEC_SLOT_RING);
+        let max_enc_safe = crate::engine::ENC_SCRATCH_RING.saturating_sub(256);
+        assert!(crate::engine::MAX_BATCH <= max_enc_safe);
+        assert!(max_enc_safe + 128 < crate::engine::ENC_SCRATCH_RING);
     }
 }
