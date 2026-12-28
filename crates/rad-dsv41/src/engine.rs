@@ -141,14 +141,14 @@ fn tune_state() -> &'static TuneAtomics {
     STATE.get_or_init(|| TuneAtomics {
         vals: [
             AtomicI32::new(env_bool_i32("RAD_TRACE_SPEC", false)),
-            AtomicI32::new(env_i32("RAD_DSPARK_I2_SHORTLIST", 0)),
+            AtomicI32::new(env_i32("RAD_DSPARK_I2_SHORTLIST", 3)),
             AtomicI32::new(env_bool_i32("RAD_DSPARK_CONF_NORMED", false)),
             AtomicI32::new(env_bool_i32("RAD_DSPARK_TAP_POST", false)),
             AtomicI32::new(env_i32("RAD_DSPARK_POS_SHIFT", 0)),
             AtomicI32::new(env_bool_i32("RAD_DSPARK_QNORM", false)),
             AtomicI32::new(env_bool_i32("RAD_DRAFT_HEAD_EXACT", false)),
-            AtomicI32::new(env_f32_x100("RAD_DSPARK_MIN_P1", 34)),
-            AtomicI32::new(env_f32_x100("RAD_DSPARK_MIN_P2", 32)),
+            AtomicI32::new(env_f32_x100("RAD_DSPARK_MIN_P1", 24)),
+            AtomicI32::new(env_f32_x100("RAD_DSPARK_MIN_P2", 24)),
             AtomicI32::new(env_bool_i32("RAD_SPEC_NO_TRUNC", false)),
             AtomicI32::new(env_bool_i32("RAD_USE_CERT_HEAD", true)),
             AtomicI32::new(env_bool_i32("RAD_USE_YTREE", true)),
@@ -1544,7 +1544,7 @@ impl Dsv41Engine {
         let sl_mode: i32 = std::env::var("RAD_DSPARK_I2_SHORTLIST")
             .ok()
             .and_then(|v| v.parse::<i32>().ok())
-            .unwrap_or(0);
+            .unwrap_or(3);
         let want_i2_sl = sl_mode == 1;
         let want_i2_rescore = std::env::var("RAD_DRAFT_I2_RESCORE")
             .map(|v| v != "0" && v.to_lowercase() != "false")
@@ -1692,8 +1692,9 @@ impl Dsv41Engine {
             let stream: CudaStream = std::ptr::null_mut();
             let lt_x_cap = 16384usize * 4096usize;
             let m_list: &[i32] = &[
-                512, 1024, 1536, 2048, 2560, 3072, 3136, 3616, 3648, 4096, 4608, 5120, 5440, 5632,
-                5952, 6144, 6272, 7232, 7296, 8192, 9216, 9984, 10240, 11264, 16384,
+                384, 512, 640, 768, 896, 1024, 1152, 1280, 1536, 1792, 2048, 2304, 2560, 3072,
+                3136, 3616, 3648, 4096, 4608, 5120, 5440, 5632, 5952, 6144, 6272, 7232, 7296,
+                8192, 9216, 9984, 10240, 11264, 16384,
             ];
             let mut warmed_shapes = std::collections::HashSet::<(usize, usize, i32)>::new();
             for (w, ldc_ov) in projs {
@@ -1740,7 +1741,8 @@ impl Dsv41Engine {
                 aux_projs.push((&l1.shared_w3, 0));
             }
             let aux_m_list: &[i32] = &[
-                512, 1024, 1536, 2048, 2560, 3072, 4096, 4608, 5120, 6144, 8192,
+                384, 512, 640, 768, 896, 1024, 1152, 1280, 1536, 1792, 2048, 2304, 2560, 3072,
+                4096, 4608, 5120, 6144, 8192,
             ];
             let mut warmed_aux_shapes = std::collections::HashSet::<(usize, usize, i32)>::new();
             for (w, ldc_ov) in aux_projs {
@@ -1771,6 +1773,16 @@ impl Dsv41Engine {
             rad_cuda::sync_device().map_err(CudaFail)?;
         }
 
+        let init_expert_top_p = std::env::var("RAD_DSV41_EXPERT_TOPP")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(if is_janght { 1.0f32 } else { 0.85f32 })
+            .clamp(0.1f32, 1.0f32);
+        let (init_ver_base_ms, init_ver_slope_ms) = if init_expert_top_p < 0.99f32 {
+            (19.5f32, 2.6f32)
+        } else {
+            (23.0f32, 4.3f32)
+        };
         let mut eng = Self {
             cfg,
             rank,
@@ -1917,8 +1929,8 @@ impl Dsv41Engine {
             global_platt_bb2: 0.45f32,
             platt_obs: 0u32,
             platt_steps: 0u32,
-            ver_base_ms: 23.0f32,
-            ver_slope_ms: 4.3f32,
+            ver_base_ms: init_ver_base_ms,
+            ver_slope_ms: init_ver_slope_ms,
             batch_base_ms: 22.0f32,
             batch_exp_ms: 0.40f32,
             batch_lin_ms: 0.30f32,
@@ -1967,11 +1979,7 @@ impl Dsv41Engine {
             kv_raw_base: 0,
             dsa_slot_valid: true,
             wht_scale: 1.0f32 / 128.0f32.sqrt(),
-            expert_top_p: std::env::var("RAD_DSV41_EXPERT_TOPP")
-                .ok()
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(if is_janght { 1.0f32 } else { 0.85f32 })
-                .clamp(0.1f32, 1.0f32),
+            expert_top_p: init_expert_top_p,
             expert_top_p_anchor_full: std::env::var("RAD_DSV41_EXPERT_TOPP_ANCHOR_FULL")
                 .map(|v| v == "1")
                 .unwrap_or(false),
@@ -2389,12 +2397,36 @@ impl Dsv41Engine {
         }
     }
 
-    fn eff_moe_units_f(m_len: f32, batch_b: usize) -> f32 {
+    #[inline]
+    pub(crate) fn eff_expert_k(&self) -> f32 {
+        if self.expert_top_p >= 0.999f32 {
+            6.0f32
+        } else {
+            (3.0f32 + 3.0f32 * ((self.expert_top_p - 0.70f32) / 0.30f32).clamp(0.0f32, 1.0f32)).clamp(3.0f32, 6.0f32)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mtp_expert_top_p(&self) -> f32 {
+        static MTP_TOPP_ENV: OnceLock<Option<f32>> = OnceLock::new();
+        let env_v = *MTP_TOPP_ENV.get_or_init(|| {
+            std::env::var("RAD_MTP_EXPERT_TOP_P")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .map(|v| v.clamp(0.1f32, 1.0f32))
+        });
+        if let Some(v) = env_v {
+            return v;
+        }
+        1.0f32
+    }
+
+    fn eff_moe_units_f(&self, m_len: f32, batch_b: usize) -> f32 {
         if m_len <= 1.0f32 {
             return 0.0f32;
         }
-        let dm = m_len - 1.0f32;
-        let u = 1.15f32 * dm.powf(0.75f32) / (1.0f32 + 0.020f32 * dm);
+        let k_eff = self.eff_expert_k();
+        let u = ((384.0f32 * (1.0f32 - ((384.0f32 - k_eff) / 384.0f32).powf(m_len)) - k_eff) / k_eff).max(0.0f32);
         if batch_b <= 1 {
             u
         } else {
@@ -2403,8 +2435,8 @@ impl Dsv41Engine {
         }
     }
 
-    fn eff_moe_units(m_len: usize, batch_b: usize) -> f32 {
-        Self::eff_moe_units_f(m_len as f32, batch_b)
+    fn eff_moe_units(&self, m_len: usize, batch_b: usize) -> f32 {
+        self.eff_moe_units_f(m_len as f32, batch_b)
     }
 
     #[inline]
@@ -2427,7 +2459,7 @@ impl Dsv41Engine {
             return self.ver_base_ms.max(12.0f32);
         }
         let mc = m_len.clamp(1.0f32, 64.0f32);
-        let u = Self::eff_moe_units_f(mc, 1);
+        let u = self.eff_moe_units_f(mc, 1);
         (self.ver_base_ms + self.ver_slope_ms * u + Self::ver_tile_cliff_ms(mc)).max(14.0f32)
     }
 
@@ -2439,15 +2471,21 @@ impl Dsv41Engine {
         if batch_b > 1 {
             let di = dsa_mode.min(2);
             let m_f = m_len.clamp(1, 64) as f32;
-            let uniq_exp = 384.0f32 * (1.0f32 - (378.0f32 / 384.0f32).powf(m_f));
+            let k_eff = self.eff_expert_k();
+            let uniq_exp = 384.0f32 * (1.0f32 - ((384.0f32 - k_eff) / 384.0f32).powf(m_f));
             let slope_part = (self.batch_base_ms + self.batch_exp_ms * uniq_exp + self.batch_lin_ms * m_f).max(12.0f32);
-            return (slope_part * self.batch_scale_by_dsa[di] + self.batch_dsa_intercept[di]).max(14.0f32);
+            let eff_scale = if di >= 1 && self.batch_obs_by_dsa[di] == 0 && self.batch_obs_by_dsa[0] >= 4 {
+                self.batch_scale_by_dsa[0]
+            } else {
+                self.batch_scale_by_dsa[di]
+            };
+            return (slope_part * eff_scale + self.batch_dsa_intercept[di]).max(14.0f32);
         }
         if m_len <= 1 {
             return self.ver_base_ms.max(12.0f32);
         }
         let mc = m_len.clamp(2, 64);
-        let u = Self::eff_moe_units(mc, 1);
+        let u = self.eff_moe_units(mc, 1);
         (self.ver_base_ms + self.ver_slope_ms * u + Self::ver_tile_cliff_ms(mc as f32)).max(14.0f32)
     }
 
@@ -2466,11 +2504,16 @@ impl Dsv41Engine {
         if batch_b > 1 {
             let di = dsa_mode.min(2);
             let m_f = m_len.clamp(1, 64) as f32;
-            let uniq_exp = 384.0f32 * (1.0f32 - (378.0f32 / 384.0f32).powf(m_f));
+            let k_eff = self.eff_expert_k();
+            let uniq_exp = 384.0f32 * (1.0f32 - ((384.0f32 - k_eff) / 384.0f32).powf(m_f));
             let slope_part = (self.batch_base_ms + self.batch_exp_ms * uniq_exp + self.batch_lin_ms * m_f).max(12.0f32);
-            let cur_scale = self.batch_scale_by_dsa[di];
-            let cur_int = self.batch_dsa_intercept[di];
             let cur_obs = self.batch_obs_by_dsa[di];
+            let cur_scale = if di >= 1 && cur_obs == 0 && self.batch_obs_by_dsa[0] >= 4 {
+                self.batch_scale_by_dsa[0]
+            } else {
+                self.batch_scale_by_dsa[di]
+            };
+            let cur_int = self.batch_dsa_intercept[di];
             let pred = slope_part * cur_scale + cur_int;
             if cur_obs >= 2 && ver_ms > pred * 1.40f32 && ver_ms > pred + 15.0f32 {
                 return;
@@ -2478,13 +2521,20 @@ impl Dsv41Engine {
             let alpha = if cur_obs < 4 { 0.30f32 } else { 0.12f32 };
             let next_scale = if di >= 1 {
                 let err = (ver_ms - pred).clamp(-20.0f32, 20.0f32);
-                let next_int = (cur_int + alpha * 0.85f32 * err).clamp(0.0f32, 35.0f32);
+                let int_lo = if di == 2 { 6.0f32 } else { 0.0f32 };
+                let int_hi = if di == 2 { 45.0f32 } else { 35.0f32 };
+                let next_int = (cur_int + alpha * 0.85f32 * err).clamp(int_lo, int_hi);
                 self.batch_dsa_intercept[di] = next_int;
                 let rem_err = (ver_ms - (slope_part * cur_scale + next_int)).clamp(-16.0f32, 16.0f32);
-                (cur_scale + alpha * 0.15f32 * (rem_err / slope_part) - 0.02f32 * (cur_scale - 1.0f32)).clamp(0.75f32, 1.25f32)
+                let anchor_scale = if self.batch_obs_by_dsa[0] >= 4 {
+                    self.batch_scale_by_dsa[0]
+                } else {
+                    1.0f32
+                };
+                (cur_scale + alpha * 0.15f32 * (rem_err / slope_part) - 0.02f32 * (cur_scale - anchor_scale)).clamp(0.55f32, 1.35f32)
             } else {
-                let obs_scale = (ver_ms / slope_part).clamp(0.65f32, 1.45f32);
-                ((1.0f32 - alpha) * cur_scale + alpha * obs_scale).clamp(0.65f32, 1.35f32)
+                let obs_scale = (ver_ms / slope_part).clamp(0.55f32, 1.45f32);
+                ((1.0f32 - alpha) * cur_scale + alpha * obs_scale).clamp(0.55f32, 1.35f32)
             };
             self.batch_scale_by_dsa[di] = next_scale;
             self.batch_obs_by_dsa[di] = cur_obs.saturating_add(1);
@@ -2494,10 +2544,10 @@ impl Dsv41Engine {
         }
         let adj_ms = ver_ms.max(12.0f32);
         if m_len == 1 {
-            self.ver_base_ms = (0.85f32 * self.ver_base_ms + 0.15f32 * adj_ms).clamp(14.0f32, 27.0f32);
+            self.ver_base_ms = (0.85f32 * self.ver_base_ms + 0.15f32 * adj_ms).clamp(13.0f32, 27.0f32);
             return;
         }
-        let u = Self::eff_moe_units(m_len, 1);
+        let u = self.eff_moe_units(m_len, 1);
         let cliff = Self::ver_tile_cliff_ms(m_len as f32);
         let pred = self.ver_base_ms + self.ver_slope_ms * u + cliff;
         if adj_ms > pred * 1.45f32 && adj_ms > pred + 15.0f32 {
@@ -2505,11 +2555,11 @@ impl Dsv41Engine {
         }
         let err = (adj_ms - pred).clamp(-12.0f32, 12.0f32);
         let base_alpha = if m_len <= 2 { 0.14f32 } else if m_len <= 4 { 0.05f32 } else { 0.01f32 };
-        self.ver_base_ms = (self.ver_base_ms + base_alpha * err).clamp(14.0f32, 27.0f32);
+        self.ver_base_ms = (self.ver_base_ms + base_alpha * err).clamp(13.0f32, 27.0f32);
         if m_len >= 2 && m_len <= 32 {
-            let obs_slope = ((adj_ms - self.ver_base_ms - cliff) / u.max(0.8f32)).clamp(2.0f32, 7.5f32);
+            let obs_slope = ((adj_ms - self.ver_base_ms - cliff) / u.max(0.8f32)).clamp(1.2f32, 6.5f32);
             let slope_alpha = if m_len <= 12 { 0.14f32 } else { 0.10f32 };
-            self.ver_slope_ms = ((1.0f32 - slope_alpha) * self.ver_slope_ms + slope_alpha * obs_slope).clamp(2.0f32, 7.5f32);
+            self.ver_slope_ms = ((1.0f32 - slope_alpha) * self.ver_slope_ms + slope_alpha * obs_slope).clamp(1.2f32, 6.5f32);
         }
     }
 
@@ -6757,14 +6807,22 @@ impl Dsv41Engine {
                 let nlw = &self.layers[l + 1];
                 cuda_ops::rad_cuda_mhc_sinkhorn_pre_coeff_rmsnorm(self.d_streams.ptr, b_self2, b_peer2, nlw.hc_attn_fn.ptr, self.hc_fn_i8_ptr(&nlw.hc_attn_fn_i8), nlw.hc_attn_fn_sc.ptr, nlw.hc_attn_base.ptr, nlw.hc_attn_scale.ptr, self.d_pre_b.ptr, nlw.attn_norm.ptr, self.d_h_coeff.ptr, self.d_pre_a.ptr, normed_loc, m_loci, d as i32, tc.hc_sinkhorn_iters as i32, tc.rms_norm_eps, tc.hc_eps, stream);
             }
-            if l == 23 {
-                self.reshard_rs_window(m_loc, 512, 2048, comm, stream)?;
+            if l == 21 {
+                self.reshard_rs_window(m_loc, 256, 2304, comm, stream)?;
+            } else if l == 23 {
+                self.reshard_rs_window(m_loc, 256, 2048, comm, stream)?;
+            } else if l == 25 {
+                self.reshard_rs_window(m_loc, 256, 1792, comm, stream)?;
             } else if l == 27 {
-                self.reshard_rs_window(m_loc, 512, 1536, comm, stream)?;
+                self.reshard_rs_window(m_loc, 256, 1536, comm, stream)?;
+            } else if l == 29 {
+                self.reshard_rs_window(m_loc, 256, 1280, comm, stream)?;
             } else if l == 31 {
-                self.reshard_rs_window(m_loc, 512, 1024, comm, stream)?;
+                self.reshard_rs_window(m_loc, 256, 1024, comm, stream)?;
+            } else if l == 33 {
+                self.reshard_rs_window(m_loc, 256, 768, comm, stream)?;
             } else if l == 35 {
-                self.allgather_rs_window(m_loc, 512, 512, comm, stream)?;
+                self.allgather_rs_window(m_loc, 256, 512, comm, stream)?;
                 if let Some(ref cand_b) = self.d_idx_cand_blks {
                     let c_row = tc.candidate_topk_blocks * 4;
                     if 2560 * c_row <= cand_b.len {
@@ -7090,11 +7148,11 @@ impl Dsv41Engine {
                 .map_err(CudaFail)?;
                 g_segs.push(g);
             }
-            if self.mega_tree_graphs.len() >= 20 {
+            if self.mega_tree_graphs.len() >= 24 {
                 let cur_base = self.kv_slot_base;
                 let cur_ctx = self.kv_slot_ctx;
                 self.mega_tree_graphs.retain(|k, _| k.2 == cur_base && k.3 == cur_ctx);
-                if self.mega_tree_graphs.len() >= 20 {
+                if self.mega_tree_graphs.len() >= 24 {
                     self.mega_tree_graphs.clear();
                 }
                 Self::trim_host_heap();
@@ -7322,7 +7380,7 @@ impl Dsv41Engine {
                         }
                         self.shared_gu_swiglu_proj_prequant(self.d_normed.ptr, lw, self.d_shared_g.ptr, mi, tc.swiglu_limit, true, fuse_ffn_i8, aux);
                         self.exl3_proj_prerot_aux(self.d_shared_g.ptr, &lw.shared_w2, self.d_shared_out.ptr, mi, 0, aux);
-                        self.moe_route_layer_prequant(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, 1.0f32, 0, fuse_ffn_i8, gs);
+                        self.moe_route_layer_prequant(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, self.mtp_expert_top_p(), 0, fuse_ffn_i8, gs);
                         self.moe_experts_and_combine(lw, tk, mi, true, branch_dst1, gs);
                         comm.rdma_ring_enqueue(1, n_bytes, gs);
                     }
@@ -7492,6 +7550,25 @@ impl Dsv41Engine {
                         let l0_d = l == 0 && do_l0_pg_dedup;
                         let qkv_mi = if l0_d { l0_pg_mi } else { cur_mi };
                         let fuse_q_rope_l = l > 0 && !l0_d && !qnorm_on;
+                        let fuse_i8_tail = tail_only
+                            && l > 0
+                            && !self.scoring_exact_mode
+                            && cur_mi <= 32
+                            && (d & 127) == 0
+                            && lw.wq_a.is_mxfp8()
+                            && use_i4_for(&lw.wq_a)
+                            && lw.wkv.is_mxfp8()
+                            && use_i4_for(&lw.wkv)
+                            && lw.wq_a.k == d
+                            && lw.wkv.k == d
+                            && (lw.wq_a.n & 7) == 0
+                            && (lw.wkv.n & 7) == 0
+                            && lw.wq_a.i4_w.is_some()
+                            && lw.wq_a.i4_s.is_some()
+                            && lw.wq_a.i4_r.is_some()
+                            && lw.wkv.i4_w.is_some()
+                            && lw.wkv.i4_s.is_some()
+                            && lw.wkv.i4_r.is_some();
                         let fuse_i8 = l > 0
                             && !tail_only
                             && cur_mi <= 32
@@ -7500,7 +7577,91 @@ impl Dsv41Engine {
                             && use_i4_for(&lw.wq_a)
                             && lw.wkv.is_mxfp8()
                             && use_i4_for(&lw.wkv);
-                        if fuse_i8 {
+                        if fuse_i8_tail {
+                            let (wqa_w, wqa_s, wqa_r) = (
+                                lw.wq_a.i4_w.as_ref().unwrap(),
+                                lw.wq_a.i4_s.as_ref().unwrap(),
+                                lw.wq_a.i4_r.as_ref().unwrap(),
+                            );
+                            let (wkv_w, wkv_s, wkv_r) = (
+                                lw.wkv.i4_w.as_ref().unwrap(),
+                                lw.wkv.i4_s.as_ref().unwrap(),
+                                lw.wkv.i4_r.as_ref().unwrap(),
+                            );
+                            cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_i8(
+                                self.d_streams.ptr,
+                                rs1 as *const c_void,
+                                rr1 as *const c_void,
+                                self.d_h_coeff.ptr as *const f32,
+                                self.d_pre_b.ptr,
+                                lw.attn_norm.ptr,
+                                self.d_normed.ptr,
+                                self.d_pre_a.ptr,
+                                cur_mi,
+                                d as i32,
+                                tc.hc_sinkhorn_iters as i32,
+                                tc.rms_norm_eps,
+                                tc.hc_eps,
+                                gs,
+                                gs,
+                            );
+                            cuda_ops::rad_cuda_janght_mxfp8_gemm_prequant_i8_f16(
+                                wkv_w.ptr,
+                                wkv_s.ptr,
+                                wkv_r.ptr,
+                                std::ptr::null(),
+                                self.d_kv.ptr,
+                                cur_mi,
+                                lw.wkv.k as i32,
+                                lw.wkv.n as i32,
+                                0,
+                                0.0f32,
+                                gs,
+                            );
+                            cuda_ops::rad_cuda_janght_mxfp8_gemm_prequant_i8_rowoff_f16(
+                                wqa_w.ptr,
+                                wqa_s.ptr,
+                                wqa_r.ptr,
+                                std::ptr::null(),
+                                self.d_q_lora.ptr,
+                                head_off as i32,
+                                ex_mi,
+                                lw.wq_a.k as i32,
+                                lw.wq_a.n as i32,
+                                0,
+                                0.0f32,
+                                gs,
+                            );
+                            self.aux_stream.fork(gs);
+                            let st_t = (self.d_streams.ptr as *const u8).add(head_off * 4 * d * 2) as *const c_void;
+                            let hc_t = (self.d_h_coeff.ptr as *mut u8).add(head_off * 24 * 4) as *mut c_void;
+                            let pa_t = (self.d_pre_a.ptr as *mut u8).add(head_off * 4 * 4) as *mut c_void;
+                            cuda_ops::rad_cuda_mhc_coeff_proj_rsqrt_ready(
+                                st_t,
+                                lw.hc_attn_fn.ptr,
+                                self.hc_fn_i8_ptr(&lw.hc_attn_fn_i8),
+                                lw.hc_attn_fn_sc.ptr,
+                                lw.hc_attn_base.ptr,
+                                lw.hc_attn_scale.ptr,
+                                hc_t,
+                                pa_t,
+                                ex_mi,
+                                d as i32,
+                                tc.rms_norm_eps,
+                                tc.hc_eps,
+                                aux,
+                            );
+                            cuda_ops::rad_cuda_rms_norm_bf16w_f16(self.d_kv.ptr, lw.kv_norm.ptr, self.d_kv_normed.ptr, cur_mi, tc.head_dim as i32, tc.rms_norm_eps, aux);
+                            cuda_ops::rad_cuda_rope_yarn_f16(std::ptr::null_mut(), self.d_kv_normed.ptr, cur_mi, 0, 1, tc.head_dim as i32, tc.qk_rope_head_dim as i32, 0, d_rp_ptr, tc.rope_theta, 0, 1.0f32, aux);
+                            if !qnorm_on {
+                                self.q_norm_and_proj_rope(self.d_q_lora.ptr, lw.q_norm.ptr, &lw.wq_b, self.ptr_q(), ex_mi, n_heads_local as i32, head_off as i32, d_rp_q_ptr, std::ptr::null(), tc.rope_theta, 0, false, false, gs);
+                            } else {
+                                self.q_norm_and_proj(self.d_q_lora.ptr, lw.q_norm.ptr, &lw.wq_b, self.ptr_q(), ex_mi, gs);
+                                cuda_ops::rad_cuda_rms_norm_unit_f16(self.ptr_q(), ex_mi * n_heads_local as i32, tc.head_dim as i32, tc.rms_norm_eps, gs);
+                                cuda_ops::rad_cuda_rope_yarn_f16(self.ptr_q(), std::ptr::null_mut(), ex_mi, n_heads_local as i32, 0, tc.head_dim as i32, tc.qk_rope_head_dim as i32, head_off as i32, d_rp_q_ptr, tc.rope_theta, 0, 1.0f32, gs);
+                            }
+                            self.aux_stream.join(gs);
+                        } else if fuse_i8 {
                             cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_i8(
                                 self.d_streams.ptr,
                                 rs1 as *const c_void,
@@ -7651,7 +7812,7 @@ impl Dsv41Engine {
                         }
                         self.shared_gu_swiglu_proj_prequant(self.d_normed.ptr, lw, self.d_shared_g.ptr, ex_mi, tc.swiglu_limit, true, fuse_ffn_i8, aux);
                         self.exl3_proj_prerot_aux(self.d_shared_g.ptr, &lw.shared_w2, self.d_shared_out.ptr, ex_mi, 0, aux);
-                        self.moe_route_layer_prequant(lw, ex_mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, 1.0f32, 0, fuse_ffn_i8, gs);
+                        self.moe_route_layer_prequant(lw, ex_mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, self.mtp_expert_top_p(), 0, fuse_ffn_i8, gs);
                         self.moe_experts_and_combine(lw, tk, ex_mi, true, branch_dst1, gs);
                         comm.rdma_ring_enqueue(1, n_bytes, gs);
                     }
@@ -8111,15 +8272,7 @@ impl Dsv41Engine {
                 cur_row_off = 0;
             }
             if dec_tail_rs && l >= 20 && l <= 35 {
-                let cand_row_off = if l < 24 {
-                    0usize
-                } else if l < 28 {
-                    512usize
-                } else if l < 32 {
-                    1024usize
-                } else {
-                    1536usize
-                };
+                let cand_row_off = ((l - 20) / 2) * 256;
                 self.forward_encoder_layer_rs(
                     l,
                     cur_m,
@@ -8139,20 +8292,12 @@ impl Dsv41Engine {
                     &mut t_ffn_us,
                     &mut t_ar2_us,
                 )?;
-                if l == 23 {
-                    cur_start_pos += 512;
-                    cur_m = 2048;
-                    cur_mi = 2048;
-                } else if l == 27 {
-                    cur_start_pos += 512;
-                    cur_m = 1536;
-                    cur_mi = 1536;
-                } else if l == 31 {
-                    cur_start_pos += 512;
-                    cur_m = 1024;
-                    cur_mi = 1024;
+                if matches!(l, 21 | 23 | 25 | 27 | 29 | 31 | 33) {
+                    cur_start_pos += 256;
+                    cur_m -= 256;
+                    cur_mi = cur_m as i32;
                 } else if l == 35 {
-                    cur_start_pos += 512;
+                    cur_start_pos += 256;
                     cur_m = 512;
                     cur_mi = 512;
                     cur_row_off = 0;
@@ -9446,8 +9591,8 @@ impl Dsv41Engine {
         self.last_draft_had_sam_dv = false;
         self.last_acc = 0;
         self.dspark_blocks = 1;
-        self.ver_base_ms = self.ver_base_ms.clamp(18.0f32, 28.0f32);
-        self.ver_slope_ms = self.ver_slope_ms.clamp(2.5f32, 5.5f32);
+        self.ver_base_ms = self.ver_base_ms.clamp(13.0f32, 27.0f32);
+        self.ver_slope_ms = self.ver_slope_ms.clamp(1.2f32, 6.5f32);
         self.platt_a0 = 0.50f32 * self.global_platt_a0 + 0.50f32 * 1.0f32;
         self.platt_b0 = 0.50f32 * self.global_platt_b0 + 0.50f32 * 0.55f32;
         self.platt_a1 = 0.50f32 * self.global_platt_a1 + 0.50f32 * 1.0f32;
@@ -9761,8 +9906,8 @@ impl Dsv41Engine {
         self.last_draft_had_sam_dv = false;
         self.last_acc = 0;
         self.dspark_blocks = 1;
-        self.ver_base_ms = self.ver_base_ms.clamp(18.0f32, 28.0f32);
-        self.ver_slope_ms = self.ver_slope_ms.clamp(2.5f32, 5.5f32);
+        self.ver_base_ms = self.ver_base_ms.clamp(13.0f32, 27.0f32);
+        self.ver_slope_ms = self.ver_slope_ms.clamp(1.2f32, 6.5f32);
         self.platt_a0 = 0.50f32 * self.global_platt_a0 + 0.50f32 * 1.0f32;
         self.platt_b0 = 0.50f32 * self.global_platt_b0 + 0.50f32 * 0.55f32;
         self.platt_a1 = 0.50f32 * self.global_platt_a1 + 0.50f32 * 1.0f32;
@@ -10243,25 +10388,36 @@ impl Dsv41Engine {
                             min_p_last_block = 0.50f32;
                         }
                         let p_blk = if cnt_p > 0 { (log_sum / (cnt_p as f32)).exp() } else { 0.50f32 };
-                        let decay = if p_blk >= 0.85f32 {
+                        let tail_n = p_slice.len().min(3);
+                        let p_tail = if tail_n > 0 {
+                            let mut ls = 0.0f32;
+                            for &pp in &p_slice[p_slice.len() - tail_n..] {
+                                ls += pp.clamp(0.05f32, 0.99f32).ln();
+                            }
+                            (ls / (tail_n as f32)).exp()
+                        } else {
+                            p_blk
+                        };
+                        let p_est_src = p_blk.max(0.70f32 * p_tail + 0.30f32 * p_blk);
+                        let decay = if p_est_src >= 0.85f32 {
                             0.97f32
-                        } else if p_blk >= 0.75f32 {
+                        } else if p_est_src >= 0.75f32 {
                             0.94f32
                         } else {
                             0.86f32
                         };
-                        let p_next_blk = (p_blk * decay).clamp(0.05f32, 0.98f32);
+                        let p_next_blk = (p_est_src * decay).clamp(0.05f32, 0.98f32);
                         let mut e_next = e_cur;
                         let mut r_next = r_cur;
                         let rate_cur = e_cur / (cur_draft_ms + self.est_ver_ms(next_len)).max(10.0f32);
                         let mut best_rate_next = 0.0f32;
                         for j in 0..blk {
                             let pe = self.ema_pos_acc[(next_len.saturating_sub(1) + j).min(self.ema_pos_acc.len() - 1)];
-                            let p_est = if p_blk >= 0.85f32 || self.platt_steps >= 14 {
+                            let p_est = if p_est_src >= 0.85f32 || self.platt_steps >= 14 {
                                 p_next_blk.clamp(0.05f32, 0.98f32)
                             } else {
                                 let w = (14 - self.platt_steps) as f32 / 14.0f32;
-                                if p_blk >= 0.75f32 {
+                                if p_est_src >= 0.75f32 {
                                     let alpha = 0.10f32 * w;
                                     ((1.0f32 - alpha) * p_next_blk + alpha * p_next_blk.max(pe)).clamp(0.05f32, 0.98f32)
                                 } else {
@@ -10283,15 +10439,20 @@ impl Dsv41Engine {
                         } else {
                             (min_p2 * 0.75f32).min(0.18f32)
                         };
+                        let ev_r_thresh = if best_rate_next > rate_cur * 1.015f32 {
+                            base_thresh.min(0.24f32)
+                        } else {
+                            base_thresh
+                        };
                         let min_p_blk = if b_idx == 1 { 0.50f32 } else if b_idx == 2 { 0.60f32 } else { 0.74f32 };
                         let conf_ok = min_p_last_block >= 0.45f32;
-                        let opt_b2 = b_idx == 1 && conf_ok && r_cur >= base_thresh && p_blk >= 0.74f32;
-                        let opt_b3 = b_idx == 2 && conf_ok && r_cur >= base_thresh && p_blk >= 0.80f32;
-                        let rate_fac = if p_blk >= 0.78f32 { 0.96f32 } else { 1.00f32 };
+                        let opt_b2 = b_idx == 1 && conf_ok && r_cur >= base_thresh && p_est_src >= 0.74f32;
+                        let opt_b3 = b_idx == 2 && conf_ok && r_cur >= base_thresh && p_est_src >= 0.80f32;
+                        let rate_fac = if p_est_src >= 0.78f32 { 0.96f32 } else { 1.00f32 };
                         if opt_b2
                             || opt_b3
-                            || (sam_dv && ctrl[1] >= 2 && b_idx <= 2 && r_cur >= 0.25f32 && p_blk >= 0.58f32)
-                            || (p_blk >= min_p_blk && r_cur >= base_thresh && (tune_spec_no_trunc() || best_rate_next > rate_cur * rate_fac))
+                            || (sam_dv && ctrl[1] >= 2 && b_idx <= 2 && r_cur >= 0.25f32 && p_est_src >= 0.58f32)
+                            || (p_est_src >= min_p_blk && r_cur >= ev_r_thresh && (tune_spec_no_trunc() || best_rate_next > rate_cur * rate_fac))
                         {
                             ctrl[0] = 1;
                         }
@@ -10311,6 +10472,9 @@ impl Dsv41Engine {
                         out.push(tk);
                         probs.push(p_sam);
                     }
+                }
+                if ctrl[0] == 0 {
+                    break;
                 }
                 if self.rank == self.engram_host_rank && out.len() > engram_warmed {
                     let warm_end = out.len();
@@ -10335,9 +10499,6 @@ impl Dsv41Engine {
                         eh.warm_table0_only_ctx(&w_ctx);
                         engram_warmed = warm_end;
                     }
-                }
-                if ctrl[0] == 0 {
-                    break;
                 }
             }
             let head_off = out.len() - 1 - kv_cached_clean;
@@ -10575,7 +10736,7 @@ impl Dsv41Engine {
                                 self.aux_stream.fork(gs);
                                 self.shared_gu_swiglu_proj(self.d_normed.ptr, lw, self.d_shared_g.ptr, mi, tc.swiglu_limit, true, aux);
                                 self.exl3_proj_prerot_aux(self.d_shared_g.ptr, &lw.shared_w2, self.d_shared_out.ptr, mi, 0, aux);
-                                self.moe_route_layer(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, 1.0f32, 0, gs);
+                                self.moe_route_layer(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, self.mtp_expert_top_p(), 0, gs);
                                 self.moe_experts_and_combine(lw, tk, mi, true, branch_dst1, gs);
                             })
                         }
@@ -10598,7 +10759,7 @@ impl Dsv41Engine {
                                 self.aux_stream.fork(gs);
                                 self.shared_gu_swiglu_proj(self.d_normed.ptr, lw, self.d_shared_g.ptr, ex_mi, tc.swiglu_limit, true, aux);
                                 self.exl3_proj_prerot_aux(self.d_shared_g.ptr, &lw.shared_w2, self.d_shared_out.ptr, ex_mi, 0, aux);
-                                self.moe_route_layer(lw, ex_mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, 1.0f32, 0, gs);
+                                self.moe_route_layer(lw, ex_mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, self.mtp_expert_top_p(), 0, gs);
                                 self.moe_experts_and_combine(lw, tk, ex_mi, true, branch_dst1, gs);
                             })
                         }
@@ -10618,7 +10779,7 @@ impl Dsv41Engine {
                         self.aux_stream.fork(stream);
                         self.shared_gu_swiglu_proj(self.d_normed.ptr, lw, self.d_shared_g.ptr, ex_mi, tc.swiglu_limit, true, aux);
                         self.exl3_proj_prerot_aux(self.d_shared_g.ptr, &lw.shared_w2, self.d_shared_out.ptr, ex_mi, 0, aux);
-                        self.moe_route_layer(lw, ex_mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, 1.0f32, 0, stream);
+                        self.moe_route_layer(lw, ex_mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, self.mtp_expert_top_p(), 0, stream);
                         self.moe_experts_and_combine(lw, tk, ex_mi, true, branch_dst1, stream);
                     }
                 }
@@ -10767,10 +10928,6 @@ impl Dsv41Engine {
                                     }
                                 }
                                 std::hint::spin_loop();
-                            }
-                            if polled_n > warmed_n && (warmed_n == 0 || b_idx + 1 < n_blk) {
-                                eh.warm_table0_only_ctx(&w_ctx[warmed_n..polled_n]);
-                                warmed_n = polled_n;
                             }
                             if warmed_n > 0 && engram_warmed == base_len {
                                 engram_warmed = base_len + warmed_n;
@@ -10974,7 +11131,7 @@ impl Dsv41Engine {
                     }
                 }
             }
-            if self.rank == self.engram_host_rank && out.len() > engram_warmed {
+            if !in_graph_mk_b1 && self.rank == self.engram_host_rank && out.len() > engram_warmed {
                 let warm_end = out.len();
                 if let Some(ref eh) = self.engram_host {
                     let mut w_ctx = Vec::with_capacity(warm_end - engram_warmed);
@@ -12182,7 +12339,7 @@ impl Dsv41Engine {
                                 self.aux_stream.fork(gs);
                                 self.shared_gu_swiglu_proj(self.d_normed.ptr, lw, self.d_shared_g.ptr, mi, tc.swiglu_limit, true, aux);
                                 self.exl3_proj_prerot_aux(self.d_shared_g.ptr, &lw.shared_w2, self.d_shared_out.ptr, mi, 0, aux);
-                                self.moe_route_layer(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, 1.0f32, 0, gs);
+                                self.moe_route_layer(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, self.mtp_expert_top_p(), 0, gs);
                                 self.moe_experts_and_combine(lw, tk, mi, true, branch_dst1, gs);
                             })
                         }
@@ -12621,19 +12778,16 @@ mod spec_sampling_tests {
             let (d0, d1) = sim_reshard(&r0, &r1, real_m - 2560, 2560);
             assert_eq!([d0.as_slice(), d1.as_slice()].concat(), exp2560, "reshard L20 failed real_m={real_m}");
 
-            let (e0, e1) = sim_reshard(&d0, &d1, 512, 2048);
-            let exp2048: Vec<usize> = (real_m - 2048..real_m).collect();
-            assert_eq!([e0.as_slice(), e1.as_slice()].concat(), exp2048, "reshard L24 failed real_m={real_m}");
+            let (mut s0, mut s1) = (d0, d1);
+            for &next_m in &[2304usize, 2048, 1792, 1536, 1280, 1024, 768] {
+                let (n0, n1) = sim_reshard(&s0, &s1, 256, next_m);
+                let exp: Vec<usize> = (real_m - next_m..real_m).collect();
+                assert_eq!([n0.as_slice(), n1.as_slice()].concat(), exp, "reshard next_m={next_m} failed real_m={real_m}");
+                s0 = n0;
+                s1 = n1;
+            }
 
-            let (f0, f1) = sim_reshard(&e0, &e1, 512, 1536);
-            let exp1536: Vec<usize> = (real_m - 1536..real_m).collect();
-            assert_eq!([f0.as_slice(), f1.as_slice()].concat(), exp1536, "reshard L28 failed real_m={real_m}");
-
-            let (h0, h1) = sim_reshard(&f0, &f1, 512, 1024);
-            let exp1024: Vec<usize> = (real_m - 1024..real_m).collect();
-            assert_eq!([h0.as_slice(), h1.as_slice()].concat(), exp1024, "reshard L32 failed real_m={real_m}");
-
-            let g = sim_allgather(&h0, &h1, 512, 512);
+            let g = sim_allgather(&s0, &s1, 256, 512);
             let exp512: Vec<usize> = (real_m - 512..real_m).collect();
             assert_eq!(g, exp512, "allgather L36 failed real_m={real_m}");
         }

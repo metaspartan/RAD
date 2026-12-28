@@ -67,8 +67,8 @@ fn knapsack_multi_alloc<F: Fn(usize) -> f32>(p_acc: &[Vec<f32>], rem_tokens: &[u
     let mut cur_m = n_users;
     let mut cur_e_w: f32 = lag_w.iter().sum();
     let mut best_ks = ks.clone();
-    let solo_floor4 = n_users == 1 && cap >= 4 && cap_u[0] >= 4;
-    let mut best_rate = if solo_floor4 { -1.0f32 } else { cur_e_w / (draft_ms + ver_ms_at(cur_m)) };
+    let floor4 = cap >= 4 && cap_u.iter().sum::<usize>() >= 4;
+    let mut best_rate = if floor4 { -1.0f32 } else { cur_e_w / (draft_ms + ver_ms_at(cur_m)) };
     while cur_m < cap {
         let mut best_u = None;
         let mut best_score = -1.0f32;
@@ -88,7 +88,7 @@ fn knapsack_multi_alloc<F: Fn(usize) -> f32>(p_acc: &[Vec<f32>], rem_tokens: &[u
         let Some(u) = best_u else {
             break;
         };
-        if best_g < 0.04f32 && !(solo_floor4 && cur_m < 4) {
+        if best_g < 0.04f32 && !(floor4 && cur_m < 4) {
             break;
         }
         ks[u] += 1;
@@ -1312,7 +1312,7 @@ impl Dsv41Engine {
             self.mtp = Some(mtp);
             cap_res?;
         }
-        for tm in 7..=10usize {
+        for tm in 4..=12usize {
             self.capture_mega_tree_graph(tm, 0, comm)
                 .map_err(|e| anyhow::anyhow!("prewarm tree dsa0 tm={}: {}", tm, e))?;
             n_tree += 1;
@@ -1371,7 +1371,28 @@ impl Dsv41Engine {
         }
 
         let rdma_ptrs = comm.rdma_ptrs();
-        let (branch_dst0, branch_dst1) = (rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr), comm.rdma_ptrs_slot(1).map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr));
+        static MULTI_NO_I8_COMM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_i8_comm = *MULTI_NO_I8_COMM.get_or_init(|| {
+            std::env::var("RAD_NO_PREFILL_I8_COMM").map(|v| v == "1").unwrap_or(false)
+        });
+        let elems = m * d;
+        let i8_bytes = (elems / 32) * 36;
+        let use_i8_rdma = !use_graph
+            && !no_i8_comm
+            && self.world > 1
+            && m >= 256
+            && (elems & 31) == 0
+            && i8_bytes <= 40 * 1024 * 1024
+            && comm.rdma_ptrs_slot(0).is_some()
+            && comm.rdma_ptrs_slot(1).is_some();
+        let (branch_dst0, branch_dst1) = if use_i8_rdma {
+            (self.d_branch_out.ptr, self.d_branch_out.ptr)
+        } else {
+            (
+                rdma_ptrs.map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr),
+                comm.rdma_ptrs_slot(1).map(|(s, _)| s).unwrap_or(self.d_branch_out.ptr),
+            )
+        };
         let graph_ok = use_graph && rdma_ptrs.is_some();
 
         let mut cur_engram_pf = if !self.engram_layers.is_empty() {
@@ -1532,7 +1553,21 @@ impl Dsv41Engine {
                 }
             }
             let pf0 = Some((self.layers[l].shared_w1.trellis.ptr as *const c_void, self.layers[l].shared_w1.trellis.len));
-            let (b_self, b_peer) = self.exchange_branch_slot_pf(m, 0, pf0, comm)?;
+            let (b_self, b_peer) = if use_i8_rdma {
+                let (s_ptr, r_ptr) = comm.rdma_ptrs_slot(0).unwrap();
+                comm.rdma_drain_slot(0);
+                unsafe {
+                    cuda_ops::rad_cuda_quant_f16_to_i8_blk32(self.d_branch_out.ptr, s_ptr, elems as i32, stream);
+                }
+                rad_cuda::sync_stream(stream).map_err(CudaFail)?;
+                comm.rdma_exchange_mapped_slot(i8_bytes, 0)?;
+                unsafe {
+                    cuda_ops::rad_cuda_dequant_i8_blk32_to_f16(r_ptr, self.d_shared_out.ptr, elems as i32, stream);
+                }
+                (self.d_branch_out.ptr as *const c_void, self.d_shared_out.ptr as *const c_void)
+            } else {
+                self.exchange_branch_slot_pf(m, 0, pf0, comm)?
+            };
             if graph_ok {
                 let gkey = (l, m);
                 if !self.ffn_graphs.contains_key(&gkey) {
@@ -1555,7 +1590,21 @@ impl Dsv41Engine {
             } else {
                 None
             };
-            let (b_self2, b_peer2) = self.exchange_branch_slot_pf(m, 1, pf1, comm)?;
+            let (b_self2, b_peer2) = if use_i8_rdma {
+                let (s_ptr, r_ptr) = comm.rdma_ptrs_slot(1).unwrap();
+                comm.rdma_drain_slot(1);
+                unsafe {
+                    cuda_ops::rad_cuda_quant_f16_to_i8_blk32(self.d_branch_out.ptr, s_ptr, elems as i32, stream);
+                }
+                rad_cuda::sync_stream(stream).map_err(CudaFail)?;
+                comm.rdma_exchange_mapped_slot(i8_bytes, 1)?;
+                unsafe {
+                    cuda_ops::rad_cuda_dequant_i8_blk32_to_f16(r_ptr, self.d_shared_out.ptr, elems as i32, stream);
+                }
+                (self.d_branch_out.ptr as *const c_void, self.d_shared_out.ptr as *const c_void)
+            } else {
+                self.exchange_branch_slot_pf(m, 1, pf1, comm)?
+            };
             let next_is_engram = l + 1 < self.layers.len() && self.engram_layers.iter().any(|e| e.layer_id == l + 1);
             if !(graph_ok && l + 1 < self.layers.len() && !next_is_engram) {
                 unsafe {
@@ -1716,7 +1765,8 @@ impl Dsv41Engine {
         let m_tot = n_users * blk;
         let mi = m_tot as i32;
         let n_head = n_users * n_steps;
-        let use_shortlist = self.use_draft_shortlist() && n_head <= 64;
+        let allow_multi_sl = std::env::var("RAD_MULTI_SHORTLIST").map(|v| v == "1").unwrap_or(false);
+        let use_shortlist = allow_multi_sl && self.use_draft_shortlist() && n_head <= 64;
         let mkey = (n_users, n_steps, slot_ctx, use_shortlist, b2_clean_prefix);
         if self.mtp_multi_mega_graphs.contains_key(&mkey) {
             return Ok(());
@@ -1941,7 +1991,7 @@ impl Dsv41Engine {
                             }
                             self.shared_gu_swiglu_proj_prequant(self.d_normed.ptr, lw, self.d_shared_g.ptr, mi, tc.swiglu_limit, true, fuse_ffn_i8, aux);
                             self.exl3_proj_prerot_aux(self.d_shared_g.ptr, &lw.shared_w2, self.d_shared_out.ptr, mi, 0, aux);
-                            self.moe_route_layer_prequant(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, 1.0f32, 0, fuse_ffn_i8, gs);
+                            self.moe_route_layer_prequant(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, self.mtp_expert_top_p(), 0, fuse_ffn_i8, gs);
                             self.moe_experts_and_combine(lw, tk, mi, true, branch_dst1, gs);
                             comm.rdma_ring_enqueue(1, n_bytes, gs);
                         }
@@ -2105,7 +2155,7 @@ impl Dsv41Engine {
                     }
                     self.shared_gu_swiglu_proj_prequant(self.d_normed.ptr, lw, self.d_shared_g.ptr, mi, tc.swiglu_limit, true, fuse_ffn_i8, aux);
                     self.exl3_proj_prerot_aux(self.d_shared_g.ptr, &lw.shared_w2, self.d_shared_out.ptr, mi, 0, aux);
-                    self.moe_route_layer_prequant(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, 1.0f32, 0, fuse_ffn_i8, gs);
+                    self.moe_route_layer_prequant(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, self.mtp_expert_top_p(), 0, fuse_ffn_i8, gs);
                     self.moe_experts_and_combine(lw, tk, mi, true, branch_dst1, gs);
                     comm.rdma_ring_enqueue(1, n_bytes, gs);
                 }
@@ -2326,7 +2376,8 @@ impl Dsv41Engine {
 
         let n_head = n_users * n_steps;
         let has_conf = mtp.conf_head.is_some() && m_tot <= 64;
-        let use_shortlist = self.use_draft_shortlist() && n_head <= 64;
+        let allow_multi_sl = std::env::var("RAD_MULTI_SHORTLIST").map(|v| v == "1").unwrap_or(false);
+        let use_shortlist = allow_multi_sl && self.use_draft_shortlist() && n_head <= 64;
         let in_graph_mk_multi = use_ring_mtp && m_rank == 256 && n_users <= 8 && n_steps <= 8;
         let mut init_sp_ctxs = [[-1i32; 4]; 8];
         let mut init_sp_lens = [0usize; 8];
@@ -2789,7 +2840,7 @@ impl Dsv41Engine {
                             self.aux_stream.fork(gs);
                             self.shared_gu_swiglu_proj(self.d_normed.ptr, lw, self.d_shared_g.ptr, mi, tc.swiglu_limit, true, aux);
                             self.exl3_proj_prerot_aux(self.d_shared_g.ptr, &lw.shared_w2, self.d_shared_out.ptr, mi, 0, aux);
-                            self.moe_route_layer(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, 1.0f32, 0, gs);
+                            self.moe_route_layer(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, self.mtp_expert_top_p(), 0, gs);
                             self.moe_experts_and_combine(lw, tk, mi, true, branch_dst1, gs);
                         })
                     }
@@ -2910,13 +2961,13 @@ impl Dsv41Engine {
                     let rec_ok = !ev.is_null() && unsafe { rad_cuda::cudaEventRecord(ev, stream) } == rad_cuda::CUDA_SUCCESS;
                     if rec_ok {
                         let t1 = 1usize.min(n_steps - 1);
-                        let t2 = 3usize.min(n_steps - 1);
-                        let targets: &[usize] = if t2 > t1 { &[t1, t2] } else { &[t1] };
+                        let t2 = 3usize.min(n_steps.saturating_sub(2));
+                        let targets: &[usize] = if t2 > t1 { &[t1, t2] } else if n_steps >= 2 { &[t1] } else { &[] };
                         let mut stage = 0usize;
                         let mut polled = [[-1i32; 8]; 8];
                         let st_ptr = mtp.d_mk_state.ptr as *const RadMarkovMultiState;
                         let mut spin = 0u32;
-                        loop {
+                        while !targets.is_empty() {
                             let target_early = targets[stage];
                             let mut all_ready = true;
                             for u in 0..n_users {
@@ -3014,7 +3065,7 @@ impl Dsv41Engine {
                     outs[u].push(otok[u][j]);
                 }
             }
-            if self.rank == self.engram_host_rank && polled_steps < n_steps {
+            if self.rank == self.engram_host_rank && polled_steps == 0 && n_steps > 0 {
                 if let Some(ref eh) = self.engram_host {
                     let mut d_ctx = Vec::with_capacity(n_users * (n_steps - polled_steps));
                     for u in 0..n_users {
@@ -3247,12 +3298,39 @@ impl Dsv41Engine {
                 12usize
             } else if n_users >= 5 {
                 c8_row_cap
+            } else if n_users == 4 {
+                48usize
             } else {
                 40usize
             };
             let mut rem_adj = rem_tokens.to_vec();
-            if n_users == 1 && !rem_adj.is_empty() && drafts[0].len() >= 4 {
-                rem_adj[0] = rem_adj[0].max(4);
+            if n_users <= 3 && drafts.iter().map(|d| d.len()).sum::<usize>() >= 4 {
+                let mut sum_rem: usize = rem_adj
+                    .iter()
+                    .enumerate()
+                    .map(|(u, &r)| r.min(drafts[u].len()))
+                    .sum();
+                if sum_rem < 4 {
+                    for u in 0..n_users {
+                        rem_adj[u] = rem_adj[u].min(drafts[u].len());
+                    }
+                    while sum_rem < 4 {
+                        let mut progressed = false;
+                        for u in 0..n_users {
+                            if sum_rem >= 4 {
+                                break;
+                            }
+                            if rem_adj[u] < drafts[u].len() {
+                                rem_adj[u] += 1;
+                                sum_rem += 1;
+                                progressed = true;
+                            }
+                        }
+                        if !progressed {
+                            break;
+                        }
+                    }
+                }
             }
             let best_ks = knapsack_multi_alloc(&p_all, &rem_adj, max_k, row_cap, draft_ms.max(1.2f32), |m| self.est_ver_ms_batch(m, n_users));
             for u in 0..n_users {
@@ -3651,7 +3729,7 @@ impl Dsv41Engine {
                             self.aux_stream.fork(gs);
                             self.shared_gu_swiglu_proj(self.d_normed.ptr, lw, self.d_shared_g.ptr, mi, tc.swiglu_limit, true, aux);
                             self.exl3_proj_prerot_aux(self.d_shared_g.ptr, &lw.shared_w2, self.d_shared_out.ptr, mi, 0, aux);
-                            self.moe_route_layer(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, 1.0f32, 0, gs);
+                            self.moe_route_layer(lw, mi, tc.dspark_n_routed_experts as i32, tk, tc.routed_scaling_factor, self.mtp_expert_top_p(), 0, gs);
                             self.moe_experts_and_combine(lw, tk, mi, true, branch_dst1, gs);
                         })
                     }

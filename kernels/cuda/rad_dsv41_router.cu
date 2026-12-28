@@ -5443,7 +5443,7 @@ void markov_shortlist512_top2_hfd_sp_i8_k(
     float hk_r = hfd_act ? s_hk[lane16] : 0.0f;
     int sp_local = (sp_tok >= vocab_off && sp_tok < vocab_off + vocab_local) ? (sp_tok - vocab_off) : -1;
     float b1_v = -1e30f, b2_v = -1e30f;
-    int b1_i = 0, b2_i = 0;
+    int b1_i = -1, b2_i = -1;
     float sum_e = 0.0f;
     for (int ci = hw; ci < 512; ci += 16) {
         int v = __ldg(cand_ids + ci);
@@ -5475,12 +5475,12 @@ void markov_shortlist512_top2_hfd_sp_i8_k(
             if (val > b1_v || (val == b1_v && v < b1_i)) {
                 float d = b1_v - val;
                 sum_e = (d > -16.0f ? sum_e * exp2f(d * 1.4426950408889634f) : 0.0f) + 1.0f;
-                b2_v = b1_v; b2_i = b1_i;
+                if (b1_i != v) { b2_v = b1_v; b2_i = b1_i; }
                 b1_v = val; b1_i = v;
             } else {
                 float d = val - b1_v;
                 if (d > -16.0f) sum_e += exp2f(d * 1.4426950408889634f);
-                if (val > b2_v || (val == b2_v && v < b2_i)) {
+                if (v != b1_i && (val > b2_v || (val == b2_v && v < b2_i))) {
                     b2_v = val; b2_i = v;
                 }
             }
@@ -6390,18 +6390,19 @@ void markov_shortlist512_b1_graph_k(
     const __nv_bfloat16* __restrict__ hfd_f,
     const __nv_bfloat16* __restrict__ hfd_b,
     const uint8_t* __restrict__ hfd_act,
-    const RadMarkovB1State* __restrict__ state,
+    RadMarkovB1State* __restrict__ state,
+    const RadSamSpTable* __restrict__ sp_table,
     int vocab_off,
     RadMarkovCand2* __restrict__ out_cand,
     int vocab_local
 ) {
     int prev_tok = state->cur_tok;
-    int sp_tok = state->cur_sp_tok;
-    float sp_boost = state->cur_sp_boost;
     __shared__ int32_t s_me_i8[64];
     __shared__ float s_am[8];
     __shared__ float s_me_sc;
     __shared__ float s_hk[16];
+    __shared__ int32_t s_sp_tok;
+    __shared__ float s_sp_boost;
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
@@ -6416,6 +6417,15 @@ void markov_shortlist512_b1_graph_k(
     if (hfd_act && tid < 16) {
         s_hk[tid] = hfd_project_key16_lane_r(markov_embed + (size_t)prev_tok * 256, tid);
     }
+    if (tid == 0) {
+        int32_t st_tok = -1;
+        float st_boost = 0.0f;
+        rad_sp_lookup_dev(sp_table, state->sp_ctx, state->sp_ctx_len, st_tok, st_boost);
+        state->cur_sp_tok = st_tok;
+        state->cur_sp_boost = st_boost;
+        s_sp_tok = st_tok;
+        s_sp_boost = st_boost;
+    }
     __syncthreads();
     if (warp == 0) {
         float g = (lane < 8) ? s_am[lane] : 0.0f;
@@ -6424,6 +6434,8 @@ void markov_shortlist512_b1_graph_k(
         if (lane == 0) s_me_sc = (g > 1e-8f) ? (g * (1.0f / 127.0f)) : 1.0f;
     }
     __syncthreads();
+    int sp_tok = s_sp_tok;
+    float sp_boost = s_sp_boost;
     float me_sc = s_me_sc;
     float inv_me = (me_sc > 1e-12f) ? (1.0f / me_sc) : 0.0f;
     int qv = max(-127, min(127, __float2int_rn(mf * inv_me)));
@@ -6436,7 +6448,7 @@ void markov_shortlist512_b1_graph_k(
     float hk_r = hfd_act ? s_hk[lane16] : 0.0f;
     int sp_local = (sp_tok >= vocab_off && sp_tok < vocab_off + vocab_local) ? (sp_tok - vocab_off) : -1;
     float b1_v = -1e30f, b2_v = -1e30f;
-    int b1_i = 0, b2_i = 0;
+    int b1_i = -1, b2_i = -1;
     float sum_e = 0.0f;
     for (int ci = hw; ci < 512; ci += 16) {
         int v = __ldg(cand_ids + ci);
@@ -6468,12 +6480,12 @@ void markov_shortlist512_b1_graph_k(
             if (val > b1_v || (val == b1_v && v < b1_i)) {
                 float d = b1_v - val;
                 sum_e = (d > -16.0f ? sum_e * exp2f(d * 1.4426950408889634f) : 0.0f) + 1.0f;
-                b2_v = b1_v; b2_i = b1_i;
+                if (b1_i != v) { b2_v = b1_v; b2_i = b1_i; }
                 b1_v = val; b1_i = v;
             } else {
                 float d = val - b1_v;
                 if (d > -16.0f) sum_e += exp2f(d * 1.4426950408889634f);
-                if (val > b2_v || (val == b2_v && v < b2_i)) {
+                if (v != b1_i && (val > b2_v || (val == b2_v && v < b2_i))) {
                     b2_v = val; b2_i = v;
                 }
             }
@@ -6491,7 +6503,7 @@ void markov_shortlist512_b1_graph_k(
         float g1v = -1e30f, g2v = -1e30f;
         int g1i = 0, g2i = -1;
         auto push = [&](float cv, int ci) {
-            if (cv > -1e29f) {
+            if (cv > -1e29f && ci >= 0) {
                 if (cv > g1v || (cv == g1v && ci < g1i)) {
                     if (g1i != ci) { g2v = g1v; g2i = g1i; }
                     g1v = cv; g1i = ci;
@@ -6537,13 +6549,13 @@ void rad_cuda_markov_shortlist512_b1_graph_step(
     cudaStream_t stream
 ) {
     RadMarkovB1State* st = reinterpret_cast<RadMarkovB1State*>(mk_state);
-    markov_b1_prep_sp_k<<<1, 32, 0, stream>>>(st, reinterpret_cast<const RadSamSpTable*>(sp_table));
     markov_shortlist512_b1_graph_k<<<1, 256, 0, stream>>>(
         cand_ids, cand_scores, markov_head_i8, markov_scale, markov_embed,
         reinterpret_cast<const __nv_bfloat16*>(hfd_f),
         reinterpret_cast<const __nv_bfloat16*>(hfd_b),
         reinterpret_cast<const uint8_t*>(hfd_act),
-        st, vocab_off, reinterpret_cast<RadMarkovCand2*>(out_cand), vocab_local
+        st, reinterpret_cast<const RadSamSpTable*>(sp_table),
+        vocab_off, reinterpret_cast<RadMarkovCand2*>(out_cand), vocab_local
     );
 }
 

@@ -1575,6 +1575,7 @@ enum PrefetchReq {
 }
 
 enum BulkReq {
+    #[allow(dead_code)]
     Table {
         table_idx: usize,
         row_ids: Vec<u64>,
@@ -1586,6 +1587,12 @@ enum BulkReq {
         seq: Arc<Vec<i32>>,
         start_pos: usize,
         m: usize,
+        tx: mpsc::SyncSender<Result<EngramRowBuf>>,
+        cancel: Arc<AtomicBool>,
+    },
+    Ctx {
+        table_idx: usize,
+        ctx4: Arc<Vec<[i32; 4]>>,
         tx: mpsc::SyncSender<Result<EngramRowBuf>>,
         cancel: Arc<AtomicBool>,
     },
@@ -2674,6 +2681,39 @@ impl EngramHost {
                                 }
                             }
                         }
+                        BulkReq::Ctx { table_idx, ctx4, tx, cancel } => {
+                            if cancel.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            let permit = {
+                                let (lock, cv) = &*budget;
+                                let mut g = lock.lock().unwrap();
+                                while g.0 >= bulk_max_ready && !g.1 && !cancel.load(Ordering::Acquire) {
+                                    g = cv.wait(g).unwrap();
+                                }
+                                if g.1 || cancel.load(Ordering::Acquire) {
+                                    None
+                                } else {
+                                    g.0 += 1;
+                                    Some(BulkSlotPermit { budget: Arc::clone(&budget) })
+                                }
+                            };
+                            let Some(permit) = permit else {
+                                continue;
+                            };
+                            let row_ids = bg.compute_row_ids_ctx(table_idx, &ctx4);
+                            match bg.lookup_row_ids_packed_core(table_idx, &row_ids, Some(&mut quick), true) {
+                                Ok((data, fetched)) => {
+                                    let sent_ok = tx.send(Ok(EngramRowBuf { data, _permit: Some(permit) })).is_ok();
+                                    if sent_ok && !fetched.is_empty() && fetched.len() <= 262144 {
+                                        let _ = ins_tx.try_send(CacheInsReq::Insert { table_idx, fetched });
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(Err(e));
+                                }
+                            }
+                        }
                         BulkReq::Shutdown => break,
                     }
                 }
@@ -2824,6 +2864,7 @@ impl EngramHost {
         })
     }
 
+    #[allow(dead_code)]
     fn enqueue_bulk_fifo(&self, r0: Vec<u64>, r1: Vec<u64>) -> EngramPrefetch {
         let (tx0, rx0) = mpsc::sync_channel(1);
         let (tx1, rx1) = mpsc::sync_channel(1);
@@ -2887,11 +2928,31 @@ impl EngramHost {
     }
 
     pub fn start_prefetch_ctx(&self, ctx4: &[[i32; 4]]) -> EngramPrefetch {
+        if ctx4.len() >= 64 {
+            let ctx_arc = Arc::new(ctx4.to_vec());
+            let (tx0, rx0) = mpsc::sync_channel(1);
+            let (tx1, rx1) = mpsc::sync_channel(1);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let _ = self.bulk_tx.send(BulkReq::Ctx {
+                table_idx: 0,
+                ctx4: Arc::clone(&ctx_arc),
+                tx: tx0,
+                cancel: Arc::clone(&cancel),
+            });
+            let _ = self.bulk_tx.send(BulkReq::Ctx {
+                table_idx: 1,
+                ctx4: ctx_arc,
+                tx: tx1,
+                cancel: Arc::clone(&cancel),
+            });
+            return EngramPrefetch {
+                rx: [Some(rx0), Some(rx1)],
+                pending_t1: None,
+                cancel: Some((cancel, Arc::clone(&self.bulk_budget))),
+            };
+        }
         let r0 = self.inner.compute_row_ids_ctx(0, ctx4);
         let r1 = self.inner.compute_row_ids_ctx(1, ctx4);
-        if r0.len() >= 64 * 24 {
-            return self.enqueue_bulk_fifo(r0, r1);
-        }
         let (tx0, rx0) = mpsc::sync_channel(1);
         let (tx1, rx1) = mpsc::sync_channel(1);
         let _ = self.fast_tx[0].send(PrefetchReq::Table { row_ids: r0, tx: tx0 });
@@ -2904,11 +2965,11 @@ impl EngramHost {
     }
 
     pub fn start_prefetch_ctx_staged(&self, ctx4: &[[i32; 4]]) -> EngramPrefetch {
+        if ctx4.len() >= 64 {
+            return self.start_prefetch_ctx(ctx4);
+        }
         let r0 = self.inner.compute_row_ids_ctx(0, ctx4);
         let r1 = self.inner.compute_row_ids_ctx(1, ctx4);
-        if r0.len() >= 64 * 24 {
-            return self.enqueue_bulk_fifo(r0, r1);
-        }
         static STAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let staged = *STAGED.get_or_init(|| std::env::var("RAD_ENGRAM_STAGED").map(|v| v != "0").unwrap_or(true));
         if !staged {

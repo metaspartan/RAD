@@ -46,7 +46,13 @@ jobs:
             sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
             sleep 5
           done
-          apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends curl ca-certificates pkg-config libssl-dev dpkg-dev
+          for i in 1 2 3; do
+            apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends curl ca-certificates pkg-config libssl-dev dpkg-dev && break
+            if [ "$i" -eq 3 ]; then exit 1; fi
+            sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
+            apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update || true
+            sleep 5
+          done
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - uses: Swatinem/rust-cache@v2
@@ -98,7 +104,13 @@ jobs:
             sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
             sleep 5
           done
-          apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends curl ca-certificates pkg-config libssl-dev
+          for i in 1 2 3; do
+            apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends curl ca-certificates pkg-config libssl-dev && break
+            if [ "$i" -eq 3 ]; then exit 1; fi
+            sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
+            apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update || true
+            sleep 5
+          done
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - uses: Swatinem/rust-cache@v2
@@ -142,8 +154,17 @@ jobs:
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       - name: Install Rust toolchain
         run: |
-          apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update
-          apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends curl ca-certificates pkg-config libssl-dev dpkg-dev
+          for i in 1 2 3; do
+            apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update && break
+            if [ "$i" -eq 3 ]; then exit 1; fi
+            sleep 5
+          done
+          for i in 1 2 3; do
+            apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends curl ca-certificates pkg-config libssl-dev dpkg-dev && break
+            if [ "$i" -eq 3 ]; then exit 1; fi
+            apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update || true
+            sleep 5
+          done
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - uses: Swatinem/rust-cache@v2

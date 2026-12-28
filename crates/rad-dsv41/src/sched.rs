@@ -298,12 +298,12 @@ impl TokPrefixCache {
     }
 }
 
-fn prepare_job(job: ServeJob, tok: &Tokenizer, tok_cache: &mut TokPrefixCache, eng: &Dsv41Engine, metrics: &RadMetrics) -> Option<PreparedJob> {
+fn prepare_job(mut job: ServeJob, tok: &Tokenizer, tok_cache: &mut TokPrefixCache, eng: &Dsv41Engine, metrics: &RadMetrics) -> Option<PreparedJob> {
     if job.tx.is_closed() {
         return None;
     }
-    let raw_ids: Vec<i32> = if let Some(ref ids) = job.prompt_ids {
-        ids.clone()
+    let raw_ids: Vec<i32> = if let Some(ids) = job.prompt_ids.take() {
+        ids
     } else {
         match tok_cache.encode_cached(tok, job.prompt.as_str(), job.add_special_tokens) {
             Ok(ids) => ids,
@@ -678,7 +678,7 @@ pub fn run_scheduler_loop(
         .or_else(|_| std::env::var("RAD_PREFILL_INTERLEAVE"))
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(11264)
+        .unwrap_or(11776)
         .clamp(1024, interleave_enc_cap)
         & !63usize;
     let interleave_dec_chunk = std::env::var("RAD_PREFILL_INTERLEAVE_DEC")
@@ -704,8 +704,8 @@ pub fn run_scheduler_loop(
             if let Some(pj) = prepare_job(job, &tok, &mut tok_cache, &eng, &metrics) {
                 pending.push_back(pj);
             }
-            if max_slots > 1 {
-                std::thread::sleep(Duration::from_micros(200));
+            if max_slots > 1 && pending.front().map(|p| p.p_ids.len() <= 2048).unwrap_or(false) {
+                std::thread::sleep(Duration::from_millis(3));
                 while let Ok(job) = job_rx.try_recv() {
                     metrics.requests_queued.fetch_sub(1, Ordering::Relaxed);
                     if let Some(pj) = prepare_job(job, &tok, &mut tok_cache, &eng, &metrics) {
@@ -714,9 +714,10 @@ pub fn run_scheduler_loop(
                 }
                 if pending.len() >= 2 && pending.len() < max_slots {
                     let mut extra = 0u8;
-                    while extra < 3 && pending.len() < max_slots {
+                    let mut empty_polls = 0u8;
+                    while extra < 6 && pending.len() < max_slots {
                         let before = pending.len();
-                        std::thread::sleep(Duration::from_micros(300));
+                        std::thread::sleep(Duration::from_millis(1));
                         while let Ok(job) = job_rx.try_recv() {
                             metrics.requests_queued.fetch_sub(1, Ordering::Relaxed);
                             if let Some(pj) = prepare_job(job, &tok, &mut tok_cache, &eng, &metrics) {
@@ -724,7 +725,12 @@ pub fn run_scheduler_loop(
                             }
                         }
                         if pending.len() == before {
-                            break;
+                            empty_polls += 1;
+                            if empty_polls >= 2 {
+                                break;
+                            }
+                        } else {
+                            empty_polls = 0;
                         }
                         extra += 1;
                     }
@@ -768,8 +774,14 @@ pub fn run_scheduler_loop(
                 let is_last = ip.plan_idx + 1 >= ip.plan.len();
                 let _ = eng.set_kv_slot_synced_dsa(ip.base, ip.ctx_limit, ip.dsa_valid, &mut comm);
                 let _ = eng.set_pos_synced_preserve(abs_start, 0, !active.is_empty(), &mut comm);
-                if ip.plan_idx == 0 && ip.lcp > 0 {
-                    let _ = eng.reset_only_slot_spec_state_synced(ip.slot, !active.is_empty(), &mut comm);
+                if ip.plan_idx == 0 {
+                    if ip.lcp > 0 {
+                        let _ = eng.reset_only_slot_spec_state_synced(ip.slot, !active.is_empty(), &mut comm);
+                    }
+                    if active.is_empty() {
+                        eng.ver_base_ms = eng.ver_base_ms.clamp(13.0f32, 27.0f32);
+                        eng.ver_slope_ms = eng.ver_slope_ms.clamp(1.2f32, 6.5f32);
+                    }
                 }
                 if !eng.engram_layers.is_empty() {
                     eng.tok_history.clear();
@@ -809,6 +821,10 @@ pub fn run_scheduler_loop(
                     };
                     match pre_res {
                         Ok(first_tok) => {
+                            seed_slot_spec(&mut eng, ip.slot);
+                            if active.is_empty() {
+                                eng.active_spec_slot = ip.slot;
+                            }
                             metrics.ttft_us_sum.fetch_add(ip.t_pre.elapsed().as_micros() as u64, Ordering::Relaxed);
                             metrics.ttft_count.fetch_add(1, Ordering::Relaxed);
                             let new_pos = eng.pos;
@@ -1172,6 +1188,40 @@ pub fn run_scheduler_loop(
                 metrics.cached_prompt_tokens.fetch_add(lcp as u64, Ordering::Relaxed);
             }
             let rem_toks = prompt_n.saturating_sub(lcp);
+            if active.is_empty()
+                && !eng.engram_layers.is_empty()
+                && !pj.job.want_prompt_logprobs
+                && pj.vis_spans.is_empty()
+                && !need_exclusive
+                && rem_toks >= 10240
+                && rem_toks <= 16384
+            {
+                let plan = vec![(0usize, 7680usize, 1u8), (7680usize, rem_toks - 7680, 2u8)];
+                let (cs0, cl0, _) = plan[0];
+                if pj.prefetched_engram != Some((lcp + cs0, cl0)) {
+                    if prefetched_pending_engram {
+                        clear_inflight_engram_synced(&mut eng, &mut comm);
+                        for p in &mut pending {
+                            p.prefetched_engram = None;
+                        }
+                    }
+                    trigger_inflight_engram(&mut eng, &mut comm, &pj.p_ids, lcp + cs0, cl0);
+                }
+                prefetched_pending_engram = false;
+                inflight = Some(InflightPrefill {
+                    pj,
+                    slot: chosen_slot,
+                    base,
+                    ctx_limit: slot_ctx,
+                    lcp,
+                    plan,
+                    plan_idx: 0,
+                    dsa_valid,
+                    req_seed,
+                    t_pre: Instant::now(),
+                });
+                break;
+            }
             if !active.is_empty() && !exclusive && pj.vis_spans.is_empty() && rem_toks > interleave_dec_chunk {
                 let eff_enc = interleave_enc_chunk.min(eng.prefill_chunk_sizes(comm.rdma_ptrs().is_some()).0.max(1024)) & !63usize;
                 let plan = crate::engine::prefill_chunk_plan(rem_toks, eff_enc.max(1024), interleave_dec_chunk);
@@ -1245,8 +1295,8 @@ pub fn run_scheduler_loop(
                     eng.last_draft_had_sam_dv = false;
                     eng.last_acc = 0;
                     eng.dspark_blocks = 1;
-                    eng.ver_base_ms = eng.ver_base_ms.clamp(18.0f32, 28.0f32);
-                    eng.ver_slope_ms = eng.ver_slope_ms.clamp(2.5f32, 5.5f32);
+                    eng.ver_base_ms = eng.ver_base_ms.clamp(13.0f32, 27.0f32);
+                    eng.ver_slope_ms = eng.ver_slope_ms.clamp(1.2f32, 6.5f32);
                     eng.platt_a0 = 0.50f32 * eng.global_platt_a0 + 0.50f32 * 1.0f32;
                     eng.platt_b0 = 0.50f32 * eng.global_platt_b0 + 0.50f32 * 0.55f32;
                     eng.platt_a1 = 0.50f32 * eng.global_platt_a1 + 0.50f32 * 1.0f32;
@@ -1822,8 +1872,13 @@ pub fn run_scheduler_loop(
                         }
                         let p_blk_u = r1_u.powf(1.0f32 / (blk as f32));
                         let is_straggler = rem_u * 4 >= min_rem * 5;
-                        let b2_ok = (r1_u >= 0.36f32 && p_blk_u >= 0.78f32)
-                            || (is_straggler && r1_u >= 0.28f32 && p_blk_u >= 0.74f32);
+                        let b2_ok = if dsa_mode == 2 {
+                            (r1_u >= 0.30f32 && p_blk_u >= 0.75f32)
+                                || (is_straggler && r1_u >= 0.28f32 && p_blk_u >= 0.74f32)
+                        } else {
+                            (r1_u >= 0.36f32 && p_blk_u >= 0.78f32)
+                                || (is_straggler && r1_u >= 0.28f32 && p_blk_u >= 0.74f32)
+                        };
                         if b2_ok {
                             let lag_w_b2 = lag_w_for(rem_u);
                             let mut p2_acc = 1.0f32;
@@ -1850,9 +1905,38 @@ pub fn run_scheduler_loop(
                     let t_cur = (mdraft_b1_ms.max(1.0f32) + est_ver).max(1.0f32);
                     let b2_ver_delta = (eng.est_ver_ms_batch_dsa(cur_m + extra_rows, m, dsa_mode) - est_ver).max(0.5f32);
                     let dt_b2 = eng.multi_draft_b2_ms_ema.max(5.0f32) + b2_ver_delta;
-                    let b2_thresh = if any_straggler_b2 { 0.99f32 } else { 1.02f32 };
+                    let b2_thresh = if dsa_mode == 2 {
+                        if any_straggler_b2 { 0.98f32 } else { 1.00f32 }
+                    } else if any_straggler_b2 {
+                        0.99f32
+                    } else {
+                        1.02f32
+                    };
                     if !b2_cands.is_empty() && (cur_e_w + b2_e_w) / (t_cur + dt_b2) > (cur_e_w / t_cur) * b2_thresh {
                         let b2_idx: Vec<usize> = b2_cands.into_iter().map(|(_, _, u)| u).collect();
+                        if !eng.engram_layers.is_empty() {
+                            let mut wflat = Vec::with_capacity(b2_idx.len() * 4);
+                            for &u in &b2_idx {
+                                let dlen = d_full[u].len();
+                                let h = &active[u].history;
+                                let hl = h.len();
+                                let idx = dlen - 1;
+                                for back in 0..4usize {
+                                    let tok_v = if idx >= back {
+                                        d_full[u][idx - back]
+                                    } else {
+                                        let hb = back - idx;
+                                        if hl >= hb { h[hl - hb] } else { -1 }
+                                    };
+                                    wflat.push(tok_v);
+                                }
+                            }
+                            if eng.engram_host_rank == 0 {
+                                eng.warm_engram_flat(&wflat);
+                            } else {
+                                let _ = comm.broadcast_cmd_i32_vec(27u32, &wflat);
+                            }
+                        }
                         let b2_anchors: Vec<i32> = b2_idx.iter().map(|&u| *d_full[u].last().unwrap()).collect();
                         let b2_bases: Vec<i32> = b2_idx.iter().map(|&u| bases[u]).collect();
                         let b2_poss: Vec<i32> = b2_idx.iter().map(|&u| poss[u] + blk as i32).collect();
@@ -1950,14 +2034,41 @@ pub fn run_scheduler_loop(
                     .collect();
                 eng.plan_multi_knapsack(&mut drafts, &mut _q_dists, &hists, &slots, &has_ng, &rem_toks, k_ver, mdraft_ms);
             } else {
+                let mut lims: Vec<usize> = (0..m)
+                    .map(|u| {
+                        let rem = active[u].job.max_tokens.saturating_sub(active[u].gen_ids.len()).max(1);
+                        k_ver.min(rem).min(drafts[u].len().max(1))
+                    })
+                    .collect();
+                if m <= 3 {
+                    let max_lims: Vec<usize> = (0..m)
+                        .map(|u| {
+                            let ctx_rem = active[u].ctx_limit.saturating_sub(active[u].pos + 1).max(1);
+                            k_ver.min(drafts[u].len().max(1)).min(ctx_rem)
+                        })
+                        .collect();
+                    let mut sum_l: usize = lims.iter().sum();
+                    if sum_l < 4 && max_lims.iter().sum::<usize>() >= 4 {
+                        while sum_l < 4 {
+                            let mut progressed = false;
+                            for u in 0..m {
+                                if sum_l >= 4 {
+                                    break;
+                                }
+                                if lims[u] < max_lims[u] {
+                                    lims[u] += 1;
+                                    sum_l += 1;
+                                    progressed = true;
+                                }
+                            }
+                            if !progressed {
+                                break;
+                            }
+                        }
+                    }
+                }
                 for u in 0..m {
-                    let rem = active[u].job.max_tokens.saturating_sub(active[u].gen_ids.len()).max(1);
-                    let lim = if m == 1 && drafts[u].len() >= 4 && active[u].pos + 4 < active[u].ctx_limit {
-                        k_ver.min(rem.max(4))
-                    } else {
-                        k_ver.min(rem)
-                    };
-                    drafts[u].truncate(lim);
+                    drafts[u].truncate(lims[u]);
                     _q_dists[u].truncate(drafts[u].len().saturating_sub(1));
                 }
             }

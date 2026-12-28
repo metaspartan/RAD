@@ -1154,7 +1154,7 @@ impl TokSeq {
     }
 }
 
-pub const VARIANT_SLOTS: usize = 16;
+pub const VARIANT_SLOTS: usize = 18;
 
 pub type VariantRow = [TokSeq; VARIANT_SLOTS];
 
@@ -1229,6 +1229,8 @@ pub fn build_tok_case_variants(
         let sl_lower = format!("/{lower}");
         let sl_pl_lower = if can_plural { format!("/{pl_lower}") } else { String::new() };
         let lp_pl_lower = if can_plural { format!("({pl_lower}") } else { String::new() };
+        let dot_lower = format!(".{lower}");
+        let dot_title = format!(".{title}");
         let keys = [
             lower.as_str(),
             title.as_str(),
@@ -1246,6 +1248,8 @@ pub fn build_tok_case_variants(
             sl_lower.as_str(),
             sl_pl_lower.as_str(),
             lp_pl_lower.as_str(),
+            dot_lower.as_str(),
+            dot_title.as_str(),
         ];
         let mut row = [TokSeq::EMPTY; VARIANT_SLOTS];
         let mut single_cnt = 0u16;
@@ -1287,6 +1291,8 @@ pub fn build_tok_case_variants(
                 sl_lower.as_str(),
                 sl_pl_lower.as_str(),
                 lp_pl_lower.as_str(),
+                dot_lower.as_str(),
+                dot_title.as_str(),
             ];
             for (slot, pk) in plain_keys.iter().enumerate() {
                 if row[slot].len > 0 || pk.is_empty() {

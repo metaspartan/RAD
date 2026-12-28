@@ -16,12 +16,119 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 static TC_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TokPrefixEntry {
+    tok_ptr: usize,
+    prefix: String,
+    add_special: bool,
+    ids: Vec<i32>,
+}
+
+struct TokPrefixCache {
+    entries: Vec<TokPrefixEntry>,
+}
+
+impl TokPrefixCache {
+    fn new() -> Self {
+        Self { entries: Vec::with_capacity(8) }
+    }
+
+    fn find_prefix(&mut self, tok_ptr: usize, prompt: &str, add_special: bool) -> Option<(usize, Vec<i32>)> {
+        let mut best: Option<usize> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.tok_ptr == tok_ptr
+                && e.add_special == add_special
+                && prompt.len() >= e.prefix.len()
+                && prompt.starts_with(e.prefix.as_str())
+            {
+                if best.map(|b| e.prefix.len() > self.entries[b].prefix.len()).unwrap_or(true) {
+                    best = Some(idx);
+                }
+            }
+        }
+        if let Some(bi) = best {
+            let pre_len = self.entries[bi].prefix.len();
+            let ids = self.entries[bi].ids.clone();
+            if bi + 1 < self.entries.len() {
+                let e = self.entries.remove(bi);
+                self.entries.push(e);
+            }
+            Some((pre_len, ids))
+        } else {
+            None
+        }
+    }
+
+    fn insert_prefix(&mut self, tok_ptr: usize, prefix: String, add_special: bool, ids: Vec<i32>) {
+        if let Some(pos) = self.entries.iter().position(|e| {
+            e.tok_ptr == tok_ptr && e.add_special == add_special && e.prefix == prefix
+        }) {
+            let e = self.entries.remove(pos);
+            self.entries.push(e);
+            return;
+        }
+        if self.entries.len() >= 8 {
+            self.entries.remove(0);
+        }
+        self.entries.push(TokPrefixEntry {
+            tok_ptr,
+            prefix,
+            add_special,
+            ids,
+        });
+    }
+}
+
+fn server_tok_cache() -> &'static Mutex<TokPrefixCache> {
+    static CACHE: OnceLock<Mutex<TokPrefixCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(TokPrefixCache::new()))
+}
+
+pub(crate) fn encode_prompt_cached(
+    tok: &Arc<tokenizers::Tokenizer>,
+    prompt: &str,
+    add_special: bool,
+) -> Result<Vec<i32>, tokenizers::Error> {
+    let tok_ptr = Arc::as_ptr(tok) as usize;
+    if prompt.len() >= 16384 {
+        let hit = server_tok_cache()
+            .lock()
+            .ok()
+            .and_then(|mut c| c.find_prefix(tok_ptr, prompt, add_special));
+        if let Some((pre_len, mut out)) = hit {
+            if pre_len < prompt.len() {
+                let tail = tok.encode(&prompt[pre_len..], false)?;
+                out.extend(tail.get_ids().iter().map(|&x| x as i32));
+            }
+            return Ok(out);
+        }
+        let split_at = prompt
+            .rfind("<｜Assistant｜>")
+            .filter(|&p| p >= 8192)
+            .or_else(|| prompt.rfind("<｜end▁of▁sentence｜>").filter(|&p| p >= 8192))
+            .or_else(|| prompt.rfind("<｜User｜>").filter(|&p| p >= 8192));
+        if let Some(cut) = split_at {
+            let pre_enc = tok.encode(&prompt[..cut], add_special)?;
+            let pre_ids: Vec<i32> = pre_enc.get_ids().iter().map(|&x| x as i32).collect();
+            let tail_enc = tok.encode(&prompt[cut..], false)?;
+            let mut out = Vec::with_capacity(pre_ids.len() + tail_enc.len());
+            out.extend_from_slice(&pre_ids);
+            out.extend(tail_enc.get_ids().iter().map(|&x| x as i32));
+            if let Ok(mut c) = server_tok_cache().lock() {
+                c.insert_prefix(tok_ptr, prompt[..cut].to_string(), add_special, pre_ids);
+            }
+            return Ok(out);
+        }
+    }
+    let enc = tok.encode(prompt, add_special)?;
+    Ok(enc.get_ids().iter().map(|&x| x as i32).collect())
+}
 
 pub struct ServerState {
     pub model_name: String,
@@ -579,23 +686,37 @@ fn extract_tc_sig(tc: &Value) -> String {
 }
 
 pub(crate) fn detect_repeated_tool_loop(messages: &[Value]) -> (usize, Vec<String>) {
-    let mut turn_sigs: Vec<Vec<String>> = Vec::new();
+    let mut turn_pairs: Vec<Vec<(String, String)>> = Vec::new();
+    let mut pending_tools: Vec<(Option<String>, String)> = Vec::new();
     for m in messages.iter().rev() {
         let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
         match role {
-            "tool" => continue,
+            "tool" => {
+                let tid = m.get("tool_call_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let res = extract_content_str(m).trim().to_string();
+                pending_tools.push((tid, res));
+            }
             "assistant" => {
                 if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
-                    let mut parts = Vec::new();
-                    for tc in tcs {
+                    let mut turn_tools = std::mem::take(&mut pending_tools);
+                    turn_tools.reverse();
+                    let mut pairs: Vec<(String, String)> = Vec::new();
+                    for (idx, tc) in tcs.iter().enumerate() {
                         let sig = extract_tc_sig(tc);
-                        if !parts.iter().any(|p| p == &sig) {
-                            parts.push(sig);
+                        let tc_id = tc.get("id").and_then(|v| v.as_str());
+                        let res = tc_id
+                            .and_then(|id| turn_tools.iter().find(|(tid, _)| tid.as_deref() == Some(id)))
+                            .or_else(|| turn_tools.get(idx))
+                            .map(|(_, c)| c.clone())
+                            .unwrap_or_default();
+                        let pair = (sig, res);
+                        if !pairs.iter().any(|p| p == &pair) {
+                            pairs.push(pair);
                         }
                     }
-                    if !parts.is_empty() {
-                        turn_sigs.push(parts);
-                        if turn_sigs.len() >= 8 {
+                    if !pairs.is_empty() {
+                        turn_pairs.push(pairs);
+                        if turn_pairs.len() >= 8 {
                             break;
                         }
                     }
@@ -606,35 +727,33 @@ pub(crate) fn detect_repeated_tool_loop(messages: &[Value]) -> (usize, Vec<Strin
             _ => break,
         }
     }
-    if turn_sigs.len() < 2 {
+    if turn_pairs.len() < 3 {
         return (0, Vec::new());
     }
-    let mut sig_turns: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for turn in &turn_sigs {
-        for sig in turn {
-            *sig_turns.entry(sig.clone()).or_insert(0) += 1;
-        }
-    }
-    let last_turn = &turn_sigs[0];
+    let last_turn = &turn_pairs[0];
     let mut consecutive = 0usize;
-    for prev in turn_sigs.iter().skip(1) {
-        let overlap = last_turn.iter().any(|s| prev.iter().any(|p| p == s));
-        if overlap {
-            consecutive += 1;
-        } else {
-            break;
+    let mut blocked = Vec::new();
+    for pair in last_turn {
+        let mut c = 0usize;
+        for prev in turn_pairs.iter().skip(1) {
+            if prev.iter().any(|p| p == pair) {
+                c += 1;
+            } else {
+                break;
+            }
+        }
+        if c > consecutive {
+            consecutive = c;
+        }
+        if c >= 2 && !blocked.iter().any(|s| s == &pair.0) {
+            blocked.push(pair.0.clone());
         }
     }
-    let mut blocked = Vec::new();
-    for (sig, cnt) in &sig_turns {
-        if *cnt >= 2 {
-            blocked.push(sig.clone());
-        }
+    if consecutive < 2 {
+        return (0, Vec::new());
     }
     blocked.sort();
-    let max_cnt = sig_turns.values().copied().max().unwrap_or(0);
-    let repeat_level = consecutive.max(max_cnt.saturating_sub(1));
-    (repeat_level, blocked)
+    (consecutive, blocked)
 }
 
 pub(crate) fn apply_dsv41_tool_loop_guard(
@@ -1034,7 +1153,9 @@ async fn chat_completions_inner(
     } else {
         (0, Vec::new())
     };
-    if loop_repeats > 0 {
+    let explicit_greedy = req.temperature == Some(0.0);
+    let guard_active = loop_repeats > 0 && (!explicit_greedy || loop_repeats >= 3);
+    if guard_active {
         apply_dsv41_tool_loop_guard(&mut prompt, &mut sampling, loop_repeats);
     }
     let req_id = format!("chatcmpl-rad-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
@@ -1066,13 +1187,28 @@ async fn chat_completions_inner(
         .or_else(|| req.chat_template_kwargs.as_ref().and_then(|k| k.thinking_budget));
     let ignore_eos = req.ignore_eos.unwrap_or(false);
     let cache_salt = req.cache_salt;
+    let tok_for_enc = Arc::clone(&st.tokenizer);
+    let prompt_for_enc = prompt.clone();
+    let prompt_ids = match tokio::task::spawn_blocking(move || {
+        encode_prompt_cached(&tok_for_enc, &prompt_for_enc, false)
+    })
+    .await
+    {
+        Ok(Ok(ids)) => Some(ids),
+        Ok(Err(e)) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e}")}))).into_response();
+        }
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("tokenize failed: {e}")}))).into_response();
+        }
+    };
     let (tx, mut rx) = mpsc::unbounded_channel();
     st.metrics.requests_queued.fetch_add(1, Ordering::Relaxed);
     if st
         .job_tx
         .send(ServeJob {
             prompt,
-            prompt_ids: None,
+            prompt_ids,
             add_special_tokens: false,
             images,
             prediction,
@@ -1175,7 +1311,7 @@ async fn chat_completions_inner(
                         }
                         let (_, _, mut tool_calls) = split_think_and_dsml(&raw_acc);
                         if !tool_calls.is_empty() {
-                            let active_blocked = if loop_repeats >= 2 { &blocked_sigs[..] } else { &[] };
+                            let active_blocked = if guard_active && loop_repeats >= 2 { &blocked_sigs[..] } else { &[] };
                             filter_dsv41_tool_calls(&mut tool_calls, active_blocked);
                         }
                         let mut fr = finish_reason;
@@ -1268,7 +1404,7 @@ async fn chat_completions_inner(
         split_think_and_dsml(&raw)
     };
     if !tool_calls.is_empty() {
-        let active_blocked = if loop_repeats >= 2 { &blocked_sigs[..] } else { &[] };
+        let active_blocked = if guard_active && loop_repeats >= 2 { &blocked_sigs[..] } else { &[] };
         filter_dsv41_tool_calls(&mut tool_calls, active_blocked);
     }
     if !tool_calls.is_empty() {
@@ -1381,6 +1517,26 @@ pub(crate) async fn completions(
         presence_penalty: req.presence_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
         frequency_penalty: req.frequency_penalty.unwrap_or(0.0).clamp(-2.0, 2.0),
         seed: req.seed,
+    };
+
+    let prompt_ids = if prompt_ids.is_some() {
+        prompt_ids
+    } else {
+        let tok_for_enc = Arc::clone(&st.tokenizer);
+        let prompt_for_enc = prompt_str.clone();
+        match tokio::task::spawn_blocking(move || {
+            encode_prompt_cached(&tok_for_enc, &prompt_for_enc, add_special_tokens)
+        })
+        .await
+        {
+            Ok(Ok(ids)) => Some(ids),
+            Ok(Err(e)) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e}")}))).into_response();
+            }
+            Err(e) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("tokenize failed: {e}")}))).into_response();
+            }
+        }
     };
 
     let req_id = format!("cmpl-rad-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
@@ -1725,5 +1881,83 @@ mod tests {
         filter_dsv41_tool_calls(&mut emitted, &blocked);
         assert_eq!(emitted.len(), 1);
         assert!(emitted[0]["function"]["arguments"].as_str().unwrap().contains("scratch/probe.ts"));
+    }
+
+    #[test]
+    fn payment_recovery_retry_after_timeout_not_flagged() {
+        let msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "submit invoice INV-B"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "payment_submit", "arguments": "{\"invoice_id\":\"INV-B\"}"}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "timeout"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c2",
+                    "type": "function",
+                    "function": {"name": "payment_lookup", "arguments": "{\"invoice_id\":\"INV-B\"}"}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "missing"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c3",
+                    "type": "function",
+                    "function": {"name": "payment_submit", "arguments": "{\"invoice_id\":\"INV-B\"}"}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c3", "content": "committed"}),
+        ];
+        assert_eq!(detect_repeated_tool_loop(&msgs), (0, Vec::<String>::new()));
+    }
+
+    #[test]
+    fn re_running_tests_after_edit_not_flagged() {
+        let msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "fix bug and run tests"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "run_tests", "arguments": "{}"}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "FAIL"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c2",
+                    "type": "function",
+                    "function": {"name": "write_file", "arguments": "{\"path\":\"main.go\",\"content\":\"fixed\"}"}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "ok"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c3",
+                    "type": "function",
+                    "function": {"name": "run_tests", "arguments": "{}"}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c3", "content": "PASS"}),
+        ];
+        assert_eq!(detect_repeated_tool_loop(&msgs), (0, Vec::<String>::new()));
     }
 }

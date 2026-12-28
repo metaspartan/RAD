@@ -688,12 +688,16 @@ void idx_score_mma_f16_k(
     }
 }
 
+constexpr size_t kDsaBlk8InitCap = 2097152ULL;
+
 struct DsaWs {
     uint8_t* q_fp8 = nullptr;
     float* q_ws = nullptr;
     uint16_t* p_sc = nullptr;
     int32_t* p_idx = nullptr;
     int32_t* grp_meta = nullptr;
+    uint16_t* blk8_max = nullptr;
+    size_t blk8_max_cap = 0;
     int sm_count = 48;
     bool ready = false;
     void ensure(int dev) {
@@ -703,11 +707,31 @@ struct DsaWs {
         cudaMalloc(&p_sc, 16ULL * 48ULL * 512ULL * sizeof(uint16_t));
         cudaMalloc(&p_idx, 16ULL * 48ULL * 512ULL * sizeof(int32_t));
         cudaMalloc(&grp_meta, 512ULL * sizeof(int32_t));
+        if (cudaMalloc(&blk8_max, kDsaBlk8InitCap * sizeof(uint16_t)) == cudaSuccess) {
+            blk8_max_cap = kDsaBlk8InitCap;
+        } else {
+            blk8_max = nullptr;
+            blk8_max_cap = 0;
+        }
         int sms = 0;
         if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
             sm_count = sms;
         }
         ready = true;
+    }
+    uint16_t* get_blk8(size_t need, cudaStream_t stream) {
+        if (need <= blk8_max_cap && blk8_max != nullptr) return blk8_max;
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        size_t alloc = (need > kDsaBlk8InitCap) ? need : kDsaBlk8InitCap;
+        uint16_t* np = nullptr;
+        if (cudaMalloc(&np, alloc * sizeof(uint16_t)) != cudaSuccess) return nullptr;
+        if (blk8_max) cudaFree(blk8_max);
+        blk8_max = np;
+        blk8_max_cap = alloc;
+        return blk8_max;
     }
 };
 
@@ -5121,7 +5145,9 @@ void idx_score_mma_fp8_multi_k(
     int row_off,
     int slot_ctx,
     int comp_ratio,
-    int score_stride
+    int score_stride,
+    uint16_t* __restrict__ blk8_max_out = nullptr,
+    int blk8_stride = 0
 ) {
     int ng = __ldg(grp_meta);
     int total_tiles = __ldg(grp_meta + 1);
@@ -5289,10 +5315,24 @@ void idx_score_mma_fp8_multi_k(
                     __syncthreads();
                     if (t < 64) {
                         int cp = c0 + t;
+                        uint32_t sc16 = 0u;
                         if (cp < vis_u) {
                             int swg = t >> 4;
                             int sk = t & 15;
-                            scores_out[(size_t)local_r * score_stride + cp] = dsa_float_to_ord16(s_part[swg][0][sk] + s_part[swg][1][sk]);
+                            sc16 = dsa_float_to_ord16(s_part[swg][0][sk] + s_part[swg][1][sk]);
+                            scores_out[(size_t)local_r * score_stride + cp] = (uint16_t)sc16;
+                        }
+                        if (blk8_max_out != nullptr) {
+                            uint32_t mx = sc16;
+                            uint32_t o1 = __shfl_xor_sync(0xFFFFFFFFu, mx, 1);
+                            if (o1 > mx) mx = o1;
+                            uint32_t o2 = __shfl_xor_sync(0xFFFFFFFFu, mx, 2);
+                            if (o2 > mx) mx = o2;
+                            uint32_t o4 = __shfl_xor_sync(0xFFFFFFFFu, mx, 4);
+                            if (o4 > mx) mx = o4;
+                            if ((t & 7) == 0 && cp < vis_u) {
+                                blk8_max_out[(size_t)local_r * blk8_stride + (cp >> 3)] = (uint16_t)mx;
+                            }
                         }
                     }
                     if (u_nxt < cnt) {
@@ -6018,7 +6058,9 @@ void idx_cand_pool_topk_multi_k(
     int comp_ratio,
     int score_stride,
     int topk,
-    int cand_topk
+    int cand_topk,
+    const uint16_t* __restrict__ blk8_max = nullptr,
+    int blk8_stride = 0
 ) {
     int local_r = blockIdx.x;
     int global_r = row_off + local_r;
@@ -6035,6 +6077,10 @@ void idx_cand_pool_topk_multi_k(
 
     int n_blk = (vis + 7) >> 3;
     const uint16_t* row = scores + (size_t)local_r * score_stride;
+    const uint16_t* brow = blk8_max ? (blk8_max + (size_t)local_r * blk8_stride) : nullptr;
+    auto read_blk = [&](int b) -> uint32_t {
+        return brow ? (uint32_t)__ldg(brow + b) : (uint32_t)dsa_blk8_max(row, b, vis);
+    };
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_wsum[8];
     __shared__ uint32_t s_cand[2048];
@@ -6050,7 +6096,7 @@ void idx_cand_pool_topk_multi_k(
     if (t == 0) s_gt_cnt = 0u;
     __syncthreads();
     for (int b = t; b < n_blk; b += 256) {
-        uint32_t u = dsa_blk8_max(row, b, vis);
+        uint32_t u = read_blk(b);
         dsa_hist_add(s_hist, u >> 8);
     }
     __syncthreads();
@@ -6082,7 +6128,7 @@ void idx_cand_pool_topk_multi_k(
     bool use_cand = (s_b1_cnt <= 2048u) && (n_blk <= 16777216);
 
     for (int b = t; b < n_blk; b += 256) {
-        uint32_t u = dsa_blk8_max(row, b, vis);
+        uint32_t u = read_blk(b);
         uint32_t hi = u >> 8;
         if (hi > b1) {
             emit_blk(b);
@@ -6117,7 +6163,7 @@ void idx_cand_pool_topk_multi_k(
             }
         } else {
             for (int b = t; b < n_blk; b += 256) {
-                uint32_t u = dsa_blk8_max(row, b, vis);
+                uint32_t u = read_blk(b);
                 if ((u >> 8) == b1 && u > p16) {
                     emit_blk(b);
                 }
@@ -6126,7 +6172,7 @@ void idx_cand_pool_topk_multi_k(
             if (s_gt_cnt < (uint32_t)cand_topk) {
                 for (int b = t; b < n_blk; b += 256) {
                     if (s_gt_cnt >= (uint32_t)cand_topk) break;
-                    if (dsa_blk8_max(row, b, vis) == p16) {
+                    if (read_blk(b) == p16) {
                         emit_blk(b);
                     }
                 }
@@ -6734,6 +6780,7 @@ extern "C" void rad_cuda_idx_score_topk512_cand_multi_f16(
     }
 
     int score_stride = full_score_stride;
+    int blk8_stride = score_stride >> 3;
     int n_score_ctas = ws.sm_count * 4;
     int max_k_tiles = ((slot_ctx / comp_ratio) + 63) >> 6;
     if (max_k_tiles < 1) max_k_tiles = 1;
@@ -6750,15 +6797,18 @@ extern "C" void rad_cuda_idx_score_topk512_cand_multi_f16(
             if (cap < 1) cap = 1;
             if (cap < cta_n) cta_n = cap;
         }
+        uint16_t* blk8_ptr = ws.get_blk8((size_t)nr * (size_t)blk8_stride, stream);
         idx_quant_q_fp8_k<<<nr, 256, 0, stream>>>(q_idx, w_idx, ws.q_fp8, ws.q_ws, off, nr);
         idx_build_user_groups_k<<<1, 32, 0, stream>>>(
             d_bases, d_pos, ws.grp_meta, off, nr, slot_ctx, comp_ratio, topk
         );
         idx_score_mma_fp8_multi_k<<<cta_n, 256, 0, stream>>>(
-            ws.q_fp8, ws.q_ws, k_cache_fp8, scores_u16, ws.grp_meta, d_pos, off, slot_ctx, comp_ratio, score_stride
+            ws.q_fp8, ws.q_ws, k_cache_fp8, scores_u16, ws.grp_meta, d_pos, off, slot_ctx, comp_ratio, score_stride,
+            blk8_ptr, blk8_stride
         );
         idx_cand_pool_topk_multi_k<<<nr, 256, 0, stream>>>(
-            scores_u16, cand_blks, d_pos, off, slot_ctx, comp_ratio, score_stride, topk, cand_topk
+            scores_u16, cand_blks, d_pos, off, slot_ctx, comp_ratio, score_stride, topk, cand_topk,
+            blk8_ptr, blk8_stride
         );
         int P = (ws.sm_count * 4) / nr;
         if (P < 2) P = 2;

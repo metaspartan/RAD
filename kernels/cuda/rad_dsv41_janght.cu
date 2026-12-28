@@ -498,57 +498,262 @@ __global__ void __launch_bounds__(256, 4) k_affine_to_int2_g64(
     }
 }
 
-__global__ void __launch_bounds__(64, 8) k_dspark_extract_top512_f16(
+__device__ __forceinline__ uint32_t dspark_u16_half_to_ord16(uint32_t u) {
+    uint32_t ord = (u & 0x8000u) ? ((~u) & 0xffffu) : (u | 0x8000u);
+    return ((u & 0x7fffu) > 0x7c00u) ? 0u : ord;
+}
+
+__device__ __forceinline__ void dspark_hist256_find_bin(
+    const uint32_t* s_hist,
+    uint32_t* s_wsum,
+    uint32_t need,
+    uint32_t& s_bin_out,
+    uint32_t& s_rem_out,
+    int t
+) {
+    int lane = t & 31;
+    int warp = t >> 5;
+    uint32_t v = s_hist[255 - t];
+    uint32_t inc = v;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        uint32_t x = __shfl_up_sync(0xffffffffu, inc, off);
+        if (lane >= off) inc += x;
+    }
+    if (lane == 31) s_wsum[warp] = inc;
+    if (t == 0) {
+        s_bin_out = 0u;
+        s_rem_out = need;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t wv = (lane < 8) ? s_wsum[lane] : 0u;
+#pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            uint32_t x = __shfl_up_sync(0xffffffffu, wv, off);
+            if (lane >= off) wv += x;
+        }
+        if (lane < 8) s_wsum[lane] = wv;
+    }
+    __syncthreads();
+    uint32_t base = (warp > 0) ? s_wsum[warp - 1] : 0u;
+    uint32_t tot = base + inc;
+    uint32_t exc = tot - v;
+    if (exc < need && tot >= need) {
+        s_bin_out = (uint32_t)(255 - t);
+        s_rem_out = need - exc;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void dspark_bitonic_sort_u32_512(int32_t* s_out, int t) {
+#pragma unroll
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            int lo = t & (j - 1);
+            int i = ((t - lo) << 1) | lo;
+            int ixj = i | j;
+            bool asc = ((i & k) == 0);
+            int32_t a = s_out[i];
+            int32_t b = s_out[ixj];
+            bool do_swap = asc ? ((uint32_t)a > (uint32_t)b) : ((uint32_t)a < (uint32_t)b);
+            if (do_swap) {
+                s_out[i] = b;
+                s_out[ixj] = a;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_dspark_extract_top512_f16(
     const half* __restrict__ logits,
     int32_t* __restrict__ cand_ids,
     int M,
     int N
 ) {
     int m = blockIdx.x;
-    int seg = blockIdx.y;
     if (m >= M) return;
-    int tid = threadIdx.x;
+    int t = threadIdx.x;
+    int hbank = (t >> 5) & 3;
+    int32_t* out = cand_ids + (size_t)m * 512;
+    if (N <= 512) {
+        for (int i = t; i < 512; i += 256) {
+            out[i] = (i < N) ? i : -1;
+        }
+        return;
+    }
+
     const half* row = logits + (size_t)m * N;
-    float v0 = -1e30f, v1 = -1e30f;
-    int i0 = 0, i1 = 0;
-    auto push2 = [&](float val, int idx) {
-        if (val > v1) {
-            if (val > v0) {
-                v1 = v0; i1 = i0; v0 = val; i0 = idx;
-            } else {
-                v1 = val; i1 = idx;
+    bool aligned8 = ((((uintptr_t)row) & 15u) == 0u);
+    int n8 = aligned8 ? (N >> 3) : 0;
+    const uint4* row8 = reinterpret_cast<const uint4*>(row);
+
+    __shared__ uint32_t s_hist4[4][256];
+    __shared__ uint32_t s_wsum[8];
+    __shared__ uint32_t s_cand[4096];
+    __shared__ int32_t s_out[512];
+    __shared__ uint32_t s_cand_cnt;
+    __shared__ uint32_t s_b1_cnt;
+    __shared__ uint32_t s_b1;
+    __shared__ uint32_t s_b2;
+    __shared__ uint32_t s_rem;
+    __shared__ uint32_t s_rem2;
+    __shared__ uint32_t s_gt_cnt;
+
+    s_out[t] = -1;
+    s_out[t + 256] = -1;
+    s_hist4[0][t] = 0u;
+    s_hist4[1][t] = 0u;
+    s_hist4[2][t] = 0u;
+    s_hist4[3][t] = 0u;
+    if (t == 0) s_gt_cnt = 0u;
+    __syncthreads();
+
+    for (int i8 = t; i8 < n8; i8 += 256) {
+        uint4 v = __ldg(row8 + i8);
+        uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            atomicAdd(&s_hist4[hbank][dspark_u16_half_to_ord16(w[j] & 0xffffu) >> 8], 1u);
+            atomicAdd(&s_hist4[hbank][dspark_u16_half_to_ord16(w[j] >> 16) >> 8], 1u);
+        }
+    }
+    for (int i = (n8 << 3) + t; i < N; i += 256) {
+        uint32_t u = dspark_u16_half_to_ord16((uint32_t)__half_as_ushort(__ldg(row + i)));
+        atomicAdd(&s_hist4[hbank][u >> 8], 1u);
+    }
+    __syncthreads();
+    s_hist4[0][t] += s_hist4[1][t] + s_hist4[2][t] + s_hist4[3][t];
+    __syncthreads();
+    dspark_hist256_find_bin(s_hist4[0], s_wsum, 512u, s_b1, s_rem, t);
+    uint32_t b1 = s_b1;
+    uint32_t need2 = s_rem;
+
+    auto emit_out = [&](int idx) {
+        uint32_t pos = atomicAdd(&s_gt_cnt, 1u);
+        if (pos < 512u) s_out[pos] = idx;
+    };
+
+    if (t == (int)b1) s_b1_cnt = s_hist4[0][b1];
+    __syncthreads();
+    s_hist4[0][t] = 0u;
+    s_hist4[1][t] = 0u;
+    s_hist4[2][t] = 0u;
+    s_hist4[3][t] = 0u;
+    if (t == 0) s_cand_cnt = 0u;
+    __syncthreads();
+    bool use_cand = (s_b1_cnt <= 4096u) && (N <= 16777216);
+
+    for (int i8 = t; i8 < n8; i8 += 256) {
+        uint4 v = __ldg(row8 + i8);
+        uint32_t w[4] = {v.x, v.y, v.z, v.w};
+        int base = i8 << 3;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t u0 = dspark_u16_half_to_ord16(w[j] & 0xffffu);
+            uint32_t hi0 = u0 >> 8;
+            if (hi0 > b1) {
+                emit_out(base + j * 2);
+            } else if (hi0 == b1) {
+                uint32_t lo0 = u0 & 255u;
+                atomicAdd(&s_hist4[hbank][lo0], 1u);
+                if (use_cand) {
+                    uint32_t pos = atomicAdd(&s_cand_cnt, 1u);
+                    if (pos < 4096u) s_cand[pos] = ((uint32_t)(base + j * 2) << 8) | lo0;
+                }
+            }
+            uint32_t u1 = dspark_u16_half_to_ord16(w[j] >> 16);
+            uint32_t hi1 = u1 >> 8;
+            if (hi1 > b1) {
+                emit_out(base + j * 2 + 1);
+            } else if (hi1 == b1) {
+                uint32_t lo1 = u1 & 255u;
+                atomicAdd(&s_hist4[hbank][lo1], 1u);
+                if (use_cand) {
+                    uint32_t pos = atomicAdd(&s_cand_cnt, 1u);
+                    if (pos < 4096u) s_cand[pos] = ((uint32_t)(base + j * 2 + 1) << 8) | lo1;
+                }
             }
         }
-    };
-    int n8 = N >> 3;
-    int chunk = (n8 + 3) >> 2;
-    int beg = seg * chunk;
-    int end = min(n8, beg + chunk);
-    const uint4* row8 = reinterpret_cast<const uint4*>(row);
-    for (int u = beg + tid; u < end; u += 64) {
-        uint4 q = __ldg(row8 + u);
-        int base = u << 3;
-        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&q.x));
-        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&q.y));
-        float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&q.z));
-        float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&q.w));
-        push2(f0.x, base + 0);
-        push2(f0.y, base + 1);
-        push2(f1.x, base + 2);
-        push2(f1.y, base + 3);
-        push2(f2.x, base + 4);
-        push2(f2.y, base + 5);
-        push2(f3.x, base + 6);
-        push2(f3.y, base + 7);
     }
-    if (seg == 3) {
-        for (int v = (n8 << 3) + tid; v < N; v += 64) {
-            push2(__half2float(__ldg(row + v)), v);
+    for (int i = (n8 << 3) + t; i < N; i += 256) {
+        uint32_t u = dspark_u16_half_to_ord16((uint32_t)__half_as_ushort(__ldg(row + i)));
+        uint32_t hi = u >> 8;
+        if (hi > b1) {
+            emit_out(i);
+        } else if (hi == b1) {
+            uint32_t lo = u & 255u;
+            atomicAdd(&s_hist4[hbank][lo], 1u);
+            if (use_cand) {
+                uint32_t pos = atomicAdd(&s_cand_cnt, 1u);
+                if (pos < 4096u) s_cand[pos] = ((uint32_t)i << 8) | lo;
+            }
         }
     }
-    int32_t* dst = cand_ids + (size_t)m * 512 + seg * 128;
-    dst[tid * 2 + 0] = i0;
-    dst[tid * 2 + 1] = i1;
+    __syncthreads();
+    s_hist4[0][t] += s_hist4[1][t] + s_hist4[2][t] + s_hist4[3][t];
+    __syncthreads();
+    dspark_hist256_find_bin(s_hist4[0], s_wsum, need2, s_b2, s_rem2, t);
+    uint32_t b2 = s_b2;
+    uint32_t p16 = (b1 << 8) | b2;
+    if (s_gt_cnt < 512u) {
+        if (use_cand) {
+            uint32_t n_c = (s_cand_cnt < 4096u) ? s_cand_cnt : 4096u;
+            for (uint32_t i = (uint32_t)t; i < n_c; i += 256u) {
+                uint32_t pk = s_cand[i];
+                if ((pk & 255u) > b2) {
+                    emit_out((int)(pk >> 8));
+                }
+            }
+            __syncthreads();
+            if (s_gt_cnt < 512u) {
+                for (uint32_t i = (uint32_t)t; i < n_c; i += 256u) {
+                    if (*((volatile uint32_t*)&s_gt_cnt) >= 512u) break;
+                    uint32_t pk = s_cand[i];
+                    if ((pk & 255u) == b2) {
+                        emit_out((int)(pk >> 8));
+                    }
+                }
+            }
+        } else {
+            for (int i8 = t; i8 < n8; i8 += 256) {
+                uint4 v = __ldg(row8 + i8);
+                uint32_t w[4] = {v.x, v.y, v.z, v.w};
+                int base = i8 << 3;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t u0 = dspark_u16_half_to_ord16(w[j] & 0xffffu);
+                    if ((u0 >> 8) == b1 && u0 > p16) {
+                        emit_out(base + j * 2);
+                    }
+                    uint32_t u1 = dspark_u16_half_to_ord16(w[j] >> 16);
+                    if ((u1 >> 8) == b1 && u1 > p16) {
+                        emit_out(base + j * 2 + 1);
+                    }
+                }
+            }
+            for (int i = (n8 << 3) + t; i < N; i += 256) {
+                uint32_t u = dspark_u16_half_to_ord16((uint32_t)__half_as_ushort(__ldg(row + i)));
+                if ((u >> 8) == b1 && u > p16) {
+                    emit_out(i);
+                }
+            }
+            __syncthreads();
+            if (s_gt_cnt < 512u) {
+                for (int i = t; i < N; i += 256) {
+                    if (*((volatile uint32_t*)&s_gt_cnt) >= 512u) break;
+                    if (dspark_u16_half_to_ord16((uint32_t)__half_as_ushort(__ldg(row + i))) == p16) {
+                        emit_out(i);
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    dspark_bitonic_sort_u32_512(s_out, t);
+    out[t] = s_out[t];
+    out[t + 256] = s_out[t + 256];
 }
 
 template <int BITS>
@@ -5484,15 +5689,6 @@ __device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src,
 #endif
 }
 
-__device__ __forceinline__ void cp_async16_cg(void* smem_dst, const void* gmem_src) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s_addr), "l"(gmem_src));
-#else
-    *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
-#endif
-}
-
 __device__ __forceinline__ void cp_async_commit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n");
@@ -5502,6 +5698,47 @@ __device__ __forceinline__ void cp_async_commit() {
 __device__ __forceinline__ void cp_async_wait0() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group 0;\n");
+#endif
+}
+
+__device__ __forceinline__ void cp_async16_cg(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s_addr), "l"(gmem_src));
+#else
+    *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
+#endif
+}
+
+__device__ __forceinline__ uint64_t make_l2_evict_first_pol() {
+    uint64_t pol = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+#endif
+    return pol;
+}
+
+__device__ __forceinline__ void cp_async16_cg_pol(void* smem_dst, const void* gmem_src, bool valid, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    int src_sz = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
+                 :: "r"(s_addr), "l"(gmem_src), "r"(src_sz), "l"(pol));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    (void)pol;
+    uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    int src_sz = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s_addr), "l"(gmem_src), "r"(src_sz));
+#else
+    (void)pol;
+    if (valid) *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
+    else *reinterpret_cast<uint4*>(smem_dst) = make_uint4(0u, 0u, 0u, 0u);
+#endif
+}
+
+__device__ __forceinline__ void cp_async_wait1() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 1;\n");
 #endif
 }
 
@@ -19012,7 +19249,7 @@ __global__ void __launch_bounds__(128, 6) k_jangt_down_dbuf_w9_spark(
     constexpr int SUB_WORDS = STEP_BITS >> 1;
     int u4_8 = W << 1;
 
-    __shared__ alignas(16) uint4 s_w[256];
+    __shared__ alignas(16) uint4 s_w[2][256];
     __shared__ int s_tidx;
 
     auto apply_dn_outliers_slane0 = [&](int e, size_t er, int sl, float& val) {
@@ -19036,50 +19273,50 @@ __global__ void __launch_bounds__(128, 6) k_jangt_down_dbuf_w9_spark(
         }
     };
 
-    auto load_8rows = [&](int tidx, uint4& r0, uint4& r1) {
-        if (tidx < total_tiles) {
-            int grp = tidx / n_tiles;
-            int row0 = (tidx - grp * n_tiles) * 8;
-            int e = __ldg(grp_exp + grp);
-            const uint4* p4 = reinterpret_cast<const uint4*>(d_packed + ((size_t)e * N + row0) * W);
-            r0 = (tid < u4_8) ? ld_s_u4_256(p4 + tid) : make_uint4(0u, 0u, 0u, 0u);
-            r1 = (tid + 128 < u4_8) ? ld_s_u4_256(p4 + tid + 128) : make_uint4(0u, 0u, 0u, 0u);
-        }
+    auto issue_async = [&](int b_idx, int ti) {
+        int grp = ti / n_tiles;
+        int row0 = (ti - grp * n_tiles) * 8;
+        int e = __ldg(grp_exp + grp);
+        const uint4* p4 = reinterpret_cast<const uint4*>(d_packed + ((size_t)e * N + row0) * W);
+        if (tid < u4_8) cp_async16_cg(&s_w[b_idx][tid], p4 + tid);
+        if (tid + 128 < u4_8) cp_async16_cg(&s_w[b_idx][128 + tid], p4 + 128 + tid);
+        cp_async_commit();
     };
 
     int t_cur = 0;
     int t_end = 0;
-
-    auto grab_tile = [&]() -> int {
-        if (t_cur >= t_end) {
-            if (t_end < total_tiles) {
-                int rem_est = total_tiles - t_end;
-                int cur_batch = (rem_est > 1024) ? 4 : ((rem_est > 256) ? 2 : 1);
-                if (tid == 0) s_tidx = atomicAdd(d_tile_ctr, cur_batch);
-                __syncthreads();
-                t_cur = s_tidx;
-                t_end = min(total_tiles, t_cur + cur_batch);
-            } else {
-                __syncthreads();
-                return total_tiles;
-            }
-        } else {
-            __syncthreads();
-        }
-        return (t_cur < t_end) ? t_cur++ : total_tiles;
-    };
-
-    int tidx = grab_tile();
-    if (tidx >= total_tiles) return;
-    uint4 nr0 = make_uint4(0u, 0u, 0u, 0u), nr1 = make_uint4(0u, 0u, 0u, 0u);
-    load_8rows(tidx, nr0, nr1);
-    const uint32_t* sr = reinterpret_cast<const uint32_t*>(s_w) + r_loc * W;
+    {
+        int cur_batch = (total_tiles > 1024) ? 4 : ((total_tiles > 256) ? 2 : 1);
+        if (tid == 0) s_tidx = atomicAdd(d_tile_ctr, cur_batch);
+        __syncthreads();
+        t_cur = s_tidx;
+        t_end = min(total_tiles, t_cur + cur_batch);
+    }
+    if (t_cur >= t_end) return;
+    int tidx = t_cur++;
+    int buf = 0;
+    issue_async(0, tidx);
+    cp_async_wait0();
+    __syncthreads();
 
     while (tidx < total_tiles) {
-        if (tid < u4_8) s_w[tid] = nr0;
-        if (tid + 128 < u4_8) s_w[tid + 128] = nr1;
-        int next_tidx = grab_tile();
-        load_8rows(next_tidx, nr0, nr1);
+        int next_tidx;
+        if (t_cur < t_end) {
+            next_tidx = t_cur++;
+        } else if (t_end < total_tiles) {
+            int rem_est = total_tiles - t_end;
+            int cur_batch = (rem_est > 1024) ? 4 : ((rem_est > 256) ? 2 : 1);
+            if (tid == 0) s_tidx = atomicAdd(d_tile_ctr, cur_batch);
+            __syncthreads();
+            t_cur = s_tidx;
+            t_end = min(total_tiles, t_cur + cur_batch);
+            next_tidx = (t_cur < t_end) ? t_cur++ : total_tiles;
+        } else {
+            next_tidx = total_tiles;
+        }
+        if (next_tidx < total_tiles) issue_async(buf ^ 1, next_tidx);
+
+        const uint32_t* sr = reinterpret_cast<const uint32_t*>(s_w[buf]) + r_loc * W;
 
         int grp = tidx / n_tiles;
         int row0 = (tidx - grp * n_tiles) * 8;
@@ -19179,7 +19416,11 @@ __global__ void __launch_bounds__(128, 6) k_jangt_down_dbuf_w9_spark(
             }
         }
         tidx = next_tidx;
-        __syncthreads();
+        buf ^= 1;
+        if (tidx < total_tiles) {
+            cp_async_wait0();
+            __syncthreads();
+        }
     }
 }
 
@@ -19567,51 +19808,6 @@ __global__ void __launch_bounds__(256, 4) k_quant_f16_to_i8_eo_g32_norms(
         atomicAdd(d_x_sq + m * 16 + c, x2);
         atomicAdd(d_dx_sq + m * 16 + c, dx2);
     }
-}
-
-__device__ __forceinline__ uint64_t make_l2_evict_first_pol() {
-    uint64_t pol = 0;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-#endif
-    return pol;
-}
-
-__device__ __forceinline__ uint4 ld_noalloc_u4_l2f(const void* p, uint64_t pol) {
-    uint4 r;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
-                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(pol));
-#else
-    (void)pol;
-    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
-#endif
-    return r;
-}
-
-__device__ __forceinline__ void cp_async16_cg_pol(void* smem_dst, const void* gmem_src, bool valid, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
-    int src_sz = valid ? 16 : 0;
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
-                 :: "r"(s_addr), "l"(gmem_src), "r"(src_sz), "l"(pol));
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    (void)pol;
-    uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
-    int src_sz = valid ? 16 : 0;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s_addr), "l"(gmem_src), "r"(src_sz));
-#else
-    (void)pol;
-    if (valid) *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
-    else *reinterpret_cast<uint4*>(smem_dst) = make_uint4(0u, 0u, 0u, 0u);
-#endif
-}
-
-__device__ __forceinline__ void cp_async_wait1() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group 1;\n");
-#endif
 }
 
 template <int BITS, int M_TILES, bool HALF_M>
@@ -21601,7 +21797,7 @@ void rad_cuda_janght_dspark_shortlist512_f16(
     cudaStream_t stream
 ) {
     if (M <= 0 || N <= 0) return;
-    k_dspark_extract_top512_f16<<<dim3(M, 4), 64, 0, stream>>>(
+    k_dspark_extract_top512_f16<<<M, 256, 0, stream>>>(
         (const half*)screen_logits_f16, (int32_t*)cand_ids, M, N
     );
     dim3 rgrid(128, M);
@@ -21678,7 +21874,7 @@ void rad_cuda_janght_dspark_head_i2_shortlist512_f16(
         else if (cur <= 32) k_dspark_head_i2_tc_f16<32, false><<<tc_grid, 256, 0, stream>>>(xq_c, xsc_c, (const uint32_t*)w_i2, (const half*)s_i2, out_c, cur, N);
         else k_dspark_head_i2_tc_f16<64, false><<<tc_grid, 256, 0, stream>>>(xq_c, xsc_c, (const uint32_t*)w_i2, (const half*)s_i2, out_c, cur, N);
     }
-    k_dspark_extract_top512_f16<<<dim3(M, 4), 64, 0, stream>>>(
+    k_dspark_extract_top512_f16<<<M, 256, 0, stream>>>(
         (const half*)logits_f16, (int32_t*)cand_ids, M, N
     );
     dim3 rgrid(128, M);
@@ -21722,7 +21918,7 @@ void rad_cuda_janght_dspark_head_i2_rescore_full_f16(
     else if (M <= 16) k_dspark_head_i2_tc_f16<16, false><<<tc_grid, 256, 0, stream>>>((const int8_t*)xq_buf, (const float*)xsc_buf, (const uint32_t*)w_i2, (const half*)s_i2, (half*)logits_f16, M, N);
     else if (M <= 32) k_dspark_head_i2_tc_f16<32, false><<<tc_grid, 256, 0, stream>>>((const int8_t*)xq_buf, (const float*)xsc_buf, (const uint32_t*)w_i2, (const half*)s_i2, (half*)logits_f16, M, N);
     else k_dspark_head_i2_tc_f16<64, false><<<tc_grid, 256, 0, stream>>>((const int8_t*)xq_buf, (const float*)xsc_buf, (const uint32_t*)w_i2, (const half*)s_i2, (half*)logits_f16, M, N);
-    k_dspark_extract_top512_f16<<<dim3(M, 4), 64, 0, stream>>>(
+    k_dspark_extract_top512_f16<<<M, 256, 0, stream>>>(
         (const half*)logits_f16, scr.d_cand_ids, M, N
     );
     dim3 rgrid(128, M);
@@ -22096,7 +22292,7 @@ void rad_cuda_janght_moe_forward_ev_f16(
         }();
         static const int hybrid_min_m = []() {
             const char* e = std::getenv("RAD_MOE_HYBRID_MIN_M");
-            return (e && *e) ? std::atoi(e) : 8;
+            return (e && *e) ? std::atoi(e) : 16;
         }();
         static const bool hybrid_ovl_en = []() {
             const char* e = std::getenv("RAD_MOE_HYBRID_OVL");
