@@ -151,6 +151,7 @@ impl StandardLlm {
                 LinearFormat::Exl3I8(_) => 43,
                 LinearFormat::Bf16 => 30,
                 LinearFormat::F32 => 0,
+                LinearFormat::TtResident(_) => 0,
             };
             (emb_lin.w, f)
         } else {
@@ -753,6 +754,10 @@ impl StandardLlm {
             pending_embed_patches: Vec::new(),
             skip_last_layer_tail: 0,
             seq0_clean: true,
+            tt_qwen4: None,
+            ple_prev_toks: Vec::new(),
+            tt_last_tree_tokens: Vec::new(),
+            tt_last_pos0: 0,
         };
         if spec.is_tp {
             unsafe { ops_ext::rad_llm_bf16_suppress(2); }
@@ -1430,6 +1435,17 @@ impl StandardLlm {
     pub fn commit_ubtree_async(&mut self, path: &[i32]) -> Result<()> {
         let n_acc = path.len();
         if n_acc == 0 {
+            return Ok(());
+        }
+        if let Some(tt) = self.tt_qwen4.clone() {
+            let pos0 = self.tt_last_pos0;
+            tt.commit_tree(0, path, pos0).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let acc_toks: Vec<i32> = path
+                .iter()
+                .filter_map(|&n| self.tt_last_tree_tokens.get(n as usize).copied())
+                .collect();
+            self.tt_advance_ple_prev(0, &acc_toks);
+            self.pos = pos0 + n_acc;
             return Ok(());
         }
         let s = self.stream;

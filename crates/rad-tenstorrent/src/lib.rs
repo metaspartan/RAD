@@ -2,6 +2,7 @@ pub mod device;
 pub mod dstreamer_sram;
 pub mod modalities;
 pub mod ops;
+pub mod qwen4_engine;
 pub mod tile;
 pub mod tp2;
 
@@ -20,9 +21,10 @@ pub use modalities::{
     ModalitySramPlan, ModalitySramPlanner,
 };
 pub use ops::{
-    BlackholeEngine, DualBlackholeMesh, L1WeightFormat, MoeWeightFormat, P300x2DualMesh,
+    resident, BlackholeEngine, DualBlackholeMesh, L1WeightFormat, MoeWeightFormat, P300x2DualMesh,
     TQ3_CENTROIDS, TQ4_CENTROIDS,
 };
+pub use qwen4_engine::{BhDenseSlot, BhVecSlot, TtQwen4Engine};
 pub use tile::{
     bf16_to_f32, decode_bfp4_tiles, decode_bfp8_tiles, encode_bfp4_tiles, encode_bfp8_tiles,
     encode_janght_rows, encode_q4_0_rows, f16_to_f32, f32_to_bf16, f32_to_f16, fwht_pow2_inplace,
@@ -68,6 +70,9 @@ mod tests {
                 board: BlackholeBoard::P150a,
                 dram_used_bytes: 0,
                 dram_total_bytes: spec.total_gddr6_bytes,
+                l1_used_bytes: 0,
+                fw_version: Some("19.18.0.0".to_string()),
+                is_idle: false,
                 spec: spec.clone(),
                 aiclk_mhz: Some(1350),
                 asic_temp_c: Some(48.0),
@@ -81,6 +86,9 @@ mod tests {
                 board: BlackholeBoard::P150a,
                 dram_used_bytes: 0,
                 dram_total_bytes: spec.total_gddr6_bytes,
+                l1_used_bytes: 0,
+                fw_version: Some("19.18.0.0".to_string()),
+                is_idle: false,
                 spec,
                 aiclk_mhz: Some(1350),
                 asic_temp_c: Some(49.0),

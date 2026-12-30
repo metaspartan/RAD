@@ -2379,24 +2379,45 @@ impl UiTelemetry {
         let cpu_model = cached_cpu_model().to_string();
         let cpu_util_pct = self.read_cpu_util();
         let (ram_used_bytes, ram_total_bytes) = read_host_mem();
-        let mut gpus = read_gpus();
         let tt_devs = rad_tenstorrent::discover_devices();
         let tt_cluster = rad_tenstorrent::summarize_cluster(&tt_devs);
-        for tt in tt_devs {
+        let tt_preferred = rad_tenstorrent::resident::is_tt_backend_requested()
+            || rad_tenstorrent::resident::dram_bytes_allocated() > 0
+            || rad_tenstorrent::resident::l1_bytes_allocated() > 0;
+        let mut gpus = if tt_preferred && !tt_devs.is_empty() {
+            Vec::new()
+        } else {
+            read_gpus()
+        };
+        for tt in &tt_devs {
             let next_id = gpus.len();
-            let card_name = if tt_cluster.tp2_ready {
-                format!("{} ({} Tensix, TP=2)", tt.spec.model_name, tt.spec.total_tensix_cores)
+            let l1_mb = tt.l1_used_bytes as f64 / (1024.0 * 1024.0);
+            let l1_tot_mb = tt.spec.sram_bytes as f64 / (1024.0 * 1024.0);
+            let mut tags = Vec::new();
+            tags.push(format!("{} Tensix", tt.spec.total_tensix_cores));
+            if tt.l1_used_bytes > 0 {
+                tags.push(format!("L1 {:.0}/{:.0} MB", l1_mb, l1_tot_mb));
             } else {
-                format!("{} ({} Tensix)", tt.spec.model_name, tt.spec.total_tensix_cores)
-            };
+                tags.push(format!("{:.0} MB L1", l1_tot_mb));
+            }
+            if tt_cluster.tp2_ready {
+                tags.push("TP=2".to_string());
+            }
+            if let Some(ref fw) = tt.fw_version {
+                tags.push(format!("FW {}", fw));
+            }
+            if tt.is_idle {
+                tags.push("Idle".to_string());
+            }
+            let card_name = format!("{} ({})", tt.spec.model_name, tags.join(" · "));
             gpus.push(GpuHwInfo {
                 id: next_id,
-                card: tt.pci_bdf,
+                card: tt.pci_bdf.clone(),
                 name: card_name,
                 vendor: "Tenstorrent".to_string(),
                 vram_used_bytes: tt.dram_used_bytes,
                 vram_total_bytes: tt.dram_total_bytes,
-                gpu_util_pct: 0.0,
+                gpu_util_pct: if tt.is_idle { 0.0 } else if tt.dram_used_bytes > 0 { 5.0 } else { 0.0 },
                 temp_c: tt.asic_temp_c,
                 junction_temp_c: None,
                 power_w: tt.power_w,
@@ -2404,12 +2425,30 @@ impl UiTelemetry {
                 mclk_mhz: None,
             });
         }
-        if backend == "Native" {
+        if gpus.is_empty() {
+            gpus = read_gpus();
+        }
+        if tt_preferred && tt_cluster.card_count > 0 {
+            backend = if tt_cluster.tp2_ready {
+                let first_tag = tt_devs.first().map(|d| format!("{:?}", d.board).to_lowercase()).unwrap_or_else(|| "blackhole".to_string());
+                format!(
+                    "Tenstorrent TP=2 ({}x {} · {} Tensix · {} MB L1)",
+                    tt_cluster.card_count,
+                    first_tag,
+                    tt_cluster.total_tensix_cores,
+                    tt_cluster.total_sram_bytes / (1024 * 1024)
+                )
+            } else {
+                let first_name = tt_devs.first().map(|d| d.spec.model_name.as_str()).unwrap_or("Blackhole");
+                format!("Tenstorrent ({})", first_name.trim_start_matches("Tenstorrent "))
+            };
+        } else if backend == "Native" || backend == "Tenstorrent" {
             if tt_cluster.card_count > 0 {
+                let first_name = tt_devs.first().map(|d| d.spec.model_name.as_str()).unwrap_or("Blackhole");
                 backend = if tt_cluster.tp2_ready {
                     format!("Tenstorrent TP=2 ({}x {} Tensix)", tt_cluster.card_count, tt_cluster.total_tensix_cores / tt_cluster.card_count.max(1))
                 } else {
-                    "Tenstorrent".to_string()
+                    format!("Tenstorrent ({})", first_name.trim_start_matches("Tenstorrent "))
                 };
             } else if gpus.iter().any(|g| g.vendor.eq_ignore_ascii_case("NVIDIA")) {
                 backend = "CUDA".to_string();
@@ -2663,7 +2702,12 @@ fn has_ext_in_dir(dir: &Path, ext: &str) -> bool {
 }
 
 fn detect_backend_name() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if rad_tenstorrent::resident::is_tt_backend_requested()
+        || rad_tenstorrent::resident::dram_bytes_allocated() > 0
+        || rad_tenstorrent::resident::l1_bytes_allocated() > 0
+    {
+        "Tenstorrent"
+    } else if cfg!(target_os = "macos") {
         "Metal"
     } else if Path::new("/opt/rocm").exists() || Path::new("/sys/class/kfd").exists() {
         "ROCm"

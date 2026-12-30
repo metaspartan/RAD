@@ -548,6 +548,25 @@ impl DStreamerDf2Selector {
     }
 }
 
+fn load_bf16_vec_ds(src: &WeightSource, name: &str) -> Result<Vec<u16>> {
+    if let WeightSource::Gguf(g, _, _) = src {
+        if let Some(t) = g.tensors.get(name) {
+            if t.ggml_type == 30 {
+                if let Some(bytes) = g.tensor_bytes(name) {
+                    let n = bytes.len() / 2;
+                    let mut out = vec![0u16; n];
+                    for i in 0..n {
+                        out[i] = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    let vals = src.load_f32(name)?;
+    Ok(vals.into_iter().map(f32_to_bf16_scalar).collect())
+}
+
 fn load_bf16_dev_ds(src: &WeightSource, name: &str) -> Result<DevBuf> {
     if let WeightSource::Gguf(g, _, _) = src {
         if let Some(t) = g.tensors.get(name) {
@@ -558,8 +577,10 @@ fn load_bf16_dev_ds(src: &WeightSource, name: &str) -> Result<DevBuf> {
             }
         }
     }
-    let lin = src.load_linear_gpu(name, None, LinearFormat::Bf16)?;
-    Ok(lin.w)
+    let vals = src.load_f32(name)?;
+    let bf: Vec<u16> = vals.iter().map(|&v| f32_to_bf16_scalar(v)).collect();
+    let raw = unsafe { std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2) };
+    upload_bytes(raw)
 }
 
 pub struct DStreamerDrafter {
@@ -1019,6 +1040,18 @@ impl DStreamerDrafter {
         } else {
             "fc.weight"
         };
+        struct TtPreSupGuard(bool);
+        impl Drop for TtPreSupGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    rad_tenstorrent::resident::set_tt_suppress_legacy_upload(false);
+                }
+            }
+        }
+        if target.tt_qwen4.is_some() {
+            rad_tenstorrent::resident::set_tt_suppress_legacy_upload(true);
+        }
+        let _tt_pre_sup = TtPreSupGuard(target.tt_qwen4.is_some());
         let tap_fc = Some(src.load_linear_gpu(fc_name, None, fc_fmt)?);
         let tap_norm = Some(src.load_f32_dev_first(&[
             "dflash.hidden_norm.weight",
@@ -1093,6 +1126,38 @@ impl DStreamerDrafter {
         } else {
             None
         };
+
+        struct TtL1Guard(bool);
+        impl Drop for TtL1Guard {
+            fn drop(&mut self) {
+                if self.0 {
+                    rad_tenstorrent::resident::set_l1_sram_mode(false);
+                }
+            }
+        }
+        struct TtSupGuard(bool);
+        impl Drop for TtSupGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    rad_tenstorrent::resident::set_tt_suppress_legacy_upload(false);
+                }
+            }
+        }
+        let use_tt_native = target.tt_qwen4.is_some();
+        if use_tt_native {
+            rad_tenstorrent::resident::set_tt_suppress_legacy_upload(true);
+        }
+        let _tt_sup_guard = TtSupGuard(use_tt_native);
+        let tt_l1_en = !use_tt_native
+            && rad_tenstorrent::resident::tt_resident_active()
+            && std::env::var("RAD_TT_DSTREAMER_L1").map(|v| v != "0").unwrap_or(true);
+        let l1_before = if tt_l1_en {
+            rad_tenstorrent::resident::set_l1_sram_mode(true);
+            rad_tenstorrent::resident::l1_bytes_allocated()
+        } else {
+            0
+        };
+        let _tt_l1_guard = TtL1Guard(tt_l1_en);
 
         let mut layers = Vec::with_capacity(n_adapter_layers);
         for i in 0..n_adapter_layers {
@@ -1188,7 +1253,216 @@ impl DStreamerDrafter {
             }
         }
 
-        let want_q4_head = df2_selector.is_none()
+        drop(_tt_l1_guard);
+        if let Some(ref tt) = target.tt_qwen4 {
+            use rad_tenstorrent::qwen4_engine::{BhDenseSlot, BhVecSlot};
+            let fc_sh = src.tensor_shape(fc_name)?;
+            let fc_v = src.load_f32(fc_name)?;
+            tt.upload_dense_f32(0, BhDenseSlot::DsFc, &fc_v, fc_sh[0], fc_sh[1], true, false)
+                .map_err(|e| anyhow!("{e}"))?;
+            let hid_n_name = if src.has_tensor("dflash.hidden_norm.weight") {
+                "dflash.hidden_norm.weight"
+            } else if src.has_tensor("enc.output_norm.weight") {
+                "enc.output_norm.weight"
+            } else {
+                "hidden_norm.weight"
+            };
+            let out_n_name = if src.has_tensor("dflash.norm.weight") {
+                "dflash.norm.weight"
+            } else if src.has_tensor("output_norm.weight") {
+                "output_norm.weight"
+            } else {
+                "norm.weight"
+            };
+            tt.upload_vec(0, BhVecSlot::DsHidNorm, &src.load_f32(hid_n_name)?)
+                .map_err(|e| anyhow!("{e}"))?;
+            tt.upload_vec(0, BhVecSlot::DsOutNorm, &src.load_f32(out_n_name)?)
+                .map_err(|e| anyhow!("{e}"))?;
+            if has_df2_sel {
+                let (sh_n, sp_n, ss_n) = if src.has_tensor("dflash.sel_proj.weight") {
+                    ("dflash.sel_proj.weight", "dflash.sel_pred", "dflash.sel_succ")
+                } else if src.has_tensor("selector_hidden.weight") {
+                    ("selector_hidden.weight", "selector_predecessor.weight", "selector_successor.weight")
+                } else {
+                    (
+                        "candidate_selector.hidden_projection.weight",
+                        "candidate_selector.predecessor_codebook",
+                        "candidate_selector.successor_codebook",
+                    )
+                };
+                let sh_dim = src.tensor_shape(sh_n)?;
+                let sh_v = src.load_f32(sh_n)?;
+                tt.upload_dense_f32(0, BhDenseSlot::DsSelProj, &sh_v, sh_dim[0], sh_dim[1], true, false)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let pred_bf16 = load_bf16_vec_ds(&src, sp_n)?;
+                let succ_bf16 = load_bf16_vec_ds(&src, ss_n)?;
+                let rank = sh_dim[0];
+                let sel_vocab = pred_bf16.len() / rank.max(1);
+                let sel_softcap = if let WeightSource::Gguf(ref g, _, _) = src {
+                    let arch = g.kv_str("general.architecture").unwrap_or("dflash");
+                    g.kv_f32(&format!("{arch}.final_logit_softcapping")).unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                tt.upload_ds_selector(&pred_bf16, &succ_bf16, sel_vocab, rank, sel_softcap)
+                    .map_err(|e| anyhow!("{e}"))?;
+            }
+            for i in 0..n_adapter_layers {
+                let li = i as i32;
+                if is_gguf {
+                    let p = if is_rad && src.has_tensor(&format!("dflash.blk.{i}.attn_norm.weight")) {
+                        format!("dflash.blk.{i}")
+                    } else {
+                        format!("blk.{i}")
+                    };
+                    tt.upload_vec(li, BhVecSlot::DsInNorm, &src.load_f32(&format!("{p}.attn_norm.weight"))?)
+                        .map_err(|e| anyhow!("{e}"))?;
+                    tt.upload_vec(li, BhVecSlot::DsPostNorm, &src.load_f32(&format!("{p}.ffn_norm.weight"))?)
+                        .map_err(|e| anyhow!("{e}"))?;
+                    if src.has_tensor(&format!("{p}.attn_q_norm.weight")) {
+                        tt.upload_vec(li, BhVecSlot::DsQNorm, &src.load_f32(&format!("{p}.attn_q_norm.weight"))?)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                    if src.has_tensor(&format!("{p}.attn_k_norm.weight")) {
+                        tt.upload_vec(li, BhVecSlot::DsKNorm, &src.load_f32(&format!("{p}.attn_k_norm.weight"))?)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                    for (suffix, slot) in [
+                        ("attn_q.weight", BhDenseSlot::DsQ),
+                        ("attn_k.weight", BhDenseSlot::DsK),
+                        ("attn_v.weight", BhDenseSlot::DsV),
+                        ("attn_output.weight", BhDenseSlot::DsO),
+                        ("ffn_down.weight", BhDenseSlot::DsDown),
+                    ] {
+                        let name = format!("{p}.{suffix}");
+                        let sh = src.tensor_shape(&name)?;
+                        let v = src.load_f32(&name)?;
+                        tt.upload_dense_f32(li, slot, &v, sh[0], sh[1], false, true)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                    if src.has_tensor(&format!("{p}.ffn_gate.weight")) {
+                        for (suffix, slot) in [
+                            ("ffn_gate.weight", BhDenseSlot::DsGate),
+                            ("ffn_up.weight", BhDenseSlot::DsUp),
+                        ] {
+                            let name = format!("{p}.{suffix}");
+                            let sh = src.tensor_shape(&name)?;
+                            let v = src.load_f32(&name)?;
+                            tt.upload_dense_f32(li, slot, &v, sh[0], sh[1], false, true)
+                                .map_err(|e| anyhow!("{e}"))?;
+                        }
+                    } else {
+                        let gu_n = format!("{p}.ffn_gate_up.weight");
+                        let sh = src.tensor_shape(&gu_n)?;
+                        let half = sh[0] / 2;
+                        let n_in = sh[1];
+                        let all = src.load_f32(&gu_n)?;
+                        tt.upload_dense_f32(li, BhDenseSlot::DsGate, &all[..half * n_in], half, n_in, false, true)
+                            .map_err(|e| anyhow!("{e}"))?;
+                        tt.upload_dense_f32(li, BhDenseSlot::DsUp, &all[half * n_in..sh[0] * n_in], half, n_in, false, true)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                    if src.has_tensor(&format!("{p}.attn_conv_proj.weight")) {
+                        let cn = format!("{p}.attn_conv_proj.weight");
+                        let sh = src.tensor_shape(&cn)?;
+                        let v = src.load_f32(&cn)?;
+                        tt.upload_dense_f32(li, BhDenseSlot::DsConvProj, &v, sh[0], sh[1], true, false)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                    if src.has_tensor(&format!("{p}.attn_conv_base")) {
+                        let bn = format!("{p}.attn_conv_base");
+                        tt.upload_vec(li, BhVecSlot::DsBaseKern, &src.load_f32(&bn)?)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                    if src.has_tensor(&format!("{p}.ffn_conv_proj.weight")) {
+                        let cn = format!("{p}.ffn_conv_proj.weight");
+                        let sh = src.tensor_shape(&cn)?;
+                        let v = src.load_f32(&cn)?;
+                        tt.upload_dense_f32(li, BhDenseSlot::DsFfnConvProj, &v, sh[0], sh[1], true, false)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                    if src.has_tensor(&format!("{p}.ffn_conv_base")) {
+                        let bn = format!("{p}.ffn_conv_base");
+                        tt.upload_vec(li, BhVecSlot::DsFfnBaseKern, &src.load_f32(&bn)?)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                } else {
+                    let p = format!("layers.{i}");
+                    tt.upload_vec(li, BhVecSlot::DsInNorm, &src.load_f32(&format!("{p}.input_layernorm.weight"))?)
+                        .map_err(|e| anyhow!("{e}"))?;
+                    tt.upload_vec(li, BhVecSlot::DsPostNorm, &src.load_f32(&format!("{p}.post_attention_layernorm.weight"))?)
+                        .map_err(|e| anyhow!("{e}"))?;
+                    if src.has_tensor(&format!("{p}.self_attn.q_norm.weight")) {
+                        tt.upload_vec(li, BhVecSlot::DsQNorm, &src.load_f32(&format!("{p}.self_attn.q_norm.weight"))?)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                    if src.has_tensor(&format!("{p}.self_attn.k_norm.weight")) {
+                        tt.upload_vec(li, BhVecSlot::DsKNorm, &src.load_f32(&format!("{p}.self_attn.k_norm.weight"))?)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                    for (suffix, slot) in [
+                        ("self_attn.q_proj.weight", BhDenseSlot::DsQ),
+                        ("self_attn.k_proj.weight", BhDenseSlot::DsK),
+                        ("self_attn.v_proj.weight", BhDenseSlot::DsV),
+                        ("self_attn.o_proj.weight", BhDenseSlot::DsO),
+                        ("mlp.gate_proj.weight", BhDenseSlot::DsGate),
+                        ("mlp.up_proj.weight", BhDenseSlot::DsUp),
+                        ("mlp.down_proj.weight", BhDenseSlot::DsDown),
+                    ] {
+                        let name = format!("{p}.{suffix}");
+                        let sh = src.tensor_shape(&name)?;
+                        let v = src.load_f32(&name)?;
+                        tt.upload_dense_f32(li, slot, &v, sh[0], sh[1], false, true)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                    if src.has_tensor(&format!("{p}.attention_conv.kernel_projection.weight")) {
+                        let cn = format!("{p}.attention_conv.kernel_projection.weight");
+                        let sh = src.tensor_shape(&cn)?;
+                        let v = src.load_f32(&cn)?;
+                        tt.upload_dense_f32(li, BhDenseSlot::DsConvProj, &v, sh[0], sh[1], true, false)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                    if src.has_tensor(&format!("{p}.attention_conv.base_kernel")) {
+                        let bn = format!("{p}.attention_conv.base_kernel");
+                        tt.upload_vec(li, BhVecSlot::DsBaseKern, &src.load_f32(&bn)?)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                    if src.has_tensor(&format!("{p}.mlp_conv.kernel_projection.weight")) {
+                        let cn = format!("{p}.mlp_conv.kernel_projection.weight");
+                        let sh = src.tensor_shape(&cn)?;
+                        let v = src.load_f32(&cn)?;
+                        tt.upload_dense_f32(li, BhDenseSlot::DsFfnConvProj, &v, sh[0], sh[1], true, false)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                    if src.has_tensor(&format!("{p}.mlp_conv.base_kernel")) {
+                        let bn = format!("{p}.mlp_conv.base_kernel");
+                        tt.upload_vec(li, BhVecSlot::DsFfnBaseKern, &src.load_f32(&bn)?)
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                }
+            }
+            let tap_i32: Vec<i32> = tap_layers.iter().map(|&x| x as i32).collect();
+            tt.finalize(true, n_adapter_layers, &tap_i32, window_size, conv_group_size, mask_id)
+                .map_err(|e| anyhow!("{e}"))?;
+            eprintln!(
+                "rad-tt-qwen4: uploaded {n_adapter_layers} dStreamer adapter layers to L1 SRAM and finalized (k={window_size} taps={tap_layers:?})"
+            );
+        }
+        drop(_tt_sup_guard);
+        drop(_tt_pre_sup);
+        if tt_l1_en {
+            let l1_after = rad_tenstorrent::resident::l1_bytes_allocated();
+            let l1_delta_mb = l1_after.saturating_sub(l1_before) as f64 / (1024.0 * 1024.0);
+            let l1_tot_mb = l1_after as f64 / (1024.0 * 1024.0);
+            eprintln!(
+                "[RAD][dStreamer][TT] L1 SRAM resident weights loaded: +{:.2} MiB (total {:.2} MiB in Blackhole Tensix L1 SRAM, zero GDDR6 reads)",
+                l1_delta_mb,
+                l1_tot_mb
+            );
+        }
+
+        let want_q4_head = target.tt_qwen4.is_none()
+            && df2_selector.is_none()
             && !target.can_screen_lm_head(1)
             && prefer_q4
             && std::env::var("RAD_DSTREAMER_FP_HEAD").map(|v| v != "1").unwrap_or(true);
@@ -1542,6 +1816,38 @@ impl DStreamerDrafter {
             _ => prefer_q4,
         };
 
+        struct TtL1Guard(bool);
+        impl Drop for TtL1Guard {
+            fn drop(&mut self) {
+                if self.0 {
+                    rad_tenstorrent::resident::set_l1_sram_mode(false);
+                }
+            }
+        }
+        struct TtSupGuardPt(bool);
+        impl Drop for TtSupGuardPt {
+            fn drop(&mut self) {
+                if self.0 {
+                    rad_tenstorrent::resident::set_tt_suppress_legacy_upload(false);
+                }
+            }
+        }
+        let use_tt_native_pt = target.tt_qwen4.is_some();
+        if use_tt_native_pt {
+            rad_tenstorrent::resident::set_tt_suppress_legacy_upload(true);
+        }
+        let _tt_sup_pt = TtSupGuardPt(use_tt_native_pt);
+        let tt_l1_en = !use_tt_native_pt
+            && rad_tenstorrent::resident::tt_resident_active()
+            && std::env::var("RAD_TT_DSTREAMER_L1").map(|v| v != "0").unwrap_or(true);
+        let _l1_before = if tt_l1_en {
+            rad_tenstorrent::resident::set_l1_sram_mode(true);
+            rad_tenstorrent::resident::l1_bytes_allocated()
+        } else {
+            0
+        };
+        let _tt_l1_guard = TtL1Guard(tt_l1_en);
+
         let mut layers = Vec::with_capacity(n_adapter_layers);
         for (i, &target_li) in adapter_depth_map.iter().enumerate() {
             let p1 = format!("model.adapter_layers.{i}");
@@ -1672,6 +1978,105 @@ impl DStreamerDrafter {
         } else {
             (None, None)
         };
+        if let Some(ref tt) = target.tt_qwen4 {
+            use rad_tenstorrent::qwen4_engine::{BhDenseSlot, BhVecSlot};
+            tt.upload_vec(0, BhVecSlot::DsOutNorm, &an_v)
+                .map_err(|e| anyhow!("{e}"))?;
+            if adapter_src.find_key(&tap_fc_keys).is_some() {
+                let (fc_sh, fc_v) = adapter_src.load_f32(&tap_fc_keys)?;
+                tt.upload_dense_f32(0, BhDenseSlot::DsFc, &fc_v, fc_sh[0], fc_sh[1], true, false)
+                    .map_err(|e| anyhow!("{e}"))?;
+            }
+            if adapter_src.find_key(&tap_n_keys).is_some() {
+                let (_, tn_v) = adapter_src.load_f32(&tap_n_keys)?;
+                tt.upload_vec(0, BhVecSlot::DsHidNorm, &tn_v)
+                    .map_err(|e| anyhow!("{e}"))?;
+            }
+            for i in 0..n_adapter_layers {
+                let li = i as i32;
+                let p1 = format!("model.adapter_layers.{i}");
+                let p2 = format!("adapter_layers.{i}");
+                let p3 = format!("layers.{i}");
+                let cands = |suffix: &str| -> Vec<String> {
+                    vec![format!("{p1}.{suffix}"), format!("{p2}.{suffix}"), format!("{p3}.{suffix}")]
+                };
+                let in_c = cands("input_layernorm.weight");
+                let in_r: Vec<&str> = in_c.iter().map(|s| s.as_str()).collect();
+                tt.upload_vec(li, BhVecSlot::DsInNorm, &adapter_src.load_f32(&in_r)?.1)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let pa_c = cands("post_attention_layernorm.weight");
+                let pa_r: Vec<&str> = pa_c.iter().map(|s| s.as_str()).collect();
+                tt.upload_vec(li, BhVecSlot::DsPostNorm, &adapter_src.load_f32(&pa_r)?.1)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let qn_c = cands("q_norm.weight");
+                let qn_r: Vec<&str> = qn_c.iter().map(|s| s.as_str()).collect();
+                if adapter_src.find_key(&qn_r).is_some() {
+                    tt.upload_vec(li, BhVecSlot::DsQNorm, &adapter_src.load_f32(&qn_r)?.1)
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                let kn_c = cands("k_norm.weight");
+                let kn_r: Vec<&str> = kn_c.iter().map(|s| s.as_str()).collect();
+                if adapter_src.find_key(&kn_r).is_some() {
+                    tt.upload_vec(li, BhVecSlot::DsKNorm, &adapter_src.load_f32(&kn_r)?.1)
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                for (name, slot) in [
+                    ("q_proj.weight", BhDenseSlot::DsQ),
+                    ("k_proj.weight", BhDenseSlot::DsK),
+                    ("v_proj.weight", BhDenseSlot::DsV),
+                    ("o_proj.weight", BhDenseSlot::DsO),
+                    ("down_proj.weight", BhDenseSlot::DsDown),
+                ] {
+                    let c = cands(name);
+                    let r: Vec<&str> = c.iter().map(|s| s.as_str()).collect();
+                    let (sh, v) = adapter_src.load_f32(&r)?;
+                    tt.upload_dense_f32(li, slot, &v, sh[0], sh[1], false, true)
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                let gu_c = cands("gate_up_proj.weight");
+                let gu_r: Vec<&str> = gu_c.iter().map(|s| s.as_str()).collect();
+                let (sh, all) = adapter_src.load_f32(&gu_r)?;
+                let half = sh[0] / 2;
+                let n_in = sh[1];
+                tt.upload_dense_f32(li, BhDenseSlot::DsGate, &all[..half * n_in], half, n_in, false, true)
+                    .map_err(|e| anyhow!("{e}"))?;
+                tt.upload_dense_f32(li, BhDenseSlot::DsUp, &all[half * n_in..sh[0] * n_in], half, n_in, false, true)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let cp_c = cands("attention_conv.kernel_projection.weight");
+                let cp_r: Vec<&str> = cp_c.iter().map(|s| s.as_str()).collect();
+                if adapter_src.find_key(&cp_r).is_some() {
+                    let (csh, cv) = adapter_src.load_f32(&cp_r)?;
+                    tt.upload_dense_f32(li, BhDenseSlot::DsConvProj, &cv, csh[0], csh[1], true, false)
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                let bk_c = cands("attention_conv.base_kernel");
+                let bk_r: Vec<&str> = bk_c.iter().map(|s| s.as_str()).collect();
+                if adapter_src.find_key(&bk_r).is_some() {
+                    tt.upload_vec(li, BhVecSlot::DsBaseKern, &adapter_src.load_f32(&bk_r)?.1)
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                let fcp_c = cands("mlp_conv.kernel_projection.weight");
+                let fcp_r: Vec<&str> = fcp_c.iter().map(|s| s.as_str()).collect();
+                if adapter_src.find_key(&fcp_r).is_some() {
+                    let (csh, cv) = adapter_src.load_f32(&fcp_r)?;
+                    tt.upload_dense_f32(li, BhDenseSlot::DsFfnConvProj, &cv, csh[0], csh[1], true, false)
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                let fbk_c = cands("mlp_conv.base_kernel");
+                let fbk_r: Vec<&str> = fbk_c.iter().map(|s| s.as_str()).collect();
+                if adapter_src.find_key(&fbk_r).is_some() {
+                    tt.upload_vec(li, BhVecSlot::DsFfnBaseKern, &adapter_src.load_f32(&fbk_r)?.1)
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+            }
+            let tap_i32: Vec<i32> = tap_layers.iter().map(|&x| x as i32).collect();
+            tt.finalize(true, n_adapter_layers, &tap_i32, window_size, conv_group_size, mask_id)
+                .map_err(|e| anyhow!("{e}"))?;
+            eprintln!(
+                "rad-tt-qwen4: uploaded {n_adapter_layers} dStreamer adapter layers to L1 SRAM and finalized (k={window_size} taps={tap_layers:?})"
+            );
+        }
+        drop(_tt_sup_pt);
         let slot_keys = ["model.slot_embed.weight", "slot_embed.weight"];
         let slot_embed = if adapter_src.find_key(&slot_keys).is_some() {
             let (sh, v) = adapter_src.load_f32(&slot_keys)?;
@@ -1769,7 +2174,8 @@ impl DStreamerDrafter {
             None
         };
 
-        let want_q4_head = prefer_q4
+        let want_q4_head = target.tt_qwen4.is_none()
+            && prefer_q4
             && std::env::var("RAD_DSTREAMER_FP_HEAD").map(|v| v != "1").unwrap_or(true);
         let q4_draft_head = if want_q4_head {
             target.build_q4_draft_lm_head().ok().flatten()
@@ -2539,6 +2945,9 @@ impl DStreamerDrafter {
         path: &[i32],
         pos0: usize,
     ) -> Result<()> {
+        if target.tt_qwen4.is_some() {
+            return Ok(());
+        }
         let w = self.cfg.tap_ring_window;
         if w == 0 || path.is_empty() {
             return Ok(());
@@ -3212,9 +3621,9 @@ impl DStreamerDrafter {
         self.suffix.extend(toks);
     }
 
-    fn adaptive_suffix_cap(&self, max_len: usize) -> usize {
+    fn adaptive_suffix_cap(&self, max_len: usize, tt_min_stage: usize) -> usize {
         const BUCKETS: [usize; 6] = [16, 32, 48, 64, 96, 128];
-        let min_stage = if self.cfg.window_size >= 16 { 1 } else { 0 };
+        let min_stage = (if self.cfg.window_size >= 16 { 1 } else { 0 }).max(tt_min_stage);
         let stage = if self.copy_mode_active {
             self.suffix_ramp_stage.max(min_stage).min(5)
         } else {
@@ -3242,10 +3651,14 @@ impl DStreamerDrafter {
     }
 
     pub fn propose_suffix(&mut self, anchor_tok: i32, max_len: usize, min_suf: usize) -> Option<UBTreeProposal> {
+        self.propose_suffix_with_stage(anchor_tok, max_len, min_suf, 0)
+    }
+
+    pub fn propose_suffix_with_stage(&mut self, anchor_tok: i32, max_len: usize, min_suf: usize, tt_min_stage: usize) -> Option<UBTreeProposal> {
         if !self.use_suffix {
             return None;
         }
-        let cap = self.adaptive_suffix_cap(max_len.clamp(1, 127));
+        let cap = self.adaptive_suffix_cap(max_len.clamp(1, 127), tt_min_stage);
         if self.copy_mode_active {
             if let Some((mlen, is_fwd, mut suf)) = self.suffix.match_local_prompt(cap, true, 12) {
                 if suf.len() >= min_suf.max(2) && mlen >= 2 {
@@ -3450,7 +3863,7 @@ impl DStreamerDrafter {
         }
         let is_linear = prop.parents.iter().enumerate().all(|(i, &p)| p == i as i32 - 1);
         let max_add_raw = max_total.saturating_sub(cur_n).min(avail_ctx.saturating_sub(cur_n + 1));
-        let max_add = self.adaptive_suffix_cap(max_add_raw);
+        let max_add = self.adaptive_suffix_cap(max_add_raw, 0);
         if max_add < 2 {
             return;
         }
@@ -4176,8 +4589,29 @@ impl DStreamerDrafter {
                 } else {
                     let g_ptr = self.gate_up.ptr as *mut f32;
                     let u_ptr = unsafe { (self.gate_up.ptr as *mut f32).add(n_mask * self.mlp_rank) };
-                    wg.matmul_prequant(s, self.xq.ptr, mlp_in_ptr, g_ptr, n_mask)?;
-                    wu.matmul_prequant(s, self.xq.ptr, mlp_in_ptr, u_ptr, n_mask)?;
+                    let tt_pair_ok = if let (LinearFormat::TtResident(hg), LinearFormat::TtResident(hu)) = (wg.fmt, wu.fmt) {
+                        if wg.bias.is_none() && wu.bias.is_none() && wg.lora.is_empty() && wu.lora.is_empty() {
+                            rad_tenstorrent::resident::matmul_pair_resident(
+                                mlp_in_ptr,
+                                hg,
+                                hu,
+                                g_ptr,
+                                u_ptr,
+                                n_mask,
+                                wg.n_in,
+                                wg.n_out,
+                                wu.n_out,
+                            )
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !tt_pair_ok {
+                        wg.matmul_prequant(s, self.xq.ptr, mlp_in_ptr, g_ptr, n_mask)?;
+                        wu.matmul_prequant(s, self.xq.ptr, mlp_in_ptr, u_ptr, n_mask)?;
+                    }
                     let wq_mode = if matches!(l.down_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) && (self.mlp_rank & 31) == 0 { 1 } else { 0 };
                     unsafe {
                         ops_ext::rad_llm_act_mul_q8(
@@ -5871,6 +6305,41 @@ impl DStreamerDrafter {
         target: &mut StandardLlm,
         max_k: Option<usize>,
     ) -> Result<UBTreeProposal> {
+        if let Some(ref tt) = target.tt_qwen4 {
+            if tt.is_finalized() && tt.has_dstreamer() {
+                let avail = target.slot_max_ctx(seq).saturating_sub(target.seq_pos(seq) + 1).max(1);
+                if seq == 0 {
+                    let suf_cap = 32usize.min(avail).saturating_sub(1);
+                    let min_suf = if !self.copy_mode_active { 6 } else { 2 };
+                    if suf_cap >= min_suf {
+                        if let Some(sp) = self.propose_suffix_with_stage(pending_tok, suf_cap, min_suf, 1) {
+                            return Ok(sp);
+                        }
+                    }
+                }
+                let chain_en = std::env::var("RAD_TT_DS_CHAIN").map(|v| v != "0").unwrap_or(true);
+                let base_k = max_k.unwrap_or(self.cfg.window_size).min(tt.ds_k().max(1));
+                let eff_k = if chain_en && base_k >= 8 && avail >= 15 {
+                    15
+                } else {
+                    base_k.clamp(1, 32).min(avail).max(1)
+                };
+                let pos0 = target.seq_pos(seq);
+                let tokens = tt
+                    .dstreamer_draft(seq, pending_tok, pos0, eff_k)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let k = tokens.len();
+                let mut parents = Vec::with_capacity(k);
+                let mut depths = Vec::with_capacity(k);
+                let mut anc = Vec::with_capacity(k);
+                for i in 0..k {
+                    parents.push(i as i32 - 1);
+                    depths.push(i as i32);
+                    anc.push(if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 });
+                }
+                return Ok(UBTreeProposal { tokens, parents, depths, anc });
+            }
+        }
         let tree_budget = max_k.unwrap_or(self.cfg.window_size).clamp(1, 63);
         let avail = target.slot_max_ctx(seq).saturating_sub(target.seq_pos(seq) + 1).max(1);
         let max_nodes = tree_budget.min(avail).min(63);

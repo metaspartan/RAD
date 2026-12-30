@@ -1,0 +1,724 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::OnceLock;
+
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BhDenseSlot {
+    LmHead = 0,
+    OutHcDown = 1,
+    OutHcUp = 2,
+    HcAttnDown = 10,
+    HcAttnUp = 11,
+    HcFfnDown = 12,
+    HcFfnUp = 13,
+    GdnWqkv = 20,
+    GdnWgate = 21,
+    GdnWba = 22,
+    GdnWo = 23,
+    GqaWq = 30,
+    GqaWk = 31,
+    GqaWv = 32,
+    GqaWo = 33,
+    Router = 40,
+    ShGate = 41,
+    ShUp = 42,
+    ShDown = 43,
+    PleKey = 50,
+    PleVal = 51,
+    DsFc = 60,
+    DsQ = 61,
+    DsK = 62,
+    DsV = 63,
+    DsO = 64,
+    DsGate = 65,
+    DsUp = 66,
+    DsDown = 67,
+    DsConvProj = 68,
+    DsSelProj = 69,
+    DsFfnConvProj = 70,
+}
+
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BhVecSlot {
+    OutNorm = 0,
+    OutHcNorm = 1,
+    HcAttnNorm = 10,
+    HcFfnNorm = 11,
+    GdnConvW = 20,
+    GdnSsmA = 21,
+    GdnSsmDt = 22,
+    GdnSsmNorm = 23,
+    GqaQNorm = 30,
+    GqaKNorm = 31,
+    ShGateW = 40,
+    PleNormKey = 50,
+    PleNormQuery = 51,
+    PleNormConv = 52,
+    PleConvW = 53,
+    DsInNorm = 60,
+    DsPostNorm = 61,
+    DsQNorm = 62,
+    DsKNorm = 63,
+    DsBaseKern = 64,
+    DsHidNorm = 65,
+    DsOutNorm = 66,
+    DsFfnBaseKern = 67,
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+}
+
+#[cfg(unix)]
+struct NativeQwen4Ops {
+    create: unsafe extern "C" fn(
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        f32,
+    ) -> i64,
+    destroy: unsafe extern "C" fn(i64) -> i32,
+    upload_tok_embd: unsafe extern "C" fn(i64, *const u16, i32, i32) -> i32,
+    upload_dense: unsafe extern "C" fn(i64, i32, i32, *const f32, *const u16, i32, i32, i32, i32) -> i32,
+    upload_vec: unsafe extern "C" fn(i64, i32, i32, *const f32, i32) -> i32,
+    upload_moe_expert: unsafe extern "C" fn(i64, i32, i32, *const f32, *const f32, *const f32, i32, i32) -> i32,
+    commit_moe_layer: unsafe extern "C" fn(i64, i32) -> i32,
+    upload_ds_selector: unsafe extern "C" fn(i64, *const u16, *const u16, i32, i32, f32) -> i32,
+    finalize: unsafe extern "C" fn(i64, i32, i32, *const i32, i32, i32, i32, i32) -> i32,
+    reset_seq: unsafe extern "C" fn(i64, i32) -> i32,
+    prefill: unsafe extern "C" fn(i64, i32, *const i32, *const u16, i32, i32, *mut i32) -> i32,
+    step_decode: unsafe extern "C" fn(i64, i32, i32, i32, *const u16, *mut i32) -> i32,
+    verify_tree: unsafe extern "C" fn(
+        i64,
+        i32,
+        *const i32,
+        *const i32,
+        *const i32,
+        *const u64,
+        *const u16,
+        i32,
+        i32,
+        *mut i32,
+    ) -> i32,
+    commit_tree: unsafe extern "C" fn(i64, i32, *const i32, i32, i32) -> i32,
+    dstreamer_draft: unsafe extern "C" fn(i64, i32, i32, i32, i32, *mut i32) -> i32,
+}
+
+#[cfg(unix)]
+unsafe impl Send for NativeQwen4Ops {}
+#[cfg(unix)]
+unsafe impl Sync for NativeQwen4Ops {}
+
+#[cfg(unix)]
+static QWEN4_OPS: OnceLock<Option<NativeQwen4Ops>> = OnceLock::new();
+
+#[cfg(unix)]
+fn load_qwen4_ops() -> Option<&'static NativeQwen4Ops> {
+    QWEN4_OPS
+        .get_or_init(|| {
+            let handle = crate::ops::open_native_tt_lib()?;
+            let sym = |name: &[u8]| -> Option<*mut std::ffi::c_void> {
+                let cs = std::ffi::CStr::from_bytes_with_nul(name).ok()?;
+                let ptr = unsafe { dlsym(handle, cs.as_ptr()) };
+                if ptr.is_null() { None } else { Some(ptr) }
+            };
+            unsafe {
+                Some(NativeQwen4Ops {
+                    create: std::mem::transmute(sym(b"rad_tt_qwen4_create\0")?),
+                    destroy: std::mem::transmute(sym(b"rad_tt_qwen4_destroy\0")?),
+                    upload_tok_embd: std::mem::transmute(sym(b"rad_tt_qwen4_upload_tok_embd\0")?),
+                    upload_dense: std::mem::transmute(sym(b"rad_tt_qwen4_upload_dense\0")?),
+                    upload_vec: std::mem::transmute(sym(b"rad_tt_qwen4_upload_vec\0")?),
+                    upload_moe_expert: std::mem::transmute(sym(b"rad_tt_qwen4_upload_moe_expert\0")?),
+                    commit_moe_layer: std::mem::transmute(sym(b"rad_tt_qwen4_commit_moe_layer\0")?),
+                    upload_ds_selector: std::mem::transmute(sym(b"rad_tt_qwen4_upload_ds_selector\0")?),
+                    finalize: std::mem::transmute(sym(b"rad_tt_qwen4_finalize\0")?),
+                    reset_seq: std::mem::transmute(sym(b"rad_tt_qwen4_reset_seq\0")?),
+                    prefill: std::mem::transmute(sym(b"rad_tt_qwen4_prefill\0")?),
+                    step_decode: std::mem::transmute(sym(b"rad_tt_qwen4_step_decode\0")?),
+                    verify_tree: std::mem::transmute(sym(b"rad_tt_qwen4_verify_tree\0")?),
+                    commit_tree: std::mem::transmute(sym(b"rad_tt_qwen4_commit_tree\0")?),
+                    dstreamer_draft: std::mem::transmute(sym(b"rad_tt_qwen4_dstreamer_draft\0")?),
+                })
+            }
+        })
+        .as_ref()
+}
+
+pub struct TtQwen4Engine {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    handle: i64,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    lock: Mutex<()>,
+    finalized: AtomicBool,
+    has_dstreamer: AtomicBool,
+    ds_k: AtomicUsize,
+}
+
+unsafe impl Send for TtQwen4Engine {}
+unsafe impl Sync for TtQwen4Engine {}
+
+impl TtQwen4Engine {
+    pub fn available() -> bool {
+        #[cfg(unix)]
+        {
+            load_qwen4_ops().is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_create(
+        dev_id: i32,
+        n_layers: i32,
+        n_embd: i32,
+        hc_mult: i32,
+        hc_low_rank: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        head_dim: i32,
+        rope_dim: i32,
+        rope_theta: f32,
+        n_k_heads: i32,
+        n_v_heads: i32,
+        gdn_head_dim: i32,
+        d_conv: i32,
+        n_experts: i32,
+        topk: i32,
+        n_ff_exp: i32,
+        n_ff_sh: i32,
+        vocab_size: i32,
+        max_ctx: i32,
+        rms_eps: f32,
+    ) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            let ops = load_qwen4_ops()?;
+            let handle = unsafe {
+                (ops.create)(
+                    dev_id,
+                    n_layers,
+                    n_embd,
+                    hc_mult,
+                    hc_low_rank,
+                    n_head,
+                    n_head_kv,
+                    head_dim,
+                    rope_dim,
+                    rope_theta,
+                    n_k_heads,
+                    n_v_heads,
+                    gdn_head_dim,
+                    d_conv,
+                    n_experts,
+                    topk,
+                    n_ff_exp,
+                    n_ff_sh,
+                    vocab_size,
+                    max_ctx,
+                    rms_eps,
+                )
+            };
+            if handle <= 0 {
+                return None;
+            }
+            Some(Self {
+                handle,
+                lock: Mutex::new(()),
+                finalized: AtomicBool::new(false),
+                has_dstreamer: AtomicBool::new(false),
+                ds_k: AtomicUsize::new(0),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (
+                dev_id,
+                n_layers,
+                n_embd,
+                hc_mult,
+                hc_low_rank,
+                n_head,
+                n_head_kv,
+                head_dim,
+                rope_dim,
+                rope_theta,
+                n_k_heads,
+                n_v_heads,
+                gdn_head_dim,
+                d_conv,
+                n_experts,
+                topk,
+                n_ff_exp,
+                n_ff_sh,
+                vocab_size,
+                max_ctx,
+                rms_eps,
+            );
+            None
+        }
+    }
+
+    pub fn is_finalized(&self) -> bool {
+        self.finalized.load(Ordering::Acquire)
+    }
+
+    pub fn has_dstreamer(&self) -> bool {
+        self.has_dstreamer.load(Ordering::Acquire)
+    }
+
+    pub fn ds_k(&self) -> usize {
+        self.ds_k.load(Ordering::Acquire)
+    }
+
+    pub fn upload_tok_embd(&self, bf16_rows: &[u16], vocab: usize, n_embd: usize) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let rc = unsafe { (ops.upload_tok_embd)(self.handle, bf16_rows.as_ptr(), vocab as i32, n_embd as i32) };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_upload_tok_embd failed rc={rc}"));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (bf16_rows, vocab, n_embd);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_dense(
+        &self,
+        layer_idx: i32,
+        slot: BhDenseSlot,
+        w_f32: Option<&[f32]>,
+        w_bf16: Option<&[u16]>,
+        n_out: usize,
+        n_in: usize,
+        fmt_bfp8: bool,
+        in_l1: bool,
+    ) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let pf = w_f32.map_or(std::ptr::null(), |s| s.as_ptr());
+            let pb = w_bf16.map_or(std::ptr::null(), |s| s.as_ptr());
+            let rc = unsafe {
+                (ops.upload_dense)(
+                    self.handle,
+                    layer_idx,
+                    slot as i32,
+                    pf,
+                    pb,
+                    n_out as i32,
+                    n_in as i32,
+                    if fmt_bfp8 { 1 } else { 0 },
+                    if in_l1 { 1 } else { 0 },
+                )
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "rad_tt_qwen4_upload_dense failed rc={rc} layer={layer_idx} slot={slot:?} shape=({n_out},{n_in})"
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (layer_idx, slot, w_f32, w_bf16, n_out, n_in, fmt_bfp8, in_l1);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn upload_dense_f32(
+        &self,
+        layer_idx: i32,
+        slot: BhDenseSlot,
+        w_f32: &[f32],
+        n_out: usize,
+        n_in: usize,
+        fmt_bfp8: bool,
+        in_l1: bool,
+    ) -> Result<(), String> {
+        self.upload_dense(layer_idx, slot, Some(w_f32), None, n_out, n_in, fmt_bfp8, in_l1)
+    }
+
+    pub fn upload_dense_bf16(
+        &self,
+        layer_idx: i32,
+        slot: BhDenseSlot,
+        w_bf16: &[u16],
+        n_out: usize,
+        n_in: usize,
+        fmt_bfp8: bool,
+        in_l1: bool,
+    ) -> Result<(), String> {
+        self.upload_dense(layer_idx, slot, None, Some(w_bf16), n_out, n_in, fmt_bfp8, in_l1)
+    }
+
+    pub fn upload_vec(&self, layer_idx: i32, vec_slot: BhVecSlot, data: &[f32]) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let rc = unsafe {
+                (ops.upload_vec)(self.handle, layer_idx, vec_slot as i32, data.as_ptr(), data.len() as i32)
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "rad_tt_qwen4_upload_vec failed rc={rc} layer={layer_idx} slot={vec_slot:?} len={}",
+                    data.len()
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (layer_idx, vec_slot, data);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_moe_expert(
+        &self,
+        layer_idx: usize,
+        exp_id: usize,
+        w_gate: &[f32],
+        w_up: &[f32],
+        w_down: &[f32],
+        n_ff: usize,
+        n_embd: usize,
+    ) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let rc = unsafe {
+                (ops.upload_moe_expert)(
+                    self.handle,
+                    layer_idx as i32,
+                    exp_id as i32,
+                    w_gate.as_ptr(),
+                    w_up.as_ptr(),
+                    w_down.as_ptr(),
+                    n_ff as i32,
+                    n_embd as i32,
+                )
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "rad_tt_qwen4_upload_moe_expert failed rc={rc} layer={layer_idx} exp={exp_id}"
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (layer_idx, exp_id, w_gate, w_up, w_down, n_ff, n_embd);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn commit_moe_layer(&self, layer_idx: usize) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let rc = unsafe { (ops.commit_moe_layer)(self.handle, layer_idx as i32) };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_commit_moe_layer failed rc={rc} layer={layer_idx}"));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = layer_idx;
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn upload_ds_selector(
+        &self,
+        pred_cb_bf16: &[u16],
+        succ_cb_bf16: &[u16],
+        vocab: usize,
+        rank: usize,
+        softcap: f32,
+    ) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let rc = unsafe {
+                (ops.upload_ds_selector)(
+                    self.handle,
+                    pred_cb_bf16.as_ptr(),
+                    succ_cb_bf16.as_ptr(),
+                    vocab as i32,
+                    rank as i32,
+                    softcap,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_upload_ds_selector failed rc={rc}"));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (pred_cb_bf16, succ_cb_bf16, vocab, rank, softcap);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn finalize(
+        &self,
+        has_dstreamer: bool,
+        ds_n_layers: usize,
+        tap_layers: &[i32],
+        ds_k: usize,
+        ds_group_size: usize,
+        ds_mask_id: i32,
+    ) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let tp = if tap_layers.is_empty() { std::ptr::null() } else { tap_layers.as_ptr() };
+            let rc = unsafe {
+                (ops.finalize)(
+                    self.handle,
+                    if has_dstreamer { 1 } else { 0 },
+                    ds_n_layers as i32,
+                    tp,
+                    tap_layers.len() as i32,
+                    ds_k as i32,
+                    ds_group_size as i32,
+                    ds_mask_id,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_finalize failed rc={rc}"));
+            }
+            self.has_dstreamer.store(has_dstreamer, Ordering::Release);
+            self.ds_k.store(ds_k, Ordering::Release);
+            self.finalized.store(true, Ordering::Release);
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (has_dstreamer, ds_n_layers, tap_layers, ds_k, ds_group_size, ds_mask_id);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn ensure_finalized(&self) -> Result<(), String> {
+        if self.is_finalized() {
+            return Ok(());
+        }
+        self.finalize(false, 0, &[], 0, 0, -1)
+    }
+
+    pub fn reset_seq(&self, seq_id: usize) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let rc = unsafe { (ops.reset_seq)(self.handle, seq_id as i32) };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_reset_seq failed rc={rc} seq={seq_id}"));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = seq_id;
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn prefill(&self, seq_id: usize, tok_ids: &[i32], ple_emb_bf16: &[u16], pos0: usize) -> Result<i32, String> {
+        #[cfg(unix)]
+        {
+            self.ensure_finalized()?;
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let ple_ptr = if ple_emb_bf16.is_empty() { std::ptr::null() } else { ple_emb_bf16.as_ptr() };
+            let mut out_tok = 0i32;
+            let rc = unsafe {
+                (ops.prefill)(
+                    self.handle,
+                    seq_id as i32,
+                    tok_ids.as_ptr(),
+                    ple_ptr,
+                    tok_ids.len() as i32,
+                    pos0 as i32,
+                    &mut out_tok,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_prefill failed rc={rc} seq={seq_id} n={} pos0={pos0}", tok_ids.len()));
+            }
+            Ok(out_tok)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_id, tok_ids, ple_emb_bf16, pos0);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn step_decode(&self, seq_id: usize, tok_id: i32, pos: usize, ple_emb_bf16: &[u16]) -> Result<i32, String> {
+        #[cfg(unix)]
+        {
+            self.ensure_finalized()?;
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let ple_ptr = if ple_emb_bf16.is_empty() { std::ptr::null() } else { ple_emb_bf16.as_ptr() };
+            let mut out_tok = 0i32;
+            let rc = unsafe {
+                (ops.step_decode)(self.handle, seq_id as i32, tok_id, pos as i32, ple_ptr, &mut out_tok)
+            };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_step_decode failed rc={rc} seq={seq_id} pos={pos}"));
+            }
+            Ok(out_tok)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_id, tok_id, pos, ple_emb_bf16);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_tree(
+        &self,
+        seq_id: usize,
+        tok_ids: &[i32],
+        parents: &[i32],
+        depths: &[i32],
+        anc_masks: &[u64],
+        ple_emb_bf16: &[u16],
+        pos0: usize,
+    ) -> Result<Vec<i32>, String> {
+        #[cfg(unix)]
+        {
+            self.ensure_finalized()?;
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let b = tok_ids.len();
+            let ple_ptr = if ple_emb_bf16.is_empty() { std::ptr::null() } else { ple_emb_bf16.as_ptr() };
+            let mut preds = vec![0i32; b];
+            let rc = unsafe {
+                (ops.verify_tree)(
+                    self.handle,
+                    seq_id as i32,
+                    tok_ids.as_ptr(),
+                    parents.as_ptr(),
+                    depths.as_ptr(),
+                    anc_masks.as_ptr(),
+                    ple_ptr,
+                    pos0 as i32,
+                    b as i32,
+                    preds.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_verify_tree failed rc={rc} seq={seq_id} b={b} pos0={pos0}"));
+            }
+            Ok(preds)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_id, tok_ids, parents, depths, anc_masks, ple_emb_bf16, pos0);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn commit_tree(&self, seq_id: usize, path: &[i32], pos0: usize) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let rc = unsafe {
+                (ops.commit_tree)(self.handle, seq_id as i32, path.as_ptr(), path.len() as i32, pos0 as i32)
+            };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_commit_tree failed rc={rc} seq={seq_id} n_acc={}", path.len()));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_id, path, pos0);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn dstreamer_draft(&self, seq_id: usize, anchor_tok: i32, pos0: usize, k_len: usize) -> Result<Vec<i32>, String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let mut out = vec![0i32; k_len];
+            let rc = unsafe {
+                (ops.dstreamer_draft)(self.handle, seq_id as i32, anchor_tok, pos0 as i32, k_len as i32, out.as_mut_ptr())
+            };
+            if rc < 0 {
+                return Err(format!("rad_tt_qwen4_dstreamer_draft failed rc={rc} seq={seq_id} k={k_len} pos0={pos0}"));
+            }
+            if rc > 0 && (rc as usize) < out.len() {
+                out.truncate(rc as usize);
+            }
+            Ok(out)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_id, anchor_tok, pos0, k_len);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+}
+
+impl Drop for TtQwen4Engine {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.handle > 0 {
+            if let Some(ops) = load_qwen4_ops() {
+                unsafe {
+                    (ops.destroy)(self.handle);
+                }
+            }
+        }
+    }
+}

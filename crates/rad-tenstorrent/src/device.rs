@@ -225,6 +225,9 @@ pub struct TenstorrentDeviceInfo {
     pub power_w: Option<f32>,
     pub dram_used_bytes: u64,
     pub dram_total_bytes: u64,
+    pub l1_used_bytes: u64,
+    pub fw_version: Option<String>,
+    pub is_idle: bool,
     pub metalium_available: bool,
 }
 
@@ -245,6 +248,7 @@ pub fn has_tt_metal_runtime() -> bool {
         "/usr/local/lib/libtt_metal.so",
         "/usr/lib/libtt_metal.so",
         "/opt/tenstorrent/lib/libtt_metal.so",
+        "/opt/tenstorrent/tt-metal/usr/lib/libtt_metal.so",
     ];
     if candidates.iter().any(|p| Path::new(p).exists()) {
         return true;
@@ -330,8 +334,37 @@ pub fn discover_devices() -> Vec<TenstorrentDeviceInfo> {
             let board = BlackholeBoard::from_card_type(&card_type);
             let spec = board.spec();
             let aiclk_mhz = read_sys_u32(&dir.join("tt_aiclk"));
-            let asic_temp_c = read_sys_f32(&dir.join("tt_asic_temp"));
-            let power_w = read_sys_f32(&dir.join("tt_board_power"));
+            let mut hwmon_temp = None;
+            let mut hwmon_power = None;
+            if let Ok(hw_rd) = fs::read_dir(dir.join("device/hwmon")) {
+                for hw_ent in hw_rd.flatten() {
+                    let hdir = hw_ent.path();
+                    if hwmon_temp.is_none() {
+                        if let Some(mc) = read_sys_f32(&hdir.join("temp1_input")) {
+                            hwmon_temp = Some(mc / 1000.0);
+                        }
+                    }
+                    if hwmon_power.is_none() {
+                        if let Some(uw) = read_sys_f32(&hdir.join("power1_input")) {
+                            hwmon_power = Some(uw / 1_000_000.0);
+                        }
+                    }
+                }
+            }
+            let asic_temp_c = read_sys_f32(&dir.join("tt_asic_temp")).or(hwmon_temp);
+            let power_w = read_sys_f32(&dir.join("tt_board_power")).or(hwmon_power);
+            let fw_version = read_sys_str(&dir.join("tt_fw_bundle_ver"));
+            let dram_used_bytes = if idx == 0 {
+                crate::ops::resident::dram_bytes_allocated()
+            } else {
+                0
+            };
+            let l1_used_bytes = if idx == 0 {
+                crate::ops::resident::l1_bytes_allocated()
+            } else {
+                0
+            };
+            let is_idle = crate::ops::resident::is_device_idle(idx as i32);
             let pci_bdf = fs::read_link(dir.join("device"))
                 .ok()
                 .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
@@ -347,8 +380,11 @@ pub fn discover_devices() -> Vec<TenstorrentDeviceInfo> {
                 dev_path: format!("/dev/tenstorrent/{dev_num}"),
                 pci_bdf,
                 board,
-                dram_used_bytes: 0,
+                dram_used_bytes,
                 dram_total_bytes: spec.total_gddr6_bytes,
+                l1_used_bytes,
+                fw_version,
+                is_idle,
                 spec,
                 aiclk_mhz,
                 asic_temp_c,
@@ -391,6 +427,9 @@ pub fn discover_devices() -> Vec<TenstorrentDeviceInfo> {
                 board,
                 dram_used_bytes: 0,
                 dram_total_bytes: spec.total_gddr6_bytes,
+                l1_used_bytes: 0,
+                fw_version: None,
+                is_idle: false,
                 spec,
                 aiclk_mhz: None,
                 asic_temp_c: None,

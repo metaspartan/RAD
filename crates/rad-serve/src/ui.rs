@@ -1496,7 +1496,12 @@ pub(crate) fn spawn_ui_sampler(st: Arc<AppState>) {
             let busy = active > 0 || st.ui.is_busy();
             let hw = st.ui.sample_tick(active);
             if tick_n % 3 == 0 {
-                let active_n = st.gpu_ids.len().max(1).min(hw.gpus.len().max(1));
+                let all_tt = !hw.gpus.is_empty() && hw.gpus.iter().all(|g| g.vendor.eq_ignore_ascii_case("Tenstorrent"));
+                let active_n = if all_tt {
+                    hw.gpus.len()
+                } else {
+                    st.gpu_ids.len().max(1).min(hw.gpus.len().max(1))
+                };
                 let active_gpus = if hw.gpus.len() > active_n {
                     &hw.gpus[..active_n]
                 } else {

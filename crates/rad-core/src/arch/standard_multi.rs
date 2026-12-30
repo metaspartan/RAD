@@ -166,7 +166,7 @@ impl StandardLlm {
     }
 
     pub fn enable_multi(&mut self, want_seqs: usize) -> Result<usize> {
-        if (!self.has_lm_head && self.tp_world <= 1) || want_seqs <= 1 || self.looped.is_some() || self.dsv41_mhc.is_some() || self.host_embd.is_some() {
+        if self.tt_qwen4.is_some() || (!self.has_lm_head && self.tp_world <= 1) || want_seqs <= 1 || self.looped.is_some() || self.dsv41_mhc.is_some() || self.host_embd.is_some() {
             return Ok(1);
         }
         if let Some(ref m) = self.multi {
@@ -331,6 +331,18 @@ impl StandardLlm {
     }
 
     pub fn reset_seq(&mut self, seq: usize) {
+        if let Some(tt) = self.tt_qwen4.clone() {
+            let _ = tt.reset_seq(seq);
+            self.tt_reset_ple_prev(seq);
+            if seq == 0 {
+                self.pos = 0;
+            } else if let Some(ref mut m) = self.multi {
+                if let Some(slot) = m.extra.get_mut(seq - 1) {
+                    slot.pos = 0;
+                }
+            }
+            return;
+        }
         let saved = self.take_gdn_pending_clearing_seq(seq);
         if seq == 0 {
             self.reset();
@@ -344,6 +356,24 @@ impl StandardLlm {
     }
 
     pub fn prefill_seq(&mut self, seq: usize, tokens: &[i32]) -> Result<i32> {
+        if let Some(tt) = self.tt_qwen4.clone() {
+            if tokens.is_empty() {
+                anyhow::bail!("empty prompt");
+            }
+            let _ = tt.reset_seq(seq);
+            self.tt_reset_ple_prev(seq);
+            let ple_emb = self.tt_gather_ple_seq(seq, tokens);
+            let tok = tt.prefill(seq, tokens, &ple_emb, 0).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if seq == 0 {
+                self.pos = tokens.len();
+            } else if let Some(ref mut m) = self.multi {
+                if let Some(slot) = m.extra.get_mut(seq - 1) {
+                    slot.pos = tokens.len();
+                }
+            }
+            self.tt_advance_ple_prev(seq, tokens);
+            return Ok(tok);
+        }
         let saved = self.take_gdn_pending_clearing_seq(seq);
         if seq == 0 {
             let res = self.prefill(tokens);
@@ -487,6 +517,29 @@ impl StandardLlm {
     where
         F: FnMut(&mut Self, i32) -> i32,
     {
+        if let Some(tt) = self.tt_qwen4.clone() {
+            let total = tokens.len();
+            if tokens.is_empty() || start_pos >= total {
+                anyhow::bail!("invalid prefill range start_pos={start_pos} total={total}");
+            }
+            if start_pos == 0 {
+                let _ = tt.reset_seq(seq);
+                self.tt_reset_ple_prev(seq);
+                ds.reset_ring_seq(seq);
+            }
+            let slice = &tokens[start_pos..];
+            let ple_emb = self.tt_gather_ple_seq(seq, slice);
+            let tok = tt.prefill(seq, slice, &ple_emb, start_pos).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if seq == 0 {
+                self.pos = total;
+            } else if let Some(ref mut m) = self.multi {
+                if let Some(slot) = m.extra.get_mut(seq - 1) {
+                    slot.pos = total;
+                }
+            }
+            self.tt_advance_ple_prev(seq, slice);
+            return Ok((on_first(self, tok), None));
+        }
         let tail_window = ds.tap_ring_window();
         if tail_window == 0 || self.anchor_tap_layers.is_empty() {
             let tok = self.prefill_seq(seq, tokens)?;
@@ -736,6 +789,20 @@ impl StandardLlm {
     }
 
     pub fn step_seq(&mut self, seq: usize, tok: i32) -> Result<i32> {
+        if let Some(tt) = self.tt_qwen4.clone() {
+            let pos = self.seq_pos(seq);
+            let ple_emb = self.tt_gather_ple_seq(seq, &[tok]);
+            let next = tt.step_decode(seq, tok, pos, &ple_emb).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if seq == 0 {
+                self.pos = pos + 1;
+            } else if let Some(ref mut m) = self.multi {
+                if let Some(slot) = m.extra.get_mut(seq - 1) {
+                    slot.pos = pos + 1;
+                }
+            }
+            self.tt_advance_ple_prev(seq, &[tok]);
+            return Ok(next);
+        }
         if seq == 0 {
             return self.step(tok);
         }

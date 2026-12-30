@@ -135,6 +135,24 @@ struct NativeTtOps {
     tq_unpack_kv_dev: Option<unsafe extern "C" fn(i32, *const u32, *const u32, *mut f32, *mut f32, i32, i32, i32, i32) -> i32>,
     tq_paged_attn_dev: Option<unsafe extern "C" fn(i32, *const f32, *const u32, *const u32, *const i32, *const i32, *mut f32, i32, i32, i32, i32, i32, i32, i32, i32) -> i32>,
     swa_softcap_attn_dev: Option<unsafe extern "C" fn(i32, *const f32, *const f32, *const f32, *const f32, *mut f32, i32, i32, i32, i32, i32, i32, i32, f32, i32) -> i32>,
+    upload_linear_q8_0_dev: Option<unsafe extern "C" fn(i32, *const u8, i32, i32, i32) -> i64>,
+    upload_linear_l1_q8_0_dev: Option<unsafe extern "C" fn(i32, *const u8, i32, i32, i32) -> i64>,
+    upload_linear_f32_dev: Option<unsafe extern "C" fn(i32, *const f32, i32, i32, i32) -> i64>,
+    upload_linear_l1_f32_dev: Option<unsafe extern "C" fn(i32, *const f32, i32, i32, i32) -> i64>,
+    upload_linear_bf16_dev: Option<unsafe extern "C" fn(i32, *const u16, i32, i32, i32) -> i64>,
+    upload_linear_l1_bf16_dev: Option<unsafe extern "C" fn(i32, *const u16, i32, i32, i32) -> i64>,
+    free_weights_dev: Option<unsafe extern "C" fn(i64) -> i32>,
+    matmul_resident_dev: Option<unsafe extern "C" fn(i32, *const f32, i64, *mut f32, i32, i32, i32, i32) -> i32>,
+    matmul_pair_resident_dev: Option<unsafe extern "C" fn(i32, *const f32, i64, i64, *mut f32, *mut f32, i32, i32, i32, i32) -> i32>,
+    dram_bytes_allocated: Option<unsafe extern "C" fn() -> u64>,
+    l1_bytes_allocated: Option<unsafe extern "C" fn() -> u64>,
+    is_idle_dev: Option<unsafe extern "C" fn(i32) -> i32>,
+    moe_begin_dev: Option<unsafe extern "C" fn(i32, i32, i32, i32, i32) -> i64>,
+    moe_push_experts_q8_dev: Option<unsafe extern "C" fn(i64, i32, i32, *const u8, *const u8, *const u8) -> i32>,
+    moe_finish_dev: Option<unsafe extern "C" fn(i64) -> i64>,
+    free_moe_dev: Option<unsafe extern "C" fn(i64) -> i32>,
+    moe_resident_dev: Option<unsafe extern "C" fn(i32, i64, *const f32, *const i32, *const f32, *mut f32, i32, i32, i32) -> i32>,
+    close_all: Option<unsafe extern "C" fn() -> i32>,
 }
 
 #[cfg(unix)]
@@ -149,79 +167,512 @@ extern "C" {
 }
 
 #[cfg(unix)]
+static NATIVE_LIB: OnceLock<Option<usize>> = OnceLock::new();
+
+#[cfg(unix)]
+pub(crate) fn open_native_tt_lib() -> Option<*mut std::ffi::c_void> {
+    let addr = *NATIVE_LIB.get_or_init(|| {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(p) = std::env::var("RAD_TT_OPS_LIB") {
+            if !p.trim().is_empty() {
+                candidates.push(p);
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("librad_tt_ops.so").to_string_lossy().into_owned());
+                if let Some(root) = dir.parent().and_then(|p| p.parent()) {
+                    candidates.push(root.join("kernels/tenstorrent/librad_tt_ops.so").to_string_lossy().into_owned());
+                }
+            }
+        }
+        candidates.push("kernels/tenstorrent/librad_tt_ops.so".to_string());
+        candidates.push("/opt/tenstorrent/lib/librad_tt_ops.so".to_string());
+        candidates.push("./librad_tt_ops.so".to_string());
+        candidates.push("librad_tt_ops.so".to_string());
+        for path in candidates {
+            let Ok(cpath) = std::ffi::CString::new(path) else {
+                continue;
+            };
+            let handle = unsafe { dlopen(cpath.as_ptr(), 2) };
+            if !handle.is_null() {
+                return Some(handle as usize);
+            }
+        }
+        None
+    });
+    addr.map(|p| p as *mut std::ffi::c_void)
+}
+
+#[cfg(unix)]
 static NATIVE_OPS: OnceLock<Option<NativeTtOps>> = OnceLock::new();
 
 #[cfg(unix)]
 fn load_native_ops() -> Option<&'static NativeTtOps> {
     NATIVE_OPS
         .get_or_init(|| {
-            let mut candidates: Vec<String> = Vec::new();
-            if let Ok(p) = std::env::var("RAD_TT_OPS_LIB") {
-                if !p.trim().is_empty() {
-                    candidates.push(p);
-                }
-            }
-            candidates.push("kernels/tenstorrent/librad_tt_ops.so".to_string());
-            candidates.push("./librad_tt_ops.so".to_string());
-            candidates.push("librad_tt_ops.so".to_string());
-            for path in candidates {
-                let Ok(cpath) = std::ffi::CString::new(path) else {
-                    continue;
+            let handle = open_native_tt_lib()?;
+            let sym = |name: &[u8]| -> Option<*mut std::ffi::c_void> {
+                let cs = std::ffi::CStr::from_bytes_with_nul(name).ok()?;
+                let ptr = unsafe { dlsym(handle, cs.as_ptr()) };
+                if ptr.is_null() { None } else { Some(ptr) }
+            };
+            if let (Some(hm), Some(dc), Some(mm), Some(rn), Some(sd), Some(ex), Some(ar)) = (
+                sym(b"rad_tt_has_metalium\0"),
+                sym(b"rad_tt_device_count\0"),
+                sym(b"rad_tt_matmul_bfp8_dev\0"),
+                sym(b"rad_tt_rmsnorm_rope_dev\0"),
+                sym(b"rad_tt_sdpa_dev\0"),
+                sym(b"rad_tt_exl3_dequant_fwht16_dev\0"),
+                sym(b"rad_tt_tp2_allreduce_f32_dev\0"),
+            ) {
+                return unsafe {
+                    Some(NativeTtOps {
+                        has_metalium: std::mem::transmute(hm),
+                        device_count: std::mem::transmute(dc),
+                        matmul_bfp8_dev: std::mem::transmute(mm),
+                        matmul_bfp4_dev: sym(b"rad_tt_matmul_bfp4_dev\0").map(|p| std::mem::transmute(p)),
+                        l1_sharded_matmul_dev: sym(b"rad_tt_l1_sharded_matmul_dev\0").map(|p| std::mem::transmute(p)),
+                        rmsnorm_rope_dev: std::mem::transmute(rn),
+                        sdpa_dev: std::mem::transmute(sd),
+                        exl3_dequant_dev: std::mem::transmute(ex),
+                        allreduce_f32_dev: std::mem::transmute(ar),
+                        reduce_scatter_f32_dev: sym(b"rad_tt_tp2_reduce_scatter_f32_dev\0").map(|p| std::mem::transmute(p)),
+                        allgather_f32_dev: sym(b"rad_tt_tp2_allgather_f32_dev\0").map(|p| std::mem::transmute(p)),
+                        broadcast_f32_dev: sym(b"rad_tt_tp2_broadcast_f32_dev\0").map(|p| std::mem::transmute(p)),
+                        dstreamer_draft_sync_dev: sym(b"rad_tt_tp2_dstreamer_draft_sync_dev\0").map(|p| std::mem::transmute(p)),
+                        dstreamer_attn_f16_dev: sym(b"rad_tt_dstreamer_attn_f16_dev\0").map(|p| std::mem::transmute(p)),
+                        dstreamer_attn_tq_dev: sym(b"rad_tt_dstreamer_attn_tq_dev\0").map(|p| std::mem::transmute(p)),
+                        dstreamer_gru_step_split_dev: sym(b"rad_tt_dstreamer_gru_step_split_dev\0").map(|p| std::mem::transmute(p)),
+                        dstreamer_swiglu_dev: sym(b"rad_tt_dstreamer_swiglu_dev\0").map(|p| std::mem::transmute(p)),
+                        dstreamer_shortlist_lm_head_dev: sym(b"rad_tt_dstreamer_shortlist_lm_head_dev\0").map(|p| std::mem::transmute(p)),
+                        dstreamer_eviction_score_dev: sym(b"rad_tt_dstreamer_eviction_score_dev\0").map(|p| std::mem::transmute(p)),
+                        gdn_conv_silu_dev: sym(b"rad_tt_gdn_conv_silu_dev\0").map(|p| std::mem::transmute(p)),
+                        gdn_recur_norm_gate_dev: sym(b"rad_tt_gdn_recur_norm_gate_dev\0").map(|p| std::mem::transmute(p)),
+                        moe_route_topk_dev: sym(b"rad_tt_moe_route_topk_dev\0").map(|p| std::mem::transmute(p)),
+                        moe_q4_ffn_dev: sym(b"rad_tt_moe_q4_ffn_dev\0").map(|p| std::mem::transmute(p)),
+                        tq_pack_kv_dev: sym(b"rad_tt_tq_pack_kv_dev\0").map(|p| std::mem::transmute(p)),
+                        tq_unpack_kv_dev: sym(b"rad_tt_tq_unpack_kv_dev\0").map(|p| std::mem::transmute(p)),
+                        tq_paged_attn_dev: sym(b"rad_tt_tq_paged_attn_dev\0").map(|p| std::mem::transmute(p)),
+                        swa_softcap_attn_dev: sym(b"rad_tt_swa_softcap_attn_dev\0").map(|p| std::mem::transmute(p)),
+                        upload_linear_q8_0_dev: sym(b"rad_tt_upload_linear_q8_0_dev\0").map(|p| std::mem::transmute(p)),
+                        upload_linear_l1_q8_0_dev: sym(b"rad_tt_upload_linear_l1_q8_0_dev\0").map(|p| std::mem::transmute(p)),
+                        upload_linear_f32_dev: sym(b"rad_tt_upload_linear_f32_dev\0").map(|p| std::mem::transmute(p)),
+                        upload_linear_l1_f32_dev: sym(b"rad_tt_upload_linear_l1_f32_dev\0").map(|p| std::mem::transmute(p)),
+                        upload_linear_bf16_dev: sym(b"rad_tt_upload_linear_bf16_dev\0").map(|p| std::mem::transmute(p)),
+                        upload_linear_l1_bf16_dev: sym(b"rad_tt_upload_linear_l1_bf16_dev\0").map(|p| std::mem::transmute(p)),
+                        free_weights_dev: sym(b"rad_tt_free_weights_dev\0").map(|p| std::mem::transmute(p)),
+                        matmul_resident_dev: sym(b"rad_tt_matmul_resident_dev\0").map(|p| std::mem::transmute(p)),
+                        matmul_pair_resident_dev: sym(b"rad_tt_matmul_pair_resident_dev\0").map(|p| std::mem::transmute(p)),
+                        dram_bytes_allocated: sym(b"rad_tt_dram_bytes_allocated\0").map(|p| std::mem::transmute(p)),
+                        l1_bytes_allocated: sym(b"rad_tt_l1_bytes_allocated\0").map(|p| std::mem::transmute(p)),
+                        is_idle_dev: sym(b"rad_tt_is_idle\0").map(|p| std::mem::transmute(p)),
+                        moe_begin_dev: sym(b"rad_tt_moe_begin_dev\0").map(|p| std::mem::transmute(p)),
+                        moe_push_experts_q8_dev: sym(b"rad_tt_moe_push_experts_q8_dev\0").map(|p| std::mem::transmute(p)),
+                        moe_finish_dev: sym(b"rad_tt_moe_finish_dev\0").map(|p| std::mem::transmute(p)),
+                        free_moe_dev: sym(b"rad_tt_free_moe_dev\0").map(|p| std::mem::transmute(p)),
+                        moe_resident_dev: sym(b"rad_tt_moe_resident_dev\0").map(|p| std::mem::transmute(p)),
+                        close_all: sym(b"rad_tt_close_all\0").map(|p| std::mem::transmute(p)),
+                    })
                 };
-                let handle = unsafe { dlopen(cpath.as_ptr(), 2) };
-                if handle.is_null() {
-                    continue;
-                }
-                let sym = |name: &[u8]| -> Option<*mut std::ffi::c_void> {
-                    let cs = std::ffi::CStr::from_bytes_with_nul(name).ok()?;
-                    let ptr = unsafe { dlsym(handle, cs.as_ptr()) };
-                    if ptr.is_null() { None } else { Some(ptr) }
-                };
-                if let (Some(hm), Some(dc), Some(mm), Some(rn), Some(sd), Some(ex), Some(ar)) = (
-                    sym(b"rad_tt_has_metalium\0"),
-                    sym(b"rad_tt_device_count\0"),
-                    sym(b"rad_tt_matmul_bfp8_dev\0"),
-                    sym(b"rad_tt_rmsnorm_rope_dev\0"),
-                    sym(b"rad_tt_sdpa_dev\0"),
-                    sym(b"rad_tt_exl3_dequant_fwht16_dev\0"),
-                    sym(b"rad_tt_tp2_allreduce_f32_dev\0"),
-                ) {
-                    return unsafe {
-                        Some(NativeTtOps {
-                            has_metalium: std::mem::transmute(hm),
-                            device_count: std::mem::transmute(dc),
-                            matmul_bfp8_dev: std::mem::transmute(mm),
-                            matmul_bfp4_dev: sym(b"rad_tt_matmul_bfp4_dev\0").map(|p| std::mem::transmute(p)),
-                            l1_sharded_matmul_dev: sym(b"rad_tt_l1_sharded_matmul_dev\0").map(|p| std::mem::transmute(p)),
-                            rmsnorm_rope_dev: std::mem::transmute(rn),
-                            sdpa_dev: std::mem::transmute(sd),
-                            exl3_dequant_dev: std::mem::transmute(ex),
-                            allreduce_f32_dev: std::mem::transmute(ar),
-                            reduce_scatter_f32_dev: sym(b"rad_tt_tp2_reduce_scatter_f32_dev\0").map(|p| std::mem::transmute(p)),
-                            allgather_f32_dev: sym(b"rad_tt_tp2_allgather_f32_dev\0").map(|p| std::mem::transmute(p)),
-                            broadcast_f32_dev: sym(b"rad_tt_tp2_broadcast_f32_dev\0").map(|p| std::mem::transmute(p)),
-                            dstreamer_draft_sync_dev: sym(b"rad_tt_tp2_dstreamer_draft_sync_dev\0").map(|p| std::mem::transmute(p)),
-                            dstreamer_attn_f16_dev: sym(b"rad_tt_dstreamer_attn_f16_dev\0").map(|p| std::mem::transmute(p)),
-                            dstreamer_attn_tq_dev: sym(b"rad_tt_dstreamer_attn_tq_dev\0").map(|p| std::mem::transmute(p)),
-                            dstreamer_gru_step_split_dev: sym(b"rad_tt_dstreamer_gru_step_split_dev\0").map(|p| std::mem::transmute(p)),
-                            dstreamer_swiglu_dev: sym(b"rad_tt_dstreamer_swiglu_dev\0").map(|p| std::mem::transmute(p)),
-                            dstreamer_shortlist_lm_head_dev: sym(b"rad_tt_dstreamer_shortlist_lm_head_dev\0").map(|p| std::mem::transmute(p)),
-                            dstreamer_eviction_score_dev: sym(b"rad_tt_dstreamer_eviction_score_dev\0").map(|p| std::mem::transmute(p)),
-                            gdn_conv_silu_dev: sym(b"rad_tt_gdn_conv_silu_dev\0").map(|p| std::mem::transmute(p)),
-                            gdn_recur_norm_gate_dev: sym(b"rad_tt_gdn_recur_norm_gate_dev\0").map(|p| std::mem::transmute(p)),
-                            moe_route_topk_dev: sym(b"rad_tt_moe_route_topk_dev\0").map(|p| std::mem::transmute(p)),
-                            moe_q4_ffn_dev: sym(b"rad_tt_moe_q4_ffn_dev\0").map(|p| std::mem::transmute(p)),
-                            tq_pack_kv_dev: sym(b"rad_tt_tq_pack_kv_dev\0").map(|p| std::mem::transmute(p)),
-                            tq_unpack_kv_dev: sym(b"rad_tt_tq_unpack_kv_dev\0").map(|p| std::mem::transmute(p)),
-                            tq_paged_attn_dev: sym(b"rad_tt_tq_paged_attn_dev\0").map(|p| std::mem::transmute(p)),
-                            swa_softcap_attn_dev: sym(b"rad_tt_swa_softcap_attn_dev\0").map(|p| std::mem::transmute(p)),
-                        })
-                    };
-                }
             }
             None
         })
         .as_ref()
+}
+
+pub mod resident {
+    #[cfg(unix)]
+    use super::load_native_ops;
+    #[cfg(unix)]
+    use std::sync::OnceLock;
+
+    pub fn is_tt_backend_requested() -> bool {
+        for k in ["RAD_BACKEND", "RAD_DEVICE"] {
+            if let Ok(v) = std::env::var(k) {
+                let s = v.trim().to_ascii_lowercase();
+                if s == "tt"
+                    || s == "tenstorrent"
+                    || s == "blackhole"
+                    || s == "p150a"
+                    || s == "p150b"
+                    || s == "p150c"
+                    || s == "p300x2"
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn tt_resident_active() -> bool {
+        if !is_tt_backend_requested() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            static ACTIVE: OnceLock<bool> = OnceLock::new();
+            *ACTIVE.get_or_init(|| {
+                if let Some(ops) = load_native_ops() {
+                    let ok = unsafe {
+                        (ops.has_metalium)() != 0
+                            && (ops.device_count)() > 0
+                            && ops.upload_linear_q8_0_dev.is_some()
+                            && ops.matmul_resident_dev.is_some()
+                    };
+                    if ok {
+                        eprintln!("rad-tt: Blackhole TT-Metalium resident GDDR6 execution ACTIVE");
+                    }
+                    return ok;
+                }
+                false
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    pub fn upload_linear_q8_0(q8: &[u8], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.upload_linear_q8_0_dev {
+                let h = unsafe { f(0, q8.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
+                if h > 0 {
+                    return Some(h);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (q8, n_out, n_in, is_bfp4);
+        }
+        None
+    }
+
+    pub fn upload_linear_f32(f32_rows: &[f32], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.upload_linear_f32_dev {
+                let h = unsafe { f(0, f32_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
+                if h > 0 {
+                    return Some(h);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (f32_rows, n_out, n_in, is_bfp4);
+        }
+        None
+    }
+
+    pub fn upload_linear_bf16(bf16_rows: &[u16], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.upload_linear_bf16_dev {
+                let h = unsafe { f(0, bf16_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
+                if h > 0 {
+                    return Some(h);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (bf16_rows, n_out, n_in, is_bfp4);
+        }
+        None
+    }
+
+    pub fn free_linear(handle: i64) {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.free_weights_dev {
+                unsafe {
+                    f(handle);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = handle;
+        }
+    }
+
+    pub fn matmul_resident(
+        x_f32: *const f32,
+        handle: i64,
+        y_f32: *mut f32,
+        batch: usize,
+        n_in: usize,
+        n_out: usize,
+    ) -> bool {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.matmul_resident_dev {
+                let rc = unsafe { f(0, x_f32, handle, y_f32, batch as i32, n_in as i32, n_out as i32, 0) };
+                return rc == 0;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (x_f32, handle, y_f32, batch, n_in, n_out);
+        }
+        false
+    }
+
+    pub fn moe_begin(n_exp: usize, n_ff: usize, n_embd: usize, is_bfp4: bool) -> Option<i64> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.moe_begin_dev {
+                let h = unsafe { f(0, n_exp as i32, n_ff as i32, n_embd as i32, if is_bfp4 { 1 } else { 0 }) };
+                if h > 0 {
+                    return Some(h);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (n_exp, n_ff, n_embd, is_bfp4);
+        }
+        None
+    }
+
+    pub fn moe_push_experts_q8(
+        builder: i64,
+        exp_start: usize,
+        exp_count: usize,
+        gate_q8: &[u8],
+        up_q8: &[u8],
+        down_q8: &[u8],
+    ) -> bool {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.moe_push_experts_q8_dev {
+                let rc = unsafe {
+                    f(
+                        builder,
+                        exp_start as i32,
+                        exp_count as i32,
+                        gate_q8.as_ptr(),
+                        up_q8.as_ptr(),
+                        down_q8.as_ptr(),
+                    )
+                };
+                return rc == 0;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (builder, exp_start, exp_count, gate_q8, up_q8, down_q8);
+        }
+        false
+    }
+
+    pub fn moe_finish(builder: i64) -> Option<i64> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.moe_finish_dev {
+                let h = unsafe { f(builder) };
+                if h > 0 {
+                    return Some(h);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = builder;
+        }
+        None
+    }
+
+    pub fn free_moe(handle: i64) {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.free_moe_dev {
+                unsafe {
+                    f(handle);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = handle;
+        }
+    }
+
+    pub fn moe_resident(
+        handle: i64,
+        x_f32: *const f32,
+        itop: *const i32,
+        wtop: *const f32,
+        out_f32: *mut f32,
+        batch: usize,
+        topk: usize,
+        act_kind: i32,
+    ) -> bool {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.moe_resident_dev {
+                let rc = unsafe {
+                    f(0, handle, x_f32, itop, wtop, out_f32, batch as i32, topk as i32, act_kind)
+                };
+                return rc == 0;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (handle, x_f32, itop, wtop, out_f32, batch, topk, act_kind);
+        }
+        false
+    }
+
+    pub fn dram_bytes_allocated() -> u64 {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.dram_bytes_allocated {
+                return unsafe { f() };
+            }
+        }
+        0
+    }
+
+    pub fn l1_bytes_allocated() -> u64 {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.l1_bytes_allocated {
+                return unsafe { f() };
+            }
+        }
+        0
+    }
+
+    pub fn is_device_idle(dev_id: i32) -> bool {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.is_idle_dev {
+                return unsafe { f(dev_id) != 0 };
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dev_id;
+        }
+        false
+    }
+
+    static L1_SRAM_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub fn set_l1_sram_mode(enabled: bool) {
+        L1_SRAM_MODE.store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_l1_sram_mode() -> bool {
+        L1_SRAM_MODE.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    thread_local! {
+        static SUPPRESS_LEGACY_UPLOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub fn set_tt_suppress_legacy_upload(enabled: bool) {
+        SUPPRESS_LEGACY_UPLOAD.with(|c| c.set(enabled));
+    }
+
+    pub fn tt_suppress_legacy_upload() -> bool {
+        SUPPRESS_LEGACY_UPLOAD.with(|c| c.get())
+    }
+
+    pub fn upload_linear_l1_q8_0(q8_rows: &[u8], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.upload_linear_l1_q8_0_dev {
+                let h = unsafe { f(0, q8_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
+                if h > 0 {
+                    return Some(h);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (q8_rows, n_out, n_in, is_bfp4);
+        }
+        None
+    }
+
+    pub fn upload_linear_l1_f32(f32_rows: &[f32], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.upload_linear_l1_f32_dev {
+                let h = unsafe { f(0, f32_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
+                if h > 0 {
+                    return Some(h);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (f32_rows, n_out, n_in, is_bfp4);
+        }
+        None
+    }
+
+    pub fn upload_linear_l1_bf16(bf16_rows: &[u16], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.upload_linear_l1_bf16_dev {
+                let h = unsafe { f(0, bf16_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
+                if h > 0 {
+                    return Some(h);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (bf16_rows, n_out, n_in, is_bfp4);
+        }
+        None
+    }
+
+    pub fn matmul_pair_resident(
+        x_f32: *const f32,
+        h0: i64,
+        h1: i64,
+        y0_f32: *mut f32,
+        y1_f32: *mut f32,
+        batch: usize,
+        n_in: usize,
+        n0_out: usize,
+        n1_out: usize,
+    ) -> bool {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.matmul_pair_resident_dev {
+                let rc = unsafe {
+                    f(0, x_f32, h0, h1, y0_f32, y1_f32, batch as i32, n_in as i32, n0_out as i32, n1_out as i32)
+                };
+                return rc == 0;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (x_f32, h0, h1, y0_f32, y1_f32, batch, n_in, n0_out, n1_out);
+        }
+        false
+    }
+
+    pub fn close_all() {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.close_all {
+                unsafe {
+                    f();
+                }
+            }
+        }
+    }
 }
 
 pub struct BlackholeEngine {

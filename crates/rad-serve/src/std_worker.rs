@@ -904,7 +904,15 @@ fn load_std_engine_bundle(spec: &StdReloadSpec, want_seqs: usize) -> anyhow::Res
             let _ = dr.enable_multi(max_seqs);
         }
     }
-    let warm_n = if engine.max_batch >= 4096 && engine.max_ctx > 8200 { 8192usize } else if engine.max_batch >= 4096 && engine.max_ctx > 4100 { 4096usize } else { 128usize };
+    let warm_n = if rad_tenstorrent::resident::is_tt_backend_requested() {
+        64usize
+    } else if engine.max_batch >= 4096 && engine.max_ctx > 8200 {
+        8192usize
+    } else if engine.max_batch >= 4096 && engine.max_ctx > 4100 {
+        4096usize
+    } else {
+        128usize
+    };
     if engine.max_batch >= 128 && engine.max_ctx > warm_n + 2 && !cfg!(target_os = "macos") {
         let warm_toks = vec![1i32; warm_n];
         if let Ok(t0) = engine.prefill_seq(0, &warm_toks) { let _ = engine.step_seq(0, t0); engine.reset_seq(0); }
@@ -974,14 +982,20 @@ pub(crate) fn run_standard_worker(
         }
     }
     if engine.max_batch >= 128 && engine.max_ctx > 130 && !cfg!(target_os = "macos") {
-        let wn = if engine.max_batch >= 4096 && engine.max_ctx > 8200 { 8192usize } else { engine.max_batch.min(4096).min(engine.max_ctx.saturating_sub(2)) };
+        let wn = if rad_tenstorrent::resident::is_tt_backend_requested() {
+            128usize
+        } else if engine.max_batch >= 4096 && engine.max_ctx > 8200 {
+            8192usize
+        } else {
+            engine.max_batch.min(4096).min(engine.max_ctx.saturating_sub(2))
+        };
         let warm_toks = vec![1i32; wn];
         if let Ok(t0) = tp_exec(tp_ref, || TpCmd::PrefillSeq { seq: 0, tokens: warm_toks.clone() }, || engine.prefill_seq(0, &warm_toks)) {
             let _ = tp_exec(tp_ref, || TpCmd::StepSeq { seq: 0, tok: t0 }, || engine.step_seq(0, t0));
             tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: 0 }, || engine.reset_seq(0));
         }
     }
-    if engine.cfg.n_expert >= 64 && tp_ref.is_none() {
+    if engine.cfg.n_expert >= 64 && tp_ref.is_none() && !rad_tenstorrent::resident::is_tt_backend_requested() {
         if max_seqs >= 4 {
             engine.warm_multi_graphs(&[4, 8]);
         }
@@ -3148,12 +3162,16 @@ pub(crate) fn run_standard_worker(
                         && avail_ctx >= ext_max_n + 2
                         && rem_tok >= 10;
                     let mut used_ext_p2 = false;
-                    let (prop, preds, real_len) = if let Some(mut sp) = ds.propose_suffix_adaptive(
-                        slot.cur_tok,
-                        suffix_corpus.as_ref(),
-                        &suffix_stats,
-                        suf_cap,
-                    ) {
+                    let (prop, preds, real_len) = if let Some(mut sp) = if engine.tt_qwen4.is_none() {
+                        ds.propose_suffix_adaptive(
+                            slot.cur_tok,
+                            suffix_corpus.as_ref(),
+                            &suffix_stats,
+                            suf_cap,
+                        )
+                    } else {
+                        None
+                    } {
                         used_suffix = true;
                         let rlen = sp.tokens.len();
                         if rlen > 16 && rlen <= 64 {
@@ -3212,7 +3230,9 @@ pub(crate) fn run_standard_worker(
                         }
                     } else {
                         let mut dp = ds.draft_tree_seq(0, slot.cur_tok, &mut engine, Some(eff_k))?;
-                        ds.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
+                        if engine.tt_qwen4.is_none() {
+                            ds.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
+                        }
                         let rlen = dp.tokens.len();
                         let pr = tp_exec(
                             tp_ref,

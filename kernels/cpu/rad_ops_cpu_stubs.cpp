@@ -39,9 +39,6 @@ RAD_API int rad_attn_res_mix() { return 1; }
 RAD_API int rad_attn_tree() { return 1; }
 RAD_API int rad_attn_uni_ex() { return 1; }
 RAD_API int rad_b1_router_and_q8() { return 1; }
-RAD_API int rad_dflash2_conv() { return 1; }
-RAD_API int rad_dflash2_conv_add() { return 1; }
-RAD_API int rad_dflash2_conv_q8() { return 1; }
 RAD_API int rad_dflash2_gu_swiglu_bf16() { return 1; }
 RAD_API int rad_dflash2_gu_swiglu_q8() { return 1; }
 RAD_API int rad_dflash2_kv_q4() { return 1; }
@@ -49,13 +46,10 @@ RAD_API int rad_dflash2_proj_conv_add_bf16() { return 1; }
 RAD_API int rad_dflash2_proj_conv_add_q4() { return 1; }
 RAD_API int rad_dflash2_qkv_bf16() { return 1; }
 RAD_API int rad_dflash2_qkv_q4() { return 1; }
-RAD_API int rad_dflash2_rmsnorm_q8() { return 1; }
 RAD_API int rad_dflash2_rmsnorm_q8_pred_multi() { return 1; }
 RAD_API int rad_dflash2_rope_norm_ctx_batch() { return 1; }
 RAD_API int rad_dflash2_rope_norm_ctx_batch_dpos() { return 1; }
 RAD_API int rad_dflash2_rope_norm_ctx_multi() { return 1; }
-RAD_API int rad_dflash2_select_path() { return 1; }
-RAD_API int rad_dflash2_select_tree() { return 1; }
 RAD_API int rad_dstreamer_pack_verify_meta(void*, const int* d_tree_pack, int* d_verify_meta, int pos0, int b, int is_tree) {
     if (!d_tree_pack || !d_verify_meta || b <= 0) return 1;
     const unsigned int* anc_in = reinterpret_cast<const unsigned int*>(d_tree_pack) + 100;
@@ -73,7 +67,6 @@ RAD_API int rad_dstreamer_pack_verify_meta(void*, const int* d_tree_pack, int* d
     }
     return 0;
 }
-RAD_API int rad_dflash2_topk16() { return 1; }
 RAD_API int rad_dspark_add_bias() { return 1; }
 RAD_API int rad_dspark_add_bias_multi() { return 1; }
 RAD_API int rad_dspark_attn() { return 1; }
@@ -107,7 +100,6 @@ RAD_API int rad_flux_swiglu_split() { return 1; }
 RAD_API int rad_flux_vec_op() { return 1; }
 RAD_API int rad_gather_dspark_feats() { return 1; }
 RAD_API int rad_gather_dspark_feats_batch() { return 1; }
-RAD_API int rad_gather_dspark_feats_tree() { return 1; }
 RAD_API int rad_kv_conv_qkvr_store() { return 1; }
 RAD_API int rad_kv_conv_qkvr_store_b1_q8kv() { return 1; }
 RAD_API int rad_kv_conv_qkvr_store_batch() { return 1; }
@@ -122,26 +114,19 @@ RAD_API int rad_kv_conv_qkvr_store_tree() { return 1; }
 RAD_API int rad_kv_store_f16() { return 1; }
 RAD_API int rad_llm_act_mul_fwht() { return 1; }
 RAD_API int rad_llm_elem_gate_mul_fwht() { return 1; }
-RAD_API int rad_llm_gdn_commit_path() { return 1; }
 RAD_API int rad_llm_gdn_commit_path_multi() { return 1; }
-RAD_API int rad_llm_gdn_conv_silu_tree() { return 1; }
 RAD_API int rad_llm_gdn_recur_chain_multi() { return 1; }
 RAD_API int rad_llm_gdn_recur_norm_gate_fwht() { return 1; }
-RAD_API int rad_llm_gdn_recur_tree() { return 1; }
 RAD_API int rad_llm_gqa_batch_tq() { return 1; }
 RAD_API int rad_llm_gqa_batch_tq_dpos() { return 1; }
 RAD_API int rad_llm_gqa_decode_tq() { return 1; }
 RAD_API int rad_llm_gqa_decode_tq_multi() { return 1; }
 RAD_API int rad_llm_gqa_qsa_tq() { return 1; }
-RAD_API int rad_llm_gqa_tree() { return 1; }
-RAD_API int rad_llm_gqa_tree_dpos() { return 1; }
 RAD_API int rad_llm_gu_act_q2_0_b1() { return 1; }
-RAD_API int rad_llm_kv_compact_tree() { return 1; }
 RAD_API int rad_llm_moe_dn_grouped_nvfp4() { return 1; }
 RAD_API int rad_llm_moe_dn_nvfp4() { return 1; }
 RAD_API int rad_llm_moe_gu_act_grouped_nvfp4() { return 1; }
 RAD_API int rad_llm_moe_gu_act_nvfp4() { return 1; }
-RAD_API int rad_llm_ple_conv_add_tree() { return 1; }
 RAD_API int rad_llm_post_res_rmsnorm_fwht() { return 1; }
 RAD_API int rad_llm_prepack_q2_0() { return 1; }
 RAD_API int rad_llm_qkv_q2_0_b1() { return 1; }

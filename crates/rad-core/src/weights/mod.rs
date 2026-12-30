@@ -1263,6 +1263,24 @@ impl WeightSource {
                         sliced.extend_from_slice(&q8[off + cb0..off + cb1]);
                     }
                 }
+                let l1_mode = rad_tenstorrent::resident::is_l1_sram_mode();
+                let min_tt_params = if l1_mode { 262_144 } else { 1_048_576 };
+                if rad_tenstorrent::resident::tt_resident_active()
+                    && !rad_tenstorrent::resident::tt_suppress_legacy_upload()
+                    && n_out >= 32
+                    && n_in >= 64
+                    && n_out * n_in >= min_tt_params
+                    && matches!(target_fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                {
+                    let uploaded = if l1_mode {
+                        rad_tenstorrent::resident::upload_linear_l1_q8_0(&sliced, n_out, n_in, true)
+                    } else {
+                        rad_tenstorrent::resident::upload_linear_q8_0(&sliced, n_out, n_in, false)
+                    };
+                    if let Some(h) = uploaded {
+                        return Ok(GpuLinear { w: dev_alloc(16)?, bias, fmt: LinearFormat::TtResident(h), n_out, n_in, lora: Vec::new() });
+                    }
+                }
                 if target_fmt == LinearFormat::Q4_0 {
                     Ok(GpuLinear { w: convert_q8_host_to_gpu_q4(&sliced, n_out, n_in)?, bias, fmt: LinearFormat::Q4_0, n_out, n_in, lora: Vec::new() })
                 } else {
@@ -1414,6 +1432,38 @@ impl WeightSource {
                     }
                 }
                 let nv_sc = Self::gguf_nvfp4_scale(g, weight_name, t.ggml_type);
+                let is_embed_w = weight_name.contains("embd") || weight_name.contains("embed_tokens") || weight_name.contains("tok_embeddings");
+                let l1_mode = rad_tenstorrent::resident::is_l1_sram_mode();
+                let min_tt_params = if l1_mode { 262_144 } else { 1_048_576 };
+                if rad_tenstorrent::resident::tt_resident_active()
+                    && !rad_tenstorrent::resident::tt_suppress_legacy_upload()
+                    && !is_embed_w
+                    && can_q
+                    && n_out >= 32
+                    && n_in >= 64
+                    && n_out * n_in >= min_tt_params
+                    && matches!(target_fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0)
+                {
+                    let mut q8 = dequant::convert_gguf_to_q8_0(t.ggml_type, bytes);
+                    dequant::scale_q8_0_in_place(&mut q8, nv_sc);
+                    let uploaded = if l1_mode {
+                        rad_tenstorrent::resident::upload_linear_l1_q8_0(&q8, n_out, n_in, true)
+                    } else {
+                        let is_lm_head = weight_name == "output.weight" || weight_name == "lm_head.weight";
+                        let use_bfp4 = is_lm_head && std::env::var("RAD_TT_LM_HEAD_BFP4").map(|v| v == "1").unwrap_or(false);
+                        rad_tenstorrent::resident::upload_linear_q8_0(&q8, n_out, n_in, use_bfp4)
+                    };
+                    if let Some(h) = uploaded {
+                        return Ok(GpuLinear {
+                            w: dev_alloc(16)?,
+                            bias,
+                            fmt: LinearFormat::TtResident(h),
+                            n_out,
+                            n_in,
+                            lora: runtime_lora,
+                        });
+                    }
+                }
                 let (fmt, buf) = if !can_q || target_fmt == LinearFormat::F32 {
                     let mut f = dequant::dequant_gguf_to_f32(t.ggml_type, bytes, n_in * n_out);
                     if (nv_sc - 1.0).abs() > 1e-7 {

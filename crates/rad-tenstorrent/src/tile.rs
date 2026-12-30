@@ -218,9 +218,13 @@ pub fn encode_bfp8_tiles(src: &[f32], rows: usize, cols: usize) -> Vec<u8> {
             }
             let bits = max_abs.to_bits();
             let raw_exp = ((bits >> 23) & 0xFF) as i32;
-            let shared_exp = (raw_exp + 1).clamp(1, 254);
+            let mut shared_exp = raw_exp.clamp(1, 254);
+            let mut scale = f32::from_bits((shared_exp as u32) << 23) / 64.0;
+            if (max_abs / scale).round() > 127.0 && shared_exp < 254 {
+                shared_exp += 1;
+                scale = f32::from_bits((shared_exp as u32) << 23) / 64.0;
+            }
             exps[grp] = shared_exp as u8;
-            let scale = f32::from_bits((shared_exp as u32) << 23) / 128.0;
             let inv_scale = 1.0 / scale;
             for i in 0..16 {
                 let v = row[i];
@@ -248,7 +252,7 @@ pub fn decode_bfp8_tiles(encoded: &[u8], rows: usize, cols: usize) -> Vec<f32> {
             if e == 0 {
                 continue;
             }
-            let scale = f32::from_bits((e as u32) << 23) / 128.0;
+            let scale = f32::from_bits((e as u32) << 23) / 64.0;
             for i in 0..16 {
                 let q = mats[grp * 16 + i];
                 let mag = (q & 0x7F) as f32 * scale;
@@ -283,9 +287,13 @@ pub fn encode_bfp4_tiles(src: &[f32], rows: usize, cols: usize) -> Vec<u8> {
             }
             let bits = max_abs.to_bits();
             let raw_exp = ((bits >> 23) & 0xFF) as i32;
-            let shared_exp = (raw_exp + 1).clamp(1, 254);
+            let mut shared_exp = raw_exp.clamp(1, 254);
+            let mut scale = f32::from_bits((shared_exp as u32) << 23) / 4.0;
+            if (max_abs / scale).round() > 7.0 && shared_exp < 254 {
+                shared_exp += 1;
+                scale = f32::from_bits((shared_exp as u32) << 23) / 4.0;
+            }
             exps[grp] = shared_exp as u8;
-            let scale = f32::from_bits((shared_exp as u32) << 23) / 8.0;
             let inv_scale = 1.0 / scale;
             for pair in 0..8 {
                 let v0 = row[pair * 2];
@@ -314,7 +322,7 @@ pub fn decode_bfp4_tiles(encoded: &[u8], rows: usize, cols: usize) -> Vec<f32> {
             if e == 0 {
                 continue;
             }
-            let scale = f32::from_bits((e as u32) << 23) / 8.0;
+            let scale = f32::from_bits((e as u32) << 23) / 4.0;
             for pair in 0..8 {
                 let b = mats[grp * 8 + pair];
                 let n0 = b & 0x0F;

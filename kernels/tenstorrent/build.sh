@@ -4,10 +4,31 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="${SCRIPT_DIR}/librad_tt_ops.so"
 CXX="${CXX:-g++}"
 
-FLAGS=(-O3 -std=c++17 -fPIC -shared)
+FLAGS=(-O3 -std=c++20 -fPIC -shared)
 LIBS=()
 
-if [[ -n "${TT_METAL_HOME:-}" && -d "${TT_METAL_HOME}/tt_metal/api" ]]; then
+TT_PREFIX=""
+if [[ -n "${TT_METAL_HOME:-}" && -d "${TT_METAL_HOME}/usr/include/tt-metalium" ]]; then
+    TT_PREFIX="${TT_METAL_HOME}/usr"
+elif [[ -d "/opt/tenstorrent/tt-metal/usr/include/tt-metalium" ]]; then
+    TT_PREFIX="/opt/tenstorrent/tt-metal/usr"
+elif [[ -d "/usr/include/tt-metalium" ]]; then
+    TT_PREFIX="/usr"
+fi
+
+if [[ -n "${TT_PREFIX}" ]]; then
+    FLAGS+=(
+        -DRAD_WITH_TT_METAL
+        -DSPDLOG_FMT_EXTERNAL
+        -DFMT_HEADER_ONLY=0
+        -DTT_METALIUM_SUPPRESS_DEPRECATED_HEADER_WARNINGS
+        -I"${TT_PREFIX}/include"
+        -I"${TT_PREFIX}/include/metalium-thirdparty"
+    )
+    if [[ -d "${TT_PREFIX}/lib" ]]; then
+        LIBS+=(-L"${TT_PREFIX}/lib" -Wl,-rpath,"${TT_PREFIX}/lib" -ltt_metal -ltt-umd -ltt_stl -lfmt)
+    fi
+elif [[ -n "${TT_METAL_HOME:-}" && -d "${TT_METAL_HOME}/tt_metal/api" ]]; then
     FLAGS+=(-DRAD_WITH_TT_METAL -I"${TT_METAL_HOME}/tt_metal/api" -I"${TT_METAL_HOME}/tt_metal/include")
     if [[ -d "${TT_METAL_HOME}/build/lib" ]]; then
         LIBS+=(-L"${TT_METAL_HOME}/build/lib" -Wl,-rpath,"${TT_METAL_HOME}/build/lib" -ltt_metal)
@@ -49,6 +70,6 @@ for k in "${KERNELS[@]}"; do
     fi
 done
 
-"${CXX}" "${FLAGS[@]}" "${SCRIPT_DIR}/rad_tt_host.cpp" "${LIBS[@]}" -o "${OUT}.tmp"
+"${CXX}" "${FLAGS[@]}" "${SCRIPT_DIR}/rad_tt_host.cpp" "${SCRIPT_DIR}/rad_tt_qwen4_engine.cpp" "${LIBS[@]}" -o "${OUT}.tmp"
 mv -f "${OUT}.tmp" "${OUT}"
 echo "Built ${OUT} (${#KERNELS[@]} Blackhole kernels registered)"

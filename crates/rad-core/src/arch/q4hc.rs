@@ -1581,6 +1581,7 @@ pub struct StackedMoeFfn {
     pub gguf_iq_types: Option<(u32, u32, u32)>,
     pub exl3_i8_bits: Option<(i32, i32, i32)>,
     pub ssd_stream: Option<crate::weights::ssd_stream::SsdMoeLayer>,
+    pub tt_moe_handle: Option<i64>,
     pub n_expert: usize,
     pub exp_start: usize,
     pub exp_count: usize,
@@ -1688,15 +1689,97 @@ fn load_stacked_moe_gguf_impl(
     } else {
         None
     };
-    let use_ssd = !force_resident
+    let use_tt = rad_tenstorrent::resident::tt_resident_active()
+        && !rad_tenstorrent::resident::tt_suppress_legacy_upload();
+    let use_ssd = !use_tt
+        && !force_resident
         && !crate::weights::ssd_stream::ssd_stream_disabled()
         && (auto_ssd
             || crate::weights::ssd_stream::ssd_stream_enabled()
             || crate::weights::ssd_stream::ssd_cache_mb_env().is_some());
-    let gpu_iq_ok = std::env::var("RAD_NO_IQ_MOE").map(|v| v != "1").unwrap_or(true)
+    let gpu_iq_ok = !use_tt
+        && std::env::var("RAD_NO_IQ_MOE").map(|v| v != "1").unwrap_or(true)
         && ensure_gpu_iq_tables();
     let allow_iq = !use_ssd && gpu_iq_ok;
-    let (w_gate_exps, w_up_exps, w_down_exps, gguf_iq_types, ssd_stream, n_expert, n_ff_exp) = if use_ssd {
+    let (w_gate_exps, w_up_exps, w_down_exps, gguf_iq_types, ssd_stream, tt_moe_handle, n_expert, n_ff_exp) = if use_tt {
+        if let WeightSource::Gguf(g, _, _) = src {
+            let gn = format!("{p}.ffn_gate_exps.weight");
+            let un = format!("{p}.ffn_up_exps.weight");
+            let dn = format!("{p}.ffn_down_exps.weight");
+            let tg = g.tensors.get(&gn).ok_or_else(|| anyhow::anyhow!("missing gguf tensor {gn}"))?;
+            let tu = g.tensors.get(&un).ok_or_else(|| anyhow::anyhow!("missing gguf tensor {un}"))?;
+            let td = g.tensors.get(&dn).ok_or_else(|| anyhow::anyhow!("missing gguf tensor {dn}"))?;
+            let bg = g.tensor_bytes(&gn).ok_or_else(|| anyhow::anyhow!("missing gguf bytes {gn}"))?;
+            let bu = g.tensor_bytes(&un).ok_or_else(|| anyhow::anyhow!("missing gguf bytes {un}"))?;
+            let bd = g.tensor_bytes(&dn).ok_or_else(|| anyhow::anyhow!("missing gguf bytes {dn}"))?;
+            let n_embd = tg.dims[0] as usize;
+            let n_ff = tg.dims[1] as usize;
+            let n_exp = tg.dims[2] as usize;
+            let builder = rad_tenstorrent::resident::moe_begin(n_exp, n_ff, n_embd, true)
+                .ok_or_else(|| anyhow::anyhow!("rad-tt: failed to begin Blackhole MoE layer {li}"))?;
+            let (ge_b, gb_b) = rad_gguf::ggml_type_block(tg.ggml_type);
+            let (ue_b, ub_b) = rad_gguf::ggml_type_block(tu.ggml_type);
+            let (de_b, db_b) = rad_gguf::ggml_type_block(td.ggml_type);
+            let g_exp_src = (n_embd * n_ff / ge_b as usize) * gb_b as usize;
+            let u_exp_src = (n_embd * n_ff / ue_b as usize) * ub_b as usize;
+            let d_exp_src = (n_ff * n_embd / de_b as usize) * db_b as usize;
+            let g_exp_q8 = n_ff * (n_embd / 32) * 34;
+            let d_exp_q8 = n_embd * (n_ff / 32) * 34;
+            let chunk_exp = 32usize.min(n_exp.max(1));
+            let mut g_q8 = vec![0u8; chunk_exp * g_exp_q8];
+            let mut u_q8 = vec![0u8; chunk_exp * g_exp_q8];
+            let mut d_q8 = vec![0u8; chunk_exp * d_exp_q8];
+            let mut e0 = 0usize;
+            while e0 < n_exp {
+                let cnt = (n_exp - e0).min(chunk_exp);
+                let g_slice = &mut g_q8[..cnt * g_exp_q8];
+                let u_slice = &mut u_q8[..cnt * g_exp_q8];
+                let d_slice = &mut d_q8[..cnt * d_exp_q8];
+                let n_thr = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16).min(cnt);
+                let per = (cnt + n_thr - 1) / n_thr;
+                std::thread::scope(|sc| {
+                    for ((ti, gc), (uc, dc)) in g_slice
+                        .chunks_mut(per * g_exp_q8)
+                        .enumerate()
+                        .zip(u_slice.chunks_mut(per * g_exp_q8).zip(d_slice.chunks_mut(per * d_exp_q8)))
+                    {
+                        let lcnt = gc.len() / g_exp_q8;
+                        let base_e = e0 + ti * per;
+                        let gty = tg.ggml_type;
+                        let uty = tu.ggml_type;
+                        let dty = td.ggml_type;
+                        sc.spawn(move || {
+                            for k in 0..lcnt {
+                                let e = base_e + k;
+                                let gq = crate::weights::dequant::convert_gguf_to_q8_0(gty, &bg[e * g_exp_src..(e + 1) * g_exp_src]);
+                                let uq = crate::weights::dequant::convert_gguf_to_q8_0(uty, &bu[e * u_exp_src..(e + 1) * u_exp_src]);
+                                let dq = crate::weights::dequant::convert_gguf_to_q8_0(dty, &bd[e * d_exp_src..(e + 1) * d_exp_src]);
+                                gc[k * g_exp_q8..(k + 1) * g_exp_q8].copy_from_slice(&gq);
+                                uc[k * g_exp_q8..(k + 1) * g_exp_q8].copy_from_slice(&uq);
+                                dc[k * d_exp_q8..(k + 1) * d_exp_q8].copy_from_slice(&dq);
+                            }
+                        });
+                    }
+                });
+                if !rad_tenstorrent::resident::moe_push_experts_q8(builder, e0, cnt, g_slice, u_slice, d_slice) {
+                    anyhow::bail!("rad-tt: failed packing Blackhole MoE experts layer {li} e0={e0}");
+                }
+                e0 += cnt;
+            }
+            let h = rad_tenstorrent::resident::moe_finish(builder)
+                .ok_or_else(|| anyhow::anyhow!("rad-tt: failed uploading Blackhole MoE layer {li} to GDDR6"))?;
+            if li == 0 || (li + 1) % 10 == 0 {
+                let gb = rad_tenstorrent::resident::dram_bytes_allocated() as f64 / (1024.0 * 1024.0 * 1024.0);
+                eprintln!("rad-tt: uploaded MoE layer {li} ({n_exp} experts BFP4) -> p150a GDDR6 used: {gb:.2} GiB");
+            }
+            (dev_alloc(16)?, dev_alloc(16)?, dev_alloc(16)?, None, None, Some(h), n_exp, n_ff)
+        } else {
+            let (wg, n_exp, n_ff, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_gate_exps.weight"))?;
+            let (wu, _, _, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_up_exps.weight"))?;
+            let (wd, _, _, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_down_exps.weight"))?;
+            (wg, wu, wd, None, None, None, n_exp, n_ff)
+        }
+    } else if use_ssd {
         if let WeightSource::Gguf(g, _, _) = src {
             let (gd, n_exp, n_ff, _n_embd) = crate::weights::ssd_stream::build_ssd_gguf_desc(g, &format!("{p}.ffn_gate_exps.weight"))?;
             let (ud, _, _, _) = crate::weights::ssd_stream::build_ssd_gguf_desc(g, &format!("{p}.ffn_up_exps.weight"))?;
@@ -1714,6 +1797,7 @@ fn load_stacked_moe_gguf_impl(
                     down: dd,
                     prefer_raw_iq: gpu_iq_ok,
                 }),
+                None,
                 n_exp,
                 n_ff,
             )
@@ -1721,7 +1805,7 @@ fn load_stacked_moe_gguf_impl(
             let (wg, n_exp, n_ff, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_gate_exps.weight"))?;
             let (wu, _, _, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_up_exps.weight"))?;
             let (wd, _, _, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_down_exps.weight"))?;
-            (wg, wu, wd, None, None, n_exp, n_ff)
+            (wg, wu, wd, None, None, None, n_exp, n_ff)
         }
     } else if allow_iq {
         let g_raw = src.try_load_gguf_experts_raw(&format!("{p}.ffn_gate_exps.weight"))?;
@@ -1731,18 +1815,18 @@ fn load_stacked_moe_gguf_impl(
             if li == 0 {
                 eprintln!("rad: native GPU GGUF IQ/K MoE enabled (zero requantization, types={gt}/{ut}/{dt})");
             }
-            (wg, wu, wd, Some((gt, ut, dt)), None, n_exp, n_ff)
+            (wg, wu, wd, Some((gt, ut, dt)), None, None, n_exp, n_ff)
         } else {
             let (wg, n_exp, n_ff, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_gate_exps.weight"))?;
             let (wu, _, _, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_up_exps.weight"))?;
             let (wd, _, _, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_down_exps.weight"))?;
-            (wg, wu, wd, None, None, n_exp, n_ff)
+            (wg, wu, wd, None, None, None, n_exp, n_ff)
         }
     } else {
         let (wg, n_exp, n_ff, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_gate_exps.weight"))?;
         let (wu, _, _, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_up_exps.weight"))?;
         let (wd, _, _, _) = src.load_gguf_experts_stacked(&format!("{p}.ffn_down_exps.weight"))?;
-        (wg, wu, wd, None, None, n_exp, n_ff)
+        (wg, wu, wd, None, None, None, n_exp, n_ff)
     };
     let shared = if src.has_tensor(&format!("{p}.ffn_gate_shexp.weight")) {
         Some(DenseMlp {
@@ -1772,6 +1856,7 @@ fn load_stacked_moe_gguf_impl(
         gguf_iq_types,
         exl3_i8_bits: None,
         ssd_stream,
+        tt_moe_handle,
         n_expert,
         exp_start: 0,
         exp_count: n_expert,
@@ -1922,6 +2007,7 @@ pub fn load_stacked_moe_hf(
         gguf_iq_types: None,
         exl3_i8_bits,
         ssd_stream: None,
+        tt_moe_handle: None,
         n_expert,
         exp_start: 0,
         exp_count: n_expert,
@@ -2000,6 +2086,7 @@ pub fn load_stacked_moe_hf_sharded(
         gguf_iq_types: None,
         exl3_i8_bits: None,
         ssd_stream: None,
+        tt_moe_handle: None,
         n_expert,
         exp_start,
         exp_count,
@@ -2147,6 +2234,21 @@ fn run_stacked_moe_routed_ex(
                 norm_flag,
                 cfg.moe_router_scale,
             );
+        }
+        if let Some(tt_h) = moe.tt_moe_handle {
+            if !rad_tenstorrent::resident::moe_resident(
+                tt_h,
+                norm_buf.ptr as *const f32,
+                sc.d_itop.ptr as *const i32,
+                sc.d_wtop.ptr as *const f32,
+                out_buf.ptr as *mut f32,
+                b,
+                topk as usize,
+                act_i,
+            ) {
+                anyhow::bail!("rad-tt: Blackhole resident MoE execution failed");
+            }
+            return Ok(false);
         }
         if let (Some(sg), Some(su), Some(sd)) = (&moe.w_gate_s2, &moe.w_up_s2, &moe.w_down_s2) {
             let is_ep = moe.exp_count < moe.n_expert;

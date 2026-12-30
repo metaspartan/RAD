@@ -681,6 +681,24 @@ impl StandardLlm {
         target_layer_ids: &[usize],
         sample_cfg: Option<(f32, i32, f32, f32, u64)>,
     ) -> Result<Vec<i32>> {
+        if let Some(tt) = self.tt_qwen4.clone() {
+            if sample_cfg.map(|(t, ..)| t > 1e-5).unwrap_or(false) {
+                anyhow::bail!("tt_qwen4 native verify_tree requires greedy sampling");
+            }
+            let b = tree_tokens.len();
+            if b == 0 || b > 32 {
+                anyhow::bail!("tt_qwen4 verify_tree supports 1..=32 nodes, got {b}");
+            }
+            let pos0 = self.pos;
+            let ple_emb = self.tt_gather_ple_tree(0, tree_tokens, tree_parents);
+            let preds = tt
+                .verify_tree(0, tree_tokens, tree_parents, tree_depths, tree_anc, &ple_emb, pos0)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            self.tt_last_pos0 = pos0;
+            self.tt_last_tree_tokens.clear();
+            self.tt_last_tree_tokens.extend_from_slice(tree_tokens);
+            return Ok(preds);
+        }
         self.seq0_clean = false;
         let b = tree_tokens.len();
         let is_linear_chain = b > 0 && (0..b).all(|i| tree_parents[i] == i as i32 - 1);

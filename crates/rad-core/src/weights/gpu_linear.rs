@@ -13,6 +13,7 @@ pub enum LinearFormat {
     Exl3I8(u8),
     Bf16,
     F32,
+    TtResident(i64),
 }
 
 pub struct GpuLoraAdapter {
@@ -208,6 +209,13 @@ impl GpuLinear {
                         ops::rad_gemm_f32(stream, self.w.ptr as *const f32, x_f32, y_f32, n, k, b)
                     }
                 }
+                LinearFormat::TtResident(handle) => {
+                    if rad_tenstorrent::resident::matmul_resident(x_f32, handle, y_f32, batch, self.n_in, self.n_out) {
+                        0
+                    } else {
+                        -1
+                    }
+                }
             }
         };
         if rc != 0 {
@@ -281,6 +289,13 @@ impl GpuLinear {
                         ops::rad_gemv_f32(stream, self.w.ptr as *const f32, x_f32, y_f32, n, k)
                     } else {
                         ops::rad_gemm_f32(stream, self.w.ptr as *const f32, x_f32, y_f32, n, k, b)
+                    }
+                }
+                LinearFormat::TtResident(handle) => {
+                    if rad_tenstorrent::resident::matmul_resident(x_f32, handle, y_f32, batch, self.n_in, n_rows.min(self.n_out)) {
+                        0
+                    } else {
+                        -1
                     }
                 }
             }

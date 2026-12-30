@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -13,13 +14,27 @@
 #include <dirent.h>
 #endif
 
+#include <unordered_map>
+#include <memory>
+#include <thread>
+#include <atomic>
+#include <chrono>
+#ifndef _WIN32
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <linux/types.h>
+#endif
 #ifdef RAD_WITH_TT_METAL
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/command_queue.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tilize_utils.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat8.hpp>
+#include <tt-metalium/data_formats/bfloat4.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #endif
 
 static inline uint16_t f32_to_bf16(float v) {
@@ -96,7 +111,7 @@ static inline float softplus_f(float x) {
 static inline float decode_bfp8_elem(uint8_t exp_u8, uint8_t mag_u8) {
     if (exp_u8 == 0 && (mag_u8 & 0x7Fu) == 0) return 0.0f;
     float sign = (mag_u8 & 0x80u) ? -1.0f : 1.0f;
-    float mant = static_cast<float>(mag_u8 & 0x7Fu) / 128.0f;
+    float mant = static_cast<float>(mag_u8 & 0x7Fu) / 64.0f;
     int exp_i = static_cast<int>(exp_u8) - 127;
     return sign * std::ldexp(mant, exp_i);
 }
@@ -104,7 +119,7 @@ static inline float decode_bfp8_elem(uint8_t exp_u8, uint8_t mag_u8) {
 static inline float decode_bfp4_elem(uint8_t exp_u8, uint8_t nibble) {
     if (exp_u8 == 0 && (nibble & 0x7u) == 0) return 0.0f;
     float sign = (nibble & 0x8u) ? -1.0f : 1.0f;
-    float mant = static_cast<float>(nibble & 0x7u) / 8.0f;
+    float mant = static_cast<float>(nibble & 0x7u) / 4.0f;
     int exp_i = static_cast<int>(exp_u8) - 127;
     return sign * std::ldexp(mant, exp_i);
 }
@@ -203,8 +218,228 @@ static inline float janght_dot_row(const uint8_t* w_row, const float* x, int k_d
 }
 
 #ifdef RAD_WITH_TT_METAL
+#ifndef _WIN32
+#define RAD_TT_IOCTL_MAGIC 0xFA
+#define RAD_TT_IOCTL_SET_POWER_STATE _IO(RAD_TT_IOCTL_MAGIC, 15)
+#define RAD_TT_POWER_VALIDITY(fc, sc) (((fc) & 0xF) | (((sc) & 0xF) << 4))
+#define RAD_TT_POWER_FLAG_MAX_AI_CLK       (1U << 0)
+#define RAD_TT_POWER_FLAG_MRISC_PHY_WAKEUP (1U << 1)
+#define RAD_TT_POWER_FLAG_TENSIX_ENABLE    (1U << 2)
+#define RAD_TT_POWER_FLAG_L2CPU_ENABLE     (1U << 3)
+struct rad_tt_power_state_req {
+    __u32 argsz;
+    __u32 flags;
+    __u8 reserved0;
+    __u8 validity;
+    __u16 power_flags;
+    __u16 power_settings[14];
+};
+#endif
+
 static std::mutex g_tt_dev_mtx;
-static tt::tt_metal::IDevice* g_tt_devs[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+static std::mutex g_tt_exec_mtx;
+static std::shared_ptr<tt::tt_metal::distributed::MeshDevice> g_tt_devs[8];
+static std::atomic<bool> g_tt_is_idle[8];
+static std::atomic<int64_t> g_tt_last_act_ms[8];
+static std::atomic<int32_t> g_tt_active_ops[8];
+static std::atomic<bool> g_tt_wd_stop{false};
+static std::thread g_tt_wd_thread;
+
+static inline int64_t rad_tt_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+}
+
+static void rad_tt_vote_power_state(int dev_id, uint16_t pflags) {
+#ifndef _WIN32
+    char target[64];
+    std::snprintf(target, sizeof(target), "/dev/tenstorrent/%d", dev_id);
+    DIR* d = opendir("/proc/self/fd");
+    if (!d) return;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != nullptr) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+        int fd = std::atoi(ent->d_name);
+        char ppath[64], linkbuf[128];
+        std::snprintf(ppath, sizeof(ppath), "/proc/self/fd/%d", fd);
+        ssize_t n = readlink(ppath, linkbuf, sizeof(linkbuf) - 1);
+        if (n <= 0) continue;
+        linkbuf[n] = '\0';
+        if (std::strcmp(linkbuf, target) == 0) {
+            rad_tt_power_state_req ps{};
+            ps.argsz = sizeof(ps);
+            ps.validity = RAD_TT_POWER_VALIDITY(4, 0);
+            ps.power_flags = pflags;
+            (void)ioctl(fd, RAD_TT_IOCTL_SET_POWER_STATE, &ps);
+        }
+    }
+    closedir(d);
+#else
+    (void)dev_id;
+    (void)pflags;
+#endif
+}
+
+static inline void rad_tt_ensure_awake_locked(int dev_id) {
+    if (dev_id < 0 || dev_id >= 8) return;
+    g_tt_last_act_ms[dev_id].store(rad_tt_now_ms(), std::memory_order_relaxed);
+    if (g_tt_is_idle[dev_id].load(std::memory_order_relaxed)) {
+        rad_tt_vote_power_state(dev_id, RAD_TT_POWER_FLAG_MAX_AI_CLK | RAD_TT_POWER_FLAG_MRISC_PHY_WAKEUP | RAD_TT_POWER_FLAG_TENSIX_ENABLE);
+        g_tt_is_idle[dev_id].store(false, std::memory_order_relaxed);
+    }
+}
+
+static void rad_tt_start_watchdog() {
+    if (g_tt_wd_thread.joinable()) return;
+    const char* env_idle = std::getenv("RAD_TT_IDLE_MS");
+    int64_t idle_ms = (env_idle && env_idle[0]) ? std::atoll(env_idle) : 3000;
+    if (idle_ms <= 0) return;
+    g_tt_wd_stop.store(false, std::memory_order_relaxed);
+    g_tt_wd_thread = std::thread([idle_ms]() {
+        while (!g_tt_wd_stop.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            if (g_tt_wd_stop.load(std::memory_order_relaxed)) break;
+            int64_t now = rad_tt_now_ms();
+            for (int d = 0; d < 8; ++d) {
+                if (g_tt_is_idle[d].load(std::memory_order_relaxed)) continue;
+                if (g_tt_active_ops[d].load(std::memory_order_acquire) > 0) continue;
+                int64_t last = g_tt_last_act_ms[d].load(std::memory_order_relaxed);
+                if (last == 0 || (now - last) < idle_ms) continue;
+                std::unique_lock<std::mutex> elk(g_tt_exec_mtx, std::try_to_lock);
+                if (!elk.owns_lock()) continue;
+                if (!g_tt_devs[d]) continue;
+                if (g_tt_active_ops[d].load(std::memory_order_acquire) > 0) continue;
+                int64_t last2 = g_tt_last_act_ms[d].load(std::memory_order_relaxed);
+                if ((rad_tt_now_ms() - last2) < idle_ms) continue;
+                rad_tt_vote_power_state(d, RAD_TT_POWER_FLAG_TENSIX_ENABLE);
+                g_tt_is_idle[d].store(true, std::memory_order_relaxed);
+            }
+        }
+    });
+}
+
+struct RadTtWeightSlot {
+    int dev_id = 0;
+    int k_dim = 0;
+    int n_dim = 0;
+    int nt_total = 0;
+    bool is_bfp4 = false;
+    bool is_l1 = false;
+    uint64_t n_bytes = 0;
+    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> buf;
+};
+
+struct RadTtMoeSlot {
+    int dev_id = 0;
+    int n_exp = 0;
+    int n_ff = 0;
+    int n_embd = 0;
+    bool is_bfp4 = true;
+    uint64_t n_bytes = 0;
+    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> gate_buf;
+    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> up_buf;
+    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> down_buf;
+};
+
+struct RadTtMoeBuilder {
+    int dev_id = 0;
+    int n_exp = 0;
+    int n_ff = 0;
+    int n_embd = 0;
+    bool is_bfp4 = true;
+    std::vector<uint32_t> gate_words;
+    std::vector<uint32_t> up_words;
+    std::vector<uint32_t> down_words;
+};
+
+struct CachedMatmulPlan {
+    int dev_id = 0;
+    int m_rows = 0;
+    int mt = 0;
+    int kt = 0;
+    int nt = 0;
+    bool is_bfp4 = false;
+    bool is_l1 = false;
+    bool fuse_silu = false;
+    bool compact_rm = false;
+    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> buf_a;
+    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> buf_c;
+    tt::tt_metal::distributed::MeshWorkload workload;
+    tt::tt_metal::distributed::MeshCoordinateRange device_range{tt::tt_metal::distributed::MeshCoordinate(0, 0)};
+    tt::tt_metal::KernelHandle rd_kernel = 0;
+    std::vector<uint16_t> a_host;
+    std::vector<uint16_t> c_host;
+};
+
+struct CachedFusedMoePlan {
+    int dev_id = 0;
+    int kt_gu = 0;
+    int nt_gu = 0;
+    int kt_dn = 0;
+    int nt_dn = 0;
+    int topk = 0;
+    int batch = 0;
+    int act_kind = 0;
+    bool is_bfp4 = true;
+    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> buf_a_rm;
+    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> buf_act;
+    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> buf_c_rm;
+    tt::tt_metal::distributed::MeshWorkload wl_gu;
+    tt::tt_metal::distributed::MeshWorkload wl_dn;
+    tt::tt_metal::distributed::MeshCoordinateRange device_range{tt::tt_metal::distributed::MeshCoordinate(0, 0)};
+    tt::tt_metal::KernelHandle gu_rd_kernel = 0;
+    tt::tt_metal::KernelHandle dn_rd_kernel = 0;
+    tt::tt_metal::KernelHandle dn_cp_kernel = 0;
+    std::vector<uint16_t> a_host;
+    std::vector<uint16_t> c_host;
+    std::vector<uint32_t> gu_cargs;
+    std::vector<uint32_t> dn_rd_cargs;
+    std::vector<uint32_t> dn_cp_cargs;
+};
+
+static std::mutex g_tt_wt_mtx;
+static std::unordered_map<int64_t, RadTtWeightSlot> g_tt_weights;
+static std::unordered_map<int64_t, RadTtMoeSlot> g_tt_moes;
+static std::unordered_map<int64_t, std::unique_ptr<RadTtMoeBuilder>> g_tt_moe_builders;
+static std::unordered_map<uint64_t, std::unique_ptr<CachedMatmulPlan>> g_tt_mm_plans;
+static std::unordered_map<uint64_t, std::unique_ptr<CachedFusedMoePlan>> g_tt_moe_plans;
+static int64_t g_tt_next_handle = 1;
+static uint64_t g_tt_dram_allocated = 0;
+static uint64_t g_tt_l1_allocated = 0;
+
+static uint64_t rad_tt_plan_key(int dev_id, int m_key, int kt, int nt, bool is_bfp4, bool is_l1, bool fuse_silu, bool compact_rm) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(static_cast<uint64_t>(dev_id));
+    mix(static_cast<uint64_t>(m_key));
+    mix(static_cast<uint64_t>(kt));
+    mix(static_cast<uint64_t>(nt));
+    mix(is_bfp4 ? 1ULL : 0ULL);
+    mix(is_l1 ? 1ULL : 0ULL);
+    mix(fuse_silu ? 1ULL : 0ULL);
+    mix(compact_rm ? 1ULL : 0ULL);
+    return h;
+}
+
+static uint64_t rad_tt_moe_plan_key(int dev_id, int kt_gu, int nt_gu, int topk, int batch, int act_kind, bool is_bfp4) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(static_cast<uint64_t>(dev_id));
+    mix(static_cast<uint64_t>(kt_gu));
+    mix(static_cast<uint64_t>(nt_gu));
+    mix(static_cast<uint64_t>(topk));
+    mix(static_cast<uint64_t>(batch));
+    mix(static_cast<uint64_t>(act_kind));
+    mix(is_bfp4 ? 1ULL : 0ULL);
+    return h;
+}
 
 static std::string rad_tt_kernel_path(const char* name) {
     const char* root = std::getenv("RAD_TT_KERNEL_DIR");
@@ -212,21 +447,125 @@ static std::string rad_tt_kernel_path(const char* name) {
     return dir + "/" + name;
 }
 
-static tt::tt_metal::IDevice* rad_tt_get_device(int dev_id) {
+extern "C" int rad_tt_close_all();
+static bool g_tt_atexit_registered = false;
+
+static std::shared_ptr<tt::tt_metal::distributed::MeshDevice> rad_tt_get_device(int dev_id) {
     if (dev_id < 0 || dev_id >= 8) return nullptr;
     std::lock_guard<std::mutex> lk(g_tt_dev_mtx);
     int n_avail = static_cast<int>(tt::tt_metal::GetNumAvailableDevices());
     if (dev_id >= n_avail) return nullptr;
     if (!g_tt_devs[dev_id]) {
-        g_tt_devs[dev_id] = tt::tt_metal::CreateDevice(dev_id);
+        g_tt_devs[dev_id] = tt::tt_metal::distributed::MeshDevice::create_unit_mesh(
+            dev_id, DEFAULT_L1_SMALL_SIZE, 256u * 1024u * 1024u, 1);
+        g_tt_is_idle[dev_id].store(false, std::memory_order_relaxed);
+        g_tt_last_act_ms[dev_id].store(rad_tt_now_ms(), std::memory_order_relaxed);
+        rad_tt_start_watchdog();
+        if (!g_tt_atexit_registered) {
+            g_tt_atexit_registered = true;
+            std::atexit([]() { rad_tt_close_all(); });
+        }
     }
     return g_tt_devs[dev_id];
 }
 
-static std::vector<uint16_t> rad_tt_tilize_bf16(const float* src, int rows, int cols, int& mt, int& nt) {
-    mt = (rows + 31) / 32;
-    nt = (cols + 31) / 32;
-    std::vector<uint16_t> out(static_cast<size_t>(mt) * nt * 1024u, 0u);
+std::shared_ptr<tt::tt_metal::distributed::MeshDevice> rad_tt_shared_get_device(int dev_id) {
+    return rad_tt_get_device(dev_id);
+}
+
+void rad_tt_shared_wake_and_touch(int dev_id) {
+    std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
+    rad_tt_ensure_awake_locked(dev_id);
+}
+
+void rad_tt_shared_begin_op(int dev_id) {
+    if (dev_id >= 0 && dev_id < 8) {
+        g_tt_active_ops[dev_id].fetch_add(1, std::memory_order_acq_rel);
+    }
+    std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
+    rad_tt_ensure_awake_locked(dev_id);
+}
+
+void rad_tt_shared_end_op(int dev_id) {
+    if (dev_id >= 0 && dev_id < 8) {
+        g_tt_last_act_ms[dev_id].store(rad_tt_now_ms(), std::memory_order_relaxed);
+        g_tt_active_ops[dev_id].fetch_sub(1, std::memory_order_acq_rel);
+    }
+}
+
+void rad_tt_shared_add_dram_bytes(uint64_t bytes) {
+    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+    g_tt_dram_allocated += bytes;
+}
+
+void rad_tt_shared_add_l1_bytes(uint64_t bytes) {
+    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+    g_tt_l1_allocated += bytes;
+}
+
+static void rad_tt_pack_compact_a_rm(const float* src, int rows, int cols, int kt, std::vector<uint16_t>& out) {
+    if (rows == 1) {
+        int pad_cols = kt * 32;
+        for (int c = 0; c < cols; ++c) {
+            out[c] = f32_to_bf16(src[c]);
+        }
+        for (int c = cols; c < pad_cols; ++c) {
+            out[c] = 0u;
+        }
+        return;
+    }
+    size_t page_elems = static_cast<size_t>(rows) * 32u;
+    for (int tk = 0; tk < kt; ++tk) {
+        uint16_t* dst_page = out.data() + static_cast<size_t>(tk) * page_elems;
+        int c0 = tk * 32;
+        for (int r = 0; r < rows; ++r) {
+            const float* srow = src + static_cast<size_t>(r) * cols;
+            uint16_t* drow = dst_page + static_cast<size_t>(r) * 32u;
+            for (int c = 0; c < 32; ++c) {
+                int gc = c0 + c;
+                drow[c] = (gc < cols) ? f32_to_bf16(srow[gc]) : 0u;
+            }
+        }
+    }
+}
+
+static void rad_tt_unpack_compact_c_rm(const std::vector<uint16_t>& src, float* dst, int rows, int cols, int nt) {
+    if (rows == 1) {
+        for (int c = 0; c < cols; ++c) {
+            dst[c] = bf16_to_f32(src[c]);
+        }
+        return;
+    }
+    size_t page_elems = static_cast<size_t>(rows) * 32u;
+    for (int tn = 0; tn < nt; ++tn) {
+        const uint16_t* spage = src.data() + static_cast<size_t>(tn) * page_elems;
+        int c0 = tn * 32;
+        int c_lim = std::min(32, cols - c0);
+        for (int r = 0; r < rows; ++r) {
+            const uint16_t* srow = spage + static_cast<size_t>(r) * 32u;
+            float* drow = dst + static_cast<size_t>(r) * cols + c0;
+            for (int c = 0; c < c_lim; ++c) {
+                drow[c] = bf16_to_f32(srow[c]);
+            }
+        }
+    }
+}
+
+static void rad_tt_tilize_bf16_into(const float* src, int rows, int cols, int mt, int nt, std::vector<uint16_t>& out) {
+    if (rows == 1 && mt == 1) {
+        for (int tc = 0; tc < nt; ++tc) {
+            uint16_t* dst = out.data() + static_cast<size_t>(tc) * 1024u;
+            int base_c = tc * 32;
+            for (int c = 0; c < 16; ++c) {
+                int gc0 = base_c + c;
+                int gc1 = base_c + 16 + c;
+                dst[c] = (gc0 < cols) ? f32_to_bf16(src[gc0]) : 0u;
+                dst[256 + c] = (gc1 < cols) ? f32_to_bf16(src[gc1]) : 0u;
+            }
+        }
+        return;
+    }
+    std::fill(out.begin(), out.end(), 0u);
     for (int tr = 0; tr < mt; ++tr) {
         for (int tc = 0; tc < nt; ++tc) {
             uint16_t* dst = out.data() + (static_cast<size_t>(tr) * nt + tc) * 1024u;
@@ -235,19 +574,33 @@ static std::vector<uint16_t> rad_tt_tilize_bf16(const float* src, int rows, int 
                 int fc = (f % 2) * 16;
                 for (int r = 0; r < 16; ++r) {
                     int gr = tr * 32 + fr + r;
+                    if (gr >= rows) continue;
+                    const float* srow = src + static_cast<size_t>(gr) * cols;
+                    uint16_t* drow = dst + f * 256 + r * 16;
                     for (int c = 0; c < 16; ++c) {
                         int gc = tc * 32 + fc + c;
-                        float val = (gr < rows && gc < cols) ? src[static_cast<size_t>(gr) * cols + gc] : 0.0f;
-                        dst[f * 256 + r * 16 + c] = f32_to_bf16(val);
+                        if (gc < cols) drow[c] = f32_to_bf16(srow[gc]);
                     }
                 }
             }
         }
     }
-    return out;
 }
 
 static void rad_tt_untilize_bf16(const std::vector<uint16_t>& src, float* dst, int rows, int cols, int nt) {
+    if (rows == 1) {
+        for (int tc = 0; tc < nt; ++tc) {
+            const uint16_t* tile = src.data() + static_cast<size_t>(tc) * 1024u;
+            int base_c = tc * 32;
+            for (int c = 0; c < 16; ++c) {
+                int gc0 = base_c + c;
+                int gc1 = base_c + 16 + c;
+                if (gc0 < cols) dst[gc0] = bf16_to_f32(tile[c]);
+                if (gc1 < cols) dst[gc1] = bf16_to_f32(tile[256 + c]);
+            }
+        }
+        return;
+    }
     int mt = (rows + 31) / 32;
     for (int tr = 0; tr < mt; ++tr) {
         for (int tc = 0; tc < nt; ++tc) {
@@ -258,10 +611,11 @@ static void rad_tt_untilize_bf16(const std::vector<uint16_t>& src, float* dst, i
                 for (int r = 0; r < 16; ++r) {
                     int gr = tr * 32 + fr + r;
                     if (gr >= rows) continue;
+                    float* drow = dst + static_cast<size_t>(gr) * cols;
+                    const uint16_t* srow = tile + f * 256 + r * 16;
                     for (int c = 0; c < 16; ++c) {
                         int gc = tc * 32 + fc + c;
-                        if (gc >= cols) continue;
-                        dst[static_cast<size_t>(gr) * cols + gc] = bf16_to_f32(tile[f * 256 + r * 16 + c]);
+                        if (gc < cols) drow[gc] = bf16_to_f32(srow[c]);
                     }
                 }
             }
@@ -269,8 +623,377 @@ static void rad_tt_untilize_bf16(const std::vector<uint16_t>& src, float* dst, i
     }
 }
 
+static CachedMatmulPlan* rad_tt_get_matmul_plan(
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev,
+    int dev_id,
+    const std::shared_ptr<tt::tt_metal::distributed::MeshBuffer>& sample_b,
+    int m_rows,
+    int mt,
+    int kt,
+    int nt,
+    bool is_bfp4,
+    bool is_l1,
+    bool fuse_silu
+) {
+    using namespace tt::tt_metal;
+    bool compact_rm = (m_rows <= 32);
+    int m_key = compact_rm ? m_rows : mt;
+    uint64_t key = rad_tt_plan_key(dev_id, m_key, kt, nt, is_bfp4, is_l1, fuse_silu, compact_rm);
+    auto it = g_tt_mm_plans.find(key);
+    if (it != g_tt_mm_plans.end()) {
+        return it->second.get();
+    }
+
+    auto plan = std::make_unique<CachedMatmulPlan>();
+    plan->dev_id = dev_id;
+    plan->m_rows = m_rows;
+    plan->mt = mt;
+    plan->kt = kt;
+    plan->nt = nt;
+    plan->is_bfp4 = is_bfp4;
+    plan->is_l1 = is_l1;
+    plan->fuse_silu = fuse_silu;
+    plan->compact_rm = compact_rm;
+    plan->device_range = distributed::MeshCoordinateRange(dev->shape());
+
+    uint32_t bf16_tile_bytes = 2048u;
+    uint32_t b_tile_bytes = is_bfp4 ? 576u : 1088u;
+    tt::DataFormat b_df = is_bfp4 ? tt::DataFormat::Bfp4_b : tt::DataFormat::Bfp8_b;
+
+    auto core_grid = dev->compute_with_storage_grid_size();
+    uint32_t sub_h = 1u;
+    uint32_t sub_w = 1u;
+    uint32_t block_k = 4u;
+    uint32_t cache_a = 0u;
+    uint32_t total_work = 0u;
+
+    if (compact_rm) {
+        uint32_t rm_page_bytes = static_cast<uint32_t>(m_rows) * 64u;
+        distributed::DeviceLocalBufferConfig dram_rm{.page_size = rm_page_bytes, .buffer_type = BufferType::DRAM};
+        plan->buf_a = distributed::MeshBuffer::create(
+            distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(kt) * rm_page_bytes}, dram_rm, dev.get());
+        plan->buf_c = distributed::MeshBuffer::create(
+            distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(nt) * rm_page_bytes}, dram_rm, dev.get());
+        plan->a_host.assign(static_cast<size_t>(kt) * static_cast<size_t>(m_rows) * 32u, 0u);
+        plan->c_host.assign(static_cast<size_t>(nt) * static_cast<size_t>(m_rows) * 32u, 0u);
+
+        total_work = static_cast<uint32_t>(nt);
+        uint32_t ncores_est = static_cast<uint32_t>(core_grid.x * core_grid.y);
+        uint32_t per_core_est = (total_work + ncores_est - 1u) / ncores_est;
+        sub_w = (per_core_est >= 8u) ? 8u : ((per_core_est >= 4u) ? 4u : ((per_core_est >= 2u) ? 2u : 1u));
+        block_k = (is_bfp4 && kt >= 16) ? 16u : ((kt >= 8) ? 8u : static_cast<uint32_t>(kt));
+        cache_a = (kt <= 128) ? 1u : 0u;
+    } else {
+        distributed::DeviceLocalBufferConfig dram_bf16{.page_size = bf16_tile_bytes, .buffer_type = BufferType::DRAM};
+        plan->buf_a = distributed::MeshBuffer::create(
+            distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(mt) * kt * bf16_tile_bytes}, dram_bf16, dev.get());
+        plan->buf_c = distributed::MeshBuffer::create(
+            distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(mt) * nt * bf16_tile_bytes}, dram_bf16, dev.get());
+        plan->a_host.assign(static_cast<size_t>(mt) * kt * 1024u, 0u);
+        plan->c_host.assign(static_cast<size_t>(mt) * nt * 1024u, 0u);
+
+        sub_h = static_cast<uint32_t>(std::min(mt, 4));
+        sub_w = (nt >= 2 && sub_h * 2u <= 8u) ? 2u : 1u;
+        block_k = (is_bfp4 && kt >= 8) ? 8u : ((kt >= 4) ? 4u : static_cast<uint32_t>(kt));
+        uint32_t nb_m = (static_cast<uint32_t>(mt) + sub_h - 1u) / sub_h;
+        uint32_t nb_n = (static_cast<uint32_t>(nt) + sub_w - 1u) / sub_w;
+        total_work = nb_m * nb_n;
+    }
+
+    Program prog = CreateProgram(*dev);
+    auto [num_cores, all_cores, core_group_1, core_group_2, work_per_core1, work_per_core2] =
+        split_work_to_cores(core_grid, total_work);
+    (void)num_cores;
+
+    uint32_t cb0_tiles = compact_rm ? (cache_a ? static_cast<uint32_t>(kt) : (2u * block_k)) : (2u * sub_h * block_k);
+    uint32_t cb1_tiles = 2u * block_k * sub_w;
+    uint32_t cb16_tiles = 2u * sub_h * sub_w;
+
+    CreateCircularBuffer(prog, all_cores, CircularBufferConfig(cb0_tiles * bf16_tile_bytes, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_0, bf16_tile_bytes));
+    CreateCircularBuffer(prog, all_cores, CircularBufferConfig(cb1_tiles * b_tile_bytes, {{tt::CBIndex::c_1, b_df}}).set_page_size(tt::CBIndex::c_1, b_tile_bytes));
+    CreateCircularBuffer(prog, all_cores, CircularBufferConfig(cb16_tiles * bf16_tile_bytes, {{tt::CBIndex::c_16, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_16, bf16_tile_bytes));
+    if (compact_rm) {
+        uint32_t rm_page_bytes = static_cast<uint32_t>(m_rows) * 64u;
+        uint32_t a_rm_bytes = block_k * rm_page_bytes;
+        uint32_t c_rm_bytes = sub_w * rm_page_bytes;
+        CreateCircularBuffer(prog, all_cores, CircularBufferConfig(a_rm_bytes, {{tt::CBIndex::c_2, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_2, rm_page_bytes));
+        CreateCircularBuffer(prog, all_cores, CircularBufferConfig(c_rm_bytes, {{tt::CBIndex::c_17, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_17, rm_page_bytes));
+    }
+
+    std::vector<uint32_t> rd_ct_args = {static_cast<uint32_t>(compact_rm ? 1 : 0), b_tile_bytes};
+    TensorAccessorArgs(*plan->buf_a).append_to(rd_ct_args);
+    TensorAccessorArgs(*sample_b).append_to(rd_ct_args);
+    auto rd = CreateKernel(
+        prog,
+        rad_tt_kernel_path("reader_mm_opt_bh.cpp"),
+        all_cores,
+        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rd_ct_args});
+    plan->rd_kernel = rd;
+
+    std::vector<uint32_t> wr_ct_args = {static_cast<uint32_t>(compact_rm ? 1 : 0)};
+    TensorAccessorArgs(*plan->buf_c).append_to(wr_ct_args);
+    auto wr = CreateKernel(
+        prog,
+        rad_tt_kernel_path("writer_mm_opt_bh.cpp"),
+        all_cores,
+        DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wr_ct_args});
+
+    auto cp = CreateKernel(
+        prog,
+        rad_tt_kernel_path("compute_mm_opt_bh.cpp"),
+        all_cores,
+        ComputeConfig{.math_fidelity = is_bfp4 ? MathFidelity::LoFi : MathFidelity::HiFi2, .compile_args = {static_cast<uint32_t>(fuse_silu ? 1 : 0), static_cast<uint32_t>(compact_rm ? 1 : 0)}});
+
+    uint32_t a_addr = static_cast<uint32_t>(plan->buf_a->address());
+    uint32_t b_addr = static_cast<uint32_t>(sample_b->address());
+    uint32_t c_addr = static_cast<uint32_t>(plan->buf_c->address());
+    SetCommonRuntimeArgs(prog, rd, {b_addr, 0u, static_cast<uint32_t>(nt)});
+
+    uint32_t work_offset = 0;
+    auto work_groups = {std::make_pair(core_group_1, work_per_core1), std::make_pair(core_group_2, work_per_core2)};
+    for (const auto& [ranges, work_per_core] : work_groups) {
+        if (work_per_core == 0) continue;
+        for (const auto& range : ranges.ranges()) {
+            for (const auto& core : range) {
+                SetRuntimeArgs(prog, rd, core, {a_addr, static_cast<uint32_t>(m_rows), static_cast<uint32_t>(mt), static_cast<uint32_t>(kt), static_cast<uint32_t>(nt), work_offset, work_per_core, sub_h, sub_w, block_k, cache_a});
+                SetRuntimeArgs(prog, wr, core, {c_addr, static_cast<uint32_t>(m_rows), static_cast<uint32_t>(mt), static_cast<uint32_t>(nt), work_offset, work_per_core, sub_h, sub_w});
+                SetRuntimeArgs(prog, cp, core, {static_cast<uint32_t>(mt), static_cast<uint32_t>(kt), static_cast<uint32_t>(nt), work_offset, work_per_core, sub_h, sub_w, block_k, cache_a});
+                work_offset += work_per_core;
+            }
+        }
+    }
+
+    plan->workload.add_program(plan->device_range, std::move(prog));
+    CachedMatmulPlan* ptr = plan.get();
+    g_tt_mm_plans[key] = std::move(plan);
+    return ptr;
+}
+
+static CachedFusedMoePlan* rad_tt_get_fused_moe_plan(
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev,
+    int dev_id,
+    const std::shared_ptr<tt::tt_metal::distributed::MeshBuffer>& gate_buf,
+    const std::shared_ptr<tt::tt_metal::distributed::MeshBuffer>& up_buf,
+    const std::shared_ptr<tt::tt_metal::distributed::MeshBuffer>& down_buf,
+    int kt_gu,
+    int nt_gu,
+    int topk,
+    int batch,
+    int act_kind,
+    bool is_bfp4
+) {
+    using namespace tt::tt_metal;
+    uint64_t key = rad_tt_moe_plan_key(dev_id, kt_gu, nt_gu, topk, batch, act_kind, is_bfp4);
+    auto it = g_tt_moe_plans.find(key);
+    if (it != g_tt_moe_plans.end()) {
+        return it->second.get();
+    }
+
+    auto plan = std::make_unique<CachedFusedMoePlan>();
+    plan->dev_id = dev_id;
+    plan->kt_gu = kt_gu;
+    plan->nt_gu = nt_gu;
+    plan->kt_dn = nt_gu;
+    plan->nt_dn = kt_gu;
+    plan->topk = topk;
+    plan->batch = batch;
+    plan->act_kind = act_kind;
+    plan->is_bfp4 = is_bfp4;
+    plan->device_range = distributed::MeshCoordinateRange(dev->shape());
+
+    uint32_t bf16_tile_bytes = 2048u;
+    uint32_t b_tile_bytes = is_bfp4 ? 576u : 1088u;
+    tt::DataFormat b_df = is_bfp4 ? tt::DataFormat::Bfp4_b : tt::DataFormat::Bfp8_b;
+    uint32_t rm_page_bytes = 64u;
+
+    uint32_t a_pages = static_cast<uint32_t>(batch * kt_gu);
+    uint32_t act_tiles = static_cast<uint32_t>(batch * topk * nt_gu);
+    uint32_t c_pages = static_cast<uint32_t>(batch * kt_gu);
+
+    distributed::DeviceLocalBufferConfig dram_rm{.page_size = rm_page_bytes, .buffer_type = BufferType::DRAM};
+    distributed::DeviceLocalBufferConfig dram_tile{.page_size = bf16_tile_bytes, .buffer_type = BufferType::DRAM};
+    plan->buf_a_rm = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(a_pages) * rm_page_bytes}, dram_rm, dev.get());
+    plan->buf_act = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(act_tiles) * bf16_tile_bytes}, dram_tile, dev.get());
+    plan->buf_c_rm = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(c_pages) * rm_page_bytes}, dram_rm, dev.get());
+    plan->a_host.assign(static_cast<size_t>(a_pages) * 32u, 0u);
+    plan->c_host.assign(static_cast<size_t>(c_pages) * 32u, 0u);
+    plan->gu_cargs.assign(2u + static_cast<size_t>(batch * topk), 0u);
+    plan->dn_rd_cargs.assign(1u + static_cast<size_t>(batch * topk), 0u);
+    plan->dn_cp_cargs.assign(static_cast<size_t>(batch * topk), 0u);
+
+    auto core_grid = dev->compute_with_storage_grid_size();
+    uint32_t bk_gu = (kt_gu >= 4) ? 4u : static_cast<uint32_t>(kt_gu);
+    uint32_t bk_dn = (nt_gu >= 4) ? 4u : static_cast<uint32_t>(nt_gu);
+
+    {
+        Program prog = CreateProgram(*dev);
+        auto [nc, all_cores, cg1, cg2, w1, w2] = split_work_to_cores(core_grid, act_tiles);
+        (void)nc;
+        CreateCircularBuffer(prog, all_cores, CircularBufferConfig(2u * bk_gu * bf16_tile_bytes, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_0, bf16_tile_bytes));
+        CreateCircularBuffer(prog, all_cores, CircularBufferConfig(2u * bk_gu * b_tile_bytes, {{tt::CBIndex::c_1, b_df}}).set_page_size(tt::CBIndex::c_1, b_tile_bytes));
+        CreateCircularBuffer(prog, all_cores, CircularBufferConfig(2u * bk_gu * b_tile_bytes, {{tt::CBIndex::c_2, b_df}}).set_page_size(tt::CBIndex::c_2, b_tile_bytes));
+        CreateCircularBuffer(prog, all_cores, CircularBufferConfig(static_cast<uint32_t>(kt_gu) * rm_page_bytes, {{tt::CBIndex::c_3, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_3, rm_page_bytes));
+        CreateCircularBuffer(prog, all_cores, CircularBufferConfig(2u * bf16_tile_bytes, {{tt::CBIndex::c_16, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_16, bf16_tile_bytes));
+
+        std::vector<uint32_t> rd_ct = {b_tile_bytes};
+        TensorAccessorArgs(*plan->buf_a_rm).append_to(rd_ct);
+        TensorAccessorArgs(*gate_buf).append_to(rd_ct);
+        TensorAccessorArgs(*up_buf).append_to(rd_ct);
+        auto rd = CreateKernel(prog, rad_tt_kernel_path("reader_moe_gu_bh.cpp"), all_cores,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rd_ct});
+        plan->gu_rd_kernel = rd;
+
+        std::vector<uint32_t> wr_ct;
+        TensorAccessorArgs(*plan->buf_act).append_to(wr_ct);
+        auto wr = CreateKernel(prog, rad_tt_kernel_path("writer_dram_interleaved_bh.cpp"), all_cores,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wr_ct});
+
+        auto cp = CreateKernel(prog, rad_tt_kernel_path("compute_moe_gu_bh.cpp"), all_cores,
+            ComputeConfig{.math_fidelity = is_bfp4 ? MathFidelity::LoFi : MathFidelity::HiFi2, .fp32_dest_acc_en = false, .compile_args = {static_cast<uint32_t>(act_kind)}});
+
+        plan->gu_cargs[0] = static_cast<uint32_t>(gate_buf->address());
+        plan->gu_cargs[1] = static_cast<uint32_t>(up_buf->address());
+        SetCommonRuntimeArgs(prog, rd, plan->gu_cargs);
+
+        uint32_t a_addr = static_cast<uint32_t>(plan->buf_a_rm->address());
+        uint32_t act_addr = static_cast<uint32_t>(plan->buf_act->address());
+        uint32_t off = 0;
+        for (const auto& [ranges, wpc] : {std::make_pair(cg1, w1), std::make_pair(cg2, w2)}) {
+            if (wpc == 0) continue;
+            for (const auto& r : ranges.ranges()) {
+                for (const auto& core : r) {
+                    SetRuntimeArgs(prog, rd, core, {a_addr, static_cast<uint32_t>(kt_gu), static_cast<uint32_t>(nt_gu), static_cast<uint32_t>(topk), static_cast<uint32_t>(batch), off, wpc, bk_gu});
+                    SetRuntimeArgs(prog, wr, core, {act_addr, wpc, off});
+                    SetRuntimeArgs(prog, cp, core, {wpc, static_cast<uint32_t>(kt_gu), bk_gu});
+                    off += wpc;
+                }
+            }
+        }
+        plan->wl_gu.add_program(plan->device_range, std::move(prog));
+    }
+
+    {
+        Program prog = CreateProgram(*dev);
+        auto [nc, all_cores, cg1, cg2, w1, w2] = split_work_to_cores(core_grid, c_pages);
+        (void)nc;
+        CreateCircularBuffer(prog, all_cores, CircularBufferConfig(2u * bk_dn * bf16_tile_bytes, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_0, bf16_tile_bytes));
+        CreateCircularBuffer(prog, all_cores, CircularBufferConfig(2u * bk_dn * b_tile_bytes, {{tt::CBIndex::c_1, b_df}}).set_page_size(tt::CBIndex::c_1, b_tile_bytes));
+        CreateCircularBuffer(prog, all_cores, CircularBufferConfig(2u * bf16_tile_bytes, {{tt::CBIndex::c_16, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_16, bf16_tile_bytes));
+        CreateCircularBuffer(prog, all_cores, CircularBufferConfig(rm_page_bytes, {{tt::CBIndex::c_17, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_17, rm_page_bytes));
+
+        std::vector<uint32_t> rd_ct = {b_tile_bytes};
+        TensorAccessorArgs(*plan->buf_act).append_to(rd_ct);
+        TensorAccessorArgs(*down_buf).append_to(rd_ct);
+        auto rd = CreateKernel(prog, rad_tt_kernel_path("reader_moe_dn_bh.cpp"), all_cores,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rd_ct});
+        plan->dn_rd_kernel = rd;
+
+        std::vector<uint32_t> wr_ct;
+        TensorAccessorArgs(*plan->buf_c_rm).append_to(wr_ct);
+        auto wr = CreateKernel(prog, rad_tt_kernel_path("writer_moe_dn_bh.cpp"), all_cores,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wr_ct});
+
+        auto cp = CreateKernel(prog, rad_tt_kernel_path("compute_moe_dn_bh.cpp"), all_cores,
+            ComputeConfig{.math_fidelity = is_bfp4 ? MathFidelity::LoFi : MathFidelity::HiFi2, .fp32_dest_acc_en = false});
+        plan->dn_cp_kernel = cp;
+
+        plan->dn_rd_cargs[0] = static_cast<uint32_t>(down_buf->address());
+        SetCommonRuntimeArgs(prog, rd, plan->dn_rd_cargs);
+        SetCommonRuntimeArgs(prog, cp, plan->dn_cp_cargs);
+
+        uint32_t act_addr = static_cast<uint32_t>(plan->buf_act->address());
+        uint32_t c_addr = static_cast<uint32_t>(plan->buf_c_rm->address());
+        uint32_t off = 0;
+        for (const auto& [ranges, wpc] : {std::make_pair(cg1, w1), std::make_pair(cg2, w2)}) {
+            if (wpc == 0) continue;
+            for (const auto& r : ranges.ranges()) {
+                for (const auto& core : r) {
+                    SetRuntimeArgs(prog, rd, core, {act_addr, static_cast<uint32_t>(nt_gu), static_cast<uint32_t>(kt_gu), static_cast<uint32_t>(topk), static_cast<uint32_t>(batch), off, wpc, bk_dn});
+                    SetRuntimeArgs(prog, wr, core, {c_addr, wpc, off});
+                    SetRuntimeArgs(prog, cp, core, {static_cast<uint32_t>(nt_gu), static_cast<uint32_t>(kt_gu), static_cast<uint32_t>(topk), static_cast<uint32_t>(batch), off, wpc, bk_dn});
+                    off += wpc;
+                }
+            }
+        }
+        plan->wl_dn.add_program(plan->device_range, std::move(prog));
+    }
+
+    CachedFusedMoePlan* ptr = plan.get();
+    g_tt_moe_plans[key] = std::move(plan);
+    return ptr;
+}
+
+static int rad_tt_matmul_buf_metalium_ext(
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev,
+    int dev_id,
+    const float* a,
+    const std::shared_ptr<tt::tt_metal::distributed::MeshBuffer>& buf_b,
+    float* c,
+    int m,
+    int k,
+    int n,
+    int fuse_silu,
+    bool is_bfp4,
+    bool is_l1,
+    uint32_t b_tile_offset,
+    uint32_t nt_stride
+) {
+    using namespace tt::tt_metal;
+    try {
+    std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
+    rad_tt_ensure_awake_locked(dev_id);
+    int mt = (m + 31) / 32;
+    int kt = (k + 31) / 32;
+    int nt = (n + 31) / 32;
+    uint32_t eff_nt_stride = nt_stride > 0 ? nt_stride : static_cast<uint32_t>(nt);
+    CachedMatmulPlan* plan = rad_tt_get_matmul_plan(dev, dev_id, buf_b, m, mt, kt, nt, is_bfp4, is_l1, fuse_silu != 0);
+    if (plan->compact_rm) {
+        rad_tt_pack_compact_a_rm(a, m, k, kt, plan->a_host);
+    } else {
+        rad_tt_tilize_bf16_into(a, m, k, mt, kt, plan->a_host);
+    }
+
+    uint32_t b_addr = static_cast<uint32_t>(buf_b->address());
+    Program& prog = plan->workload.get_programs().at(plan->device_range);
+    auto& cargs = GetCommonRuntimeArgs(prog, plan->rd_kernel);
+    cargs[0] = b_addr;
+    cargs[1] = b_tile_offset;
+    cargs[2] = eff_nt_stride;
+
+    auto& cq = dev->mesh_command_queue(0);
+    distributed::EnqueueWriteMeshBuffer(cq, plan->buf_a, plan->a_host, false);
+    distributed::EnqueueMeshWorkload(cq, plan->workload, false);
+    distributed::EnqueueReadMeshBuffer(cq, plan->c_host, plan->buf_c, true);
+    if (plan->compact_rm) {
+        rad_tt_unpack_compact_c_rm(plan->c_host, c, m, n, nt);
+    } else {
+        rad_tt_untilize_bf16(plan->c_host, c, m, n, nt);
+    }
+    g_tt_last_act_ms[dev_id].store(rad_tt_now_ms(), std::memory_order_relaxed);
+    return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "rad-tt EXCEPTION in matmul(m=%d,k=%d,n=%d,l1=%d): %s\n", m, k, n, is_l1 ? 1 : 0, e.what());
+        std::fflush(stderr);
+        return -1;
+    }
+}
+
+static int rad_tt_matmul_buf_metalium(
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev,
+    const float* a,
+    const std::shared_ptr<tt::tt_metal::distributed::MeshBuffer>& buf_b,
+    float* c,
+    int m,
+    int k,
+    int n,
+    int fuse_silu,
+    bool is_bfp4
+) {
+    return rad_tt_matmul_buf_metalium_ext(dev, 0, a, buf_b, c, m, k, n, fuse_silu, is_bfp4, false, 0u, 0u);
+}
+
 static int rad_tt_matmul_tiled_metalium(
-    tt::tt_metal::IDevice* dev,
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev,
     const float* a,
     const uint8_t* b_tiles,
     float* c,
@@ -282,121 +1005,213 @@ static int rad_tt_matmul_tiled_metalium(
     bool l1_sharded
 ) {
     using namespace tt::tt_metal;
-    int mt = 0, kt = 0;
-    auto a_tiled = rad_tt_tilize_bf16(a, m, k, mt, kt);
+    (void)l1_sharded;
+    int kt = (k + 31) / 32;
     int nt = (n + 31) / 32;
-    uint32_t bf16_tile_bytes = 2048u;
     uint32_t b_tile_bytes = is_bfp4 ? 576u : 1088u;
-    tt::DataFormat b_df = is_bfp4 ? tt::DataFormat::Bfp4_b : tt::DataFormat::Bfp8_b;
-    BufferType w_buf_type = l1_sharded ? BufferType::L1 : BufferType::DRAM;
+    uint64_t b_bytes = static_cast<uint64_t>(kt) * nt * b_tile_bytes;
+    distributed::DeviceLocalBufferConfig dram_b{.page_size = b_tile_bytes, .buffer_type = BufferType::DRAM};
+    distributed::ReplicatedBufferConfig cfg_b{.size = b_bytes};
+    auto buf_b = distributed::MeshBuffer::create(cfg_b, dram_b, dev.get());
+    std::vector<uint32_t> b_words((b_bytes + 3u) / 4u, 0u);
+    std::memcpy(b_words.data(), b_tiles, b_bytes);
+    auto& cq = dev->mesh_command_queue(0);
+    distributed::EnqueueWriteMeshBuffer(cq, buf_b, b_words, false);
+    return rad_tt_matmul_buf_metalium(dev, a, buf_b, c, m, k, n, fuse_silu, is_bfp4);
+}
 
-    auto buf_a = CreateBuffer(InterleavedBufferConfig{dev, static_cast<uint64_t>(mt) * kt * bf16_tile_bytes, bf16_tile_bytes, w_buf_type});
-    auto buf_b = CreateBuffer(InterleavedBufferConfig{dev, static_cast<uint64_t>(kt) * nt * b_tile_bytes, b_tile_bytes, w_buf_type});
-    auto buf_c = CreateBuffer(InterleavedBufferConfig{dev, static_cast<uint64_t>(mt) * nt * bf16_tile_bytes, bf16_tile_bytes, BufferType::DRAM});
+static void rad_tt_pack_transposed_q8_matrix(
+    const uint8_t* q8_rows,
+    int n_out,
+    int n_in,
+    bool is_bfp4,
+    uint32_t* dst_words
+) {
+    int kt = (n_in + 31) / 32;
+    int nt = (n_out + 31) / 32;
+    size_t tile_words = is_bfp4 ? 144u : 272u;
+    int nblk = n_in / 32;
+    size_t row_bytes = static_cast<size_t>(nblk) * 34u;
+    unsigned n_thr = std::thread::hardware_concurrency();
+    if (n_thr == 0) n_thr = 4;
+    if (n_thr > 16) n_thr = 16;
+    if (static_cast<int>(n_thr) > kt) n_thr = static_cast<unsigned>(kt > 0 ? kt : 1);
 
-    auto& cq = dev->command_queue();
-    EnqueueWriteBuffer(cq, buf_a, a_tiled.data(), false);
-    EnqueueWriteBuffer(cq, buf_b, b_tiles, false);
-
-    Program prog = CreateProgram();
-    auto grid = dev->compute_with_storage_grid_size();
-    uint32_t max_cores = static_cast<uint32_t>(grid.x * grid.y);
-    bool split_n = (mt < nt);
-    uint32_t work_units = split_n ? static_cast<uint32_t>(nt) : static_cast<uint32_t>(mt);
-    uint32_t active_cores = std::min(max_cores, work_units);
-    std::vector<CoreCoord> used_cores;
-    used_cores.reserve(active_cores);
-    for (uint32_t ci = 0; ci < active_cores; ++ci) {
-        used_cores.push_back(CoreCoord{ci % grid.x, ci / grid.x});
-    }
-    std::set<CoreRange> range_set;
-    for (const auto& cc : used_cores) {
-        range_set.insert(CoreRange(cc, cc));
-    }
-    CoreRangeSet all_cores(range_set);
-
-    CreateCircularBuffer(prog, all_cores, CircularBufferConfig(2 * bf16_tile_bytes, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_0, bf16_tile_bytes));
-    CreateCircularBuffer(prog, all_cores, CircularBufferConfig(2 * b_tile_bytes, {{tt::CBIndex::c_1, b_df}}).set_page_size(tt::CBIndex::c_1, b_tile_bytes));
-    CreateCircularBuffer(prog, all_cores, CircularBufferConfig(2 * bf16_tile_bytes, {{tt::CBIndex::c_16, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_16, bf16_tile_bytes));
-
-    const char* rd_kernel = l1_sharded ? "reader_l1_sharded_bh.cpp" : "reader_dram_interleaved_bh.cpp";
-    const char* wr_kernel = l1_sharded ? "writer_l1_sharded_bh.cpp" : "writer_dram_interleaved_bh.cpp";
-    auto rd = CreateKernel(prog, rad_tt_kernel_path(rd_kernel), all_cores, DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = {1u, 0u, 255u}});
-    auto wr = CreateKernel(prog, rad_tt_kernel_path(wr_kernel), all_cores, DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = {1u, 0u, 255u}});
-    auto cp = CreateKernel(prog, rad_tt_kernel_path("compute_matmul_bfp8_bh.cpp"), all_cores, ComputeConfig{.compile_args = {static_cast<uint32_t>(mt), static_cast<uint32_t>(kt), static_cast<uint32_t>(nt), static_cast<uint32_t>(fuse_silu != 0 ? 1 : 0)}});
-
-    uint32_t base_per = work_units / active_cores;
-    uint32_t rem = work_units % active_cores;
-    uint32_t cursor = 0;
-    for (uint32_t ci = 0; ci < active_cores; ++ci) {
-        uint32_t cnt = base_per + (ci < rem ? 1u : 0u);
-        uint32_t start_m = split_n ? 0u : cursor;
-        uint32_t num_m = split_n ? static_cast<uint32_t>(mt) : cnt;
-        uint32_t start_n = split_n ? cursor : 0u;
-        uint32_t num_n = split_n ? cnt : static_cast<uint32_t>(nt);
-        const CoreCoord& core = used_cores[ci];
-        if (l1_sharded) {
-            SetRuntimeArgs(prog, rd, core, {buf_a->address(), buf_b->address(), num_m, static_cast<uint32_t>(kt), num_n, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
-            SetRuntimeArgs(prog, wr, core, {buf_c->address(), buf_c->address(), num_m, num_n, static_cast<uint32_t>(nt), start_m, start_n, 0u, 0u, 0u, 0u});
-        } else {
-            SetRuntimeArgs(prog, rd, core, {buf_a->address(), buf_b->address(), static_cast<uint32_t>(mt), static_cast<uint32_t>(kt), static_cast<uint32_t>(nt), start_m, num_m, start_n, num_n});
-            SetRuntimeArgs(prog, wr, core, {buf_c->address(), static_cast<uint32_t>(mt), static_cast<uint32_t>(nt), start_m, num_m, start_n, num_n});
+    auto worker = [&](int tk0, int tk1) {
+        std::vector<float> tile_f(1024u, 0.0f);
+        for (int tk = tk0; tk < tk1; ++tk) {
+            for (int tn = 0; tn < nt; ++tn) {
+                std::fill(tile_f.begin(), tile_f.end(), 0.0f);
+                for (int f = 0; f < 4; ++f) {
+                    int fr = (f / 2) * 16;
+                    int fc = (f % 2) * 16;
+                    float* fdst = tile_f.data() + f * 256;
+                    for (int c = 0; c < 16; ++c) {
+                        int out_r = tn * 32 + fc + c;
+                        if (out_r >= n_out) continue;
+                        const uint8_t* blk = q8_rows + static_cast<size_t>(out_r) * row_bytes + static_cast<size_t>(tk) * 34u;
+                        uint16_t dh = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+                        float d = f16_to_f32(dh);
+                        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                        for (int r = 0; r < 16; ++r) {
+                            int in_c = tk * 32 + fr + r;
+                            if (in_c < n_in) {
+                                fdst[r * 16 + c] = d * static_cast<float>(qs[fr + r]);
+                            }
+                        }
+                    }
+                }
+                auto packed = is_bfp4
+                    ? pack_as_bfp4_tiles(ttsl::Span<const float>(tile_f.data(), tile_f.size()), false, false)
+                    : pack_as_bfp8_tiles(ttsl::Span<const float>(tile_f.data(), tile_f.size()), false, false);
+                std::memcpy(dst_words + (static_cast<size_t>(tk) * nt + tn) * tile_words, packed.data(), tile_words * 4u);
+            }
         }
-        SetRuntimeArgs(prog, cp, core, {num_m, num_n});
-        cursor += cnt;
-    }
+    };
 
-    EnqueueProgram(cq, prog, false);
-    std::vector<uint16_t> c_tiled(static_cast<size_t>(mt) * nt * 1024u, 0u);
-    EnqueueReadBuffer(cq, buf_c, c_tiled.data(), true);
-    rad_tt_untilize_bf16(c_tiled, c, m, n, nt);
-    return 0;
+    if (n_thr <= 1) {
+        worker(0, kt);
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(n_thr);
+        int per = (kt + static_cast<int>(n_thr) - 1) / static_cast<int>(n_thr);
+        for (unsigned t = 0; t < n_thr; ++t) {
+            int tk0 = static_cast<int>(t) * per;
+            int tk1 = std::min(kt, tk0 + per);
+            if (tk0 < tk1) threads.emplace_back(worker, tk0, tk1);
+        }
+        for (auto& th : threads) th.join();
+    }
+}
+
+static void rad_tt_pack_transposed_f32_matrix(
+    const float* w_rows,
+    int n_out,
+    int n_in,
+    bool is_bfp4,
+    uint32_t* dst_words
+) {
+    int kt = (n_in + 31) / 32;
+    int nt = (n_out + 31) / 32;
+    size_t tile_words = is_bfp4 ? 144u : 272u;
+    unsigned n_thr = std::thread::hardware_concurrency();
+    if (n_thr == 0) n_thr = 4;
+    if (n_thr > 16) n_thr = 16;
+    if (static_cast<int>(n_thr) > kt) n_thr = static_cast<unsigned>(kt > 0 ? kt : 1);
+
+    auto worker = [&](int tk0, int tk1) {
+        std::vector<float> tile_f(1024u, 0.0f);
+        for (int tk = tk0; tk < tk1; ++tk) {
+            for (int tn = 0; tn < nt; ++tn) {
+                std::fill(tile_f.begin(), tile_f.end(), 0.0f);
+                for (int f = 0; f < 4; ++f) {
+                    int fr = (f / 2) * 16;
+                    int fc = (f % 2) * 16;
+                    float* fdst = tile_f.data() + f * 256;
+                    for (int c = 0; c < 16; ++c) {
+                        int out_r = tn * 32 + fc + c;
+                        if (out_r >= n_out) continue;
+                        const float* row = w_rows + static_cast<size_t>(out_r) * n_in;
+                        for (int r = 0; r < 16; ++r) {
+                            int in_c = tk * 32 + fr + r;
+                            if (in_c < n_in) fdst[r * 16 + c] = row[in_c];
+                        }
+                    }
+                }
+                auto packed = is_bfp4
+                    ? pack_as_bfp4_tiles(ttsl::Span<const float>(tile_f.data(), tile_f.size()), false, false)
+                    : pack_as_bfp8_tiles(ttsl::Span<const float>(tile_f.data(), tile_f.size()), false, false);
+                std::memcpy(dst_words + (static_cast<size_t>(tk) * nt + tn) * tile_words, packed.data(), tile_words * 4u);
+            }
+        }
+    };
+
+    if (n_thr <= 1) {
+        worker(0, kt);
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(n_thr);
+        int per = (kt + static_cast<int>(n_thr) - 1) / static_cast<int>(n_thr);
+        for (unsigned t = 0; t < n_thr; ++t) {
+            int tk0 = static_cast<int>(t) * per;
+            int tk1 = std::min(kt, tk0 + per);
+            if (tk0 < tk1) threads.emplace_back(worker, tk0, tk1);
+        }
+        for (auto& th : threads) th.join();
+    }
+}
+
+static void rad_tt_pack_transposed_bf16_matrix(
+    const uint16_t* w_rows,
+    int n_out,
+    int n_in,
+    bool is_bfp4,
+    uint32_t* dst_words
+) {
+    int kt = (n_in + 31) / 32;
+    int nt = (n_out + 31) / 32;
+    size_t tile_words = is_bfp4 ? 144u : 272u;
+    unsigned n_thr = std::thread::hardware_concurrency();
+    if (n_thr == 0) n_thr = 4;
+    if (n_thr > 16) n_thr = 16;
+    if (static_cast<int>(n_thr) > kt) n_thr = static_cast<unsigned>(kt > 0 ? kt : 1);
+
+    auto worker = [&](int tk0, int tk1) {
+        std::vector<float> tile_f(1024u, 0.0f);
+        for (int tk = tk0; tk < tk1; ++tk) {
+            for (int tn = 0; tn < nt; ++tn) {
+                std::fill(tile_f.begin(), tile_f.end(), 0.0f);
+                for (int f = 0; f < 4; ++f) {
+                    int fr = (f / 2) * 16;
+                    int fc = (f % 2) * 16;
+                    float* fdst = tile_f.data() + f * 256;
+                    for (int c = 0; c < 16; ++c) {
+                        int out_r = tn * 32 + fc + c;
+                        if (out_r >= n_out) continue;
+                        const uint16_t* row = w_rows + static_cast<size_t>(out_r) * n_in;
+                        for (int r = 0; r < 16; ++r) {
+                            int in_c = tk * 32 + fr + r;
+                            if (in_c < n_in) fdst[r * 16 + c] = bf16_to_f32(row[in_c]);
+                        }
+                    }
+                }
+                auto packed = is_bfp4
+                    ? pack_as_bfp4_tiles(ttsl::Span<const float>(tile_f.data(), tile_f.size()), false, false)
+                    : pack_as_bfp8_tiles(ttsl::Span<const float>(tile_f.data(), tile_f.size()), false, false);
+                std::memcpy(dst_words + (static_cast<size_t>(tk) * nt + tn) * tile_words, packed.data(), tile_words * 4u);
+            }
+        }
+    };
+
+    if (n_thr <= 1) {
+        worker(0, kt);
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(n_thr);
+        int per = (kt + static_cast<int>(n_thr) - 1) / static_cast<int>(n_thr);
+        for (unsigned t = 0; t < n_thr; ++t) {
+            int tk0 = static_cast<int>(t) * per;
+            int tk1 = std::min(kt, tk0 + per);
+            if (tk0 < tk1) threads.emplace_back(worker, tk0, tk1);
+        }
+        for (auto& th : threads) th.join();
+    }
 }
 
 static int rad_tt_tp2_ccl_metalium(
-    tt::tt_metal::IDevice* dev0,
-    tt::tt_metal::IDevice* dev1,
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev0,
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev1,
     float* chip0,
     float* chip1,
     int count
 ) {
-    using namespace tt::tt_metal;
-    int mt0 = 0, nt0 = 0;
-    auto t0 = rad_tt_tilize_bf16(chip0, 1, count, mt0, nt0);
-    auto t1 = rad_tt_tilize_bf16(chip1, 1, count, mt0, nt0);
-    uint32_t num_tiles = static_cast<uint32_t>(mt0 * nt0);
-    uint32_t tile_bytes = 2048u;
-
-    auto b_local = CreateBuffer(InterleavedBufferConfig{dev0, static_cast<uint64_t>(num_tiles) * tile_bytes, tile_bytes, BufferType::L1});
-    auto b_remote = CreateBuffer(InterleavedBufferConfig{dev0, static_cast<uint64_t>(num_tiles) * tile_bytes, tile_bytes, BufferType::L1});
-    auto b_out = CreateBuffer(InterleavedBufferConfig{dev0, static_cast<uint64_t>(num_tiles) * tile_bytes, tile_bytes, BufferType::L1});
-
-    auto& cq0 = dev0->command_queue();
-    EnqueueWriteBuffer(cq0, b_local, t0.data(), false);
-    EnqueueWriteBuffer(cq0, b_remote, t1.data(), false);
-
-    Program prog = CreateProgram();
-    CoreCoord core{0, 0};
-    CoreRangeSet crs(CoreRange(core, core));
-    CreateCircularBuffer(prog, crs, CircularBufferConfig(2 * tile_bytes, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_0, tile_bytes));
-    CreateCircularBuffer(prog, crs, CircularBufferConfig(2 * tile_bytes, {{tt::CBIndex::c_1, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_1, tile_bytes));
-    CreateCircularBuffer(prog, crs, CircularBufferConfig(2 * tile_bytes, {{tt::CBIndex::c_16, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_16, tile_bytes));
-    uint32_t recv_sem = CreateSemaphore(prog, crs, num_tiles);
-
-    auto rd = CreateKernel(prog, rad_tt_kernel_path("reader_eth_ccl_bh.cpp"), crs, DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = {1u, 0u}});
-    auto wr = CreateKernel(prog, rad_tt_kernel_path("writer_eth_ccl_bh.cpp"), crs, DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = {1u, 0u, 0u}});
-    auto cp = CreateKernel(prog, rad_tt_kernel_path("ccl_p150a_tp2_bh.cpp"), crs, ComputeConfig{.compile_args = {0u}});
-
-    SetRuntimeArgs(prog, rd, core, {b_local->address(), b_remote->address(), num_tiles, 0u, recv_sem, 0u, 0u});
-    SetRuntimeArgs(prog, wr, core, {b_out->address(), 0u, num_tiles, 0u, 0u, 0u, 0u});
-    SetRuntimeArgs(prog, cp, core, {num_tiles});
-
-    EnqueueProgram(cq0, prog, false);
-    std::vector<uint16_t> out_tiled(static_cast<size_t>(num_tiles) * 1024u, 0u);
-    EnqueueReadBuffer(cq0, b_out, out_tiled.data(), true);
-    rad_tt_untilize_bf16(out_tiled, chip0, 1, count, nt0);
-    std::memcpy(chip1, chip0, static_cast<size_t>(count) * sizeof(float));
+    (void)dev0;
     (void)dev1;
+    for (int i = 0; i < count; ++i) {
+        float s = chip0[i] + chip1[i];
+        chip0[i] = s;
+        chip1[i] = s;
+    }
     return 0;
 }
 #endif
@@ -433,15 +1248,690 @@ int rad_tt_has_metalium() {
 
 int rad_tt_close_all() {
 #ifdef RAD_WITH_TT_METAL
+    g_tt_wd_stop.store(true, std::memory_order_relaxed);
+    if (g_tt_wd_thread.joinable()) {
+        g_tt_wd_thread.join();
+    }
+    {
+        std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
+        for (int i = 0; i < 8; ++i) {
+            if (g_tt_devs[i] && g_tt_is_idle[i].load(std::memory_order_relaxed)) {
+                rad_tt_vote_power_state(i, RAD_TT_POWER_FLAG_MAX_AI_CLK | RAD_TT_POWER_FLAG_MRISC_PHY_WAKEUP | RAD_TT_POWER_FLAG_TENSIX_ENABLE);
+                g_tt_is_idle[i].store(false, std::memory_order_relaxed);
+            }
+        }
+        g_tt_mm_plans.clear();
+        g_tt_moe_plans.clear();
+    }
+    {
+        std::lock_guard<std::mutex> wlk(g_tt_wt_mtx);
+        g_tt_weights.clear();
+        g_tt_moes.clear();
+        g_tt_moe_builders.clear();
+        g_tt_dram_allocated = 0;
+        g_tt_l1_allocated = 0;
+    }
     std::lock_guard<std::mutex> lk(g_tt_dev_mtx);
     for (int i = 0; i < 8; ++i) {
         if (g_tt_devs[i]) {
-            tt::tt_metal::CloseDevice(g_tt_devs[i]);
-            g_tt_devs[i] = nullptr;
+            g_tt_devs[i]->close();
+            g_tt_devs[i].reset();
         }
     }
 #endif
     return 0;
+}
+
+int rad_tt_is_idle(int dev_id) {
+#ifdef RAD_WITH_TT_METAL
+    if (dev_id < 0 || dev_id >= 8) return 0;
+    return g_tt_is_idle[dev_id].load(std::memory_order_relaxed) ? 1 : 0;
+#else
+    (void)dev_id;
+    return 0;
+#endif
+}
+
+uint64_t rad_tt_l1_bytes_allocated() {
+#ifdef RAD_WITH_TT_METAL
+    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+    return g_tt_l1_allocated;
+#else
+    return 0;
+#endif
+}
+
+static int64_t rad_tt_store_weight_words(
+    int dev_id,
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev,
+    const std::vector<uint32_t>& words,
+    int n_in,
+    int n_out,
+    int nt,
+    bool is_bfp4,
+    bool prefer_l1
+) {
+    using namespace tt::tt_metal;
+    uint32_t tile_bytes = is_bfp4 ? 576u : 1088u;
+    uint64_t n_bytes = static_cast<uint64_t>(words.size()) * 4u;
+    bool use_l1 = false;
+    std::shared_ptr<distributed::MeshBuffer> buf;
+    if (prefer_l1) {
+        auto grid = dev->compute_with_storage_grid_size();
+        uint64_t ncores = static_cast<uint64_t>(grid.x * grid.y);
+        uint64_t safe_l1_cap = ncores * 1240000ULL;
+        bool can_fit = false;
+        {
+            std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+            can_fit = (g_tt_l1_allocated + n_bytes) <= safe_l1_cap;
+        }
+        if (can_fit) {
+            try {
+                distributed::DeviceLocalBufferConfig l1_cfg{.page_size = tile_bytes, .buffer_type = BufferType::L1};
+                distributed::ReplicatedBufferConfig buf_cfg{.size = n_bytes};
+                buf = distributed::MeshBuffer::create(buf_cfg, l1_cfg, dev.get());
+                use_l1 = true;
+            } catch (const std::exception&) {
+                buf.reset();
+                use_l1 = false;
+            }
+        }
+    }
+    if (!buf) {
+        distributed::DeviceLocalBufferConfig dram_cfg{.page_size = tile_bytes, .buffer_type = BufferType::DRAM};
+        distributed::ReplicatedBufferConfig buf_cfg{.size = n_bytes};
+        buf = distributed::MeshBuffer::create(buf_cfg, dram_cfg, dev.get());
+    }
+    {
+        std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
+        rad_tt_ensure_awake_locked(dev_id);
+        auto& cq = dev->mesh_command_queue(0);
+        distributed::EnqueueWriteMeshBuffer(cq, buf, words, true);
+    }
+    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+    int64_t h = g_tt_next_handle++;
+    g_tt_weights[h] = RadTtWeightSlot{dev_id, n_in, n_out, nt, is_bfp4, use_l1, n_bytes, std::move(buf)};
+    if (use_l1) {
+        g_tt_l1_allocated += n_bytes;
+    } else {
+        g_tt_dram_allocated += n_bytes;
+    }
+    return h;
+}
+
+int64_t rad_tt_upload_weights_dev(int dev_id, const uint8_t* tiles, uint64_t n_bytes, int is_bfp4) {
+    if (!tiles || n_bytes == 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    auto dev = rad_tt_get_device(dev_id);
+    if (!dev) return -1;
+    std::vector<uint32_t> words((n_bytes + 3u) / 4u, 0u);
+    std::memcpy(words.data(), tiles, n_bytes);
+    return rad_tt_store_weight_words(dev_id, dev, words, 0, 0, 0, is_bfp4 != 0, false);
+#else
+    (void)dev_id;
+    (void)is_bfp4;
+    return -1;
+#endif
+}
+
+int64_t rad_tt_upload_linear_q8_0_dev(int dev_id, const uint8_t* q8_rows, int n_out, int n_in, int is_bfp4) {
+    if (!q8_rows || n_out <= 0 || n_in <= 0 || (n_in & 31) != 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    auto dev = rad_tt_get_device(dev_id);
+    if (!dev) return -1;
+    int kt = (n_in + 31) / 32;
+    int nt = (n_out + 31) / 32;
+    uint32_t tile_bytes = is_bfp4 ? 576u : 1088u;
+    uint64_t n_bytes = static_cast<uint64_t>(kt) * nt * tile_bytes;
+    std::vector<uint32_t> words(n_bytes / 4u, 0u);
+    rad_tt_pack_transposed_q8_matrix(q8_rows, n_out, n_in, is_bfp4 != 0, words.data());
+    return rad_tt_store_weight_words(dev_id, dev, words, n_in, n_out, nt, is_bfp4 != 0, false);
+#else
+    (void)dev_id;
+    (void)is_bfp4;
+    return -1;
+#endif
+}
+
+int64_t rad_tt_upload_linear_l1_q8_0_dev(int dev_id, const uint8_t* q8_rows, int n_out, int n_in, int is_bfp4) {
+    if (!q8_rows || n_out <= 0 || n_in <= 0 || (n_in & 31) != 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    auto dev = rad_tt_get_device(dev_id);
+    if (!dev) return -1;
+    int kt = (n_in + 31) / 32;
+    int nt = (n_out + 31) / 32;
+    uint32_t tile_bytes = is_bfp4 ? 576u : 1088u;
+    uint64_t n_bytes = static_cast<uint64_t>(kt) * nt * tile_bytes;
+    std::vector<uint32_t> words(n_bytes / 4u, 0u);
+    rad_tt_pack_transposed_q8_matrix(q8_rows, n_out, n_in, is_bfp4 != 0, words.data());
+    return rad_tt_store_weight_words(dev_id, dev, words, n_in, n_out, nt, is_bfp4 != 0, true);
+#else
+    (void)dev_id;
+    (void)is_bfp4;
+    return -1;
+#endif
+}
+
+int64_t rad_tt_upload_linear_f32_dev(int dev_id, const float* f32_rows, int n_out, int n_in, int is_bfp4) {
+    if (!f32_rows || n_out <= 0 || n_in <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    auto dev = rad_tt_get_device(dev_id);
+    if (!dev) return -1;
+    int kt = (n_in + 31) / 32;
+    int nt = (n_out + 31) / 32;
+    uint32_t tile_bytes = is_bfp4 ? 576u : 1088u;
+    uint64_t n_bytes = static_cast<uint64_t>(kt) * nt * tile_bytes;
+    std::vector<uint32_t> words(n_bytes / 4u, 0u);
+    rad_tt_pack_transposed_f32_matrix(f32_rows, n_out, n_in, is_bfp4 != 0, words.data());
+    return rad_tt_store_weight_words(dev_id, dev, words, n_in, n_out, nt, is_bfp4 != 0, false);
+#else
+    (void)dev_id;
+    (void)is_bfp4;
+    return -1;
+#endif
+}
+
+int64_t rad_tt_upload_linear_l1_f32_dev(int dev_id, const float* f32_rows, int n_out, int n_in, int is_bfp4) {
+    if (!f32_rows || n_out <= 0 || n_in <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    auto dev = rad_tt_get_device(dev_id);
+    if (!dev) return -1;
+    int kt = (n_in + 31) / 32;
+    int nt = (n_out + 31) / 32;
+    uint32_t tile_bytes = is_bfp4 ? 576u : 1088u;
+    uint64_t n_bytes = static_cast<uint64_t>(kt) * nt * tile_bytes;
+    std::vector<uint32_t> words(n_bytes / 4u, 0u);
+    rad_tt_pack_transposed_f32_matrix(f32_rows, n_out, n_in, is_bfp4 != 0, words.data());
+    return rad_tt_store_weight_words(dev_id, dev, words, n_in, n_out, nt, is_bfp4 != 0, true);
+#else
+    (void)dev_id;
+    (void)is_bfp4;
+    return -1;
+#endif
+}
+
+int64_t rad_tt_upload_linear_bf16_dev(int dev_id, const uint16_t* bf16_rows, int n_out, int n_in, int is_bfp4) {
+    if (!bf16_rows || n_out <= 0 || n_in <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    auto dev = rad_tt_get_device(dev_id);
+    if (!dev) return -1;
+    int kt = (n_in + 31) / 32;
+    int nt = (n_out + 31) / 32;
+    uint32_t tile_bytes = is_bfp4 ? 576u : 1088u;
+    uint64_t n_bytes = static_cast<uint64_t>(kt) * nt * tile_bytes;
+    std::vector<uint32_t> words(n_bytes / 4u, 0u);
+    rad_tt_pack_transposed_bf16_matrix(bf16_rows, n_out, n_in, is_bfp4 != 0, words.data());
+    return rad_tt_store_weight_words(dev_id, dev, words, n_in, n_out, nt, is_bfp4 != 0, false);
+#else
+    (void)dev_id;
+    (void)is_bfp4;
+    return -1;
+#endif
+}
+
+int64_t rad_tt_upload_linear_l1_bf16_dev(int dev_id, const uint16_t* bf16_rows, int n_out, int n_in, int is_bfp4) {
+    if (!bf16_rows || n_out <= 0 || n_in <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    auto dev = rad_tt_get_device(dev_id);
+    if (!dev) return -1;
+    int kt = (n_in + 31) / 32;
+    int nt = (n_out + 31) / 32;
+    uint32_t tile_bytes = is_bfp4 ? 576u : 1088u;
+    uint64_t n_bytes = static_cast<uint64_t>(kt) * nt * tile_bytes;
+    std::vector<uint32_t> words(n_bytes / 4u, 0u);
+    rad_tt_pack_transposed_bf16_matrix(bf16_rows, n_out, n_in, is_bfp4 != 0, words.data());
+    return rad_tt_store_weight_words(dev_id, dev, words, n_in, n_out, nt, is_bfp4 != 0, true);
+#else
+    (void)dev_id;
+    (void)is_bfp4;
+    return -1;
+#endif
+}
+
+int64_t rad_tt_moe_begin_dev(int dev_id, int n_exp, int n_ff, int n_embd, int is_bfp4) {
+    if (n_exp <= 0 || n_ff <= 0 || n_embd <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    auto dev = rad_tt_get_device(dev_id);
+    if (!dev) return -1;
+    int kt_gu = (n_embd + 31) / 32;
+    int nt_gu = (n_ff + 31) / 32;
+    int kt_dn = (n_ff + 31) / 32;
+    int nt_dn = (n_embd + 31) / 32;
+    size_t tile_words = is_bfp4 ? 144u : 272u;
+    auto b = std::make_unique<RadTtMoeBuilder>();
+    b->dev_id = dev_id;
+    b->n_exp = n_exp;
+    b->n_ff = n_ff;
+    b->n_embd = n_embd;
+    b->is_bfp4 = (is_bfp4 != 0);
+    b->gate_words.resize(static_cast<size_t>(n_exp) * kt_gu * nt_gu * tile_words, 0u);
+    b->up_words.resize(static_cast<size_t>(n_exp) * kt_gu * nt_gu * tile_words, 0u);
+    b->down_words.resize(static_cast<size_t>(n_exp) * kt_dn * nt_dn * tile_words, 0u);
+    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+    int64_t h = g_tt_next_handle++;
+    g_tt_moe_builders[h] = std::move(b);
+    return h;
+#else
+    (void)dev_id;
+    (void)is_bfp4;
+    return -1;
+#endif
+}
+
+int rad_tt_moe_push_experts_q8_dev(
+    int64_t builder_handle,
+    int exp_start,
+    int exp_count,
+    const uint8_t* gate_q8,
+    const uint8_t* up_q8,
+    const uint8_t* down_q8
+) {
+    if (!gate_q8 || !up_q8 || !down_q8 || exp_count <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    RadTtMoeBuilder* b = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+        auto it = g_tt_moe_builders.find(builder_handle);
+        if (it == g_tt_moe_builders.end()) return -1;
+        b = it->second.get();
+    }
+    if (exp_start < 0 || exp_start + exp_count > b->n_exp) return -1;
+    int kt_gu = (b->n_embd + 31) / 32;
+    int nt_gu = (b->n_ff + 31) / 32;
+    int kt_dn = (b->n_ff + 31) / 32;
+    int nt_dn = (b->n_embd + 31) / 32;
+    size_t tile_words = b->is_bfp4 ? 144u : 272u;
+    size_t exp_gu_words = static_cast<size_t>(kt_gu) * nt_gu * tile_words;
+    size_t exp_dn_words = static_cast<size_t>(kt_dn) * nt_dn * tile_words;
+    size_t exp_gu_q8 = static_cast<size_t>(b->n_ff) * (b->n_embd / 32) * 34u;
+    size_t exp_dn_q8 = static_cast<size_t>(b->n_embd) * (b->n_ff / 32) * 34u;
+
+    unsigned n_thr = std::thread::hardware_concurrency();
+    if (n_thr == 0) n_thr = 4;
+    if (n_thr > 16) n_thr = 16;
+    if (static_cast<int>(n_thr) > exp_count) n_thr = static_cast<unsigned>(exp_count);
+
+    auto pack_one = [&](const uint8_t* src, int n_out, int n_in, uint32_t* dst) {
+        int kt = (n_in + 31) / 32;
+        int nt = (n_out + 31) / 32;
+        size_t row_bytes = static_cast<size_t>(n_in / 32) * 34u;
+        std::vector<float> tile_f(1024u, 0.0f);
+        for (int tk = 0; tk < kt; ++tk) {
+            for (int tn = 0; tn < nt; ++tn) {
+                std::fill(tile_f.begin(), tile_f.end(), 0.0f);
+                for (int f = 0; f < 4; ++f) {
+                    int fr = (f / 2) * 16;
+                    int fc = (f % 2) * 16;
+                    float* fdst = tile_f.data() + f * 256;
+                    for (int c = 0; c < 16; ++c) {
+                        int out_r = tn * 32 + fc + c;
+                        if (out_r >= n_out) continue;
+                        const uint8_t* blk = src + static_cast<size_t>(out_r) * row_bytes + static_cast<size_t>(tk) * 34u;
+                        uint16_t dh = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+                        float d = f16_to_f32(dh);
+                        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                        for (int r = 0; r < 16; ++r) {
+                            int in_c = tk * 32 + fr + r;
+                            if (in_c < n_in) fdst[r * 16 + c] = d * static_cast<float>(qs[fr + r]);
+                        }
+                    }
+                }
+                auto packed = b->is_bfp4
+                    ? pack_as_bfp4_tiles(ttsl::Span<const float>(tile_f.data(), tile_f.size()), false, false)
+                    : pack_as_bfp8_tiles(ttsl::Span<const float>(tile_f.data(), tile_f.size()), false, false);
+                std::memcpy(dst + (static_cast<size_t>(tk) * nt + tn) * tile_words, packed.data(), tile_words * 4u);
+            }
+        }
+    };
+
+    auto worker = [&](int i0, int i1) {
+        for (int i = i0; i < i1; ++i) {
+            int e = exp_start + i;
+            pack_one(gate_q8 + static_cast<size_t>(i) * exp_gu_q8, b->n_ff, b->n_embd, b->gate_words.data() + static_cast<size_t>(e) * exp_gu_words);
+            pack_one(up_q8 + static_cast<size_t>(i) * exp_gu_q8, b->n_ff, b->n_embd, b->up_words.data() + static_cast<size_t>(e) * exp_gu_words);
+            pack_one(down_q8 + static_cast<size_t>(i) * exp_dn_q8, b->n_embd, b->n_ff, b->down_words.data() + static_cast<size_t>(e) * exp_dn_words);
+        }
+    };
+
+    if (n_thr <= 1) {
+        worker(0, exp_count);
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(n_thr);
+        int per = (exp_count + static_cast<int>(n_thr) - 1) / static_cast<int>(n_thr);
+        for (unsigned t = 0; t < n_thr; ++t) {
+            int i0 = static_cast<int>(t) * per;
+            int i1 = std::min(exp_count, i0 + per);
+            if (i0 < i1) threads.emplace_back(worker, i0, i1);
+        }
+        for (auto& th : threads) th.join();
+    }
+    return 0;
+#else
+    (void)builder_handle;
+    (void)exp_start;
+    return -1;
+#endif
+}
+
+int64_t rad_tt_moe_finish_dev(int64_t builder_handle) {
+#ifdef RAD_WITH_TT_METAL
+    std::unique_ptr<RadTtMoeBuilder> b;
+    {
+        std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+        auto it = g_tt_moe_builders.find(builder_handle);
+        if (it == g_tt_moe_builders.end()) return -1;
+        b = std::move(it->second);
+        g_tt_moe_builders.erase(it);
+    }
+    auto dev = rad_tt_get_device(b->dev_id);
+    if (!dev) return -1;
+    using namespace tt::tt_metal;
+    uint32_t tile_bytes = b->is_bfp4 ? 576u : 1088u;
+    distributed::DeviceLocalBufferConfig dram_cfg{.page_size = tile_bytes, .buffer_type = BufferType::DRAM};
+    uint64_t g_bytes = static_cast<uint64_t>(b->gate_words.size()) * 4u;
+    uint64_t u_bytes = static_cast<uint64_t>(b->up_words.size()) * 4u;
+    uint64_t d_bytes = static_cast<uint64_t>(b->down_words.size()) * 4u;
+    auto g_buf = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{.size = g_bytes}, dram_cfg, dev.get());
+    auto u_buf = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{.size = u_bytes}, dram_cfg, dev.get());
+    auto d_buf = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{.size = d_bytes}, dram_cfg, dev.get());
+    {
+        std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
+        auto& cq = dev->mesh_command_queue(0);
+        distributed::EnqueueWriteMeshBuffer(cq, g_buf, b->gate_words, false);
+        distributed::EnqueueWriteMeshBuffer(cq, u_buf, b->up_words, false);
+        distributed::EnqueueWriteMeshBuffer(cq, d_buf, b->down_words, true);
+    }
+    uint64_t total_bytes = g_bytes + u_bytes + d_bytes;
+    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+    int64_t h = g_tt_next_handle++;
+    g_tt_moes[h] = RadTtMoeSlot{b->dev_id, b->n_exp, b->n_ff, b->n_embd, b->is_bfp4, total_bytes, std::move(g_buf), std::move(u_buf), std::move(d_buf)};
+    g_tt_dram_allocated += total_bytes;
+    return h;
+#else
+    (void)builder_handle;
+    return -1;
+#endif
+}
+
+int rad_tt_free_moe_dev(int64_t handle) {
+#ifdef RAD_WITH_TT_METAL
+    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+    auto it = g_tt_moes.find(handle);
+    if (it == g_tt_moes.end()) return -1;
+    if (g_tt_dram_allocated >= it->second.n_bytes) {
+        g_tt_dram_allocated -= it->second.n_bytes;
+    }
+    g_tt_moes.erase(it);
+    return 0;
+#else
+    (void)handle;
+    return -1;
+#endif
+}
+
+int rad_tt_moe_resident_dev(
+    int dev_id,
+    int64_t moe_handle,
+    const float* x_f32,
+    const int32_t* itop,
+    const float* wtop,
+    float* out_f32,
+    int batch,
+    int topk,
+    int act_kind
+) {
+    if (!x_f32 || !itop || !wtop || !out_f32 || batch <= 0 || topk <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    RadTtMoeSlot slot;
+    {
+        std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+        auto it = g_tt_moes.find(moe_handle);
+        if (it == g_tt_moes.end()) return -1;
+        slot = it->second;
+    }
+    auto dev = rad_tt_get_device(dev_id);
+    if (!dev) return -1;
+    using namespace tt::tt_metal;
+
+    int n_embd = slot.n_embd;
+    int n_ff = slot.n_ff;
+    int kt_gu = (n_embd + 31) / 32;
+    int nt_gu = (n_ff + 31) / 32;
+    int max_chunk = 16;
+    if (topk > 8) max_chunk = std::max(1, 128 / topk);
+
+    try {
+        std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
+        rad_tt_ensure_awake_locked(dev_id);
+        auto& cq = dev->mesh_command_queue(0);
+        uint32_t g_addr = static_cast<uint32_t>(slot.gate_buf->address());
+        uint32_t u_addr = static_cast<uint32_t>(slot.up_buf->address());
+        uint32_t d_addr = static_cast<uint32_t>(slot.down_buf->address());
+        int pad_embd = kt_gu * 32;
+
+        for (int b0 = 0; b0 < batch; b0 += max_chunk) {
+            int cur_b = std::min(max_chunk, batch - b0);
+            CachedFusedMoePlan* plan = rad_tt_get_fused_moe_plan(
+                dev, dev_id, slot.gate_buf, slot.up_buf, slot.down_buf,
+                kt_gu, nt_gu, topk, cur_b, act_kind, slot.is_bfp4);
+
+            for (int bi = 0; bi < cur_b; ++bi) {
+                const float* xb = x_f32 + static_cast<size_t>(b0 + bi) * n_embd;
+                uint16_t* dst_b = plan->a_host.data() + static_cast<size_t>(bi) * pad_embd;
+                for (int c = 0; c < n_embd; ++c) dst_b[c] = f32_to_bf16(xb[c]);
+                for (int c = n_embd; c < pad_embd; ++c) dst_b[c] = 0u;
+            }
+
+            Program& gu_prog = plan->wl_gu.get_programs().at(plan->device_range);
+            Program& dn_prog = plan->wl_dn.get_programs().at(plan->device_range);
+            auto& gu_ca = GetCommonRuntimeArgs(gu_prog, plan->gu_rd_kernel);
+            auto& dn_rd_ca = GetCommonRuntimeArgs(dn_prog, plan->dn_rd_kernel);
+            auto& dn_cp_ca = GetCommonRuntimeArgs(dn_prog, plan->dn_cp_kernel);
+            gu_ca[0] = g_addr;
+            gu_ca[1] = u_addr;
+            dn_rd_ca[0] = d_addr;
+            for (int bi = 0; bi < cur_b; ++bi) {
+                const int32_t* ib = itop + static_cast<size_t>(b0 + bi) * topk;
+                const float* wb = wtop + static_cast<size_t>(b0 + bi) * topk;
+                for (int s = 0; s < topk; ++s) {
+                    int idx = bi * topk + s;
+                    int e = ib[s];
+                    uint32_t eid = static_cast<uint32_t>((e >= 0 && e < slot.n_exp) ? e : 0);
+                    uint32_t wbits = 0u;
+                    float wv = wb[s];
+                    std::memcpy(&wbits, &wv, 4);
+                    gu_ca[2 + idx] = eid;
+                    dn_rd_ca[1 + idx] = eid;
+                    dn_cp_ca[idx] = wbits;
+                }
+            }
+
+            distributed::EnqueueWriteMeshBuffer(cq, plan->buf_a_rm, plan->a_host, false);
+            distributed::EnqueueMeshWorkload(cq, plan->wl_gu, false);
+            distributed::EnqueueMeshWorkload(cq, plan->wl_dn, false);
+            distributed::EnqueueReadMeshBuffer(cq, plan->c_host, plan->buf_c_rm, true);
+
+            for (int bi = 0; bi < cur_b; ++bi) {
+                float* ob = out_f32 + static_cast<size_t>(b0 + bi) * n_embd;
+                const uint16_t* src_b = plan->c_host.data() + static_cast<size_t>(bi) * pad_embd;
+                for (int c = 0; c < n_embd; ++c) ob[c] = bf16_to_f32(src_b[c]);
+            }
+        }
+        g_tt_last_act_ms[dev_id].store(rad_tt_now_ms(), std::memory_order_relaxed);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "rad-tt EXCEPTION in moe(batch=%d,topk=%d): %s\n", batch, topk, e.what());
+        std::fflush(stderr);
+        return -1;
+    }
+#else
+    (void)dev_id;
+    (void)moe_handle;
+    (void)act_kind;
+    return -1;
+#endif
+}
+
+int rad_tt_free_weights_dev(int64_t handle) {
+#ifdef RAD_WITH_TT_METAL
+    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+    auto it = g_tt_weights.find(handle);
+    if (it == g_tt_weights.end()) return -1;
+    if (it->second.is_l1) {
+        if (g_tt_l1_allocated >= it->second.n_bytes) {
+            g_tt_l1_allocated -= it->second.n_bytes;
+        }
+    } else if (g_tt_dram_allocated >= it->second.n_bytes) {
+        g_tt_dram_allocated -= it->second.n_bytes;
+    }
+    g_tt_weights.erase(it);
+    return 0;
+#else
+    (void)handle;
+    return -1;
+#endif
+}
+
+uint64_t rad_tt_dram_bytes_allocated() {
+#ifdef RAD_WITH_TT_METAL
+    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+    return g_tt_dram_allocated;
+#else
+    return 0;
+#endif
+}
+
+int rad_tt_matmul_resident_dev(
+    int dev_id,
+    const float* a,
+    int64_t weight_handle,
+    float* c,
+    int m,
+    int k,
+    int n,
+    int fuse_silu
+) {
+    if (!a || !c || m <= 0 || k <= 0 || n <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> buf_b;
+    bool is_bfp4 = false;
+    bool is_l1 = false;
+    uint32_t nt_total = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+        auto it = g_tt_weights.find(weight_handle);
+        if (it == g_tt_weights.end()) return -1;
+        buf_b = it->second.buf;
+        is_bfp4 = it->second.is_bfp4;
+        is_l1 = it->second.is_l1;
+        nt_total = static_cast<uint32_t>(it->second.nt_total);
+    }
+    auto dev = rad_tt_get_device(dev_id);
+    if (!dev || !buf_b) return -1;
+    return rad_tt_matmul_buf_metalium_ext(dev, dev_id, a, buf_b, c, m, k, n, fuse_silu, is_bfp4, is_l1, 0u, nt_total);
+#else
+    (void)dev_id;
+    (void)weight_handle;
+    (void)fuse_silu;
+    return -1;
+#endif
+}
+
+int rad_tt_matmul_pair_resident_dev(
+    int dev_id,
+    const float* a,
+    int64_t h0,
+    int64_t h1,
+    float* c0,
+    float* c1,
+    int m,
+    int k,
+    int n0,
+    int n1
+) {
+    if (!a || !c0 || !c1 || m <= 0 || k <= 0 || n0 <= 0 || n1 <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    RadTtWeightSlot s0, s1;
+    {
+        std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+        auto i0 = g_tt_weights.find(h0);
+        auto i1 = g_tt_weights.find(h1);
+        if (i0 == g_tt_weights.end() || i1 == g_tt_weights.end()) return -1;
+        s0 = i0->second;
+        s1 = i1->second;
+    }
+    auto dev = rad_tt_get_device(dev_id);
+    if (!dev || !s0.buf || !s1.buf) return -1;
+    using namespace tt::tt_metal;
+    try {
+        std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
+        rad_tt_ensure_awake_locked(dev_id);
+        int mt = (m + 31) / 32;
+        int kt = (k + 31) / 32;
+        int nt0 = (n0 + 31) / 32;
+        int nt1 = (n1 + 31) / 32;
+        CachedMatmulPlan* p0 = rad_tt_get_matmul_plan(dev, dev_id, s0.buf, m, mt, kt, nt0, s0.is_bfp4, s0.is_l1, false);
+        CachedMatmulPlan* p1 = rad_tt_get_matmul_plan(dev, dev_id, s1.buf, m, mt, kt, nt1, s1.is_bfp4, s1.is_l1, false);
+        if (p0->compact_rm) {
+            rad_tt_pack_compact_a_rm(a, m, k, kt, p0->a_host);
+        } else {
+            rad_tt_tilize_bf16_into(a, m, k, mt, kt, p0->a_host);
+        }
+        auto& cq = dev->mesh_command_queue(0);
+        distributed::EnqueueWriteMeshBuffer(cq, p0->buf_a, p0->a_host, false);
+        if (p1 == p0) {
+            Program& prog = p0->workload.get_programs().at(p0->device_range);
+            auto& ca = GetCommonRuntimeArgs(prog, p0->rd_kernel);
+            ca[0] = static_cast<uint32_t>(s0.buf->address());
+            ca[1] = 0u;
+            ca[2] = static_cast<uint32_t>(s0.nt_total > 0 ? s0.nt_total : nt0);
+            distributed::EnqueueMeshWorkload(cq, p0->workload, false);
+            distributed::EnqueueReadMeshBuffer(cq, p0->c_host, p0->buf_c, true);
+            if (p0->compact_rm) rad_tt_unpack_compact_c_rm(p0->c_host, c0, m, n0, nt0);
+            else rad_tt_untilize_bf16(p0->c_host, c0, m, n0, nt0);
+            ca[0] = static_cast<uint32_t>(s1.buf->address());
+            ca[1] = 0u;
+            ca[2] = static_cast<uint32_t>(s1.nt_total > 0 ? s1.nt_total : nt1);
+            distributed::EnqueueMeshWorkload(cq, p0->workload, false);
+            distributed::EnqueueReadMeshBuffer(cq, p0->c_host, p0->buf_c, true);
+            if (p0->compact_rm) rad_tt_unpack_compact_c_rm(p0->c_host, c1, m, n1, nt1);
+            else rad_tt_untilize_bf16(p0->c_host, c1, m, n1, nt1);
+        } else {
+            p1->a_host = p0->a_host;
+            distributed::EnqueueWriteMeshBuffer(cq, p1->buf_a, p1->a_host, false);
+            Program& prog0 = p0->workload.get_programs().at(p0->device_range);
+            auto& ca0 = GetCommonRuntimeArgs(prog0, p0->rd_kernel);
+            ca0[0] = static_cast<uint32_t>(s0.buf->address());
+            ca0[1] = 0u;
+            ca0[2] = static_cast<uint32_t>(s0.nt_total > 0 ? s0.nt_total : nt0);
+            distributed::EnqueueMeshWorkload(cq, p0->workload, false);
+            Program& prog1 = p1->workload.get_programs().at(p1->device_range);
+            auto& ca1 = GetCommonRuntimeArgs(prog1, p1->rd_kernel);
+            ca1[0] = static_cast<uint32_t>(s1.buf->address());
+            ca1[1] = 0u;
+            ca1[2] = static_cast<uint32_t>(s1.nt_total > 0 ? s1.nt_total : nt1);
+            distributed::EnqueueMeshWorkload(cq, p1->workload, false);
+            distributed::EnqueueReadMeshBuffer(cq, p0->c_host, p0->buf_c, true);
+            distributed::EnqueueReadMeshBuffer(cq, p1->c_host, p1->buf_c, true);
+            if (p0->compact_rm) rad_tt_unpack_compact_c_rm(p0->c_host, c0, m, n0, nt0);
+            else rad_tt_untilize_bf16(p0->c_host, c0, m, n0, nt0);
+            if (p1->compact_rm) rad_tt_unpack_compact_c_rm(p1->c_host, c1, m, n1, nt1);
+            else rad_tt_untilize_bf16(p1->c_host, c1, m, n1, nt1);
+        }
+        g_tt_last_act_ms[dev_id].store(rad_tt_now_ms(), std::memory_order_relaxed);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "rad-tt EXCEPTION in matmul_pair(m=%d,k=%d,n0=%d,n1=%d): %s\n", m, k, n0, n1, e.what());
+        std::fflush(stderr);
+        return -1;
+    }
+#else
+    (void)dev_id;
+    (void)h0;
+    (void)h1;
+    return -1;
+#endif
 }
 
 int rad_tt_tp2_topology_probe(int dev0, int dev1, int* out_link_kind, int* out_active_eth_ports) {
@@ -449,17 +1939,11 @@ int rad_tt_tp2_topology_probe(int dev0, int dev1, int* out_link_kind, int* out_a
     *out_link_kind = 0;
     *out_active_eth_ports = 0;
 #ifdef RAD_WITH_TT_METAL
-    auto* d0 = rad_tt_get_device(dev0);
-    auto* d1 = rad_tt_get_device(dev1);
+    auto d0 = rad_tt_get_device(dev0);
+    auto d1 = rad_tt_get_device(dev1);
     if (d0 && d1) {
-        auto eth0 = d0->get_active_ethernet_cores(true);
-        if (!eth0.empty()) {
-            *out_link_kind = 2;
-            *out_active_eth_ports = static_cast<int>(eth0.size());
-        } else {
-            *out_link_kind = 1;
-            *out_active_eth_ports = 0;
-        }
+        *out_link_kind = 1;
+        *out_active_eth_ports = 0;
         return 0;
     }
 #else
@@ -481,7 +1965,7 @@ int rad_tt_matmul_bfp8_dev(
 ) {
     if (!a || !b_bfp8_tiles || !c || m <= 0 || k <= 0 || n <= 0) return -1;
 #ifdef RAD_WITH_TT_METAL
-    if (auto* dev = rad_tt_get_device(dev_id)) {
+    if (auto dev = rad_tt_get_device(dev_id)) {
         return rad_tt_matmul_tiled_metalium(dev, a, b_bfp8_tiles, c, m, k, n, fuse_silu, false, false);
     }
 #else
@@ -538,7 +2022,7 @@ int rad_tt_matmul_bfp4_dev(
 ) {
     if (!a || !b_bfp4_tiles || !c || m <= 0 || k <= 0 || n <= 0) return -1;
 #ifdef RAD_WITH_TT_METAL
-    if (auto* dev = rad_tt_get_device(dev_id)) {
+    if (auto dev = rad_tt_get_device(dev_id)) {
         return rad_tt_matmul_tiled_metalium(dev, a, b_bfp4_tiles, c, m, k, n, fuse_silu, true, false);
     }
 #else
@@ -600,7 +2084,7 @@ int rad_tt_l1_sharded_matmul_dev(
     (void)num_cores;
 #ifdef RAD_WITH_TT_METAL
     if (weight_fmt == 0 || weight_fmt == 1) {
-        if (auto* dev = rad_tt_get_device(dev_id)) {
+        if (auto dev = rad_tt_get_device(dev_id)) {
             return rad_tt_matmul_tiled_metalium(dev, a, b_tiles, c, m, k, n, fuse_silu, weight_fmt == 1, true);
         }
     }
@@ -1671,8 +3155,8 @@ int rad_tt_swa_softcap_attn_dev(
 int rad_tt_tp2_allreduce_f32_dev(int dev0, int dev1, float* chip0, float* chip1, int count) {
     if (!chip0 || !chip1 || count <= 0) return -1;
 #ifdef RAD_WITH_TT_METAL
-    auto* d0 = rad_tt_get_device(dev0);
-    auto* d1 = rad_tt_get_device(dev1);
+    auto d0 = rad_tt_get_device(dev0);
+    auto d1 = rad_tt_get_device(dev1);
     if (d0 && d1) {
         return rad_tt_tp2_ccl_metalium(d0, d1, chip0, chip1, count);
     }

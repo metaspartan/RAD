@@ -33,10 +33,11 @@
 namespace rad_cpu {
 
 struct Q8_1Blk {
-    float d;
-    int32_t qsum;
+    uint16_t d_f16;
+    int16_t qsum;
     int8_t qs[32];
 };
+static_assert(sizeof(Q8_1Blk) == 36, "Q8_1Blk size mismatch");
 
 static inline float f16_to_f32(uint16_t h) {
     uint32_t sign = ((uint32_t)(h >> 15)) << 31;
@@ -264,8 +265,8 @@ float dot_q4_soa_q8_1(const uint8_t* w_row, const Q8_1Blk* x_row, int nblk) {
         __m128i s32 = _mm_add_epi32(lo32, hi32);
         s32 = _mm_add_epi32(s32, _mm_srli_si128(s32, 8));
         s32 = _mm_add_epi32(s32, _mm_srli_si128(s32, 4));
-        int32_t isum = _mm_cvtsi128_si32(s32) - 8 * x_row[b].qsum;
-        acc += f16_to_f32(scales[b]) * x_row[b].d * (float)isum;
+        int32_t isum = _mm_cvtsi128_si32(s32) - 8 * (int32_t)x_row[b].qsum;
+        acc += f16_to_f32(scales[b]) * f16_to_f32(x_row[b].d_f16) * (float)isum;
     }
 #elif defined(__ARM_NEON) || defined(__aarch64__)
     const uint8x16_t mask_lo = vdupq_n_u8(0x0f);
@@ -286,8 +287,8 @@ float dot_q4_soa_q8_1(const uint8_t* w_row, const Q8_1Blk* x_row, int nblk) {
         p1 = vmlal_s8(p1, vget_high_s8(hi), vget_high_s8(x1));
         int32x4_t s = vpaddlq_s16(vaddq_s16(p0, p1));
 #endif
-        int32_t isum = (int32_t)vaddvq_s32(s) - 8 * x_row[b].qsum;
-        acc += f16_to_f32(scales[b]) * x_row[b].d * (float)isum;
+        int32_t isum = (int32_t)vaddvq_s32(s) - 8 * (int32_t)x_row[b].qsum;
+        acc += f16_to_f32(scales[b]) * f16_to_f32(x_row[b].d_f16) * (float)isum;
     }
 #else
     for (int b = 0; b < nblk; ++b) {
@@ -298,8 +299,8 @@ float dot_q4_soa_q8_1(const uint8_t* w_row, const Q8_1Blk* x_row, int nblk) {
             isum += (int32_t)(wq[j] & 0x0f) * (int32_t)xq[j];
             isum += (int32_t)(wq[j] >> 4) * (int32_t)xq[j + 16];
         }
-        isum -= 8 * x_row[b].qsum;
-        acc += f16_to_f32(scales[b]) * x_row[b].d * (float)isum;
+        isum -= 8 * (int32_t)x_row[b].qsum;
+        acc += f16_to_f32(scales[b]) * f16_to_f32(x_row[b].d_f16) * (float)isum;
     }
 #endif
     return acc;
@@ -344,7 +345,7 @@ float dot_q8_0_q8_1(const uint8_t* w_row, const Q8_1Blk* x_row, int nblk) {
             isum += (int32_t)wq[j] * (int32_t)xq[j];
         }
 #endif
-        acc += f16_to_f32(dh) * x_row[b].d * (float)isum;
+        acc += f16_to_f32(dh) * f16_to_f32(x_row[b].d_f16) * (float)isum;
     }
     return acc;
 }
@@ -368,8 +369,8 @@ void quantize_row_q8_1(const float* x, Q8_1Blk* out, int k) {
             out[b].qs[j] = (int8_t)qi;
             qsum += qi;
         }
-        out[b].d = d;
-        out[b].qsum = qsum;
+        out[b].d_f16 = f32_to_f16(d);
+        out[b].qsum = (int16_t)qsum;
     }
 }
 
