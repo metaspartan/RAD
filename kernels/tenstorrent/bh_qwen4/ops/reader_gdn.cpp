@@ -299,7 +299,11 @@ static inline void run_gdn_reader() {
         uint32_t l1_cur = get_write_ptr(cb_cur);
         uint32_t l1_state_out = get_write_ptr(cb_state_out);
 
-        noc_async_read_page(0, s_ctrl, l1_ctrl);
+        if constexpr (TREE_MODE == 1u) {
+            noc_async_read(s_ctrl.get_noc_addr(0u), l1_ctrl, 64u);
+        } else {
+            noc_async_read_page(0, s_ctrl, l1_ctrl);
+        }
         noc_async_read_barrier();
         const BhCtrlHeaderLocal* hdr = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl);
         uint32_t m_tokens = hdr->m_tokens;
@@ -569,7 +573,7 @@ static inline void run_gdn_reader() {
             uint32_t l1_a_blk = l1_cache;
             uint32_t l1_b_blk = l1_cache + (1u << 11);
 
-            noc_async_read_page(0, s_ctrl, l1_ctrl);
+            noc_async_read(s_ctrl.get_noc_addr(0u), l1_ctrl, 64u);
             noc_async_read_barrier();
             const BhCtrlHeaderLocal* hdr = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl);
             uint32_t m_valid = hdr->m_tokens;

@@ -8,8 +8,8 @@ constexpr uint32_t BH_TILE_BFP4 = 576u;
 constexpr uint32_t BH_TILE_BFP8 = 1088u;
 constexpr uint32_t BH_MAX_M_DEC = 32u;
 constexpr uint32_t BH_MAX_M_PF = 2048u;
-constexpr uint32_t BH_MAX_BUCKETS = 800u;
-constexpr uint32_t BH_MAX_EXP_GROUPS = 260u;
+constexpr uint32_t BH_MAX_BUCKETS = 768u;
+constexpr uint32_t BH_MAX_EXP_GROUPS = 259u;
 constexpr uint32_t BH_TOPK_MOE = 8u;
 constexpr uint32_t BH_N_EXPERTS = 256u;
 constexpr uint32_t BH_N_EMBD = 2048u;
@@ -18,8 +18,8 @@ constexpr uint32_t BH_HC_DIM = 8192u;
 constexpr uint32_t BH_N_FF_EXP = 512u;
 constexpr uint32_t BH_LMHEAD_CORES = 32u;
 constexpr uint32_t BH_MM_SUB_CORES = 16u;
-constexpr uint32_t BH_ROUTE_GRP_BYTES = 16u + BH_MAX_EXP_GROUPS * 8u;
-constexpr uint32_t BH_ROUTE_FAST_BYTES = 10240u;
+constexpr uint32_t BH_ROUTE_GRP_BYTES = 16u + BH_MAX_EXP_GROUPS * 16u;
+constexpr uint32_t BH_ROUTE_FAST_BYTES = 16384u;
 constexpr uint32_t BH_ROUTER_TOP8_PAGE = 32u * 8u * 4u;
 
 struct BhCtrlHeader {
@@ -43,6 +43,8 @@ struct BhExpGroup {
     uint16_t b_start;
     uint16_t b_cnt;
     uint16_t pad;
+    uint32_t pad1;
+    uint32_t pad2;
 };
 
 struct BhBucketMeta {
@@ -50,6 +52,9 @@ struct BhBucketMeta {
     uint16_t cnt;
     uint16_t tok[32];
     uint16_t wt_bf16[32];
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
 };
 
 struct BhRouteMeta {

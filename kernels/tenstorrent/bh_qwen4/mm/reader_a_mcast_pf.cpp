@@ -27,6 +27,7 @@ void kernel_main() {
     const auto a_acc = TensorAccessor(a_args, a_addr, 2048u);
 
     constexpr tt::CBIndex cb_in0 = tt::CBIndex::c_0;
+    constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
     const uint32_t a_blk = mh * block_k;
     const uint32_t a_bytes = a_blk * 2048u;
     const uint32_t m_end = m_start + m_count;
@@ -44,6 +45,15 @@ void kernel_main() {
     const uint64_t recv_sem_mcast = get_noc_multicast_addr(mx0, my0, mx1, my1, recv_sem_addr);
 
     if constexpr (cache_a != 0u) {
+        constexpr auto c_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
+        uint32_t c_addr = get_arg_val<uint32_t>(18);
+        uint32_t n_start = get_arg_val<uint32_t>(19);
+        uint32_t n_count = get_arg_val<uint32_t>(20);
+        uint32_t sub_w = get_arg_val<uint32_t>(21);
+        uint32_t nt_total = get_arg_val<uint32_t>(22);
+        const auto c_acc = TensorAccessor(c_args, c_addr, 2048u);
+        const uint32_t n_blocks = (n_count + sub_w - 1u) / sub_w;
+        const uint32_t c_blk = mh * sub_w;
         const uint32_t a_full = mh * kt;
         const uint32_t a_full_bytes = a_full * 2048u;
         for (uint32_t m0 = m_start; m0 < m_end; m0 += mh) {
@@ -74,7 +84,23 @@ void kernel_main() {
                 noc_semaphore_wait(recv_sem_ptr, 1u);
                 cb_push_back(cb_in0, a_full);
             }
+            for (uint32_t nb = 0u; nb < n_blocks; ++nb) {
+                uint32_t n0 = nb * sub_w;
+                uint32_t cur_w = (n0 + sub_w <= n_count) ? sub_w : (n_count - n0);
+                cb_wait_front(cb_out, c_blk);
+                uint32_t l1_c = get_read_ptr(cb_out);
+                for (uint32_t hi = 0u; hi < cur_m; ++hi) {
+                    uint32_t c_row = (m0 + hi) * nt_total + n_start + n0;
+                    for (uint32_t wi = 0u; wi < cur_w; ++wi) {
+                        noc_async_write_page(c_row + wi, c_acc, l1_c);
+                        l1_c += 2048u;
+                    }
+                }
+                noc_async_writes_flushed();
+                cb_pop_front(cb_out, c_blk);
+            }
         }
+        noc_async_write_barrier();
         return;
     }
 

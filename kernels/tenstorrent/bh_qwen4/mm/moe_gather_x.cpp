@@ -42,26 +42,6 @@ static inline void gather_bucket_tile(
         dst_tile[d1 + 6u] = src_tile[s1 + 6u];
         dst_tile[d1 + 7u] = src_tile[s1 + 7u];
     }
-    for (uint32_t r = cnt; r < 32u; ++r) {
-        uint32_t d0 = ((r >> 4) << 8) + ((r & 15u) << 3);
-        uint32_t d1 = d0 + 128u;
-        dst_tile[d0 + 0u] = 0u;
-        dst_tile[d0 + 1u] = 0u;
-        dst_tile[d0 + 2u] = 0u;
-        dst_tile[d0 + 3u] = 0u;
-        dst_tile[d0 + 4u] = 0u;
-        dst_tile[d0 + 5u] = 0u;
-        dst_tile[d0 + 6u] = 0u;
-        dst_tile[d0 + 7u] = 0u;
-        dst_tile[d1 + 0u] = 0u;
-        dst_tile[d1 + 1u] = 0u;
-        dst_tile[d1 + 2u] = 0u;
-        dst_tile[d1 + 3u] = 0u;
-        dst_tile[d1 + 4u] = 0u;
-        dst_tile[d1 + 5u] = 0u;
-        dst_tile[d1 + 6u] = 0u;
-        dst_tile[d1 + 7u] = 0u;
-    }
 }
 
 template <uint32_t ROLE>

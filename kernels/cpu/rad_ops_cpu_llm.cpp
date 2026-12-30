@@ -2633,8 +2633,8 @@ RAD_API int rad_dstreamer_attn_f16(
             if (k_cache && v_cache && kv_len > lo) {
                 for (int pos = lo; pos < kv_len; ++pos) {
                     int slot = (max_ctx > 0) ? (pos % max_ctx) : pos;
-                    const uint16_t* kp = k_cache + ((size_t)kh * max_ctx + slot) * dh;
-                    const uint16_t* vp = v_cache + ((size_t)kh * max_ctx + slot) * dh;
+                    const uint16_t* kp = k_cache + ((size_t)slot * n_head_kv + kh) * dh;
+                    const uint16_t* vp = v_cache + ((size_t)slot * n_head_kv + kh) * dh;
                     float dot = 0.0f;
                     for (int d = 0; d < dh; ++d) dot += qh[d] * rad_cpu::f16_to_f32(kp[d]);
                     dot *= scale;
@@ -2905,8 +2905,7 @@ RAD_API int rad_dstreamer_swiglu_q8(
     if (batch <= 0 || mlp_rank <= 0 || (mlp_rank & 31) != 0) return -1;
     int nblk = mlp_rank >> 5;
     int r2 = 2 * mlp_rank;
-    struct CpuQ8_1 { float d; int32_t s; int8_t q[32]; };
-    CpuQ8_1* q8 = reinterpret_cast<CpuQ8_1*>(out_q8);
+    rad_cpu::Q8_1Blk* q8 = reinterpret_cast<rad_cpu::Q8_1Blk*>(out_q8);
     for (int t = 0; t < batch; ++t) {
         const float* src = gate_up + (size_t)t * r2;
         for (int bi = 0; bi < nblk; ++bi) {
@@ -2925,17 +2924,17 @@ RAD_API int rad_dstreamer_swiglu_q8(
             if (q8) {
                 float d = amax / 127.0f;
                 float inv = (d > 0.0f) ? (127.0f / amax) : 0.0f;
-                CpuQ8_1& dst = q8[(size_t)t * nblk + bi];
-                dst.d = d;
+                rad_cpu::Q8_1Blk& dst = q8[(size_t)t * nblk + bi];
+                dst.d_f16 = rad_cpu::f32_to_f16(d);
                 int32_t qsum = 0;
                 for (int k = 0; k < 32; ++k) {
                     int qi = (int)std::lrintf(vals[k] * inv);
                     if (qi < -127) qi = -127;
                     if (qi > 127) qi = 127;
-                    dst.q[k] = (int8_t)qi;
+                    dst.qs[k] = (int8_t)qi;
                     qsum += qi;
                 }
-                dst.s = qsum;
+                dst.qsum = (int16_t)qsum;
             }
         }
     }

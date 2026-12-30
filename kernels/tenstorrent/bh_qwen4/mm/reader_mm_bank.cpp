@@ -129,6 +129,40 @@ static inline void run_mm_bank(
                 }
             }
         }
+    } else if constexpr (IS_L1 == 0u && HAS_RES == 0u) {
+        uint32_t prev_k_cnt = 0u;
+        uint32_t prev_b_cnt = 0u;
+        for (uint32_t ni = 0u; ni < n_tiles; ni += sub_w) {
+            uint32_t cur_w = (ni + sub_w <= n_tiles) ? sub_w : (n_tiles - ni);
+            for (uint32_t k0 = 0u; k0 < kt; k0 += block_k) {
+                uint32_t cur_k = (k0 + block_k <= kt) ? block_k : (kt - k0);
+                uint32_t b_cnt = cur_k * cur_w;
+                if (prev_k_cnt != 0u) {
+                    noc_async_read_barrier();
+                    cb_push_back(cb_in0, prev_k_cnt);
+                    cb_push_back(cb_in1, prev_b_cnt);
+                }
+                cb_reserve_back(cb_in0, cur_k);
+                cb_reserve_back(cb_in1, b_cnt);
+                uint32_t l1_a = get_write_ptr(cb_in0);
+                uint32_t l1_b = get_write_ptr(cb_in1);
+                for (uint32_t ki = 0u; ki < cur_k; ++ki) {
+                    noc_async_read_page(k0 + ki, a_acc, l1_a);
+                    l1_a += 2048u;
+                }
+                uint32_t bytes = b_cnt * b_tile_bytes;
+                uint64_t b_noc = get_noc_addr_from_bank_id<true>(bank_id, b_addr + boff);
+                noc_async_read(b_noc, l1_b, bytes);
+                boff += bytes;
+                prev_k_cnt = cur_k;
+                prev_b_cnt = b_cnt;
+            }
+        }
+        if (prev_k_cnt != 0u) {
+            noc_async_read_barrier();
+            cb_push_back(cb_in0, prev_k_cnt);
+            cb_push_back(cb_in1, prev_b_cnt);
+        }
     } else {
         for (uint32_t ni = 0u; ni < n_tiles; ni += sub_w) {
             uint32_t cur_w = (ni + sub_w <= n_tiles) ? sub_w : (n_tiles - ni);

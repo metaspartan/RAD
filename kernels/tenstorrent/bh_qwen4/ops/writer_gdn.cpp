@@ -100,9 +100,10 @@ static inline void run_gdn_writer() {
                 for (uint32_t d = 0u; d < 4u; ++d) {
                     noc_async_write_page(out_base + d, s_out, l_out + (d << 11));
                 }
-                noc_async_write_barrier();
+                noc_async_writes_flushed();
                 cb_pop_front(cb_out, 4);
             }
+            noc_async_write_barrier();
             if constexpr (TREE_MODE == 0u) {
                 if (tm_cnt > 0u) {
                     for (uint32_t b0 = 0u; b0 < 16u; b0 += 4u) {

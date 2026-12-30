@@ -170,9 +170,11 @@ static inline void run_ds_reader() {
         constexpr tt::CBIndex cb_dcache = tt::CBIndex::c_7;
         constexpr tt::CBIndex cb_hprev = tt::CBIndex::c_8;
 
-        uint32_t l1_dc = get_write_ptr(cb_dcache);
+        uint32_t l1_dc0 = get_write_ptr(cb_dcache);
+        uint32_t l1_dc1 = l1_dc0 + 2048u;
         uint32_t l1_hp = get_write_ptr(cb_hprev);
-        uint32_t cached_dyn_page = 0xFFFFFFFFu;
+        uint32_t cached_pg0 = 0xFFFFFFFFu;
+        uint32_t cached_pg1 = 0xFFFFFFFFu;
 
         uint32_t n_embd = n_tiles << 5;
         uint32_t n_groups = n_embd / group_size;
@@ -180,6 +182,7 @@ static inline void run_ds_reader() {
         uint32_t side_off = side * 2u * n_groups;
         uint32_t base_s0 = side * 2u * n_tiles;
         uint32_t base_s1 = (side * 2u + 1u) * n_tiles;
+        bool uniform_group = (group_size >= 32u) && ((group_size & 31u) == 0u);
 
         uint32_t end_work = start_work + num_work;
         for (uint32_t wid = start_work; wid < end_work; ++wid) {
@@ -206,6 +209,21 @@ static inline void run_ds_reader() {
             if (tm > 0u) {
                 noc_async_read_page((tm - 1u) * n_tiles + td, s_hid, l1_hp);
             }
+            uint32_t g_uni = (td << 5) / group_size;
+            uint32_t col0_uni = side_off + g_uni;
+            uint32_t col1_uni = side_off + n_groups + g_uni;
+            uint32_t pg0_uni = tm * dyn_nt + (col0_uni >> 5);
+            uint32_t pg1_uni = tm * dyn_nt + (col1_uni >> 5);
+            if (uniform_group) {
+                if (pg0_uni != cached_pg0) {
+                    cached_pg0 = pg0_uni;
+                    noc_async_read_page(pg0_uni, s_dyn, l1_dc0);
+                }
+                if (pg1_uni != cached_pg1) {
+                    cached_pg1 = pg1_uni;
+                    noc_async_read_page(pg1_uni, s_dyn, l1_dc1);
+                }
+            }
             noc_async_read_barrier();
 
             uint16_t* h0p = reinterpret_cast<uint16_t*>(l_h0);
@@ -213,42 +231,87 @@ static inline void run_ds_reader() {
             uint16_t* hpp = reinterpret_cast<uint16_t*>(l1_hp);
             uint16_t* d0p = reinterpret_cast<uint16_t*>(l_d0);
             uint16_t* d1p = reinterpret_cast<uint16_t*>(l_d1);
-            zero_tile(l_d0);
-            zero_tile(l_d1);
+            const uint16_t* dc0p = reinterpret_cast<const uint16_t*>(l1_dc0);
+            const uint16_t* dc1p = reinterpret_cast<const uint16_t*>(l1_dc1);
 
-            for (uint32_t r = 0; r < 32u; ++r) {
-                uint32_t bt = base_bt + r;
-                if (bt >= b_total) {
-                    zero_tile_row(h0p, r);
-                    zero_tile_row(h1p, r);
-                    continue;
-                }
-                uint32_t slot = bt % block_size;
-                if (slot == 0u) {
-                    zero_tile_row(h1p, r);
-                } else if (r > 0u) {
-                    copy_tile_row(h0p, r - 1u, h1p, r);
-                } else {
-                    copy_tile_row(hpp, 31u, h1p, 0u);
-                }
-                for (uint32_t c = 0; c < 32u; ++c) {
-                    uint32_t g = ((td << 5) + c) / group_size;
-                    uint32_t col0 = side_off + g;
-                    uint32_t col1 = side_off + n_groups + g;
-                    uint32_t pg0 = tm * dyn_nt + (col0 >> 5);
-                    if (pg0 != cached_dyn_page) {
-                        cached_dyn_page = pg0;
-                        noc_async_read_page(pg0, s_dyn, l1_dc);
-                        noc_async_read_barrier();
+            if (uniform_group) {
+                uint32_t c0_in = col0_uni & 31u;
+                uint32_t c1_in = col1_uni & 31u;
+                for (uint32_t r = 0; r < 32u; ++r) {
+                    uint32_t bt = base_bt + r;
+                    uint32_t df = (r >> 4) << 1;
+                    uint32_t dr = r & 15u;
+                    uint32_t* d0_f0 = reinterpret_cast<uint32_t*>(d0p + (df << 8) + (dr << 4));
+                    uint32_t* d0_f1 = reinterpret_cast<uint32_t*>(d0p + ((df + 1u) << 8) + (dr << 4));
+                    uint32_t* d1_f0 = reinterpret_cast<uint32_t*>(d1p + (df << 8) + (dr << 4));
+                    uint32_t* d1_f1 = reinterpret_cast<uint32_t*>(d1p + ((df + 1u) << 8) + (dr << 4));
+                    if (bt >= b_total) {
+                        zero_tile_row(h0p, r);
+                        zero_tile_row(h1p, r);
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            d0_f0[j] = 0u;
+                            d0_f1[j] = 0u;
+                            d1_f0[j] = 0u;
+                            d1_f1[j] = 0u;
+                        }
+                        continue;
                     }
-                    d0p[tile_elem_off(r, c)] = reinterpret_cast<const uint16_t*>(l1_dc)[tile_elem_off(r, col0 & 31u)];
-                    uint32_t pg1 = tm * dyn_nt + (col1 >> 5);
-                    if (pg1 != cached_dyn_page) {
-                        cached_dyn_page = pg1;
-                        noc_async_read_page(pg1, s_dyn, l1_dc);
-                        noc_async_read_barrier();
+                    uint32_t slot = bt % block_size;
+                    if (slot == 0u) {
+                        zero_tile_row(h1p, r);
+                    } else if (r > 0u) {
+                        copy_tile_row(h0p, r - 1u, h1p, r);
+                    } else {
+                        copy_tile_row(hpp, 31u, h1p, 0u);
                     }
-                    d1p[tile_elem_off(r, c)] = reinterpret_cast<const uint16_t*>(l1_dc)[tile_elem_off(r, col1 & 31u)];
+                    uint16_t v0 = dc0p[tile_elem_off(r, c0_in)];
+                    uint16_t v1 = dc1p[tile_elem_off(r, c1_in)];
+                    uint32_t v0_32 = (static_cast<uint32_t>(v0) << 16) | v0;
+                    uint32_t v1_32 = (static_cast<uint32_t>(v1) << 16) | v1;
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        d0_f0[j] = v0_32;
+                        d0_f1[j] = v0_32;
+                        d1_f0[j] = v1_32;
+                        d1_f1[j] = v1_32;
+                    }
+                }
+            } else {
+                zero_tile(l_d0);
+                zero_tile(l_d1);
+                for (uint32_t r = 0; r < 32u; ++r) {
+                    uint32_t bt = base_bt + r;
+                    if (bt >= b_total) {
+                        zero_tile_row(h0p, r);
+                        zero_tile_row(h1p, r);
+                        continue;
+                    }
+                    uint32_t slot = bt % block_size;
+                    if (slot == 0u) {
+                        zero_tile_row(h1p, r);
+                    } else if (r > 0u) {
+                        copy_tile_row(h0p, r - 1u, h1p, r);
+                    } else {
+                        copy_tile_row(hpp, 31u, h1p, 0u);
+                    }
+                    for (uint32_t c = 0; c < 32u; ++c) {
+                        uint32_t g = ((td << 5) + c) / group_size;
+                        uint32_t col0 = side_off + g;
+                        uint32_t col1 = side_off + n_groups + g;
+                        uint32_t pg0 = tm * dyn_nt + (col0 >> 5);
+                        uint32_t pg1 = tm * dyn_nt + (col1 >> 5);
+                        if (pg0 != cached_pg0) {
+                            cached_pg0 = pg0;
+                            noc_async_read_page(pg0, s_dyn, l1_dc0);
+                            noc_async_read_barrier();
+                        }
+                        if (pg1 != cached_pg1) {
+                            cached_pg1 = pg1;
+                            noc_async_read_page(pg1, s_dyn, l1_dc1);
+                            noc_async_read_barrier();
+                        }
+                        d0p[tile_elem_off(r, c)] = dc0p[tile_elem_off(r, col0 & 31u)];
+                        d1p[tile_elem_off(r, c)] = dc1p[tile_elem_off(r, col1 & 31u)];
+                    }
                 }
             }
 
@@ -286,6 +349,7 @@ static inline void run_ds_reader() {
         uint32_t k_len = get_arg_val<uint32_t>(8);
         uint32_t causal = get_arg_val<uint32_t>(9);
         uint32_t ctrl_addr = get_arg_val<uint32_t>(10);
+        uint32_t sync_l1_addr = get_arg_val<uint32_t>(11);
 
         const auto s_q = TensorAccessor(s_q_args, q_addr);
         const auto s_kr = TensorAccessor(s_kr_args, kr_addr);
@@ -307,12 +371,25 @@ static inline void run_ds_reader() {
             if (ring_len > max_ring) {
                 ring_len = max_ring;
             }
-            n_ring_blks = (ring_len > 0u) ? ring_tiles : 0u;
+            n_ring_blks = (ring_len + 31u) >> 5;
         } else {
             if (ring_len > max_ring) {
                 ring_len = max_ring;
             }
             n_ring_blks = (ring_len + 31u) >> 5;
+        }
+        if (sync_l1_addr != 0u) {
+            volatile uint32_t* sp = reinterpret_cast<volatile uint32_t*>(sync_l1_addr);
+            sp[16] = 0u;
+            sp[32] = 0u;
+            sp[48] = 0u;
+            asm volatile("fence rw, rw" ::: "memory");
+            sp[0] = n_ring_blks + 1u;
+            while (sp[16] == 0u || sp[32] == 0u || sp[48] == 0u) {
+                asm volatile("fence" ::: "memory");
+            }
+            asm volatile("fence rw, rw" ::: "memory");
+            sp[0] = 0u;
         }
         if (k_len > 32u) {
             k_len = 32u;

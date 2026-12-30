@@ -497,15 +497,18 @@ impl StandardLlm {
             tt.upload_vec(0, BhVecSlot::OutNorm, &ones)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
+        let lm_bfp8 = std::env::var("RAD_TT_LMHEAD_BFP8").map(|v| v == "1").unwrap_or(false);
+        let dense_bfp8 = std::env::var("RAD_TT_DENSE_BFP8").map(|v| v == "1").unwrap_or(false);
+        let hc_bfp8 = std::env::var("RAD_TT_HC_BFP8").map(|v| v != "0").unwrap_or(true);
         if is_gguf {
             if src.has_tensor("output_hc_norm.weight") {
                 Self::tt_upload_vec(tt, src, 0, BhVecSlot::OutHcNorm, "output_hc_norm.weight", 0.0)?;
             }
             if src.has_tensor("output_hc_down.weight") {
-                Self::tt_upload_dense_f32(tt, src, 0, BhDenseSlot::OutHcDown, "output_hc_down.weight", true)?;
+                Self::tt_upload_dense_f32(tt, src, 0, BhDenseSlot::OutHcDown, "output_hc_down.weight", hc_bfp8)?;
             }
             if src.has_tensor("output_hc_up.weight") {
-                Self::tt_upload_dense_f32(tt, src, 0, BhDenseSlot::OutHcUp, "output_hc_up.weight", true)?;
+                Self::tt_upload_dense_f32(tt, src, 0, BhDenseSlot::OutHcUp, "output_hc_up.weight", hc_bfp8)?;
             }
         } else {
             let mp = format!("{wp}hyper_connection_mixer");
@@ -515,14 +518,12 @@ impl StandardLlm {
                 Self::tt_upload_vec(tt, src, 0, BhVecSlot::OutHcNorm, &format!("{base}.hc_norm.weight"), add_one)?;
             }
             if src.has_tensor(&format!("{base}.input_mix_weight_down.weight")) {
-                Self::tt_upload_dense_f32(tt, src, 0, BhDenseSlot::OutHcDown, &format!("{base}.input_mix_weight_down.weight"), true)?;
+                Self::tt_upload_dense_f32(tt, src, 0, BhDenseSlot::OutHcDown, &format!("{base}.input_mix_weight_down.weight"), hc_bfp8)?;
             }
             if src.has_tensor(&format!("{base}.input_mix_weight_up.weight")) {
-                Self::tt_upload_dense_f32(tt, src, 0, BhDenseSlot::OutHcUp, &format!("{base}.input_mix_weight_up.weight"), true)?;
+                Self::tt_upload_dense_f32(tt, src, 0, BhDenseSlot::OutHcUp, &format!("{base}.input_mix_weight_up.weight"), hc_bfp8)?;
             }
         }
-        let lm_bfp8 = std::env::var("RAD_TT_LMHEAD_BFP8").map(|v| v == "1").unwrap_or(false);
-        let dense_bfp8 = std::env::var("RAD_TT_DENSE_BFP8").map(|v| v == "1").unwrap_or(false);
         if let Some(hn) = src.first_existing(&["output.weight", "lm_head.weight", "language_model.lm_head.weight"]) {
             let (lm_bf16, lm_out, lm_in) = Self::tt_load_bf16_matrix(src, hn)?;
             tt.upload_dense_bf16(0, BhDenseSlot::LmHead, &lm_bf16, lm_out, lm_in, lm_bfp8, false)
@@ -543,7 +544,7 @@ impl StandardLlm {
                     Self::tt_upload_vec(tt, src, li, ns, &format!("{p}.hc_{kind}_norm.weight"), 0.0)?;
                     let merged = format!("{p}.hc_{kind}_down_inject.weight");
                     if src.has_tensor(&merged) {
-                        Self::tt_upload_dense_f32(tt, src, li, ds, &merged, true)?;
+                        Self::tt_upload_dense_f32(tt, src, li, ds, &merged, hc_bfp8)?;
                     } else {
                         let dn_n = format!("{p}.hc_{kind}_down.weight");
                         let inj_n = format!("{p}.hc_{kind}_inject.weight");
@@ -553,14 +554,14 @@ impl StandardLlm {
                             let inj = src.load_f32(&inj_n)?;
                             let ish = src.tensor_shape(&inj_n)?;
                             dn.extend_from_slice(&inj);
-                            tt.upload_dense_f32(li, ds, &dn, dsh[0] + ish[0], dsh[1], true, false)
+                            tt.upload_dense_f32(li, ds, &dn, dsh[0] + ish[0], dsh[1], hc_bfp8, false)
                                 .map_err(|e| anyhow::anyhow!("{e}"))?;
                         } else {
-                            tt.upload_dense_f32(li, ds, &dn, dsh[0], dsh[1], true, false)
+                            tt.upload_dense_f32(li, ds, &dn, dsh[0], dsh[1], hc_bfp8, false)
                                 .map_err(|e| anyhow::anyhow!("{e}"))?;
                         }
                     }
-                    Self::tt_upload_dense_f32(tt, src, li, us, &format!("{p}.hc_{kind}_up.weight"), true)?;
+                    Self::tt_upload_dense_f32(tt, src, li, us, &format!("{p}.hc_{kind}_up.weight"), hc_bfp8)?;
                 }
                 if src.has_tensor(&format!("{p}.ssm_conv1d.weight")) {
                     let n_k_heads = cfg.ssm_n_group.max(1);
@@ -687,13 +688,13 @@ impl StandardLlm {
                         let inj = src.load_f32(&inj_n)?;
                         let ish = src.tensor_shape(&inj_n)?;
                         dn.extend_from_slice(&inj);
-                        tt.upload_dense_f32(li, ds, &dn, dsh[0] + ish[0], dsh[1], true, false)
+                        tt.upload_dense_f32(li, ds, &dn, dsh[0] + ish[0], dsh[1], hc_bfp8, false)
                             .map_err(|e| anyhow::anyhow!("{e}"))?;
                     } else {
-                        tt.upload_dense_f32(li, ds, &dn, dsh[0], dsh[1], true, false)
+                        tt.upload_dense_f32(li, ds, &dn, dsh[0], dsh[1], hc_bfp8, false)
                             .map_err(|e| anyhow::anyhow!("{e}"))?;
                     }
-                    Self::tt_upload_dense_f32(tt, src, li, us, &format!("{hp}.input_mix_weight_up.weight"), true)?;
+                    Self::tt_upload_dense_f32(tt, src, li, us, &format!("{hp}.input_mix_weight_up.weight"), hc_bfp8)?;
                 }
                 if src.has_tensor(&format!("{p}.linear_attn.in_proj_qkv.weight")) {
                     let gp = format!("{p}.linear_attn");

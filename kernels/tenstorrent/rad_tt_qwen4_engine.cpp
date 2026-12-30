@@ -557,6 +557,10 @@ struct Qwen4Engine {
 
     std::shared_ptr<distributed::MeshBuffer> ctrl_buf;
     std::shared_ptr<distributed::MeshBuffer> ple_emb_buf;
+    std::shared_ptr<distributed::MeshBuffer> ple_emb_1t_buf;
+    std::vector<uint32_t> ctrl_stage;
+    std::vector<uint16_t> ple_stage_1t;
+    std::vector<uint16_t> ple_stage_pf;
     std::shared_ptr<distributed::MeshBuffer> zero_hc_buf;
     std::shared_ptr<distributed::MeshBuffer> streams_a;
     std::shared_ptr<distributed::MeshBuffer> streams_b;
@@ -992,9 +996,9 @@ struct Qwen4Engine {
         TensorAccessorArgs(*out).append_to(wct);
         std::vector<uint32_t> cct = {0u, n_streams, n_tiles, eps_b, inv_n_b};
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_hc.cpp"), all_cores,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = cct});
         uint32_t off = 0u;
@@ -1031,9 +1035,9 @@ struct Qwen4Engine {
         TensorAccessorArgs(*act).append_to(wct);
         TensorAccessorArgs(*ig).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_hc.cpp"), all_cores,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {1u}});
         uint32_t off = 0u;
@@ -1066,8 +1070,8 @@ struct Qwen4Engine {
         Program prog = CreateProgram(*dev);
         auto [nc, all_cores, g1, g2, w1, w2] = split_work_to_cores(grid_size, total);
         (void)nc;
-        q4_add_cb(prog, all_cores, tt::CBIndex::c_0, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-        q4_add_cb(prog, all_cores, tt::CBIndex::c_1, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, all_cores, tt::CBIndex::c_0, 2u * n_streams * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, all_cores, tt::CBIndex::c_1, 2u * n_streams * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_16, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_24, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_25, 4u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
@@ -1078,9 +1082,9 @@ struct Qwen4Engine {
         std::vector<uint32_t> wct = {2u, n_streams, n_tiles};
         TensorAccessorArgs(*out).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_hc.cpp"), all_cores,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {2u, n_streams, n_tiles, inv_m_b}});
         uint32_t off = 0u;
@@ -1126,9 +1130,9 @@ struct Qwen4Engine {
         std::vector<uint32_t> wct = {3u, n_streams, n_tiles};
         TensorAccessorArgs(*st_out).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_hc.cpp"), all_cores,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {3u, n_streams, n_tiles}});
         uint32_t off = 0u;
@@ -1165,13 +1169,10 @@ struct Qwen4Engine {
         uint32_t mt,
         uint32_t router_nt
     ) {
+        uint32_t total = mt * n_tiles;
         Program prog = CreateProgram(*dev);
-        std::vector<CoreCoord> cores;
-        cores.reserve(n_tiles);
-        for (uint32_t td = 0u; td < n_tiles; ++td) {
-            cores.push_back(CoreCoord{td % grid_size.x, td / grid_size.x});
-        }
-        CoreRangeSet all_cores = q4_crs_from_vec(cores);
+        auto [nc, all_cores, g1, g2, w1, w2] = split_work_to_cores(grid_size, total);
+        (void)nc;
         q4_add_cb(prog, all_cores, tt::CBIndex::c_0, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_3, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_4, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
@@ -1191,22 +1192,29 @@ struct Qwen4Engine {
         std::vector<uint32_t> wct = {4u, n_streams, n_tiles};
         TensorAccessorArgs(*st_out).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_hc.cpp"), all_cores,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {4u, n_streams, n_tiles}});
-        for (uint32_t td = 0u; td < n_tiles; ++td) {
-            SetRuntimeArgs(prog, rd, cores[td], {
-                static_cast<uint32_t>(rl->address()),
-                static_cast<uint32_t>(moe->address()),
-                static_cast<uint32_t>(sh->address()),
-                static_cast<uint32_t>(ig->address()),
-                static_cast<uint32_t>(st->address()),
-                td, mt, router_nt
-            });
-            SetRuntimeArgs(prog, wr, cores[td], {static_cast<uint32_t>(st_out->address()), td, mt});
-            SetRuntimeArgs(prog, cp, cores[td], {mt});
+        uint32_t off = 0u;
+        for (const auto& [ranges, wpc] : {std::make_pair(g1, w1), std::make_pair(g2, w2)}) {
+            if (!wpc) continue;
+            for (const auto& r : ranges.ranges()) {
+                for (const auto& c : r) {
+                    SetRuntimeArgs(prog, rd, c, {
+                        static_cast<uint32_t>(rl->address()),
+                        static_cast<uint32_t>(moe->address()),
+                        static_cast<uint32_t>(sh->address()),
+                        static_cast<uint32_t>(ig->address()),
+                        static_cast<uint32_t>(st->address()),
+                        off, wpc, router_nt
+                    });
+                    SetRuntimeArgs(prog, wr, c, {static_cast<uint32_t>(st_out->address()), off, wpc});
+                    SetRuntimeArgs(prog, cp, c, {wpc});
+                    off += wpc;
+                }
+            }
         }
         distributed::MeshWorkload wl;
         wl.add_program(dev_range, std::move(prog));
@@ -1244,9 +1252,9 @@ struct Qwen4Engine {
         std::vector<uint32_t> wct = {5u, 0u, n_streams, n_tiles};
         TensorAccessorArgs(*gv).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_hc.cpp"), all_cores,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {5u, 0u, n_streams, n_tiles}});
         uint32_t off = 0u;
@@ -1289,7 +1297,7 @@ struct Qwen4Engine {
         q4_add_cb(prog, all_cores, tt::CBIndex::c_1, 4u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_2, (ple_sub == 3u ? 8u : 4u) * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_3, (ple_sub == 3u ? 8u : 4u) * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-        q4_add_cb(prog, all_cores, tt::CBIndex::c_4, sizeof(BhCtrlHeader), sizeof(BhCtrlHeader), tt::DataFormat::UInt32);
+        q4_add_cb(prog, all_cores, tt::CBIndex::c_4, (ple_sub == 3u) ? 64u : sizeof(BhCtrlHeader), (ple_sub == 3u) ? 64u : sizeof(BhCtrlHeader), tt::DataFormat::UInt32);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_5, Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_6, (ple_sub == 3u ? 7u : 1u) * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_7, (ple_sub == 3u ? 2u : mt) * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
@@ -1310,9 +1318,9 @@ struct Qwen4Engine {
         std::vector<uint32_t> wct = {5u, 1u};
         TensorAccessorArgs(*st_out).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_hc.cpp"), all_cores,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {5u, ple_sub}});
         uint32_t off = 0u;
@@ -1357,7 +1365,7 @@ struct Qwen4Engine {
         TensorAccessorArgs(*gvn).append_to(rct);
         TensorAccessorArgs(*cs).append_to(rct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_hc.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         uint32_t off = 0u;
         for (const auto& [ranges, wpc] : {std::make_pair(g1, w1), std::make_pair(g2, w2)}) {
             if (!wpc) continue;
@@ -1534,14 +1542,34 @@ struct Qwen4Engine {
         uint32_t sub_w = w.sub_w;
         uint32_t block_k = std::min<uint32_t>(kt, 16u);
         tt::DataFormat b_df = w.is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Bfp4_b;
-        std::vector<CoreCoord> cores;
-        std::vector<uint32_t> cb_banks, cb_sn, cb_nt;
+        std::vector<CoreCoord> cores, c_n0, c_n1;
+        std::vector<uint32_t> cb_banks, cb_sn, cb_nt, cb_boff, cb_noc1;
         for (uint32_t b = 0u; b < BH_N_BANKS; ++b) {
             if (w.b_nt[b] == 0u) continue;
-            cores.push_back(bank_core0[b]);
-            cb_banks.push_back(b);
-            cb_sn.push_back(w.b_start_n[b]);
-            cb_nt.push_back(w.b_nt[b]);
+            if (w.b_nt[b] == 2u && sub_w == 1u) {
+                cores.push_back(bank_core0[b]);
+                c_n0.push_back(bank_core0[b]);
+                cb_banks.push_back(b);
+                cb_sn.push_back(w.b_start_n[b]);
+                cb_nt.push_back(1u);
+                cb_boff.push_back(0u);
+                cb_noc1.push_back(0u);
+                cores.push_back(bank_core1[b]);
+                c_n1.push_back(bank_core1[b]);
+                cb_banks.push_back(b);
+                cb_sn.push_back(w.b_start_n[b] + 1u);
+                cb_nt.push_back(1u);
+                cb_boff.push_back(kt * w.tile_bytes);
+                cb_noc1.push_back(1u);
+            } else {
+                cores.push_back(bank_core0[b]);
+                c_n0.push_back(bank_core0[b]);
+                cb_banks.push_back(b);
+                cb_sn.push_back(w.b_start_n[b]);
+                cb_nt.push_back(w.b_nt[b]);
+                cb_boff.push_back(0u);
+                cb_noc1.push_back(0u);
+            }
         }
         Program prog = CreateProgram(*dev);
         CoreRangeSet all_cores = q4_crs_from_vec(cores);
@@ -1555,19 +1583,30 @@ struct Qwen4Engine {
         std::vector<uint32_t> wct = {2u};
         TensorAccessorArgs(*act_out).append_to(wct);
         TensorAccessorArgs(*ig_out).append_to(wct);
-        auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/mm/reader_mm_bank.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
-        auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/mm/writer_mm_bank.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
+        KernelHandle rd0 = 0, wr0 = 0, rd1 = 0, wr1 = 0;
+        if (!c_n0.empty()) {
+            CoreRangeSet crs0 = q4_crs_from_vec(c_n0);
+            rd0 = CreateKernel(prog, q4_kpath("bh_qwen4/mm/reader_mm_bank.cpp"), crs0,
+                DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
+            wr0 = CreateKernel(prog, q4_kpath("bh_qwen4/mm/writer_mm_bank.cpp"), crs0,
+                DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
+        }
+        if (!c_n1.empty()) {
+            CoreRangeSet crs1 = q4_crs_from_vec(c_n1);
+            rd1 = CreateKernel(prog, q4_kpath("bh_qwen4/mm/reader_mm_bank.cpp"), crs1,
+                DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = rct});
+            wr1 = CreateKernel(prog, q4_kpath("bh_qwen4/mm/writer_mm_bank.cpp"), crs1,
+                DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = wct});
+        }
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/mm/compute_mm_bank.cpp"), all_cores,
             ComputeConfig{.math_fidelity = w.is_bfp8 ? MathFidelity::HiFi2 : MathFidelity::LoFi, .compile_args = {2u}});
         for (size_t i = 0u; i < cores.size(); ++i) {
-            SetRuntimeArgs(prog, rd, cores[i], {
+            SetRuntimeArgs(prog, cb_noc1[i] ? rd1 : rd0, cores[i], {
                 static_cast<uint32_t>(a->address()),
                 static_cast<uint32_t>(w.buf->address()),
-                cb_banks[i], 0u, kt, cb_nt[i], sub_w, block_k, 0u, cb_sn[i], 0u, w.nt
+                cb_banks[i], cb_boff[i], kt, cb_nt[i], sub_w, block_k, 0u, cb_sn[i], 0u, w.nt
             });
-            SetRuntimeArgs(prog, wr, cores[i], {
+            SetRuntimeArgs(prog, cb_noc1[i] ? wr1 : wr0, cores[i], {
                 static_cast<uint32_t>(act_out->address()),
                 cb_sn[i], cb_nt[i], sub_w, static_cast<uint32_t>(i), 1u, 0u,
                 static_cast<uint32_t>(ig_out->address())
@@ -1790,7 +1829,9 @@ struct Qwen4Engine {
             max_blks = std::max(max_blks, w.b_blks[b]);
         }
         n_active = static_cast<uint32_t>(active_banks.size());
-        uint32_t n_active_rows = std::min<uint32_t>(grid_size.y, mt);
+        bool transpose_grid = (max_blks > 1u) && (kt <= 64u) && (grid_size.x > grid_size.y && n_active <= grid_size.y);
+        uint32_t max_rows_dim = transpose_grid ? grid_size.x : grid_size.y;
+        uint32_t n_active_rows = std::min<uint32_t>(max_rows_dim, mt);
         if (n_active_rows == 0u) n_active_rows = 1u;
         uint32_t base_m = mt / n_active_rows;
         uint32_t rem_m = mt % n_active_rows;
@@ -1804,8 +1845,12 @@ struct Qwen4Engine {
             if (max_mh >= 2u) mh = std::min(mh, max_mh);
             else cache_a = false;
         }
-        uint32_t max_m_iters = (max_m_row + mh - 1u) / mh;
         uint32_t block_k = (kt >= 16u && !w.is_bfp8 && mh * sub_w <= 8u && !(cache_a && mh * kt >= 128u)) ? 16u : ((kt >= 8u && mh * sub_w <= 8u) ? 8u : std::min<uint32_t>(kt, 4u));
+        if (!cache_a && 2u * mh * block_k > 144u) {
+            if (block_k > 8u) block_k = 8u;
+            if (2u * mh * block_k > 144u) mh = std::max<uint32_t>(1u, 72u / block_k);
+        }
+        uint32_t max_m_iters = (max_m_row + mh - 1u) / mh;
 
         Program prog = CreateProgram(*dev);
         std::vector<CoreCoord> sender_cores;
@@ -1813,9 +1858,12 @@ struct Qwen4Engine {
         std::vector<CoreCoord> b_sender_cores;
         std::vector<CoreCoord> b_recv_cores;
         std::vector<CoreCoord> all_vec;
+        auto mk_lc = [&](uint32_t x, uint32_t r) -> CoreCoord {
+            return transpose_grid ? CoreCoord{r, x} : CoreCoord{x, r};
+        };
         for (uint32_t r = 0u; r < n_active_rows; ++r) {
             for (uint32_t x = 0u; x < n_active; ++x) {
-                CoreCoord lc{x, r};
+                CoreCoord lc = mk_lc(x, r);
                 all_vec.push_back(lc);
                 if (x == 0u) sender_cores.push_back(lc);
                 else recv_cores.push_back(lc);
@@ -1843,8 +1891,10 @@ struct Qwen4Engine {
         uint32_t cache_a_u = cache_a ? 1u : 0u;
         std::vector<uint32_t> act_s = {1u, cache_a_u};
         TensorAccessorArgs(*a).append_to(act_s);
+        TensorAccessorArgs(*c).append_to(act_s);
         std::vector<uint32_t> act_r = {0u, cache_a_u};
         TensorAccessorArgs(*a).append_to(act_r);
+        TensorAccessorArgs(*c).append_to(act_r);
 
         auto rd_as = CreateKernel(prog, q4_kpath("bh_qwen4/mm/reader_a_mcast_pf.cpp"), sender_crs,
             DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = act_s});
@@ -1856,16 +1906,16 @@ struct Qwen4Engine {
         KernelHandle rd_bw_s = 0;
         KernelHandle rd_bw_r = 0;
         if (use_b_mcast) {
-            std::vector<uint32_t> bct_s = {1u};
+            std::vector<uint32_t> bct_s = {1u, cache_a_u};
             TensorAccessorArgs(*c).append_to(bct_s);
-            std::vector<uint32_t> bct_r = {2u};
+            std::vector<uint32_t> bct_r = {2u, cache_a_u};
             TensorAccessorArgs(*c).append_to(bct_r);
             rd_bw_s = CreateKernel(prog, q4_kpath("bh_qwen4/mm/reader_b_writer_c_pf.cpp"), q4_crs_from_vec(b_sender_cores),
                 DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = bct_s});
             rd_bw_r = CreateKernel(prog, q4_kpath("bh_qwen4/mm/reader_b_writer_c_pf.cpp"), q4_crs_from_vec(b_recv_cores),
                 DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = bct_r});
         } else {
-            std::vector<uint32_t> bct = {0u};
+            std::vector<uint32_t> bct = {0u, cache_a_u};
             TensorAccessorArgs(*c).append_to(bct);
             rd_bw_s = CreateKernel(prog, q4_kpath("bh_qwen4/mm/reader_b_writer_c_pf.cpp"), all_crs,
                 DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = bct});
@@ -1876,19 +1926,19 @@ struct Qwen4Engine {
         for (uint32_t r = 0u; r < n_active_rows; ++r) {
             uint32_t m0 = r * base_m + std::min(r, rem_m);
             uint32_t m_cnt = base_m + ((r < rem_m) ? 1u : 0u);
-            CoreCoord s_phys = dev->worker_core_from_logical_core({0u, r});
+            CoreCoord s_phys = dev->worker_core_from_logical_core(mk_lc(0u, r));
             uint32_t mx0 = 0u, my0 = 0u, mx1 = 0u, my1 = 0u;
             uint32_t n_dests = (n_active > 1u) ? (n_active - 1u) : 0u;
             if (n_dests > 0u) {
-                CoreCoord p0 = dev->worker_core_from_logical_core({1u, r});
-                CoreCoord p1 = dev->worker_core_from_logical_core({n_active - 1u, r});
+                CoreCoord p0 = dev->worker_core_from_logical_core(mk_lc(1u, r));
+                CoreCoord p1 = dev->worker_core_from_logical_core(mk_lc(n_active - 1u, r));
                 mx0 = static_cast<uint32_t>(std::max(p0.x, p1.x));
                 mx1 = static_cast<uint32_t>(std::min(p0.x, p1.x));
                 my0 = static_cast<uint32_t>(std::max(p0.y, p1.y));
                 my1 = static_cast<uint32_t>(std::min(p0.y, p1.y));
             }
             for (uint32_t x = 0u; x < n_active; ++x) {
-                CoreCoord lc{x, r};
+                CoreCoord lc = mk_lc(x, r);
                 uint32_t b = active_banks[x];
                 std::vector<uint32_t> a_rt = {
                     static_cast<uint32_t>(a->address()),
@@ -1896,17 +1946,19 @@ struct Qwen4Engine {
                     mx0, my0, mx1, my1, n_dests,
                     static_cast<uint32_t>(s_phys.x),
                     static_cast<uint32_t>(s_phys.y),
-                    sender_sem, recv_sem, kt, valid_sem
+                    sender_sem, recv_sem, kt, valid_sem,
+                    static_cast<uint32_t>(c->address()),
+                    w.b_start_n[b], w.b_nt[b], sub_w, w.nt
                 };
                 if (x == 0u) SetRuntimeArgs(prog, rd_as, lc, a_rt);
                 else SetRuntimeArgs(prog, rd_ar, lc, a_rt);
 
-                CoreCoord bs_phys = dev->worker_core_from_logical_core({x, 0u});
+                CoreCoord bs_phys = dev->worker_core_from_logical_core(mk_lc(x, 0u));
                 uint32_t bmx0 = 0u, bmy0 = 0u, bmx1 = 0u, bmy1 = 0u;
                 uint32_t b_ndests = use_b_mcast ? (n_active_rows - 1u) : 0u;
                 if (b_ndests > 0u) {
-                    CoreCoord bp0 = dev->worker_core_from_logical_core({x, 1u});
-                    CoreCoord bp1 = dev->worker_core_from_logical_core({x, n_active_rows - 1u});
+                    CoreCoord bp0 = dev->worker_core_from_logical_core(mk_lc(x, 1u));
+                    CoreCoord bp1 = dev->worker_core_from_logical_core(mk_lc(x, n_active_rows - 1u));
                     bmx0 = static_cast<uint32_t>(std::min(bp0.x, bp1.x));
                     bmy0 = static_cast<uint32_t>(std::min(bp0.y, bp1.y));
                     bmx1 = static_cast<uint32_t>(std::max(bp0.x, bp1.x));
@@ -1945,7 +1997,7 @@ struct Qwen4Engine {
         Program prog = CreateProgram(*dev);
         CoreCoord c0{0, 0};
         CoreRangeSet cr0(c0);
-        q4_add_cb(prog, cr0, tt::CBIndex::c_0, sizeof(BhCtrlHeader), sizeof(BhCtrlHeader), tt::DataFormat::UInt32);
+        q4_add_cb(prog, cr0, tt::CBIndex::c_0, 64u, 64u, tt::DataFormat::UInt32);
         q4_add_cb(prog, cr0, tt::CBIndex::c_1, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, cr0, tt::CBIndex::c_2, 2048u, 2048u, tt::DataFormat::UInt32);
         q4_add_cb(prog, cr0, tt::CBIndex::c_16, sizeof(BhRouteMeta), sizeof(BhRouteMeta), tt::DataFormat::UInt32);
@@ -1970,8 +2022,10 @@ struct Qwen4Engine {
         Program prog = CreateProgram(*dev);
         auto [nc, crs, g1, g2, w1, w2] = split_work_to_cores(grid_size, mt);
         (void)nc;
-        q4_add_cb(prog, crs, tt::CBIndex::c_0, sizeof(BhCtrlHeader), sizeof(BhCtrlHeader), tt::DataFormat::UInt32);
+        q4_add_cb(prog, crs, tt::CBIndex::c_0, 64u, 64u, tt::DataFormat::UInt32);
         q4_add_cb(prog, crs, tt::CBIndex::c_1, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, crs, tt::CBIndex::c_2, 64u, 64u, tt::DataFormat::UInt32);
+        q4_add_cb(prog, crs, tt::CBIndex::c_3, 64u, 64u, tt::DataFormat::UInt32);
         q4_add_cb(prog, crs, tt::CBIndex::c_16, BH_ROUTER_TOP8_PAGE, BH_ROUTER_TOP8_PAGE, tt::DataFormat::UInt32);
         std::vector<uint32_t> ct = {1u};
         TensorAccessorArgs(*ctrl_buf).append_to(ct);
@@ -1979,6 +2033,8 @@ struct Qwen4Engine {
         TensorAccessorArgs(*router_top8_buf).append_to(ct);
         auto k = CreateKernel(prog, q4_kpath("bh_qwen4/mm/router_bucket.cpp"), crs,
             DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = ct});
+        auto kh = CreateKernel(prog, q4_kpath("bh_qwen4/mm/router_bucket.cpp"), crs,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = {3u}});
         uint32_t off = 0u;
         for (const auto& [ranges, wpc] : {std::make_pair(g1, w1), std::make_pair(g2, w2)}) {
             if (!wpc) continue;
@@ -1990,6 +2046,7 @@ struct Qwen4Engine {
                         static_cast<uint32_t>(router_top8_buf->address()),
                         off, wpc, m_override, router_nt
                     });
+                    SetRuntimeArgs(prog, kh, c, {wpc});
                     off += wpc;
                 }
             }
@@ -2001,24 +2058,49 @@ struct Qwen4Engine {
 
     distributed::MeshWorkload wl_router_pack(uint32_t mt, uint32_t has_shared, uint32_t m_override) {
         Program prog = CreateProgram(*dev);
-        CoreCoord c0{0, 0};
-        CoreRangeSet cr0(c0);
-        q4_add_cb(prog, cr0, tt::CBIndex::c_0, sizeof(BhCtrlHeader), sizeof(BhCtrlHeader), tt::DataFormat::UInt32);
-        q4_add_cb(prog, cr0, tt::CBIndex::c_1, mt * BH_ROUTER_TOP8_PAGE, BH_ROUTER_TOP8_PAGE, tt::DataFormat::UInt32);
-        q4_add_cb(prog, cr0, tt::CBIndex::c_2, 8192u, 8192u, tt::DataFormat::UInt32);
-        q4_add_cb(prog, cr0, tt::CBIndex::c_16, sizeof(BhRouteMeta), sizeof(BhRouteMeta), tt::DataFormat::UInt32);
+        uint32_t n_workers = (grid_size.x >= 8u) ? 8u : 1u;
+        std::vector<CoreCoord> cores;
+        cores.reserve(n_workers);
+        for (uint32_t w = 0u; w < n_workers; ++w) {
+            cores.push_back(CoreCoord{w, 0u});
+        }
+        CoreRangeSet crs = q4_crs_from_vec(cores);
+        q4_add_cb(prog, crs, tt::CBIndex::c_0, 64u, 64u, tt::DataFormat::UInt32);
+        q4_add_cb(prog, crs, tt::CBIndex::c_1, mt * BH_ROUTER_TOP8_PAGE, BH_ROUTER_TOP8_PAGE, tt::DataFormat::UInt32);
+        q4_add_cb(prog, crs, tt::CBIndex::c_2, 2048u, 2048u, tt::DataFormat::UInt32);
+        q4_add_cb(prog, crs, tt::CBIndex::c_3, 256u, 256u, tt::DataFormat::UInt32);
+        q4_add_cb(prog, crs, tt::CBIndex::c_16, sizeof(BhRouteMeta), sizeof(BhRouteMeta), tt::DataFormat::UInt32);
+        uint32_t sem_in = CreateSemaphore(prog, crs, 0u);
+        uint32_t sem_out = CreateSemaphore(prog, crs, 0u);
+        uint32_t sem_valid = CreateSemaphore(prog, crs, 1u);
         std::vector<uint32_t> ct = {2u};
         TensorAccessorArgs(*ctrl_buf).append_to(ct);
         TensorAccessorArgs(*router_top8_buf).append_to(ct);
         TensorAccessorArgs(*route_meta_buf).append_to(ct);
-        auto k = CreateKernel(prog, q4_kpath("bh_qwen4/mm/router_bucket.cpp"), cr0,
+        auto k = CreateKernel(prog, q4_kpath("bh_qwen4/mm/router_bucket.cpp"), crs,
             DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = ct});
-        SetRuntimeArgs(prog, k, c0, {
-            static_cast<uint32_t>(ctrl_buf->address()),
-            static_cast<uint32_t>(router_top8_buf->address()),
-            static_cast<uint32_t>(route_meta_buf->address()),
-            has_shared, m_override
-        });
+        CoreCoord c0_phys = dev->worker_core_from_logical_core({0u, 0u});
+        uint32_t mx0 = 0u, my0 = 0u, mx1 = 0u, my1 = 0u;
+        if (n_workers > 1u) {
+            CoreCoord p0 = dev->worker_core_from_logical_core({1u, 0u});
+            CoreCoord p1 = dev->worker_core_from_logical_core({n_workers - 1u, 0u});
+            mx0 = static_cast<uint32_t>(std::min(p0.x, p1.x));
+            my0 = static_cast<uint32_t>(std::min(p0.y, p1.y));
+            mx1 = static_cast<uint32_t>(std::max(p0.x, p1.x));
+            my1 = static_cast<uint32_t>(std::max(p0.y, p1.y));
+        }
+        for (uint32_t w = 0u; w < n_workers; ++w) {
+            SetRuntimeArgs(prog, k, cores[w], {
+                static_cast<uint32_t>(ctrl_buf->address()),
+                static_cast<uint32_t>(router_top8_buf->address()),
+                static_cast<uint32_t>(route_meta_buf->address()),
+                has_shared, m_override, w, n_workers,
+                mx0, my0, mx1, my1,
+                static_cast<uint32_t>(c0_phys.x),
+                static_cast<uint32_t>(c0_phys.y),
+                sem_in, sem_out, sem_valid
+            });
+        }
         distributed::MeshWorkload wl;
         wl.add_program(dev_range, std::move(prog));
         return wl;
@@ -2029,10 +2111,11 @@ struct Qwen4Engine {
         uint32_t mt
     ) {
         uint32_t kt = embd_tiles();
-        bool use_96 = (kt == 64u && grid_size.x >= 10u && grid_size.y >= 10u);
-        uint32_t rect_w = use_96 ? 10u : 8u;
-        uint32_t rect_h = use_96 ? 10u : 8u;
-        uint32_t n_sub_b = use_96 ? 3u : 1u;
+        bool use_128 = (kt == 64u && grid_size.x >= 13u && grid_size.y >= 10u);
+        bool use_96 = (!use_128 && kt == 64u && grid_size.x >= 10u && grid_size.y >= 10u);
+        uint32_t rect_w = use_128 ? 13u : (use_96 ? 10u : 8u);
+        uint32_t rect_h = (use_128 || use_96) ? 10u : 8u;
+        uint32_t n_sub_b = use_128 ? 2u : (use_96 ? 3u : 1u);
         std::vector<CoreCoord> all_vec;
         std::vector<CoreCoord> recv_vec;
         all_vec.reserve(rect_w * rect_h);
@@ -2067,30 +2150,30 @@ struct Qwen4Engine {
         std::vector<uint32_t> ct_h = {3u};
         TensorAccessorArgs(*moe_x_buf).append_to(ct_h);
         auto ks = CreateKernel(prog, q4_kpath("bh_qwen4/mm/moe_gather_x.cpp"), sender_crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = ct_s});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = ct_s});
         auto kr = CreateKernel(prog, q4_kpath("bh_qwen4/mm/moe_gather_x.cpp"), recv_crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = ct_r});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = ct_r});
         auto kh = CreateKernel(prog, q4_kpath("bh_qwen4/mm/moe_gather_x.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = ct_h});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = ct_h});
         CoreCoord s_phys = dev->worker_core_from_logical_core({0u, 0u});
         CoreCoord pa0 = dev->worker_core_from_logical_core({1u, 0u});
         CoreCoord pa1 = dev->worker_core_from_logical_core({rect_w - 1u, 0u});
         CoreCoord pb0 = dev->worker_core_from_logical_core({0u, 1u});
         CoreCoord pb1 = dev->worker_core_from_logical_core({rect_w - 1u, rect_h - 1u});
-        uint32_t ax0 = static_cast<uint32_t>(std::max(pa0.x, pa1.x));
-        uint32_t ay0 = static_cast<uint32_t>(std::max(pa0.y, pa1.y));
-        uint32_t ax1 = static_cast<uint32_t>(std::min(pa0.x, pa1.x));
-        uint32_t ay1 = static_cast<uint32_t>(std::min(pa0.y, pa1.y));
+        uint32_t ax0 = static_cast<uint32_t>(std::min(pa0.x, pa1.x));
+        uint32_t ay0 = static_cast<uint32_t>(std::min(pa0.y, pa1.y));
+        uint32_t ax1 = static_cast<uint32_t>(std::max(pa0.x, pa1.x));
+        uint32_t ay1 = static_cast<uint32_t>(std::max(pa0.y, pa1.y));
         uint32_t n_dests_a = rect_w - 1u;
-        uint32_t bx0 = static_cast<uint32_t>(std::max(pb0.x, pb1.x));
-        uint32_t by0 = static_cast<uint32_t>(std::max(pb0.y, pb1.y));
-        uint32_t bx1 = static_cast<uint32_t>(std::min(pb0.x, pb1.x));
-        uint32_t by1 = static_cast<uint32_t>(std::min(pb0.y, pb1.y));
+        uint32_t bx0 = static_cast<uint32_t>(std::min(pb0.x, pb1.x));
+        uint32_t by0 = static_cast<uint32_t>(std::min(pb0.y, pb1.y));
+        uint32_t bx1 = static_cast<uint32_t>(std::max(pb0.x, pb1.x));
+        uint32_t by1 = static_cast<uint32_t>(std::max(pb0.y, pb1.y));
         uint32_t n_dests_b = rect_w * (rect_h - 1u);
         for (uint32_t idx = 0u; idx < all_vec.size(); ++idx) {
-            uint32_t start_k = use_96 ? ((idx < 96u) ? ((idx / 3u) * 2u) : 0u) : idx;
-            uint32_t num_k = use_96 ? ((idx < 96u) ? 2u : 0u) : ((idx < kt) ? 1u : 0u);
-            uint32_t sub_b = use_96 ? (idx % 3u) : 0u;
+            uint32_t start_k = use_128 ? ((idx < 128u) ? (idx >> 1) : 0u) : (use_96 ? ((idx < 96u) ? ((idx / 3u) * 2u) : 0u) : idx);
+            uint32_t num_k = use_128 ? ((idx < 128u) ? 1u : 0u) : (use_96 ? ((idx < 96u) ? 2u : 0u) : ((idx < kt) ? 1u : 0u));
+            uint32_t sub_b = use_128 ? (idx & 1u) : (use_96 ? (idx % 3u) : 0u);
             std::vector<uint32_t> rt = {
                 static_cast<uint32_t>(route_meta_buf->address()),
                 static_cast<uint32_t>(x->address()),
@@ -2189,7 +2272,7 @@ struct Qwen4Engine {
         uint32_t block_k = std::min<uint32_t>(kt, 32u);
         uint32_t cb0_tiles = 2u * block_k;
         uint32_t cb1_tiles = kt * 4u;
-        uint32_t n_sub = std::min<uint32_t>(12u, grid_size.x);
+        uint32_t n_sub = std::min<uint32_t>(14u, grid_size.x);
         std::vector<CoreCoord> cores;
         std::vector<CoreCoord> s_n0, r_n0, s_n1, r_n1, c_n0, c_n1;
         cores.reserve(BH_N_BANKS * n_sub);
@@ -2301,12 +2384,12 @@ struct Qwen4Engine {
             CoreRangeSet crs0 = q4_crs_from_vec(c_n0);
             CoreRangeSet crs1 = q4_crs_from_vec(c_n1);
             Program prog = CreateProgram(*dev);
-            q4_add_cb(prog, crs, tt::CBIndex::c_0, kt * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+            q4_add_cb(prog, crs, tt::CBIndex::c_0, 2u * kt * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
             q4_add_cb(prog, crs, tt::CBIndex::c_1, 2u * kt * 8u * Q4_TILE_BFP4, Q4_TILE_BFP4, tt::DataFormat::Bfp4_b);
             q4_add_cb(prog, crs, tt::CBIndex::c_2, static_cast<uint32_t>(sizeof(BhRouteMeta)), static_cast<uint32_t>(sizeof(BhRouteMeta)), tt::DataFormat::UInt32);
             q4_add_cb(prog, crs, tt::CBIndex::c_3, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
             q4_add_cb(prog, crs, tt::CBIndex::c_24, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-            q4_add_cb(prog, crs, tt::CBIndex::c_16, 16u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+            q4_add_cb(prog, crs, tt::CBIndex::c_16, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
             uint32_t sender_sem = CreateSemaphore(prog, crs, 0u);
             uint32_t recv_sem = CreateSemaphore(prog, crs, 0u);
             uint32_t valid_sem = CreateSemaphore(prog, crs, 1u);
@@ -2350,7 +2433,7 @@ struct Qwen4Engine {
             wl.add_program(dev_range, std::move(prog));
             return wl;
         }
-        uint32_t n_sub = std::min<uint32_t>(12u, grid_size.x);
+        uint32_t n_sub = std::min<uint32_t>(14u, grid_size.x);
         std::vector<CoreCoord> cores;
         std::vector<CoreCoord> s_n0, r_n0, s_n1, r_n1, c_n0, c_n1;
         cores.reserve(BH_N_BANKS * n_sub);
@@ -2446,31 +2529,55 @@ struct Qwen4Engine {
     }
 
     distributed::MeshWorkload wl_moe_scatter(uint32_t mt, uint32_t has_shared) {
-        bool use_96 = (mt >= 3u && grid_size.x >= 10u && grid_size.y >= 10u);
-        uint32_t rect_w = use_96 ? 10u : 8u;
-        uint32_t rect_h = use_96 ? 10u : 8u;
-        uint32_t n_slices = use_96 ? 3u : 1u;
-        uint32_t max_slice = (mt + n_slices - 1u) / n_slices;
-        uint32_t max_chunk = (has_shared == 0u) ? 13u : 11u;
-        uint32_t chunk_mt = std::min<uint32_t>(max_slice, max_chunk);
+        bool use_128 = (mt >= 2u && grid_size.x >= 13u && grid_size.y >= 10u);
+        uint32_t max_chunk_96 = has_shared ? 11u : 11u;
+        uint32_t base_t96 = mt / 6u;
+        uint32_t rem_t96 = mt % 6u;
+        uint32_t max_t96 = base_t96 + ((rem_t96 > 0u) ? 1u : 0u);
+        bool use_96 = (!use_128 && mt >= 6u && max_t96 <= max_chunk_96 && grid_size.x >= 10u && grid_size.y >= 10u);
+        uint32_t rect_w = use_128 ? 13u : (use_96 ? 10u : 8u);
+        uint32_t rect_h = (use_128 || use_96) ? 10u : 8u;
         uint32_t n_slots = has_shared ? 9u : 8u;
+        uint32_t max_tm_cnt = use_128 ? (mt - (mt >> 1)) : (use_96 ? max_t96 : mt);
+        uint32_t max_chunk = (use_128 || use_96 || has_shared) ? 11u : 13u;
+        uint32_t chunk_mt = std::min<uint32_t>(max_tm_cnt, max_chunk);
+        if (chunk_mt == 0u) chunk_mt = 1u;
         std::vector<CoreCoord> cores;
         std::vector<CoreCoord> recv_cores;
+        std::vector<CoreCoord> c_hi, c_lo, c_idle;
         cores.reserve(rect_w * rect_h);
         for (uint32_t y = 0u; y < rect_h; ++y) {
             for (uint32_t x_c = 0u; x_c < rect_w; ++x_c) {
                 CoreCoord c{x_c, y};
+                uint32_t idx = static_cast<uint32_t>(cores.size());
                 cores.push_back(c);
                 if (!(x_c == 0u && y == 0u)) recv_cores.push_back(c);
+                if (use_96) {
+                    if (idx >= 96u) c_idle.push_back(c);
+                    else if ((idx % 6u) < rem_t96) c_hi.push_back(c);
+                    else c_lo.push_back(c);
+                }
             }
         }
         CoreRangeSet crs = q4_crs_from_vec(cores);
         CoreRangeSet sender_crs(CoreCoord{0u, 0u});
         CoreRangeSet recv_crs = q4_crs_from_vec(recv_cores);
         Program prog = CreateProgram(*dev);
-        q4_add_cb(prog, crs, tt::CBIndex::c_0, chunk_mt * n_slots * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        if (use_96) {
+            if (!c_hi.empty()) {
+                q4_add_cb(prog, q4_crs_from_vec(c_hi), tt::CBIndex::c_0, (base_t96 + 1u) * n_slots * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+            }
+            if (!c_lo.empty()) {
+                q4_add_cb(prog, q4_crs_from_vec(c_lo), tt::CBIndex::c_0, std::max(1u, base_t96) * n_slots * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+            }
+            if (!c_idle.empty()) {
+                q4_add_cb(prog, q4_crs_from_vec(c_idle), tt::CBIndex::c_0, n_slots * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+            }
+        } else {
+            q4_add_cb(prog, crs, tt::CBIndex::c_0, chunk_mt * n_slots * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        }
         q4_add_cb(prog, crs, tt::CBIndex::c_2, sizeof(BhRouteMeta), sizeof(BhRouteMeta), tt::DataFormat::UInt32);
-        q4_add_cb(prog, crs, tt::CBIndex::c_3, 12u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, crs, tt::CBIndex::c_3, 16u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_4, 2048u, 2048u, tt::DataFormat::UInt32);
         q4_add_cb(prog, crs, tt::CBIndex::c_16, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_24, Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
@@ -2508,31 +2615,46 @@ struct Qwen4Engine {
         uint32_t bx1 = static_cast<uint32_t>(std::max(pb0.x, pb1.x));
         uint32_t by1 = static_cast<uint32_t>(std::max(pb0.y, pb1.y));
         uint32_t n_dests_b = rect_w * (rect_h - 1u);
-        uint32_t s_base = mt / n_slices;
-        uint32_t s_rem = mt % n_slices;
         for (uint32_t idx = 0u; idx < cores.size(); ++idx) {
-            uint32_t ci_start = 0u;
-            uint32_t ci_cnt = 0u;
+            uint32_t ci_start = idx;
+            uint32_t ci_cnt = 1u;
             uint32_t tm_start = 0u;
-            uint32_t tm_cnt = 0u;
-            if (use_96) {
-                if (idx < 96u) {
-                    ci_start = (idx / 3u) * 2u;
-                    ci_cnt = 2u;
-                    uint32_t sl = idx % 3u;
-                    tm_start = sl * s_base + std::min(sl, s_rem);
-                    tm_cnt = s_base + ((sl < s_rem) ? 1u : 0u);
+            uint32_t tm_cnt = mt;
+            uint32_t core_chunk = chunk_mt;
+            if (use_128) {
+                ci_start = idx & 63u;
+                ci_cnt = (idx < 128u) ? 1u : 0u;
+                if (idx < 64u) {
+                    tm_start = 0u;
+                    tm_cnt = mt >> 1;
+                } else if (idx < 128u) {
+                    tm_start = mt >> 1;
+                    tm_cnt = mt - (mt >> 1);
+                } else {
+                    tm_start = 0u;
+                    tm_cnt = 0u;
                 }
-            } else {
-                ci_start = idx;
-                ci_cnt = 1u;
-                tm_start = 0u;
-                tm_cnt = mt;
+            } else if (use_96) {
+                if (idx < 96u) {
+                    uint32_t q = idx / 6u;
+                    uint32_t s = idx % 6u;
+                    ci_start = q * 4u;
+                    ci_cnt = 4u;
+                    tm_start = s * base_t96 + std::min(s, rem_t96);
+                    tm_cnt = base_t96 + ((s < rem_t96) ? 1u : 0u);
+                    core_chunk = std::max(1u, tm_cnt);
+                } else {
+                    ci_start = 0u;
+                    ci_cnt = 0u;
+                    tm_start = 0u;
+                    tm_cnt = 0u;
+                    core_chunk = 1u;
+                }
             }
             std::vector<uint32_t> r_rt = {
                 static_cast<uint32_t>(route_meta_buf->address()),
                 static_cast<uint32_t>(moe_down_buf->address()),
-                ci_start, ci_cnt, tm_start, tm_cnt, mt, has_shared, chunk_mt,
+                ci_start, ci_cnt, tm_start, tm_cnt, mt, has_shared, core_chunk,
                 ax0, ay0, ax1, ay1, n_dests_a,
                 bx0, by0, bx1, by1, n_dests_b,
                 static_cast<uint32_t>(s_phys.x),
@@ -2545,7 +2667,7 @@ struct Qwen4Engine {
                 static_cast<uint32_t>(moe_out_buf->address()),
                 ci_start, ci_cnt, tm_start, tm_cnt
             });
-            SetRuntimeArgs(prog, cp, cores[idx], {ci_cnt, tm_cnt, has_shared, chunk_mt});
+            SetRuntimeArgs(prog, cp, cores[idx], {ci_cnt, tm_cnt, has_shared});
         }
         distributed::MeshWorkload wl;
         wl.add_program(dev_range, std::move(prog));
@@ -2571,9 +2693,9 @@ struct Qwen4Engine {
         std::vector<uint32_t> wct;
         TensorAccessorArgs(*out).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_swiglu.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("writer_dram_interleaved_bh.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_swiglu.cpp"), all_cores,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2});
         uint32_t off = 0u;
@@ -2606,7 +2728,7 @@ struct Qwen4Engine {
         (void)nc;
         q4_add_cb(prog, all_cores, tt::CBIndex::c_0, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_1, 4u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-        q4_add_cb(prog, all_cores, tt::CBIndex::c_2, sizeof(BhCtrlHeader), sizeof(BhCtrlHeader), tt::DataFormat::UInt32);
+        q4_add_cb(prog, all_cores, tt::CBIndex::c_2, (fast_shift != 0u) ? 64u : sizeof(BhCtrlHeader), (fast_shift != 0u) ? 64u : sizeof(BhCtrlHeader), tt::DataFormat::UInt32);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_3, Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_4, (fast_shift != 0u ? 2u : 1u) * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_5, (fast_shift != 0u ? 1u : mt) * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
@@ -2625,9 +2747,9 @@ struct Qwen4Engine {
         std::vector<uint32_t> wct = {0u};
         TensorAccessorArgs(*out).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_gdn.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_gdn.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_gdn.cpp"), all_cores,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {0u, fast_shift}});
         uint32_t off = 0u;
@@ -2684,9 +2806,9 @@ struct Qwen4Engine {
         TensorAccessorArgs(*g_out).append_to(wct);
         TensorAccessorArgs(*b_out).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_gdn.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_gdn.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_gdn.cpp"), crs,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {3u}});
         for (uint32_t tm = 0u; tm < mt; ++tm) {
@@ -2753,18 +2875,18 @@ struct Qwen4Engine {
             q4_add_cb(prog, crs, tt::CBIndex::c_31, 4u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         } else {
             q4_add_cb(prog, crs, tt::CBIndex::c_0, 4u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-            q4_add_cb(prog, crs, tt::CBIndex::c_1, 4u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-            q4_add_cb(prog, crs, tt::CBIndex::c_2, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-            q4_add_cb(prog, crs, tt::CBIndex::c_3, 4u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+            q4_add_cb(prog, crs, tt::CBIndex::c_1, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+            q4_add_cb(prog, crs, tt::CBIndex::c_2, 4u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+            q4_add_cb(prog, crs, tt::CBIndex::c_3, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
             q4_add_cb(prog, crs, tt::CBIndex::c_5, 5u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
             q4_add_cb(prog, crs, tt::CBIndex::c_6, 4u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
             q4_add_cb(prog, crs, tt::CBIndex::c_7, Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
             q4_add_cb(prog, crs, tt::CBIndex::c_8, Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
             q4_add_cb(prog, crs, tt::CBIndex::c_9, 10u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
             q4_add_cb(prog, crs, tt::CBIndex::c_10, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-            q4_add_cb(prog, crs, tt::CBIndex::c_11, sizeof(BhCtrlHeader), sizeof(BhCtrlHeader), tt::DataFormat::UInt32);
+            q4_add_cb(prog, crs, tt::CBIndex::c_11, 64u, 64u, tt::DataFormat::UInt32);
             q4_add_cb(prog, crs, tt::CBIndex::c_12, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-            q4_add_cb(prog, crs, tt::CBIndex::c_16, 4u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+            q4_add_cb(prog, crs, tt::CBIndex::c_16, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
             q4_add_cb(prog, crs, tt::CBIndex::c_17, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
             q4_add_cb(prog, crs, tt::CBIndex::c_18, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
             q4_add_cb(prog, crs, tt::CBIndex::c_19, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
@@ -2797,9 +2919,9 @@ struct Qwen4Engine {
         TensorAccessorArgs(*gdn_tree_states_buf).append_to(wct);
         TensorAccessorArgs(*attn_out_buf).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_gdn.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_gdn.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_gdn.cpp"), crs,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {1u, tree_mode}});
         for (uint32_t vh = 0u; vh < 32u; ++vh) {
@@ -2876,9 +2998,9 @@ struct Qwen4Engine {
         std::vector<uint32_t> wct = {2u};
         TensorAccessorArgs(*sq.gdn_ssm_state[li]).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_gdn.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_gdn.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_gdn.cpp"), crs,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {2u}});
         for (uint32_t vh = 0u; vh < 32u; ++vh) {
@@ -2951,9 +3073,9 @@ struct Qwen4Engine {
         std::vector<uint32_t> wct = {0u};
         TensorAccessorArgs(*attn_out_buf).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_gqa.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_gqa.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_gqa.cpp"), crs,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {0u}});
         for (uint32_t h = 0u; h < 16u; ++h) {
@@ -3008,7 +3130,7 @@ struct Qwen4Engine {
         q4_add_cb(prog, crs, tt::CBIndex::c_2, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_3, Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_10, sizeof(BhCtrlHeader), sizeof(BhCtrlHeader), tt::DataFormat::UInt32);
-        q4_add_cb(prog, crs, tt::CBIndex::c_11, sizeof(BhCtrlHeader), sizeof(BhCtrlHeader), tt::DataFormat::UInt32);
+        q4_add_cb(prog, crs, tt::CBIndex::c_11, 64u, 64u, tt::DataFormat::UInt32);
         q4_add_cb(prog, crs, tt::CBIndex::c_12, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_13, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_16, 16u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
@@ -3027,9 +3149,9 @@ struct Qwen4Engine {
         TensorAccessorArgs(*sq.gqa_k_cache[li]).append_to(wct);
         TensorAccessorArgs(*sq.gqa_v_cache[li]).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_gqa.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_gqa.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_gqa.cpp"), crs,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {2u}});
         for (const auto& jb : jobs) {
@@ -3063,23 +3185,38 @@ struct Qwen4Engine {
     ) {
         Program prog = CreateProgram(*dev);
         uint32_t nh = static_cast<uint32_t>(n_head);
-        uint32_t max_grp = (grid_size.x * grid_size.y) / nh;
+        uint32_t nkh = static_cast<uint32_t>(n_head_kv);
+        uint32_t q_per_kv = nh / nkh;
+        bool use_kv_mcast = (q_per_kv > 1u && grid_size.y >= q_per_kv && grid_size.x >= nkh);
+        uint32_t max_grp = use_kv_mcast ? (grid_size.x / nkh) : ((grid_size.x * grid_size.y) / nh);
         if (max_grp > 8u) max_grp = 8u;
         uint32_t n_grp = std::min<uint32_t>(mt_rt, std::max<uint32_t>(1u, max_grp));
-        uint32_t tm_per = (mt_rt + n_grp - 1u) / n_grp;
-        struct GqaJob { CoreCoord c; uint32_t h; uint32_t tm0; uint32_t cnt; };
+        struct GqaJob { CoreCoord c; uint32_t h; uint32_t g; uint32_t kh; uint32_t sub; };
         std::vector<GqaJob> jobs;
-        std::vector<CoreCoord> cores;
-        uint32_t ci = 0u;
-        for (uint32_t h = 0u; h < nh; ++h) {
-            for (uint32_t g = 0u; g < n_grp; ++g) {
-                uint32_t tm0 = g * tm_per;
-                if (tm0 >= mt_rt) break;
-                uint32_t cnt = std::min<uint32_t>(tm_per, mt_rt - tm0);
-                CoreCoord c{ci % grid_size.x, ci / grid_size.x};
-                ++ci;
-                cores.push_back(c);
-                jobs.push_back(GqaJob{c, h, tm0, cnt});
+        std::vector<CoreCoord> cores, sender_cores, recv_cores;
+        if (use_kv_mcast) {
+            for (uint32_t kh = 0u; kh < nkh; ++kh) {
+                for (uint32_t g = 0u; g < n_grp; ++g) {
+                    uint32_t col = kh * n_grp + g;
+                    for (uint32_t sub = 0u; sub < q_per_kv; ++sub) {
+                        CoreCoord c{col, sub};
+                        cores.push_back(c);
+                        if (sub == 0u) sender_cores.push_back(c);
+                        else recv_cores.push_back(c);
+                        jobs.push_back(GqaJob{c, kh * q_per_kv + sub, g, kh, sub});
+                    }
+                }
+            }
+        } else {
+            uint32_t ci = 0u;
+            for (uint32_t h = 0u; h < nh; ++h) {
+                for (uint32_t g = 0u; g < n_grp; ++g) {
+                    CoreCoord c{ci % grid_size.x, ci / grid_size.x};
+                    ++ci;
+                    cores.push_back(c);
+                    sender_cores.push_back(c);
+                    jobs.push_back(GqaJob{c, h, g, h / q_per_kv, 0u});
+                }
             }
         }
         CoreRangeSet crs = q4_crs_from_vec(cores);
@@ -3089,42 +3226,72 @@ struct Qwen4Engine {
         q4_add_cb(prog, crs, tt::CBIndex::c_2, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_3, Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_4, Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-        q4_add_cb(prog, crs, tt::CBIndex::c_5, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-        q4_add_cb(prog, crs, tt::CBIndex::c_6, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, crs, tt::CBIndex::c_5, 16u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, crs, tt::CBIndex::c_6, 16u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_7, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_8, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_9, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_10, sizeof(BhCtrlHeader), sizeof(BhCtrlHeader), tt::DataFormat::UInt32);
         q4_add_cb(prog, crs, tt::CBIndex::c_12, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_16, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-        q4_add_cb(prog, crs, tt::CBIndex::c_17, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, crs, tt::CBIndex::c_17, 4u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_24, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-        q4_add_cb(prog, crs, tt::CBIndex::c_25, 16u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, crs, tt::CBIndex::c_25, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_26, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_27, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-        q4_add_cb(prog, crs, tt::CBIndex::c_28, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, crs, tt::CBIndex::c_28, 4u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_29, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_30, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_31, 8u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-        std::vector<uint32_t> rct = {3u};
-        TensorAccessorArgs(*ctrl_buf).append_to(rct);
-        TensorAccessorArgs(*gqa_qf_buf).append_to(rct);
-        TensorAccessorArgs(*gqa_k_rope_buf).append_to(rct);
-        TensorAccessorArgs(*gqa_vr_buf).append_to(rct);
-        TensorAccessorArgs(*lw.gqa_q_norm.buf).append_to(rct);
-        TensorAccessorArgs(*cos_sin_rope_buf).append_to(rct);
-        TensorAccessorArgs(*sq.gqa_k_cache[li]).append_to(rct);
-        TensorAccessorArgs(*sq.gqa_v_cache[li]).append_to(rct);
+        uint32_t sender_sem = CreateSemaphore(prog, crs, 0u);
+        uint32_t recv_sem = CreateSemaphore(prog, crs, 0u);
+        uint32_t valid_sem = CreateSemaphore(prog, crs, 1u);
+        std::vector<uint32_t> rct_s = {3u, use_kv_mcast ? 1u : 0u};
+        TensorAccessorArgs(*ctrl_buf).append_to(rct_s);
+        TensorAccessorArgs(*gqa_qf_buf).append_to(rct_s);
+        TensorAccessorArgs(*gqa_k_rope_buf).append_to(rct_s);
+        TensorAccessorArgs(*gqa_vr_buf).append_to(rct_s);
+        TensorAccessorArgs(*lw.gqa_q_norm.buf).append_to(rct_s);
+        TensorAccessorArgs(*cos_sin_rope_buf).append_to(rct_s);
+        TensorAccessorArgs(*sq.gqa_k_cache[li]).append_to(rct_s);
+        TensorAccessorArgs(*sq.gqa_v_cache[li]).append_to(rct_s);
+        std::vector<uint32_t> rct_r = {3u, 2u};
+        TensorAccessorArgs(*ctrl_buf).append_to(rct_r);
+        TensorAccessorArgs(*gqa_qf_buf).append_to(rct_r);
+        TensorAccessorArgs(*gqa_k_rope_buf).append_to(rct_r);
+        TensorAccessorArgs(*gqa_vr_buf).append_to(rct_r);
+        TensorAccessorArgs(*lw.gqa_q_norm.buf).append_to(rct_r);
+        TensorAccessorArgs(*cos_sin_rope_buf).append_to(rct_r);
+        TensorAccessorArgs(*sq.gqa_k_cache[li]).append_to(rct_r);
+        TensorAccessorArgs(*sq.gqa_v_cache[li]).append_to(rct_r);
         std::vector<uint32_t> wct = {3u};
         TensorAccessorArgs(*attn_out_buf).append_to(wct);
-        auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_gqa.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+        auto rd_s = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_gqa.cpp"), q4_crs_from_vec(sender_cores),
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct_s});
+        KernelHandle rd_r = 0;
+        if (!recv_cores.empty()) {
+            rd_r = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_gqa.cpp"), q4_crs_from_vec(recv_cores),
+                DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct_r});
+        }
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_gqa.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_gqa.cpp"), crs,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {3u}});
         for (const auto& jb : jobs) {
-            SetRuntimeArgs(prog, rd, jb.c, {
+            uint32_t mx0 = 0u, my0 = 0u, mx1 = 0u, my1 = 0u, n_dests = 0u;
+            CoreCoord s_phys{0, 0};
+            if (use_kv_mcast) {
+                uint32_t col = jb.kh * n_grp + jb.g;
+                s_phys = dev->worker_core_from_logical_core({col, 0u});
+                CoreCoord p0 = dev->worker_core_from_logical_core({col, 1u});
+                CoreCoord p1 = dev->worker_core_from_logical_core({col, q_per_kv - 1u});
+                mx0 = static_cast<uint32_t>(std::min(p0.x, p1.x));
+                my0 = static_cast<uint32_t>(std::min(p0.y, p1.y));
+                mx1 = static_cast<uint32_t>(std::max(p0.x, p1.x));
+                my1 = static_cast<uint32_t>(std::max(p0.y, p1.y));
+                n_dests = q_per_kv - 1u;
+            }
+            std::vector<uint32_t> r_rt = {
                 static_cast<uint32_t>(ctrl_buf->address()),
                 static_cast<uint32_t>(gqa_qf_buf->address()),
                 static_cast<uint32_t>(gqa_k_rope_buf->address()),
@@ -3133,10 +3300,15 @@ struct Qwen4Engine {
                 static_cast<uint32_t>(cos_sin_rope_buf->address()),
                 static_cast<uint32_t>(sq.gqa_k_cache[li]->address()),
                 static_cast<uint32_t>(sq.gqa_v_cache[li]->address()),
-                jb.h, static_cast<uint32_t>(max_ctx), jb.tm0, jb.cnt, mt_rt, sync_addr
-            });
-            SetRuntimeArgs(prog, wr, jb.c, {static_cast<uint32_t>(attn_out_buf->address()), jb.h, jb.tm0, jb.cnt});
-            SetRuntimeArgs(prog, cp, jb.c, {jb.tm0, jb.cnt, sync_addr});
+                jb.h, static_cast<uint32_t>(max_ctx), jb.g, n_grp, mt_rt, sync_addr,
+                mx0, my0, mx1, my1, n_dests,
+                static_cast<uint32_t>(s_phys.x),
+                static_cast<uint32_t>(s_phys.y),
+                sender_sem, recv_sem, valid_sem
+            };
+            SetRuntimeArgs(prog, (use_kv_mcast && jb.sub > 0u) ? rd_r : rd_s, jb.c, r_rt);
+            SetRuntimeArgs(prog, wr, jb.c, {static_cast<uint32_t>(attn_out_buf->address()), jb.h, jb.g, n_grp, mt_rt});
+            SetRuntimeArgs(prog, cp, jb.c, {jb.g, n_grp, mt_rt, sync_addr});
         }
         distributed::MeshWorkload wl;
         wl.add_program(dev_range, std::move(prog));
@@ -3159,7 +3331,7 @@ struct Qwen4Engine {
         TensorAccessorArgs(*sq.gqa_k_cache[li]).append_to(rct);
         TensorAccessorArgs(*sq.gqa_v_cache[li]).append_to(rct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_gqa.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         for (uint32_t kh = 0u; kh < nkh; ++kh) {
             SetRuntimeArgs(prog, rd, cores[kh], {
                 static_cast<uint32_t>(ctrl_buf->address()),
@@ -3196,7 +3368,7 @@ struct Qwen4Engine {
         q4_add_cb(prog, all_cores, tt::CBIndex::c_4, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_5, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_6, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-        q4_add_cb(prog, all_cores, tt::CBIndex::c_7, Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, all_cores, tt::CBIndex::c_7, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_8, Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_16, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_24, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
@@ -3211,9 +3383,9 @@ struct Qwen4Engine {
         std::vector<uint32_t> wct = {0u, add_mode, n_tiles};
         TensorAccessorArgs(*out).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_ds_ops.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_ds_ops.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_ds_ops.cpp"), all_cores,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {0u, add_mode}});
         uint32_t off = 0u;
@@ -3259,9 +3431,10 @@ struct Qwen4Engine {
             cores.push_back(CoreCoord{h % grid_size.x, h / grid_size.x});
         }
         CoreRangeSet crs = q4_crs_from_vec(cores);
+        uint32_t sync_addr = static_cast<uint32_t>(sync_l1_buf->address());
         q4_add_cb(prog, crs, tt::CBIndex::c_0, ds_d_tiles * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-        q4_add_cb(prog, crs, tt::CBIndex::c_1, ds_d_tiles * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-        q4_add_cb(prog, crs, tt::CBIndex::c_2, ds_d_tiles * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, crs, tt::CBIndex::c_1, 2u * ds_d_tiles * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, crs, tt::CBIndex::c_2, 2u * ds_d_tiles * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_3, Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_4, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_5, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
@@ -3273,8 +3446,8 @@ struct Qwen4Engine {
         q4_add_cb(prog, crs, tt::CBIndex::c_25, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_26, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         q4_add_cb(prog, crs, tt::CBIndex::c_27, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-        q4_add_cb(prog, crs, tt::CBIndex::c_28, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
-        q4_add_cb(prog, crs, tt::CBIndex::c_29, 2u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, crs, tt::CBIndex::c_28, ds_d_tiles * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, crs, tt::CBIndex::c_29, ds_d_tiles * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
         std::vector<uint32_t> rct = {1u, ds_d_tiles};
         TensorAccessorArgs(*q).append_to(rct);
         TensorAccessorArgs(*kr).append_to(rct);
@@ -3285,9 +3458,9 @@ struct Qwen4Engine {
         std::vector<uint32_t> wct = {1u, ds_d_tiles};
         TensorAccessorArgs(*out).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_ds_ops.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_ds_ops.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_ds_ops.cpp"), crs,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {1u, ds_d_tiles}});
         for (uint32_t h = 0u; h < nh; ++h) {
@@ -3298,10 +3471,11 @@ struct Qwen4Engine {
                 static_cast<uint32_t>(kb->address()),
                 static_cast<uint32_t>(vb->address()),
                 h, ring_len, Q4_DS_RING_TILES, k_len, 1u,
-                static_cast<uint32_t>(ctrl_buf->address())
+                static_cast<uint32_t>(ctrl_buf->address()),
+                sync_addr
             });
             SetRuntimeArgs(prog, wr, cores[h], {static_cast<uint32_t>(out->address()), h});
-            SetRuntimeArgs(prog, cp, cores[h], {n_ring_blks});
+            SetRuntimeArgs(prog, cp, cores[h], {n_ring_blks, sync_addr});
         }
         distributed::MeshWorkload wl;
         wl.add_program(dev_range, std::move(prog));
@@ -3327,7 +3501,7 @@ struct Qwen4Engine {
         TensorAccessorArgs(*src).append_to(rct);
         TensorAccessorArgs(*dst).append_to(rct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_ds_ops.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         uint32_t off = 0u;
         for (const auto& [ranges, wpc] : {std::make_pair(g1, w1), std::make_pair(g2, w2)}) {
             if (!wpc) continue;
@@ -3374,9 +3548,9 @@ struct Qwen4Engine {
         std::vector<uint32_t> wct = {3u};
         TensorAccessorArgs(*out).append_to(wct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_ds_ops.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         auto wr = CreateKernel(prog, q4_kpath("bh_qwen4/ops/writer_ds_ops.cpp"), crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = wct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, q4_kpath("bh_qwen4/ops/compute_ds_ops.cpp"), crs,
             ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .compile_args = {3u}});
         for (uint32_t h = 0u; h < n_heads; ++h) {
@@ -3407,7 +3581,7 @@ struct Qwen4Engine {
         TensorAccessorArgs(*src).append_to(rct);
         TensorAccessorArgs(*dst).append_to(rct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_ds_ops.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         uint32_t off = 0u;
         for (const auto& [ranges, wpc] : {std::make_pair(g1, w1), std::make_pair(g2, w2)}) {
             if (!wpc) continue;
@@ -3443,7 +3617,7 @@ struct Qwen4Engine {
         TensorAccessorArgs(*src).append_to(rct);
         TensorAccessorArgs(*dst).append_to(rct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_ds_ops.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         uint32_t off = 0u;
         for (const auto& [ranges, wpc] : {std::make_pair(g1, w1), std::make_pair(g2, w2)}) {
             if (!wpc) continue;
@@ -3480,7 +3654,7 @@ struct Qwen4Engine {
         TensorAccessorArgs(*ring).append_to(rct);
         TensorAccessorArgs(*dst).append_to(rct);
         auto rd = CreateKernel(prog, q4_kpath("bh_qwen4/ops/reader_ds_ops.cpp"), all_cores,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = rct});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = rct});
         uint32_t off = 0u;
         for (const auto& [ranges, wpc] : {std::make_pair(g1, w1), std::make_pair(g2, w2)}) {
             if (!wpc) continue;
@@ -3631,8 +3805,9 @@ struct Qwen4Engine {
             std::swap(st_cur, st_nxt);
 
             if (lw.has_ple) {
-                out.push_back(wl_dense(ple_emb_buf, lw.ple_key, ple_key_raw_buf, mt));
-                out.push_back(wl_dense(ple_emb_buf, lw.ple_val, ple_val_buf, mt));
+                const auto& ple_in = (mt == 1u && ple_emb_1t_buf) ? ple_emb_1t_buf : ple_emb_buf;
+                out.push_back(wl_dense(ple_in, lw.ple_key, ple_key_raw_buf, mt));
+                out.push_back(wl_dense(ple_in, lw.ple_val, ple_val_buf, mt));
                 out.push_back(wl_hc_norm(ple_key_raw_buf, lw.ple_norm_key.buf, ple_key_norm_buf, hcm, et, mt));
                 out.push_back(wl_hc_norm(st_cur, lw.ple_norm_query.buf, ple_q_norm_buf, hcm, et, mt));
                 out.push_back(wl_ple_gate_val(ple_key_norm_buf, ple_q_norm_buf, ple_val_buf, ple_gv_buf, hcm, et, mt));
@@ -3840,19 +4015,58 @@ struct Qwen4Engine {
 
     void write_ctrl(const BhCtrlHeader& hdr, bool blocking = true) {
         (void)blocking;
-        std::vector<uint32_t> words(sizeof(BhCtrlHeader) / 4u, 0u);
-        std::memcpy(words.data(), &hdr, sizeof(BhCtrlHeader));
+        if (ctrl_stage.size() != sizeof(BhCtrlHeader) / 4u) {
+            ctrl_stage.assign(sizeof(BhCtrlHeader) / 4u, 0u);
+        }
+        std::memcpy(ctrl_stage.data(), &hdr, sizeof(BhCtrlHeader));
         auto& cq = dev->mesh_command_queue(0);
-        distributed::EnqueueWriteMeshBuffer(cq, ctrl_buf, words, true);
+        distributed::EnqueueWriteMeshBuffer(cq, ctrl_buf, ctrl_stage, true);
     }
 
     void write_ple(const uint16_t* ple_emb_bf16, int n_tok, uint32_t mt) {
-        (void)mt;
-        if (!ple_emb_bf16 || !ple_emb_buf) return;
+        if (!ple_emb_bf16) return;
         uint32_t et = embd_tiles();
-        std::vector<uint16_t> tiled = q4_tilize_bf16_rows(ple_emb_bf16, n_tok, n_embd, Q4_PREFILL_CHUNK_MT, et);
         auto& cq = dev->mesh_command_queue(0);
-        distributed::EnqueueWriteMeshBuffer(cq, ple_emb_buf, tiled, true);
+        if (mt == 1u && ple_emb_1t_buf) {
+            size_t total = static_cast<size_t>(et) * 1024u;
+            if (ple_stage_1t.size() != total) ple_stage_1t.assign(total, 0u);
+            else std::memset(ple_stage_1t.data(), 0, total * sizeof(uint16_t));
+            int rows = std::min(n_tok, 32);
+            for (int r = 0; r < rows; ++r) {
+                const uint16_t* row = ple_emb_bf16 + static_cast<size_t>(r) * static_cast<size_t>(n_embd);
+                for (uint32_t tc = 0u; tc < et; ++tc) {
+                    uint16_t* tile = ple_stage_1t.data() + static_cast<size_t>(tc) * 1024u;
+                    int c0 = static_cast<int>(tc * 32u);
+                    for (int c = 0; c < 32; ++c) {
+                        int gc = c0 + c;
+                        if (gc >= n_embd) break;
+                        tile[bh_tile_elem_off(static_cast<uint32_t>(r), static_cast<uint32_t>(c))] = row[gc];
+                    }
+                }
+            }
+            distributed::EnqueueWriteMeshBuffer(cq, ple_emb_1t_buf, ple_stage_1t, true);
+            return;
+        }
+        if (!ple_emb_buf) return;
+        size_t total = static_cast<size_t>(Q4_PREFILL_CHUNK_MT) * static_cast<size_t>(et) * 1024u;
+        if (ple_stage_pf.size() != total) ple_stage_pf.assign(total, 0u);
+        uint32_t active_mt = std::min<uint32_t>(Q4_PREFILL_CHUNK_MT, static_cast<uint32_t>((n_tok + 31) / 32));
+        std::memset(ple_stage_pf.data(), 0, static_cast<size_t>(active_mt) * static_cast<size_t>(et) * 1024u * sizeof(uint16_t));
+        for (int gr = 0; gr < n_tok && gr < static_cast<int>(Q4_PREFILL_CHUNK_MT * 32u); ++gr) {
+            uint32_t tm = static_cast<uint32_t>(gr >> 5);
+            uint32_t r = static_cast<uint32_t>(gr & 31);
+            const uint16_t* row = ple_emb_bf16 + static_cast<size_t>(gr) * static_cast<size_t>(n_embd);
+            for (uint32_t tc = 0u; tc < et; ++tc) {
+                uint16_t* tile = ple_stage_pf.data() + (static_cast<size_t>(tm) * et + tc) * 1024u;
+                int c0 = static_cast<int>(tc * 32u);
+                for (int c = 0; c < 32; ++c) {
+                    int gc = c0 + c;
+                    if (gc >= n_embd) break;
+                    tile[bh_tile_elem_off(r, static_cast<uint32_t>(c))] = row[gc];
+                }
+            }
+        }
+        distributed::EnqueueWriteMeshBuffer(cq, ple_emb_buf, ple_stage_pf, true);
     }
 
     void run_pack(PipelinePack& pack) {
@@ -4591,6 +4805,7 @@ int rad_tt_qwen4_finalize(
 
     eng->ctrl_buf = mk(sizeof(BhCtrlHeader), sizeof(BhCtrlHeader));
     eng->ple_emb_buf = mk(static_cast<uint64_t>(cm) * et * Q4_TILE_BF16, Q4_TILE_BF16);
+    eng->ple_emb_1t_buf = mk(static_cast<uint64_t>(et) * Q4_TILE_BF16, Q4_TILE_BF16);
     eng->zero_hc_buf = mk(static_cast<uint64_t>(cm) * hct * Q4_TILE_BF16, Q4_TILE_BF16);
     q4_zero_buf(cq, eng->zero_hc_buf, false);
     eng->streams_a = mk(static_cast<uint64_t>(cm) * hct * Q4_TILE_BF16, Q4_TILE_BF16);

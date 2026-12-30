@@ -81,9 +81,10 @@ static inline void run_hc_writer() {
             uint32_t td = wid % n_tiles;
             cb_wait_front(cb_out, 1);
             noc_async_write_page(tm * n_tiles + td, s_out, get_read_ptr(cb_out));
-            noc_async_write_barrier();
+            noc_async_writes_flushed();
             cb_pop_front(cb_out, 1);
         }
+        noc_async_write_barrier();
     } else if constexpr (MODE == 3u) {
         constexpr uint32_t n_streams = get_compile_time_arg_val((MODE - 3u) + 1u);
         constexpr uint32_t n_tiles = get_compile_time_arg_val((MODE - 3u) + 2u);
@@ -102,30 +103,35 @@ static inline void run_hc_writer() {
             for (uint32_t r = 0; r < n_streams; ++r) {
                 cb_wait_front(cb_out, 1);
                 noc_async_write_page(base + r * n_tiles, s_st, get_read_ptr(cb_out));
-                noc_async_write_barrier();
+                noc_async_writes_flushed();
                 cb_pop_front(cb_out, 1);
             }
         }
+        noc_async_write_barrier();
     } else if constexpr (MODE == 4u) {
         constexpr uint32_t n_streams = get_compile_time_arg_val((MODE - 4u) + 1u);
         constexpr uint32_t n_tiles = get_compile_time_arg_val((MODE - 4u) + 2u);
         constexpr auto s_st_args = TensorAccessorArgs<(MODE - 4u) + 3u>();
         uint32_t st_addr = get_arg_val<uint32_t>(0);
-        uint32_t td = get_arg_val<uint32_t>(1);
-        uint32_t num_tm = get_arg_val<uint32_t>(2);
+        uint32_t start_work = get_arg_val<uint32_t>(1);
+        uint32_t num_work = get_arg_val<uint32_t>(2);
         const auto s_st = TensorAccessor(s_st_args, st_addr);
         constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
 
-        for (uint32_t tm = 0u; tm < num_tm; ++tm) {
+        uint32_t end_work = start_work + num_work;
+        for (uint32_t wid = start_work; wid < end_work; ++wid) {
+            uint32_t tm = wid / n_tiles;
+            uint32_t td = wid % n_tiles;
             uint32_t base = tm * n_streams * n_tiles + td;
             cb_wait_front(cb_out, n_streams);
             uint32_t l_out = get_read_ptr(cb_out);
             for (uint32_t r = 0u; r < n_streams; ++r) {
                 noc_async_write_page(base + r * n_tiles, s_st, l_out + (r << 11));
             }
-            noc_async_write_barrier();
+            noc_async_writes_flushed();
             cb_pop_front(cb_out, n_streams);
         }
+        noc_async_write_barrier();
     } else if constexpr (MODE == 5u) {
         if constexpr (SUB == 0u) {
             constexpr uint32_t n_streams = get_compile_time_arg_val((MODE - 5u) + (SUB - 0u) + 2u);

@@ -113,10 +113,6 @@ static inline void zero_tile_row(uint16_t* dst, uint32_t dst_r) {
 }
 
 static inline void build_col_bcast_from_inject(const uint16_t* inj_tile, uint32_t stream, uint16_t* dst_tile) {
-    uint32_t* d32 = reinterpret_cast<uint32_t*>(dst_tile);
-    for (uint32_t i = 0; i < 512u; ++i) {
-        d32[i] = 0u;
-    }
     for (uint32_t r = 0; r < 32u; ++r) {
         dst_tile[tile_elem_off(r, 0u)] = inj_tile[tile_elem_off(r, stream)];
     }
@@ -210,15 +206,17 @@ static inline void run_hc_reader() {
             uint32_t tm = wid / n_tiles;
             uint32_t td = wid % n_tiles;
             uint32_t base = tm * n_streams * n_tiles + td;
+            cb_reserve_back(cb_norm, n_streams);
+            cb_reserve_back(cb_mix, n_streams);
+            uint32_t ln = get_write_ptr(cb_norm);
+            uint32_t lm = get_write_ptr(cb_mix);
             for (uint32_t r = 0; r < n_streams; ++r) {
-                cb_reserve_back(cb_norm, 1);
-                cb_reserve_back(cb_mix, 1);
-                noc_async_read_page(base + r * n_tiles, s_norm, get_write_ptr(cb_norm));
-                noc_async_read_page(base + r * n_tiles, s_mix, get_write_ptr(cb_mix));
-                noc_async_read_barrier();
-                cb_push_back(cb_norm, 1);
-                cb_push_back(cb_mix, 1);
+                noc_async_read_page(base + r * n_tiles, s_norm, ln + (r << 11));
+                noc_async_read_page(base + r * n_tiles, s_mix, lm + (r << 11));
             }
+            noc_async_read_barrier();
+            cb_push_back(cb_norm, n_streams);
+            cb_push_back(cb_mix, n_streams);
         }
     } else if constexpr (MODE == 3u) {
         constexpr uint32_t n_streams = get_compile_time_arg_val((MODE - 3u) + 1u);
@@ -285,8 +283,8 @@ static inline void run_hc_reader() {
         uint32_t sh_addr = get_arg_val<uint32_t>(2);
         uint32_t ig_addr = get_arg_val<uint32_t>(3);
         uint32_t st_addr = get_arg_val<uint32_t>(4);
-        uint32_t td = get_arg_val<uint32_t>(5);
-        uint32_t num_tm = get_arg_val<uint32_t>(6);
+        uint32_t start_work = get_arg_val<uint32_t>(5);
+        uint32_t num_work = get_arg_val<uint32_t>(6);
         uint32_t router_nt = get_arg_val<uint32_t>(7);
 
         const auto s_rl = TensorAccessor(s_rl_args, rl_addr);
@@ -303,7 +301,10 @@ static inline void run_hc_reader() {
         constexpr tt::CBIndex cb_ig_raw = tt::CBIndex::c_7;
 
         uint32_t l1_ig = get_write_ptr(cb_ig_raw);
-        for (uint32_t tm = 0u; tm < num_tm; ++tm) {
+        uint32_t end_work = start_work + num_work;
+        for (uint32_t wid = start_work; wid < end_work; ++wid) {
+            uint32_t tm = wid / n_tiles;
+            uint32_t td = wid % n_tiles;
             cb_reserve_back(cb_gsig, 1);
             cb_reserve_back(cb_moe, 1);
             cb_reserve_back(cb_sh, 1);
@@ -450,7 +451,11 @@ static inline void run_hc_reader() {
             uint32_t l1_cur = get_write_ptr(cb_cur);
             uint32_t l1_state_out = get_write_ptr(cb_state_out);
 
-            noc_async_read_page(0, s_ctrl, l1_ctrl);
+            if constexpr (SUB == 3u) {
+                noc_async_read(s_ctrl.get_noc_addr(0u), l1_ctrl, 64u);
+            } else {
+                noc_async_read_page(0, s_ctrl, l1_ctrl);
+            }
             noc_async_read_barrier();
             const BhCtrlHeaderLocal* hdr = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl);
             uint32_t m_tokens = hdr->m_tokens;
@@ -713,7 +718,11 @@ static inline void run_hc_reader() {
             uint32_t l1_gvn = get_write_ptr(cb_gvn);
             uint32_t l1_state_out = get_write_ptr(cb_state_out);
 
-            noc_async_read_page(0, s_ctrl, l1_ctrl);
+            if constexpr (SUB == 3u) {
+                noc_async_read(s_ctrl.get_noc_addr(0u), l1_ctrl, 64u);
+            } else {
+                noc_async_read_page(0, s_ctrl, l1_ctrl);
+            }
             noc_async_read_barrier();
             const BhCtrlHeaderLocal* hdr = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl);
             uint32_t n_acc = hdr->n_acc_prev;

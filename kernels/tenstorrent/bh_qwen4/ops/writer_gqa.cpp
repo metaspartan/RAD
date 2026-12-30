@@ -87,7 +87,7 @@ static inline void run_gqa_writer() {
         constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
 
         uint32_t l1_ctrl = get_write_ptr(cb_ctrl_w);
-        noc_async_read_page(0, s_ctrl, l1_ctrl);
+        noc_async_read(s_ctrl.get_noc_addr(0u), l1_ctrl, 64u);
         noc_async_read_barrier();
         const BhCtrlHeaderWr* hdr = reinterpret_cast<const BhCtrlHeaderWr*>(l1_ctrl);
         uint32_t m_tokens = hdr->m_tokens;
@@ -146,23 +146,28 @@ static inline void run_gqa_writer() {
         constexpr auto s_out_args = TensorAccessorArgs<(MODE - 3u) + 1u>();
         uint32_t out_addr = get_arg_val<uint32_t>(0);
         uint32_t h = get_arg_val<uint32_t>(1);
-        uint32_t tm_start = get_arg_val<uint32_t>(2);
-        uint32_t tm_cnt = get_arg_val<uint32_t>(3);
+        uint32_t grp_id = get_arg_val<uint32_t>(2);
+        uint32_t n_grp = get_arg_val<uint32_t>(3);
+        uint32_t mt_rt = get_arg_val<uint32_t>(4);
 
         const auto s_out = TensorAccessor(s_out_args, out_addr);
         constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
 
-        uint32_t tm_end = tm_start + tm_cnt;
-        for (uint32_t tm = tm_start; tm < tm_end; ++tm) {
+        for (uint32_t row = 0u; row * n_grp < mt_rt; ++row) {
+            uint32_t tm = ((row & 1u) == 0u) ? (row * n_grp + grp_id) : (row * n_grp + (n_grp - 1u - grp_id));
+            if (tm >= mt_rt) {
+                continue;
+            }
             uint32_t out_base = tm * 128u + h * 8u;
             cb_wait_front(cb_out, 8);
             uint32_t l_out = get_read_ptr(cb_out);
             for (uint32_t d = 0u; d < 8u; ++d) {
                 noc_async_write_page(out_base + d, s_out, l_out + (d << 11));
             }
-            noc_async_write_barrier();
+            noc_async_writes_flushed();
             cb_pop_front(cb_out, 8);
         }
+        noc_async_write_barrier();
     }
 }
 

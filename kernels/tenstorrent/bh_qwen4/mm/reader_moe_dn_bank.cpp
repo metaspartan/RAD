@@ -57,20 +57,26 @@ void kernel_main() {
         noc_semaphore_wait(recv_sem_ptr, 1u);
     } else {
         uint64_t r_noc0 = r_acc.get_noc_addr(0u);
-        noc_async_read(r_noc0, l1_route, BH_ROUTE_FAST_BYTES);
-        noc_async_read_barrier();
-        const BhRouteMeta* rt0 = reinterpret_cast<const BhRouteMeta*>(l1_route);
-        uint32_t nb0 = rt0->n_buckets;
-        if (nb0 > BH_MAX_BUCKETS) {
-            nb0 = BH_MAX_BUCKETS;
-        }
-        uint32_t need_bytes = (BH_ROUTE_GRP_BYTES + nb0 * static_cast<uint32_t>(sizeof(BhBucketMeta)) + 63u) & ~63u;
-        if (need_bytes > route_page_bytes) {
-            need_bytes = route_page_bytes;
-        }
-        if (need_bytes > BH_ROUTE_FAST_BYTES) {
-            noc_async_read(r_noc0 + BH_ROUTE_FAST_BYTES, l1_route + BH_ROUTE_FAST_BYTES, need_bytes - BH_ROUTE_FAST_BYTES);
+        uint32_t need_bytes = BH_ROUTE_GRP_BYTES;
+        if constexpr (preweight == 0u) {
+            noc_async_read(r_noc0, l1_route, BH_ROUTE_GRP_BYTES);
             noc_async_read_barrier();
+        } else {
+            noc_async_read(r_noc0, l1_route, BH_ROUTE_FAST_BYTES);
+            noc_async_read_barrier();
+            const BhRouteMeta* rt0 = reinterpret_cast<const BhRouteMeta*>(l1_route);
+            uint32_t nb0 = rt0->n_buckets;
+            if (nb0 > BH_MAX_BUCKETS) {
+                nb0 = BH_MAX_BUCKETS;
+            }
+            need_bytes = (BH_ROUTE_GRP_BYTES + nb0 * static_cast<uint32_t>(sizeof(BhBucketMeta)) + 63u) & ~63u;
+            if (need_bytes > route_page_bytes) {
+                need_bytes = route_page_bytes;
+            }
+            if (need_bytes > BH_ROUTE_FAST_BYTES) {
+                noc_async_read(r_noc0 + BH_ROUTE_FAST_BYTES, l1_route + BH_ROUTE_FAST_BYTES, need_bytes - BH_ROUTE_FAST_BYTES);
+                noc_async_read_barrier();
+            }
         }
         if constexpr (mcast_role == 1u) {
             uint32_t total_dests = n_dests_a + n_dests_b;
@@ -153,7 +159,6 @@ void kernel_main() {
 
         for (uint32_t m = 0u; m < b_cnt; ++m) {
             uint32_t bi = b_start + m;
-            const BhBucketMeta& bm = route->buckets[bi];
             uint32_t a_base = bi * kt;
 
             cb_reserve_back(cb_in0, kt);
@@ -162,13 +167,14 @@ void kernel_main() {
                 noc_semaphore_set(recv_sem_ptr_a, 0u);
                 noc_semaphore_inc(sender_sem_noc_a, 1u);
                 if constexpr (preweight != 0u) {
+                    const BhBucketMeta& bm = route->buckets[bi];
                     cb_reserve_back(cb_wt, 1u);
                     uint32_t l1_w = get_write_ptr(cb_wt);
-                    uint32_t* wz = reinterpret_cast<uint32_t*>(l1_w);
-                    for (uint32_t i = 0u; i < 512u; ++i) {
-                        wz[i] = 0u;
-                    }
                     uint16_t* wp = reinterpret_cast<uint16_t*>(l1_w);
+                    for (uint32_t r = 0u; r < 16u; ++r) {
+                        wp[r << 4] = 0u;
+                        wp[512u + (r << 4)] = 0u;
+                    }
                     uint32_t cnt = bm.cnt;
                     if (cnt > 32u) {
                         cnt = 32u;
@@ -196,13 +202,14 @@ void kernel_main() {
                 }
 
                 if constexpr (preweight != 0u) {
+                    const BhBucketMeta& bm = route->buckets[bi];
                     cb_reserve_back(cb_wt, 1u);
                     uint32_t l1_w = get_write_ptr(cb_wt);
-                    uint32_t* wz = reinterpret_cast<uint32_t*>(l1_w);
-                    for (uint32_t i = 0u; i < 512u; ++i) {
-                        wz[i] = 0u;
-                    }
                     uint16_t* wp = reinterpret_cast<uint16_t*>(l1_w);
+                    for (uint32_t r = 0u; r < 16u; ++r) {
+                        wp[r << 4] = 0u;
+                        wp[512u + (r << 4)] = 0u;
+                    }
                     uint32_t cnt = bm.cnt;
                     if (cnt > 32u) {
                         cnt = 32u;

@@ -76,11 +76,21 @@ static inline void fill_rope_tiles(
     uint32_t l1_cos,
     uint32_t l1_sin,
     const RopeAccessor& s_rope) {
+    uint32_t base_t = tm << 5;
+    if (rows == 32u) {
+        int32_t p0 = hdr->pos_ids[base_t];
+        if (p0 >= 0 && (p0 & 31) == 0 && hdr->pos_ids[base_t + 31u] == p0 + 31) {
+            uint32_t pt = static_cast<uint32_t>(p0) >> 5;
+            noc_async_read_page(pt * 2u, s_rope, l1_cos);
+            noc_async_read_page(pt * 2u + 1u, s_rope, l1_sin);
+            noc_async_read_barrier();
+            return;
+        }
+    }
     zero_tile(l1_cos);
     zero_tile(l1_sin);
     uint32_t l_rcos = l1_rope_cache;
     uint32_t l_rsin = l1_rope_cache + 2048u;
-    uint32_t base_t = tm << 5;
     for (uint32_t r = 0; r < rows; ++r) {
         int32_t pos = hdr->pos_ids[base_t + r];
         uint32_t upos = (pos < 0) ? 0u : static_cast<uint32_t>(pos);
@@ -148,7 +158,16 @@ static inline void fill_diag_mask(
     }
 }
 
-template <uint32_t MODE>
+template <uint32_t COND, uint32_t IDX>
+static constexpr uint32_t opt_gqa_ct_arg() {
+    if constexpr (COND != 0u) {
+        return get_compile_time_arg_val((COND - COND) + IDX);
+    } else {
+        return 0u;
+    }
+}
+
+template <uint32_t MODE, uint32_t MCAST_ROLE>
 static inline void run_gqa_reader() {
     if constexpr (MODE == 0u) {
         constexpr auto s_ctrl_args = TensorAccessorArgs<(MODE - 0u) + 1u>();
@@ -482,7 +501,7 @@ static inline void run_gqa_reader() {
             cb_push_back(cb_cs, 2);
         }
     } else if constexpr (MODE == 3u) {
-        constexpr auto s_ctrl_args = TensorAccessorArgs<(MODE - 3u) + 1u>();
+        constexpr auto s_ctrl_args = TensorAccessorArgs<(MODE - 3u) + 2u>();
         constexpr auto s_qf_args = TensorAccessorArgs<s_ctrl_args.next_compile_time_args_offset()>();
         constexpr auto s_krope_args = TensorAccessorArgs<s_qf_args.next_compile_time_args_offset()>();
         constexpr auto s_vr_args = TensorAccessorArgs<s_krope_args.next_compile_time_args_offset()>();
@@ -501,10 +520,20 @@ static inline void run_gqa_reader() {
         uint32_t vc_addr = get_arg_val<uint32_t>(7);
         uint32_t h = get_arg_val<uint32_t>(8);
         uint32_t max_ctx = get_arg_val<uint32_t>(9);
-        uint32_t tm_start = get_arg_val<uint32_t>(10);
-        uint32_t tm_cnt = get_arg_val<uint32_t>(11);
+        uint32_t grp_id = get_arg_val<uint32_t>(10);
+        uint32_t n_grp = get_arg_val<uint32_t>(11);
         uint32_t mt_rt = get_arg_val<uint32_t>(12);
         uint32_t sync_l1_addr = get_arg_val<uint32_t>(13);
+        uint32_t mx0 = get_arg_val<uint32_t>(14);
+        uint32_t my0 = get_arg_val<uint32_t>(15);
+        uint32_t mx1 = get_arg_val<uint32_t>(16);
+        uint32_t my1 = get_arg_val<uint32_t>(17);
+        uint32_t n_dests = get_arg_val<uint32_t>(18);
+        uint32_t sender_x = get_arg_val<uint32_t>(19);
+        uint32_t sender_y = get_arg_val<uint32_t>(20);
+        uint32_t sender_sem_id = get_arg_val<uint32_t>(21);
+        uint32_t recv_sem_id = get_arg_val<uint32_t>(22);
+        uint32_t valid_sem_id = get_arg_val<uint32_t>(23);
 
         const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
         const auto s_qf = TensorAccessor(s_qf_args, qf_addr);
@@ -517,6 +546,39 @@ static inline void run_gqa_reader() {
 
         uint32_t kh = h >> 3;
         uint32_t max_ctx_tiles = max_ctx >> 5;
+
+        const uint32_t sender_sem_addr = get_semaphore(sender_sem_id);
+        const uint32_t recv_sem_addr = get_semaphore(recv_sem_id);
+        const uint32_t valid_sem_addr = get_semaphore(valid_sem_id);
+        volatile tt_l1_ptr uint32_t* sender_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sender_sem_addr);
+        volatile tt_l1_ptr uint32_t* recv_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(recv_sem_addr);
+        const uint64_t sender_sem_noc = get_noc_addr(sender_x, sender_y, sender_sem_addr);
+        const uint64_t recv_sem_mcast = get_noc_multicast_addr(mx0, my0, mx1, my1, recv_sem_addr);
+
+        auto load_kv_8 = [&](tt::CBIndex cb_dst, uint32_t page_base, const auto& acc) {
+            cb_reserve_back(cb_dst, 8);
+            uint32_t l_dst = get_write_ptr(cb_dst);
+            if constexpr (MCAST_ROLE == 2u) {
+                noc_semaphore_set(recv_sem_ptr, 0u);
+                noc_semaphore_inc(sender_sem_noc, 1u);
+                noc_semaphore_wait(recv_sem_ptr, 1u);
+            } else {
+                for (uint32_t d = 0u; d < 8u; ++d) {
+                    noc_async_read_page(page_base + d, acc, l_dst + (d << 11));
+                }
+                noc_async_read_barrier();
+                if constexpr (MCAST_ROLE == 1u) {
+                    if (n_dests > 0u) {
+                        noc_semaphore_wait(sender_sem_ptr, n_dests);
+                        noc_semaphore_set(sender_sem_ptr, 0u);
+                        noc_async_write_multicast(l_dst, get_noc_multicast_addr(mx0, my0, mx1, my1, l_dst), 16384u, n_dests);
+                        noc_semaphore_set_multicast(valid_sem_addr, recv_sem_mcast, n_dests);
+                        noc_async_writes_flushed();
+                    }
+                }
+            }
+            cb_push_back(cb_dst, 8);
+        };
 
         constexpr tt::CBIndex cb_x = tt::CBIndex::c_0;
         constexpr tt::CBIndex cb_w = tt::CBIndex::c_1;
@@ -531,8 +593,23 @@ static inline void run_gqa_reader() {
 
         uint32_t l1_ctrl = get_write_ptr(cb_ctrl);
         uint32_t l1_rcache = get_write_ptr(cb_rcache);
-        noc_async_read_page(0, s_ctrl, l1_ctrl);
-        noc_async_read_barrier();
+        if constexpr (MCAST_ROLE == 2u) {
+            noc_semaphore_set(recv_sem_ptr, 0u);
+            noc_semaphore_inc(sender_sem_noc, 1u);
+            noc_semaphore_wait(recv_sem_ptr, 1u);
+        } else {
+            noc_async_read_page(0, s_ctrl, l1_ctrl);
+            noc_async_read_barrier();
+            if constexpr (MCAST_ROLE == 1u) {
+                if (n_dests > 0u) {
+                    noc_semaphore_wait(sender_sem_ptr, n_dests);
+                    noc_semaphore_set(sender_sem_ptr, 0u);
+                    noc_async_write_multicast(l1_ctrl, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_ctrl), static_cast<uint32_t>(sizeof(BhCtrlHeaderLocal)), n_dests);
+                    noc_semaphore_set_multicast(valid_sem_addr, recv_sem_mcast, n_dests);
+                    noc_async_writes_flushed();
+                }
+            }
+        }
         const BhCtrlHeaderLocal* hdr = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl);
         uint32_t m_tokens = hdr->m_tokens;
         uint32_t kv_len = hdr->kv_len;
@@ -564,8 +641,11 @@ static inline void run_gqa_reader() {
         fill_tile_bf16(get_write_ptr(cb_ones), 0x3F80u);
         cb_push_back(cb_ones, 1);
 
-        uint32_t tm_end = tm_start + tm_cnt;
-        for (uint32_t tm = tm_start; tm < tm_end; ++tm) {
+        for (uint32_t row = 0u; row * n_grp < mt_rt; ++row) {
+            uint32_t tm = ((row & 1u) == 0u) ? (row * n_grp + grp_id) : (row * n_grp + (n_grp - 1u - grp_id));
+            if (tm >= mt_rt) {
+                continue;
+            }
             uint32_t base_t = tm << 5;
             uint32_t rows_in_tm = (m_tokens > base_t) ? (m_tokens - base_t) : 0u;
             if (rows_in_tm > 32u) {
@@ -590,45 +670,47 @@ static inline void run_gqa_reader() {
             fill_rope_tiles(hdr, tm, rows_in_tm, l1_rcache, cached_pt, l_cs, l_cs + 2048u, s_rope);
             cb_push_back(cb_cs, 2);
 
-            for (uint32_t blk = 0; blk < n_past_blks; ++blk) {
+            uint32_t past_b4 = n_full_past & ~3u;
+            for (uint32_t blk = 0; blk < past_b4; blk += 4u) {
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    uint32_t slot_blk = (max_ctx_tiles > 0u) ? ((blk + j) % max_ctx_tiles) : (blk + j);
+                    load_kv_8(cb_k_blk, (kh * max_ctx_tiles + slot_blk) * 8u, s_kc);
+                }
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    uint32_t slot_blk = (max_ctx_tiles > 0u) ? ((blk + j) % max_ctx_tiles) : (blk + j);
+                    load_kv_8(cb_v_blk, (kh * max_ctx_tiles + slot_blk) * 8u, s_vc);
+                }
+            }
+            for (uint32_t blk = past_b4; blk < n_past_blks; ++blk) {
                 uint32_t slot_blk = (max_ctx_tiles > 0u) ? (blk % max_ctx_tiles) : blk;
                 uint32_t kv_base = (kh * max_ctx_tiles + slot_blk) * 8u;
-                cb_reserve_back(cb_k_blk, 8);
-                cb_reserve_back(cb_v_blk, 8);
-                uint32_t lk = get_write_ptr(cb_k_blk);
-                uint32_t lv = get_write_ptr(cb_v_blk);
-                for (uint32_t d = 0; d < 8u; ++d) {
-                    noc_async_read_page(kv_base + d, s_kc, lk + (d << 11));
-                    noc_async_read_page(kv_base + d, s_vc, lv + (d << 11));
-                }
+                load_kv_8(cb_k_blk, kv_base, s_kc);
                 if (has_part_past != 0u && blk == n_full_past) {
                     cb_reserve_back(cb_mask, 1);
                     fill_partial_mask(reinterpret_cast<uint16_t*>(get_write_ptr(cb_mask)), rem_past);
                     cb_push_back(cb_mask, 1);
                 }
-                noc_async_read_barrier();
-                cb_push_back(cb_k_blk, 8);
-                cb_push_back(cb_v_blk, 8);
+                load_kv_8(cb_v_blk, kv_base, s_vc);
             }
 
-            for (uint32_t tm_k = 0; tm_k <= tm; ++tm_k) {
-                uint32_t kv_in_base = tm_k * 16u + kh * 8u;
-                cb_reserve_back(cb_k_blk, 8);
-                cb_reserve_back(cb_v_blk, 8);
-                uint32_t lk2 = get_write_ptr(cb_k_blk);
-                uint32_t lv2 = get_write_ptr(cb_v_blk);
-                for (uint32_t d = 0; d < 8u; ++d) {
-                    noc_async_read_page(kv_in_base + d, s_krope, lk2 + (d << 11));
-                    noc_async_read_page(kv_in_base + d, s_vr, lv2 + (d << 11));
+            uint32_t cur_b4 = tm & ~3u;
+            for (uint32_t tm_k = 0; tm_k < cur_b4; tm_k += 4u) {
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    load_kv_8(cb_k_blk, (tm_k + j) * 16u + kh * 8u, s_krope);
                 }
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    load_kv_8(cb_v_blk, (tm_k + j) * 16u + kh * 8u, s_vr);
+                }
+            }
+            for (uint32_t tm_k = cur_b4; tm_k <= tm; ++tm_k) {
+                uint32_t kv_in_base = tm_k * 16u + kh * 8u;
+                load_kv_8(cb_k_blk, kv_in_base, s_krope);
                 if (tm_k == tm) {
                     cb_reserve_back(cb_mask, 1);
                     fill_diag_mask(reinterpret_cast<uint16_t*>(get_write_ptr(cb_mask)), rows_in_tm, 0u, hdr);
                     cb_push_back(cb_mask, 1);
                 }
-                noc_async_read_barrier();
-                cb_push_back(cb_k_blk, 8);
-                cb_push_back(cb_v_blk, 8);
+                load_kv_8(cb_v_blk, kv_in_base, s_vr);
             }
 
             cb_reserve_back(cb_x, 8);
@@ -645,5 +727,6 @@ static inline void run_gqa_reader() {
 
 void kernel_main() {
     constexpr uint32_t mode = get_compile_time_arg_val(0);
-    run_gqa_reader<mode>();
+    constexpr uint32_t mcast_role = opt_gqa_ct_arg<(mode == 3u ? 1u : 0u), 1u>();
+    run_gqa_reader<mode, mcast_role>();
 }

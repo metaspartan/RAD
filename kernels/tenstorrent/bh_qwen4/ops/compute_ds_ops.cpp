@@ -206,43 +206,53 @@ static inline void flash_step_ds(
         tile_regs_release();
     } else {
         cb_wait_front(cb_o, d_tiles);
+        mul_bcast_cols_init(cb_o, cb_alpha);
+        tile_regs_acquire();
         for (uint32_t d = 0; d < d_tiles; ++d) {
-            matmul_init(cb_p, cb_v, 0);
-            tile_regs_acquire();
-            matmul_tiles(cb_p, cb_v, 0, d, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            cb_reserve_back(cb_tmp, 1);
-            pack_tile(0, cb_tmp);
-            cb_push_back(cb_tmp, 1);
-            tile_regs_release();
-
-            mul_bcast_cols_init(cb_o, cb_alpha);
-            tile_regs_acquire();
-            mul_tiles_bcast_cols(cb_o, cb_alpha, d, 0, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            cb_reserve_back(cb_acc, 1);
-            pack_tile(0, cb_acc);
-            cb_push_back(cb_acc, 1);
-            tile_regs_release();
-
-            cb_wait_front(cb_acc, 1);
-            cb_wait_front(cb_tmp, 1);
-            add_init(cb_acc, cb_tmp);
-            tile_regs_acquire();
-            add_tiles(cb_acc, cb_tmp, 0, 0, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            cb_pop_front(cb_acc, 1);
-            cb_pop_front(cb_tmp, 1);
-            cb_reserve_back(cb_o, 1);
-            pack_tile(0, cb_o);
-            cb_push_back(cb_o, 1);
-            tile_regs_release();
+            mul_tiles_bcast_cols(cb_o, cb_alpha, d, 0, d);
         }
+        tile_regs_commit();
+        tile_regs_wait();
         cb_pop_front(cb_o, d_tiles);
         cb_pop_front(cb_alpha, 1);
+        cb_reserve_back(cb_acc, d_tiles);
+        for (uint32_t d = 0; d < d_tiles; ++d) {
+            pack_tile(d, cb_acc);
+        }
+        cb_push_back(cb_acc, d_tiles);
+        tile_regs_release();
+
+        matmul_init(cb_p, cb_v, 0);
+        tile_regs_acquire();
+        for (uint32_t d = 0; d < d_tiles; ++d) {
+            matmul_tiles(cb_p, cb_v, 0, d, d);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(cb_tmp, d_tiles);
+        for (uint32_t d = 0; d < d_tiles; ++d) {
+            pack_tile(d, cb_tmp);
+        }
+        cb_push_back(cb_tmp, d_tiles);
+        tile_regs_release();
+
+        cb_wait_front(cb_acc, d_tiles);
+        cb_wait_front(cb_tmp, d_tiles);
+        add_init(cb_acc, cb_tmp);
+        tile_regs_acquire();
+        for (uint32_t d = 0; d < d_tiles; ++d) {
+            add_tiles(cb_acc, cb_tmp, d, d, d);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_pop_front(cb_acc, d_tiles);
+        cb_pop_front(cb_tmp, d_tiles);
+        cb_reserve_back(cb_o, d_tiles);
+        for (uint32_t d = 0; d < d_tiles; ++d) {
+            pack_tile(d, cb_o);
+        }
+        cb_push_back(cb_o, d_tiles);
+        tile_regs_release();
     }
     cb_pop_front(cb_p, 1);
     cb_pop_front(cb_v, d_tiles);
@@ -365,6 +375,22 @@ static inline void run_ds_compute() {
     } else if constexpr (DS_MODE == 1u) {
         constexpr uint32_t d_tiles = get_compile_time_arg_val((DS_MODE - 1u) + 1u);
         uint32_t n_ring_blks = get_arg_val<uint32_t>(0);
+        uint32_t sync_l1_addr = get_arg_val<uint32_t>(1);
+        if (sync_l1_addr != 0u) {
+            volatile uint32_t* sp = reinterpret_cast<volatile uint32_t*>(sync_l1_addr);
+            uint32_t v;
+            while ((v = sp[0]) == 0u) {
+                asm volatile("fence" ::: "memory");
+            }
+            n_ring_blks = v - 1u;
+#if defined(TRISC_UNPACK)
+            sp[16] = 1u;
+#elif defined(TRISC_MATH)
+            sp[32] = 1u;
+#elif defined(TRISC_PACK)
+            sp[48] = 1u;
+#endif
+        }
 
         constexpr tt::CBIndex cb_q = tt::CBIndex::c_0;
         constexpr tt::CBIndex cb_k = tt::CBIndex::c_1;

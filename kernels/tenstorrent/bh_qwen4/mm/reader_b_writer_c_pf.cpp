@@ -29,7 +29,8 @@ void kernel_main() {
     uint32_t m_iters = get_arg_val<uint32_t>(24);
 
     constexpr uint32_t b_mode = get_compile_time_arg_val(0);
-    constexpr auto c_args = TensorAccessorArgs<1>();
+    constexpr uint32_t skip_c = get_compile_time_arg_val(1);
+    constexpr auto c_args = TensorAccessorArgs<2>();
     const auto c_acc = TensorAccessor(c_args, c_addr, 2048u);
 
     constexpr tt::CBIndex cb_in1 = tt::CBIndex::c_1;
@@ -105,20 +106,24 @@ void kernel_main() {
                     }
                 }
             }
-            if (active_m) {
-                cb_wait_front(cb_out, c_blk);
-                uint32_t l1_c = get_read_ptr(cb_out);
-                for (uint32_t hi = 0u; hi < cur_m; ++hi) {
-                    uint32_t c_row = (m0 + hi) * nt_total + n_start + n0;
-                    for (uint32_t wi = 0u; wi < cur_w; ++wi) {
-                        noc_async_write_page(c_row + wi, c_acc, l1_c);
-                        l1_c += 2048u;
+            if constexpr (skip_c == 0u) {
+                if (active_m) {
+                    cb_wait_front(cb_out, c_blk);
+                    uint32_t l1_c = get_read_ptr(cb_out);
+                    for (uint32_t hi = 0u; hi < cur_m; ++hi) {
+                        uint32_t c_row = (m0 + hi) * nt_total + n_start + n0;
+                        for (uint32_t wi = 0u; wi < cur_w; ++wi) {
+                            noc_async_write_page(c_row + wi, c_acc, l1_c);
+                            l1_c += 2048u;
+                        }
                     }
+                    noc_async_writes_flushed();
+                    cb_pop_front(cb_out, c_blk);
                 }
-                noc_async_writes_flushed();
-                cb_pop_front(cb_out, c_blk);
             }
         }
     }
-    noc_async_write_barrier();
+    if constexpr (skip_c == 0u) {
+        noc_async_write_barrier();
+    }
 }
