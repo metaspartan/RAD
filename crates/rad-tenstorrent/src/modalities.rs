@@ -237,7 +237,6 @@ unsafe impl Sync for NativeModalityOps {}
 
 #[cfg(unix)]
 extern "C" {
-    fn dlopen(filename: *const std::ffi::c_char, flags: i32) -> *mut std::ffi::c_void;
     fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
 }
 
@@ -248,48 +247,30 @@ static NATIVE_MODALITY_OPS: OnceLock<Option<NativeModalityOps>> = OnceLock::new(
 fn load_native_modality_ops() -> Option<&'static NativeModalityOps> {
     NATIVE_MODALITY_OPS
         .get_or_init(|| {
-            let mut candidates: Vec<String> = Vec::new();
-            if let Ok(p) = std::env::var("RAD_TT_OPS_LIB") {
-                if !p.trim().is_empty() {
-                    candidates.push(p);
-                }
+            let handle = crate::ops::open_native_tt_lib()?;
+            let sym = |name: &[u8]| -> Option<*mut std::ffi::c_void> {
+                let cs = std::ffi::CStr::from_bytes_with_nul(name).ok()?;
+                let ptr = unsafe { dlsym(handle, cs.as_ptr()) };
+                if ptr.is_null() { None } else { Some(ptr) }
+            };
+            unsafe {
+                Some(NativeModalityOps {
+                    dit_adaln_mrope_dev: sym(b"rad_tt_dit_adaln_mrope_dev\0").map(|p| std::mem::transmute(p)),
+                    mm_dit_attn_dev: sym(b"rad_tt_mm_dit_attn_dev\0").map(|p| std::mem::transmute(p)),
+                    tp2_ring_attn_dev: sym(b"rad_tt_tp2_ring_attn_dev\0").map(|p| std::mem::transmute(p)),
+                    vae_gn_silu_conv2d_dev: sym(b"rad_tt_vae_groupnorm_silu_conv2d_dev\0").map(|p| std::mem::transmute(p)),
+                    vae_upsample2d_dev: sym(b"rad_tt_vae_upsample2d_dev\0").map(|p| std::mem::transmute(p)),
+                    vae_conv3d_causal_dev: sym(b"rad_tt_vae_conv3d_causal_dev\0").map(|p| std::mem::transmute(p)),
+                    vae_upsample3d_dev: sym(b"rad_tt_vae_upsample3d_dev\0").map(|p| std::mem::transmute(p)),
+                    video_dit_3d_rope_attn_dev: sym(b"rad_tt_video_dit_3d_rope_attn_dev\0").map(|p| std::mem::transmute(p)),
+                    audio_snake_dev: sym(b"rad_tt_audio_snake_dev\0").map(|p| std::mem::transmute(p)),
+                    audio_conv1d_causal_dev: sym(b"rad_tt_audio_conv1d_causal_dev\0").map(|p| std::mem::transmute(p)),
+                    audio_conv_transpose1d_dev: sym(b"rad_tt_audio_conv_transpose1d_dev\0").map(|p| std::mem::transmute(p)),
+                    sparse_3d_dit_attn_dev: sym(b"rad_tt_3d_sparse_dit_attn_dev\0").map(|p| std::mem::transmute(p)),
+                    sdf_flexicubes_eval_dev: sym(b"rad_tt_3d_sdf_flexicubes_eval_dev\0").map(|p| std::mem::transmute(p)),
+                    decision_bidir_pool_logits_dev: sym(b"rad_tt_decision_bidir_pool_logits_dev\0").map(|p| std::mem::transmute(p)),
+                })
             }
-            candidates.push("kernels/tenstorrent/librad_tt_ops.so".to_string());
-            candidates.push("./librad_tt_ops.so".to_string());
-            candidates.push("librad_tt_ops.so".to_string());
-            for path in candidates {
-                let Ok(cpath) = std::ffi::CString::new(path) else {
-                    continue;
-                };
-                let handle = unsafe { dlopen(cpath.as_ptr(), 2) };
-                if handle.is_null() {
-                    continue;
-                }
-                let sym = |name: &[u8]| -> Option<*mut std::ffi::c_void> {
-                    let cs = std::ffi::CStr::from_bytes_with_nul(name).ok()?;
-                    let ptr = unsafe { dlsym(handle, cs.as_ptr()) };
-                    if ptr.is_null() { None } else { Some(ptr) }
-                };
-                return unsafe {
-                    Some(NativeModalityOps {
-                        dit_adaln_mrope_dev: sym(b"rad_tt_dit_adaln_mrope_dev\0").map(|p| std::mem::transmute(p)),
-                        mm_dit_attn_dev: sym(b"rad_tt_mm_dit_attn_dev\0").map(|p| std::mem::transmute(p)),
-                        tp2_ring_attn_dev: sym(b"rad_tt_tp2_ring_attn_dev\0").map(|p| std::mem::transmute(p)),
-                        vae_gn_silu_conv2d_dev: sym(b"rad_tt_vae_groupnorm_silu_conv2d_dev\0").map(|p| std::mem::transmute(p)),
-                        vae_upsample2d_dev: sym(b"rad_tt_vae_upsample2d_dev\0").map(|p| std::mem::transmute(p)),
-                        vae_conv3d_causal_dev: sym(b"rad_tt_vae_conv3d_causal_dev\0").map(|p| std::mem::transmute(p)),
-                        vae_upsample3d_dev: sym(b"rad_tt_vae_upsample3d_dev\0").map(|p| std::mem::transmute(p)),
-                        video_dit_3d_rope_attn_dev: sym(b"rad_tt_video_dit_3d_rope_attn_dev\0").map(|p| std::mem::transmute(p)),
-                        audio_snake_dev: sym(b"rad_tt_audio_snake_dev\0").map(|p| std::mem::transmute(p)),
-                        audio_conv1d_causal_dev: sym(b"rad_tt_audio_conv1d_causal_dev\0").map(|p| std::mem::transmute(p)),
-                        audio_conv_transpose1d_dev: sym(b"rad_tt_audio_conv_transpose1d_dev\0").map(|p| std::mem::transmute(p)),
-                        sparse_3d_dit_attn_dev: sym(b"rad_tt_3d_sparse_dit_attn_dev\0").map(|p| std::mem::transmute(p)),
-                        sdf_flexicubes_eval_dev: sym(b"rad_tt_3d_sdf_flexicubes_eval_dev\0").map(|p| std::mem::transmute(p)),
-                        decision_bidir_pool_logits_dev: sym(b"rad_tt_decision_bidir_pool_logits_dev\0").map(|p| std::mem::transmute(p)),
-                    })
-                };
-            }
-            None
         })
         .as_ref()
 }

@@ -7,17 +7,20 @@ struct BhCtrlHeaderLocal {
     uint32_t kv_len;
     uint32_t is_tree;
     uint32_t n_acc_prev;
-    uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
-    int32_t tok_ids[2048];
-    int32_t pos_ids[2048];
+    uint32_t ssm_in_slot;
+    uint32_t ssm_out_slot;
+    uint32_t ctrl_flags;
+    int32_t tok_ids[4096];
+    int32_t pos_ids[4096];
     int32_t parent[32];
     uint64_t anc_mask[32];
     int32_t prev_path[32];
+    uint32_t tail_pad[8];
 };
 
-static_assert(sizeof(BhCtrlHeaderLocal) == 16928u, "ctrl size mismatch");
+static constexpr uint32_t BH_SSM_RING_SLOTS_L = 33u;
+
+static_assert(sizeof(BhCtrlHeaderLocal) == 33344u, "ctrl size mismatch");
 
 static inline uint32_t tile_elem_off(uint32_t r, uint32_t c) {
     uint32_t face = ((r >> 4) << 1) | (c >> 4);
@@ -153,6 +156,12 @@ static inline void copy_row0_to_col0(const uint16_t* src, uint16_t* dst) {
     }
 }
 
+static inline void copy_col0_to_row(const uint16_t* src, uint16_t* dst, uint32_t dst_r) {
+    for (uint32_t c = 0; c < 32u; ++c) {
+        dst[tile_elem_off(dst_r, c)] = src[tile_elem_off(c, 0u)];
+    }
+}
+
 static inline void copy_col0_to_row0(const uint16_t* src, uint16_t* dst) {
     zero_tile(reinterpret_cast<uint32_t>(dst));
     for (uint32_t r = 0; r < 32u; ++r) {
@@ -278,6 +287,8 @@ static inline void run_gdn_reader() {
         uint32_t start_td = get_arg_val<uint32_t>(4);
         uint32_t num_td = get_arg_val<uint32_t>(5);
         uint32_t mt_rt = get_arg_val<uint32_t>(6);
+        uint32_t cs_tile_off = get_arg_val<uint32_t>(7);
+        uint32_t raw_tile_off = get_arg_val<uint32_t>(8);
 
         const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
         const auto s_raw = TensorAccessor(s_raw_args, raw_addr);
@@ -299,15 +310,20 @@ static inline void run_gdn_reader() {
         uint32_t l1_cur = get_write_ptr(cb_cur);
         uint32_t l1_state_out = get_write_ptr(cb_state_out);
 
-        if constexpr (TREE_MODE == 1u) {
+        if constexpr (TREE_MODE == 1u || TREE_MODE == 2u) {
             noc_async_read(s_ctrl.get_noc_addr(0u), l1_ctrl, 64u);
         } else {
-            noc_async_read_page(0, s_ctrl, l1_ctrl);
+            uint64_t ctrl_noc0 = s_ctrl.get_noc_addr(0u);
+            noc_async_read(ctrl_noc0, l1_ctrl, 64u);
+            noc_async_read(ctrl_noc0 + 32768u, l1_ctrl + 32768u, 192u);
         }
         noc_async_read_barrier();
+        invalidate_l1_cache();
         const BhCtrlHeaderLocal* hdr = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl);
         uint32_t m_tokens = hdr->m_tokens;
-        uint32_t is_tree = hdr->is_tree;
+        uint32_t pos0 = hdr->pos0;
+        uint32_t is_tree = (TREE_MODE == 2u) ? 0u : hdr->is_tree;
+        uint32_t save_cs = (TREE_MODE == 2u) ? 0u : (is_tree == 0u ? 1u : 0u);
         uint32_t max_tok = mt_rt << 5;
         if (m_tokens > max_tok) {
             m_tokens = max_tok;
@@ -346,7 +362,11 @@ static inline void run_gdn_reader() {
             uint32_t end_td = start_td + num_td;
             uint32_t ring_pos = 0u;
             for (uint32_t td = start_td; td < end_td; ++td) {
-                noc_async_read_page(td, s_cs, l1_state);
+                if (pos0 != 0u) {
+                    noc_async_read_page(cs_tile_off + td, s_cs, l1_state);
+                } else {
+                    zero_tile(l1_state);
+                }
                 cb_reserve_back(cb_cw, 4);
                 uint32_t l_cw = get_write_ptr(cb_cw);
                 for (uint32_t tap = 0u; tap < 4u; ++tap) {
@@ -378,7 +398,7 @@ static inline void run_gdn_reader() {
                     cb_reserve_back(cb_tap, cur_n);
                     uint32_t l_dst = get_write_ptr(cb_tap);
                     for (uint32_t i = 0u; i < cur_n; ++i) {
-                        noc_async_read_page((tm + i) * conv_tiles + td, s_raw, l_dst + (i << 11));
+                        noc_async_read_page(raw_tile_off + (tm + i) * conv_tiles + td, s_raw, l_dst + (i << 11));
                     }
                     noc_async_read_barrier();
                     for (uint32_t tap = 0u; tap < 3u; ++tap) {
@@ -399,23 +419,26 @@ static inline void run_gdn_reader() {
                     ring_pos = (ring_pos + cur_n) & 7u;
                     tm += cur_n;
                 }
-                noc_async_write_page(td, s_cs, l1_state_out);
-                noc_async_writes_flushed();
+                noc_async_write_page(cs_tile_off + td, s_cs, l1_state_out);
+                noc_async_write_barrier();
             }
-            noc_async_write_barrier();
             return;
         }
 
         uint32_t end_td = start_td + num_td;
         for (uint32_t td = start_td; td < end_td; ++td) {
-            noc_async_read_page(td, s_cs, l1_state);
+            if (pos0 != 0u) {
+                noc_async_read_page(cs_tile_off + td, s_cs, l1_state);
+            } else {
+                zero_tile(l1_state);
+            }
             cb_reserve_back(cb_cw, 4);
             uint32_t l_cw = get_write_ptr(cb_cw);
-            for (uint32_t tap = 0; tap < 4u; ++tap) {
+            for (uint32_t tap = 0u; tap < 4u; ++tap) {
                 noc_async_read_page(tap * conv_tiles + td, s_cw, l_cw + (tap << 11));
             }
             for (uint32_t tm = 0u; tm < mt_rt; ++tm) {
-                noc_async_read_page(tm * conv_tiles + td, s_raw, l1_cur + (tm << 11));
+                noc_async_read_page(raw_tile_off + tm * conv_tiles + td, s_raw, l1_cur + (tm << 11));
             }
             noc_async_read_barrier();
             cb_push_back(cb_cw, 4);
@@ -497,9 +520,11 @@ static inline void run_gdn_reader() {
                         }
                     }
                 }
+                const uint32_t f_tap = *reinterpret_cast<const volatile uint32_t*>(l_tap + (3u << 11) + 2044u);
+                asm volatile("addi zero, %0, 0" :: "r"(f_tap) : "memory");
                 cb_push_back(cb_tap, 4);
 
-                if (!is_tree && tm + 1u == mt_rt) {
+                if (save_cs != 0u && tm + 1u == mt_rt) {
                     zero_tile(l1_state_out);
                     uint16_t* so = reinterpret_cast<uint16_t*>(l1_state_out);
                     for (uint32_t tap = 0u; tap < 3u; ++tap) {
@@ -512,11 +537,14 @@ static inline void run_gdn_reader() {
                             copy_tile_row(cp, static_cast<uint32_t>(st) & 31u, so, tap);
                         }
                     }
-                    noc_async_write_page(td, s_cs, l1_state_out);
-                    noc_async_write_barrier();
+                    const uint32_t f_so = *reinterpret_cast<const volatile uint32_t*>(l1_state_out + 2044u);
+                    asm volatile("addi zero, %0, 0" :: "r"(f_so) : "memory");
+                    noc_async_write_page(cs_tile_off + td, s_cs, l1_state_out);
+                    noc_async_writes_flushed();
                 }
             }
         }
+        noc_async_write_barrier();
     } else if constexpr (STAGE == 1u) {
         constexpr auto s_ctrl_args = TensorAccessorArgs<(STAGE - 1u) + (TREE_MODE - TREE_MODE) + 2u>();
         constexpr auto s_qkv_args = TensorAccessorArgs<s_ctrl_args.next_compile_time_args_offset()>();
@@ -541,6 +569,9 @@ static inline void run_gdn_reader() {
         uint32_t ts_addr = get_arg_val<uint32_t>(9);
         uint32_t vh = get_arg_val<uint32_t>(10);
         uint32_t m_tokens_rt = get_arg_val<uint32_t>(11);
+        uint32_t ssm_tile_off = get_arg_val<uint32_t>(13);
+        uint32_t a_tile_off = get_arg_val<uint32_t>(14);
+        uint32_t ts_tile_off = get_arg_val<uint32_t>(15);
 
         const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
         const auto s_qkv = TensorAccessor(s_qkv_args, qkv_addr);
@@ -556,7 +587,7 @@ static inline void run_gdn_reader() {
         uint32_t kh = vh & 15u;
         uint32_t h_base = vh * 16u;
 
-        if constexpr (TREE_MODE != 1u) {
+        {
             constexpr tt::CBIndex cb_s_in = tt::CBIndex::c_0;
             constexpr tt::CBIndex cb_qk_raw = tt::CBIndex::c_1;
             constexpr tt::CBIndex cb_ab_raw = tt::CBIndex::c_2;
@@ -565,6 +596,7 @@ static inline void run_gdn_reader() {
             constexpr tt::CBIndex cb_ones = tt::CBIndex::c_7;
             constexpr tt::CBIndex cb_inv_d = tt::CBIndex::c_8;
             constexpr tt::CBIndex cb_masks = tt::CBIndex::c_9;
+            constexpr tt::CBIndex cb_gam = tt::CBIndex::c_10;
             constexpr tt::CBIndex cb_ctrl = tt::CBIndex::c_11;
             constexpr tt::CBIndex cb_cache = tt::CBIndex::c_12;
 
@@ -573,38 +605,71 @@ static inline void run_gdn_reader() {
             uint32_t l1_a_blk = l1_cache;
             uint32_t l1_b_blk = l1_cache + (1u << 11);
 
-            noc_async_read(s_ctrl.get_noc_addr(0u), l1_ctrl, 64u);
+            uint64_t ctrl_noc0 = s_ctrl.get_noc_addr(0u);
+            noc_async_read(ctrl_noc0, l1_ctrl, 64u);
+            if constexpr (TREE_MODE == 1u || TREE_MODE == 3u) {
+                noc_async_read(ctrl_noc0 + 32768u, l1_ctrl + 64u, 512u);
+            }
+            if constexpr (TREE_MODE == 1u || TREE_MODE == 2u || TREE_MODE == 3u) {
+                noc_async_read_page(0u, s_sa, l1_a_blk);
+                noc_async_read_page(0u, s_sdt, l1_b_blk);
+            }
             noc_async_read_barrier();
+            invalidate_l1_cache();
             const BhCtrlHeaderLocal* hdr = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl);
             uint32_t m_valid = hdr->m_tokens;
+            uint32_t pos0 = hdr->pos0;
+            uint32_t s_base = ssm_tile_off + h_base;
             if (m_valid > m_tokens_rt) {
                 m_valid = m_tokens_rt;
             }
+            uint16_t ssm_a_bf = 0u;
+            uint16_t ssm_dt_bf = 0u;
+            if constexpr (TREE_MODE == 1u || TREE_MODE == 2u || TREE_MODE == 3u) {
+                ssm_a_bf = reinterpret_cast<const uint16_t*>(l1_a_blk)[tile_elem_off(0u, vh)];
+                ssm_dt_bf = reinterpret_cast<const uint16_t*>(l1_b_blk)[tile_elem_off(0u, vh)];
+            }
 
             cb_reserve_back(cb_ones, 1);
-            fill_tile_bf16(get_write_ptr(cb_ones), 0x3F80u);
+            uint32_t l_ones = get_write_ptr(cb_ones);
+            fill_tile_bf16(l_ones, 0x3F80u);
+            const uint32_t f_on = *reinterpret_cast<const volatile uint32_t*>(l_ones + 2044u);
+            asm volatile("addi zero, %0, 0" :: "r"(f_on) : "memory");
             cb_push_back(cb_ones, 1);
             cb_reserve_back(cb_inv_d, 1);
-            fill_tile_bf16(get_write_ptr(cb_inv_d), 0x3C00u);
+            uint32_t l_invd = get_write_ptr(cb_inv_d);
+            fill_tile_bf16(l_invd, 0x3C00u);
+            const uint32_t f_id = *reinterpret_cast<const volatile uint32_t*>(l_invd + 2044u);
+            asm volatile("addi zero, %0, 0" :: "r"(f_id) : "memory");
             cb_push_back(cb_inv_d, 1);
 
             cb_reserve_back(cb_sn, 4);
+            cb_reserve_back(cb_masks, 10);
             uint32_t l_sn = get_write_ptr(cb_sn);
+            uint32_t l_mk = get_write_ptr(cb_masks);
             for (uint32_t d = 0u; d < 4u; ++d) {
                 noc_async_read_page(d, s_sn, l_sn + (d << 11));
             }
+            for (uint32_t m = 0u; m < 10u; ++m) {
+                noc_async_read_page(m, s_ts, l_mk + (m << 11));
+            }
             noc_async_read_barrier();
             cb_push_back(cb_sn, 4);
-
-            push_wy_static_masks(cb_masks, 10u);
+            cb_push_back(cb_masks, 10);
 
             for (uint32_t b0 = 0u; b0 < 16u; b0 += 4u) {
                 cb_reserve_back(cb_s_in, 4);
                 uint32_t l_si = get_write_ptr(cb_s_in);
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    noc_async_read_page(h_base + b0 + j, s_ss, l_si + (j << 11));
+                if (pos0 != 0u) {
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        noc_async_read_page(s_base + b0 + j, s_ss, l_si + (j << 11));
+                    }
+                    noc_async_read_barrier();
+                } else {
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        zero_tile(l_si + (j << 11));
+                    }
                 }
-                noc_async_read_barrier();
                 cb_push_back(cb_s_in, 4);
             }
 
@@ -614,273 +679,179 @@ static inline void run_gdn_reader() {
                 uint32_t qkv_base = tm * 256u;
                 uint32_t z_base = tm * 128u;
 
-                cb_reserve_back(cb_qk_raw, 4);
-                uint32_t lq = get_write_ptr(cb_qk_raw);
-                noc_async_read_page(tm, s_a, l1_a_blk);
-                noc_async_read_page(tm, s_b, l1_b_blk);
-                for (uint32_t d = 0u; d < 4u; ++d) {
-                    noc_async_read_page(qkv_base + kh * 4u + d, s_qkv, lq + (d << 11));
-                }
-                noc_async_read_barrier();
-                cb_push_back(cb_qk_raw, 4);
+                if constexpr (TREE_MODE == 3u) {
+                    constexpr auto s_cw_args = TensorAccessorArgs<(TREE_MODE - 3u) + s_ts_args.next_compile_time_args_offset()>();
+                    constexpr auto s_cs_args = TensorAccessorArgs<s_cw_args.next_compile_time_args_offset()>();
+                    uint32_t cw_addr = get_arg_val<uint32_t>(16);
+                    uint32_t cs_addr = get_arg_val<uint32_t>(17);
+                    uint32_t cs_tile_off = get_arg_val<uint32_t>(18);
+                    uint32_t raw_tile_off = get_arg_val<uint32_t>(19);
+                    const auto s_cw = TensorAccessor(s_cw_args, cw_addr);
+                    const auto s_cs = TensorAccessor(s_cs_args, cs_addr);
+                    constexpr tt::CBIndex cb_conv_tap = tt::CBIndex::c_4;
+                    constexpr tt::CBIndex cb_conv_cw = tt::CBIndex::c_13;
+                    constexpr tt::CBIndex cb_conv_scr = tt::CBIndex::c_14;
+                    constexpr tt::CBIndex cb_z_in = tt::CBIndex::c_23;
+                    uint32_t l1_cs_base = get_write_ptr(cb_conv_scr);
+                    uint32_t l1_raw_base = l1_cs_base + (12u << 11);
 
-                cb_reserve_back(cb_vz_raw, 4);
-                uint32_t lv = get_write_ptr(cb_vz_raw);
-                for (uint32_t d = 0u; d < 4u; ++d) {
-                    noc_async_read_page(qkv_base + 128u + vh * 4u + d, s_qkv, lv + (d << 11));
+                    cb_reserve_back(cb_z_in, 4);
+                    uint32_t lz = get_write_ptr(cb_z_in);
+                    cb_reserve_back(cb_conv_cw, 48);
+                    uint32_t l_cw_base = get_write_ptr(cb_conv_cw);
+                    noc_async_read_page(a_tile_off + tm, s_a, l1_a_blk);
+                    noc_async_read_page(tm, s_b, l1_b_blk);
+                    for (uint32_t d = 0u; d < 4u; ++d) {
+                        noc_async_read_page(z_base + vh * 4u + d, s_z, lz + (d << 11));
+                    }
+                    const int32_t* par_arr = reinterpret_cast<const int32_t*>(l1_ctrl + 96u);
+                    uint32_t tds[12];
+                    for (uint32_t d = 0u; d < 4u; ++d) {
+                        tds[d] = kh * 4u + d;
+                        tds[4u + d] = 64u + kh * 4u + d;
+                        tds[8u + d] = 128u + vh * 4u + d;
+                    }
+                    for (uint32_t ci = 0u; ci < 12u; ++ci) {
+                        uint32_t td = tds[ci];
+                        if (pos0 != 0u) {
+                            noc_async_read_page(cs_tile_off + td, s_cs, l1_cs_base + (ci << 11));
+                        }
+                        noc_async_read_page(raw_tile_off + td, s_qkv, l1_raw_base + (ci << 11));
+                        uint32_t l_cw = l_cw_base + (ci << 13);
+                        for (uint32_t tap = 0u; tap < 4u; ++tap) {
+                            noc_async_read_page(tap * 256u + td, s_cw, l_cw + (tap << 11));
+                        }
+                    }
+                    int32_t tab[32][4];
+                    for (uint32_t r = 0u; r < m_valid; ++r) {
+                        int32_t cur_nid = static_cast<int32_t>(r);
+                        for (uint32_t back = 0u; back < 4u; ++back) {
+                            tab[r][3u - back] = cur_nid;
+                            cur_nid = (cur_nid >= 0) ? par_arr[cur_nid] : (cur_nid - 1);
+                        }
+                    }
+                    noc_async_read_barrier();
+                    cb_push_back(cb_z_in, 4);
+                    cb_push_back(cb_conv_cw, 48);
+
+                    for (uint32_t ci = 0u; ci < 12u; ++ci) {
+                        const uint16_t* sp = reinterpret_cast<const uint16_t*>(l1_cs_base + (ci << 11));
+                        const uint16_t* cp = reinterpret_cast<const uint16_t*>(l1_raw_base + (ci << 11));
+                        cb_reserve_back(cb_conv_tap, 4);
+                        uint32_t l_tap = get_write_ptr(cb_conv_tap);
+                        if (ci < 2u) {
+                            for (uint32_t tap = 0u; tap < 4u; ++tap) {
+                                zero_tile(l_tap + (tap << 11));
+                            }
+                        }
+                        for (uint32_t r = 0u; r < m_valid; ++r) {
+                            for (uint32_t tap = 0u; tap < 4u; ++tap) {
+                                uint16_t* dp = reinterpret_cast<uint16_t*>(l_tap + (tap << 11));
+                                int32_t nid = tab[r][tap];
+                                if (nid >= 0) {
+                                    copy_tile_row(cp, static_cast<uint32_t>(nid), dp, r);
+                                } else {
+                                    int32_t hs = 3 + nid;
+                                    if (pos0 != 0u && hs >= 0 && hs < 3) {
+                                        copy_tile_row(sp, static_cast<uint32_t>(hs), dp, r);
+                                    } else {
+                                        zero_tile_row(dp, r);
+                                    }
+                                }
+                            }
+                        }
+                        const uint32_t f_tp = *reinterpret_cast<const volatile uint32_t*>(l_tap + (3u << 11) + 2044u);
+                        asm volatile("addi zero, %0, 0" :: "r"(f_tp) : "memory");
+                        cb_push_back(cb_conv_tap, 4);
+                    }
+                } else {
+                    cb_reserve_back(cb_qk_raw, 8);
+                    cb_reserve_back(cb_vz_raw, 8);
+                    uint32_t lq = get_write_ptr(cb_qk_raw);
+                    uint32_t lk = lq + (4u << 11);
+                    uint32_t lv = get_write_ptr(cb_vz_raw);
+                    uint32_t lz = lv + (4u << 11);
+                    noc_async_read_page(a_tile_off + tm, s_a, l1_a_blk);
+                    noc_async_read_page(tm, s_b, l1_b_blk);
+                    for (uint32_t d = 0u; d < 4u; ++d) {
+                        noc_async_read_page(qkv_base + kh * 4u + d, s_qkv, lq + (d << 11));
+                        noc_async_read_page(qkv_base + 64u + kh * 4u + d, s_qkv, lk + (d << 11));
+                        noc_async_read_page(qkv_base + 128u + vh * 4u + d, s_qkv, lv + (d << 11));
+                        noc_async_read_page(z_base + vh * 4u + d, s_z, lz + (d << 11));
+                    }
+                    noc_async_read_barrier();
+                    cb_push_back(cb_qk_raw, 8);
+                    cb_push_back(cb_vz_raw, 8);
                 }
-                noc_async_read_barrier();
-                cb_push_back(cb_vz_raw, 4);
 
                 uint32_t valid_rows = (m_valid > t_start) ? ((m_valid - t_start > 32u) ? 32u : (m_valid - t_start)) : 0u;
-                cb_reserve_back(cb_ab_raw, 2);
-                uint32_t l_abr = get_write_ptr(cb_ab_raw);
-                zero_tile(l_abr);
-                zero_tile(l_abr + 2048u);
-                const uint16_t* ap = reinterpret_cast<const uint16_t*>(l1_a_blk);
-                const uint16_t* bp = reinterpret_cast<const uint16_t*>(l1_b_blk);
-                uint16_t* dst_g = reinterpret_cast<uint16_t*>(l_abr);
-                uint16_t* dst_b = reinterpret_cast<uint16_t*>(l_abr + 2048u);
-                for (uint32_t r = 0u; r < valid_rows; ++r) {
-                    uint32_t src_off = tile_elem_off(r, vh);
-                    uint32_t dst_off = tile_elem_off(r, 0u);
-                    dst_g[dst_off] = ap[src_off];
-                    dst_b[dst_off] = bp[src_off];
-                }
-                cb_push_back(cb_ab_raw, 2);
+                if constexpr (TREE_MODE == 1u || TREE_MODE == 2u || TREE_MODE == 3u) {
+                    cb_reserve_back(cb_ab_raw, 4);
+                    uint32_t l_abr = get_write_ptr(cb_ab_raw);
+                    zero_tile(l_abr);
+                    fill_tile_bf16(l_abr + (1u << 11), 0xC1A0u);
+                    zero_tile(l_abr + (2u << 11));
+                    zero_tile(l_abr + (3u << 11));
+                    const uint16_t* ap = reinterpret_cast<const uint16_t*>(l1_a_blk);
+                    const uint16_t* bp = reinterpret_cast<const uint16_t*>(l1_b_blk);
+                    uint16_t* dst_a = reinterpret_cast<uint16_t*>(l_abr);
+                    uint16_t* dst_b = reinterpret_cast<uint16_t*>(l_abr + (1u << 11));
+                    uint16_t* dst_sa = reinterpret_cast<uint16_t*>(l_abr + (2u << 11));
+                    uint16_t* dst_sdt = reinterpret_cast<uint16_t*>(l_abr + (3u << 11));
+                    for (uint32_t r = 0u; r < valid_rows; ++r) {
+                        uint32_t src_off = tile_elem_off(r, vh);
+                        uint32_t dst_off = tile_elem_off(r, 0u);
+                        dst_a[dst_off] = ap[src_off];
+                        dst_b[dst_off] = bp[src_off];
+                        dst_sa[dst_off] = ssm_a_bf;
+                        dst_sdt[dst_off] = ssm_dt_bf;
+                    }
+                    const uint32_t f_ab = *reinterpret_cast<const volatile uint32_t*>(l_abr + (3u << 11) + 2044u);
+                    asm volatile("addi zero, %0, 0" :: "r"(f_ab) : "memory");
+                    cb_push_back(cb_ab_raw, 4);
 
-                cb_reserve_back(cb_qk_raw, 4);
-                uint32_t lk = get_write_ptr(cb_qk_raw);
-                for (uint32_t d = 0u; d < 4u; ++d) {
-                    noc_async_read_page(qkv_base + 64u + kh * 4u + d, s_qkv, lk + (d << 11));
+                    if constexpr (TREE_MODE == 1u || TREE_MODE == 3u) {
+                        const uint64_t* anc_arr = reinterpret_cast<const uint64_t*>(l1_ctrl + 224u);
+                        cb_reserve_back(cb_gam, 2);
+                        uint32_t l_gm = get_write_ptr(cb_gam);
+                        zero_tile(l_gm);
+                        zero_tile(l_gm + 2048u);
+                        uint16_t* a_tril = reinterpret_cast<uint16_t*>(l_gm);
+                        uint16_t* a_stril = reinterpret_cast<uint16_t*>(l_gm + 2048u);
+                        for (uint32_t i = 0u; i < valid_rows; ++i) {
+                            uint64_t am = anc_arr[i];
+                            a_tril[tile_elem_off(i, i)] = 0x3F80u;
+                            for (uint32_t j = 0u; j < i; ++j) {
+                                if ((am >> j) & 1ULL) {
+                                    uint32_t off = tile_elem_off(i, j);
+                                    a_tril[off] = 0x3F80u;
+                                    a_stril[off] = 0x3F80u;
+                                }
+                            }
+                        }
+                        const uint32_t f_gm = *reinterpret_cast<const volatile uint32_t*>(l_gm + 4092u);
+                        asm volatile("addi zero, %0, 0" :: "r"(f_gm) : "memory");
+                        cb_push_back(cb_gam, 2);
+                    }
+                } else {
+                    cb_reserve_back(cb_ab_raw, 2);
+                    uint32_t l_abr = get_write_ptr(cb_ab_raw);
+                    zero_tile(l_abr);
+                    zero_tile(l_abr + 2048u);
+                    const uint16_t* ap = reinterpret_cast<const uint16_t*>(l1_a_blk);
+                    const uint16_t* bp = reinterpret_cast<const uint16_t*>(l1_b_blk);
+                    uint16_t* dst_g = reinterpret_cast<uint16_t*>(l_abr);
+                    uint16_t* dst_b = reinterpret_cast<uint16_t*>(l_abr + 2048u);
+                    for (uint32_t r = 0u; r < valid_rows; ++r) {
+                        uint32_t src_off = tile_elem_off(r, vh);
+                        uint32_t dst_off = tile_elem_off(r, 0u);
+                        dst_g[dst_off] = ap[src_off];
+                        dst_b[dst_off] = bp[src_off];
+                    }
+                    cb_push_back(cb_ab_raw, 2);
                 }
-                noc_async_read_barrier();
-                cb_push_back(cb_qk_raw, 4);
-
-                cb_reserve_back(cb_vz_raw, 4);
-                uint32_t lz = get_write_ptr(cb_vz_raw);
-                for (uint32_t d = 0u; d < 4u; ++d) {
-                    noc_async_read_page(z_base + vh * 4u + d, s_z, lz + (d << 11));
-                }
-                noc_async_read_barrier();
-                cb_push_back(cb_vz_raw, 4);
             }
             return;
-        }
-
-        constexpr tt::CBIndex cb_s_in = tt::CBIndex::c_0;
-        constexpr tt::CBIndex cb_qk_row = tt::CBIndex::c_1;
-        constexpr tt::CBIndex cb_v_col = tt::CBIndex::c_3;
-        constexpr tt::CBIndex cb_z_row = tt::CBIndex::c_4;
-        constexpr tt::CBIndex cb_gb = tt::CBIndex::c_5;
-        constexpr tt::CBIndex cb_sn = tt::CBIndex::c_6;
-        constexpr tt::CBIndex cb_ones = tt::CBIndex::c_7;
-        constexpr tt::CBIndex cb_inv_d = tt::CBIndex::c_8;
-        constexpr tt::CBIndex cb_q_col = tt::CBIndex::c_9;
-        constexpr tt::CBIndex cb_k_col = tt::CBIndex::c_10;
-        constexpr tt::CBIndex cb_ctrl = tt::CBIndex::c_11;
-        constexpr tt::CBIndex cb_cache = tt::CBIndex::c_12;
-        constexpr tt::CBIndex cb_s_prev = tt::CBIndex::c_13;
-        constexpr tt::CBIndex cb_fb = tt::CBIndex::c_17;
-        constexpr tt::CBIndex cb_ack = tt::CBIndex::c_19;
-
-        uint32_t l1_ctrl = get_write_ptr(cb_ctrl);
-        uint32_t l1_cache = get_write_ptr(cb_cache);
-        uint32_t l1_a_blk = l1_cache;
-        uint32_t l1_b_blk = l1_cache + (1u << 11);
-        uint32_t l1_tmp4 = l1_cache + (2u << 11);
-
-        noc_async_read_page(0, s_ctrl, l1_ctrl);
-        noc_async_read_page(0, s_sa, l1_tmp4);
-        noc_async_read_page(0, s_sdt, l1_tmp4 + 2048u);
-        noc_async_read_barrier();
-        const BhCtrlHeaderLocal* hdr = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl);
-        uint32_t m_valid = hdr->m_tokens;
-        if (m_valid > m_tokens_rt) {
-            m_valid = m_tokens_rt;
-        }
-        float ssm_a_vh = bf16_to_f32(reinterpret_cast<const uint16_t*>(l1_tmp4)[tile_elem_off(0u, vh)]);
-        float ssm_dt_vh = bf16_to_f32(reinterpret_cast<const uint16_t*>(l1_tmp4 + 2048u)[tile_elem_off(0u, vh)]);
-
-        cb_reserve_back(cb_ones, 1);
-        fill_tile_bf16(get_write_ptr(cb_ones), 0x3F80u);
-        cb_push_back(cb_ones, 1);
-        cb_reserve_back(cb_inv_d, 1);
-        fill_tile_bf16(get_write_ptr(cb_inv_d), 0x3C00u);
-        cb_push_back(cb_inv_d, 1);
-
-        cb_reserve_back(cb_sn, 4);
-        uint32_t l_sn = get_write_ptr(cb_sn);
-        for (uint32_t d = 0; d < 4u; ++d) {
-            noc_async_read_page(d, s_sn, l_sn + (d << 11));
-        }
-        noc_async_read_barrier();
-        cb_push_back(cb_sn, 4);
-
-        uint32_t cached_tm = 0xFFFFFFFFu;
-        for (uint32_t t = 0; t < m_tokens_rt; ++t) {
-            uint32_t tm = t >> 5;
-            uint32_t r = t & 31u;
-            uint32_t qkv_base = tm * 256u;
-            uint32_t z_base = tm * 128u;
-            if (tm != cached_tm) {
-                cached_tm = tm;
-                noc_async_read_page(tm, s_a, l1_a_blk);
-                noc_async_read_page(tm, s_b, l1_b_blk);
-                noc_async_read_barrier();
-            }
-
-            for (uint32_t d = 0; d < 4u; ++d) {
-                noc_async_read_page(qkv_base + kh * 4u + d, s_qkv, l1_tmp4 + (d << 11));
-            }
-            noc_async_read_barrier();
-            cb_reserve_back(cb_qk_row, 4);
-            uint32_t l_qr = get_write_ptr(cb_qk_row);
-            for (uint32_t d = 0; d < 4u; ++d) {
-                pack_row_to_row0(
-                    reinterpret_cast<const uint16_t*>(l1_tmp4 + (d << 11)),
-                    r,
-                    reinterpret_cast<uint16_t*>(l_qr + (d << 11)));
-            }
-            cb_push_back(cb_qk_row, 4);
-
-            cb_wait_front(cb_fb, 4);
-            cb_reserve_back(cb_q_col, 4);
-            uint32_t l_qfb = get_read_ptr(cb_fb);
-            uint32_t l_qc = get_write_ptr(cb_q_col);
-            for (uint32_t d = 0; d < 4u; ++d) {
-                copy_row0_to_col0(
-                    reinterpret_cast<const uint16_t*>(l_qfb + (d << 11)),
-                    reinterpret_cast<uint16_t*>(l_qc + (d << 11)));
-            }
-            cb_pop_front(cb_fb, 4);
-            cb_push_back(cb_q_col, 4);
-
-            for (uint32_t d = 0; d < 4u; ++d) {
-                noc_async_read_page(qkv_base + 64u + kh * 4u + d, s_qkv, l1_tmp4 + (d << 11));
-            }
-            noc_async_read_barrier();
-            cb_reserve_back(cb_qk_row, 4);
-            uint32_t l_kr = get_write_ptr(cb_qk_row);
-            for (uint32_t d = 0; d < 4u; ++d) {
-                pack_row_to_row0(
-                    reinterpret_cast<const uint16_t*>(l1_tmp4 + (d << 11)),
-                    r,
-                    reinterpret_cast<uint16_t*>(l_kr + (d << 11)));
-            }
-            cb_push_back(cb_qk_row, 4);
-
-            cb_wait_front(cb_fb, 4);
-            cb_reserve_back(cb_k_col, 4);
-            uint32_t l_kfb = get_read_ptr(cb_fb);
-            uint32_t l_kc = get_write_ptr(cb_k_col);
-            for (uint32_t d = 0; d < 4u; ++d) {
-                copy_row0_to_col0(
-                    reinterpret_cast<const uint16_t*>(l_kfb + (d << 11)),
-                    reinterpret_cast<uint16_t*>(l_kc + (d << 11)));
-            }
-            cb_pop_front(cb_fb, 4);
-            cb_push_back(cb_k_col, 4);
-
-            for (uint32_t d = 0; d < 4u; ++d) {
-                noc_async_read_page(qkv_base + 128u + vh * 4u + d, s_qkv, l1_tmp4 + (d << 11));
-            }
-            noc_async_read_barrier();
-            cb_reserve_back(cb_v_col, 4);
-            uint32_t l_vc = get_write_ptr(cb_v_col);
-            for (uint32_t d = 0; d < 4u; ++d) {
-                pack_row_to_col0(
-                    reinterpret_cast<const uint16_t*>(l1_tmp4 + (d << 11)),
-                    r,
-                    reinterpret_cast<uint16_t*>(l_vc + (d << 11)));
-            }
-            cb_push_back(cb_v_col, 4);
-
-            for (uint32_t d = 0; d < 4u; ++d) {
-                noc_async_read_page(z_base + vh * 4u + d, s_z, l1_tmp4 + (d << 11));
-            }
-            noc_async_read_barrier();
-            cb_reserve_back(cb_z_row, 4);
-            uint32_t l_zr = get_write_ptr(cb_z_row);
-            for (uint32_t d = 0; d < 4u; ++d) {
-                pack_row_to_row0(
-                    reinterpret_cast<const uint16_t*>(l1_tmp4 + (d << 11)),
-                    r,
-                    reinterpret_cast<uint16_t*>(l_zr + (d << 11)));
-            }
-            cb_push_back(cb_z_row, 4);
-
-            uint16_t g_bf16 = 0x3F80u;
-            uint16_t bet_bf16 = 0x0000u;
-            if (t < m_valid) {
-                float a_val = bf16_to_f32(reinterpret_cast<const uint16_t*>(l1_a_blk)[tile_elem_off(r, vh)]);
-                float b_val = bf16_to_f32(reinterpret_cast<const uint16_t*>(l1_b_blk)[tile_elem_off(r, vh)]);
-                float g = fast_exp_f32(ssm_a_vh * fast_softplus_f32(a_val + ssm_dt_vh));
-                float bet = fast_sigmoid_f32(b_val);
-                g_bf16 = f32_to_bf16(g);
-                bet_bf16 = f32_to_bf16(bet);
-            }
-            cb_reserve_back(cb_gb, 2);
-            uint32_t l_gb = get_write_ptr(cb_gb);
-            fill_tile_bf16(l_gb, g_bf16);
-            fill_tile_bf16(l_gb + 2048u, bet_bf16);
-            cb_push_back(cb_gb, 2);
-
-            if (t > 0u) {
-                cb_wait_front(cb_ack, 1);
-                cb_pop_front(cb_ack, 1);
-                cb_wait_front(cb_s_prev, 16);
-            }
-            int32_t par = (t < m_valid) ? hdr->parent[t] : static_cast<int32_t>(t) - 1;
-            if (t == 0u || par < 0) {
-                for (uint32_t i = 0; i < 16u; ++i) {
-                    cb_reserve_back(cb_s_in, 1);
-                    noc_async_read_page(h_base + i, s_ss, get_write_ptr(cb_s_in));
-                    noc_async_read_barrier();
-                    cb_push_back(cb_s_in, 1);
-                }
-            } else if (static_cast<uint32_t>(par) == t - 1u) {
-                uint32_t l_sprev = get_read_ptr(cb_s_prev);
-                for (uint32_t i = 0; i < 16u; ++i) {
-                    cb_reserve_back(cb_s_in, 1);
-                    const uint32_t* s32 = reinterpret_cast<const uint32_t*>(l_sprev + (i << 11));
-                    uint32_t* d32 = reinterpret_cast<uint32_t*>(get_write_ptr(cb_s_in));
-                    for (uint32_t k = 0; k < 512u; ++k) {
-                        d32[k] = s32[k];
-                    }
-                    cb_push_back(cb_s_in, 1);
-                }
-            } else {
-                uint32_t ts_base = (static_cast<uint32_t>(par) * 32u + vh) * 16u;
-                for (uint32_t i = 0; i < 16u; ++i) {
-                    cb_reserve_back(cb_s_in, 1);
-                    noc_async_read_page(ts_base + i, s_ts, get_write_ptr(cb_s_in));
-                    noc_async_read_barrier();
-                    cb_push_back(cb_s_in, 1);
-                }
-            }
-            if (t > 0u) {
-                cb_pop_front(cb_s_prev, 16);
-            }
-
-            cb_wait_front(cb_fb, 4);
-            cb_reserve_back(cb_qk_row, 4);
-            uint32_t l_yfb = get_read_ptr(cb_fb);
-            uint32_t l_yr = get_write_ptr(cb_qk_row);
-            for (uint32_t d = 0; d < 4u; ++d) {
-                copy_col0_to_row0(
-                    reinterpret_cast<const uint16_t*>(l_yfb + (d << 11)),
-                    reinterpret_cast<uint16_t*>(l_yr + (d << 11)));
-            }
-            cb_pop_front(cb_fb, 4);
-            cb_push_back(cb_qk_row, 4);
-        }
-
-        if (m_tokens_rt > 0u) {
-            cb_wait_front(cb_ack, 1);
-            cb_pop_front(cb_ack, 1);
-            cb_wait_front(cb_s_prev, 16);
-            cb_pop_front(cb_s_prev, 16);
         }
     } else if constexpr (STAGE == 2u) {
         constexpr uint32_t conv_tiles = 256u;
@@ -906,6 +877,10 @@ static inline void run_gdn_reader() {
         uint32_t vh = get_arg_val<uint32_t>(9);
         uint32_t start_td = get_arg_val<uint32_t>(10);
         uint32_t num_td = get_arg_val<uint32_t>(11);
+        uint32_t cs_tile_off = get_arg_val<uint32_t>(13);
+        uint32_t raw_tile_off = get_arg_val<uint32_t>(14);
+        uint32_t ssm_tile_off = get_arg_val<uint32_t>(15);
+        uint32_t a_tile_off = get_arg_val<uint32_t>(16);
 
         const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
         const auto s_raw = TensorAccessor(s_raw_args, raw_addr);
@@ -942,7 +917,7 @@ static inline void run_gdn_reader() {
         noc_async_read_page(0, s_ctrl, l1_ctrl);
         noc_async_read_page(0, s_sa, l1_tmp4);
         noc_async_read_page(0, s_sdt, l1_tmp4 + 2048u);
-        noc_async_read_page(0, s_a, l1_a_blk);
+        noc_async_read_page(a_tile_off, s_a, l1_a_blk);
         noc_async_read_page(0, s_b, l1_b_blk);
         noc_async_read_barrier();
 
@@ -951,6 +926,8 @@ static inline void run_gdn_reader() {
 
         const BhCtrlHeaderLocal* hdr = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl);
         uint32_t n_acc = hdr->n_acc_prev;
+        uint32_t pos0 = hdr->pos0;
+        uint32_t s_base_c = ssm_tile_off + h_base;
         if (n_acc > 32u) {
             n_acc = 32u;
         }
@@ -958,8 +935,12 @@ static inline void run_gdn_reader() {
         if (n_acc > 0u) {
             uint32_t end_td = start_td + num_td;
             for (uint32_t td = start_td; td < end_td && td < conv_tiles; ++td) {
-                noc_async_read_page(td, s_cs, l1_cs_old);
-                noc_async_read_page(td, s_raw, l1_raw_tile);
+                if (pos0 != 0u) {
+                    noc_async_read_page(cs_tile_off + td, s_cs, l1_cs_old);
+                } else {
+                    zero_tile(l1_cs_old);
+                }
+                noc_async_read_page(raw_tile_off + td, s_raw, l1_raw_tile);
                 noc_async_read_barrier();
                 zero_tile(l1_cs_new);
                 const uint16_t* sp = reinterpret_cast<const uint16_t*>(l1_cs_old);
@@ -973,7 +954,7 @@ static inline void run_gdn_reader() {
                         copy_tile_row(rp, static_cast<uint32_t>(hdr->prev_path[idx]) & 31u, dp, tap);
                     }
                 }
-                noc_async_write_page(td, s_cs, l1_cs_new);
+                noc_async_write_page(cs_tile_off + td, s_cs, l1_cs_new);
                 noc_async_write_barrier();
             }
         }
@@ -986,10 +967,16 @@ static inline void run_gdn_reader() {
         for (uint32_t b0 = 0u; b0 < 16u; b0 += 4u) {
             cb_reserve_back(cb_s_in, 4);
             uint32_t l_si = get_write_ptr(cb_s_in);
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                noc_async_read_page(h_base + b0 + j, s_ss, l_si + (j << 11));
+            if (pos0 != 0u) {
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    noc_async_read_page(s_base_c + b0 + j, s_ss, l_si + (j << 11));
+                }
+                noc_async_read_barrier();
+            } else {
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    zero_tile(l_si + (j << 11));
+                }
             }
-            noc_async_read_barrier();
             cb_push_back(cb_s_in, 4);
         }
 
@@ -1070,7 +1057,8 @@ static inline void run_gdn_reader() {
         uint32_t b_addr = get_arg_val<uint32_t>(1);
         uint32_t sa_addr = get_arg_val<uint32_t>(2);
         uint32_t sdt_addr = get_arg_val<uint32_t>(3);
-        uint32_t tm = get_arg_val<uint32_t>(4);
+        uint32_t tm_start = get_arg_val<uint32_t>(4);
+        uint32_t tm_cnt = get_arg_val<uint32_t>(5);
         const auto s_a = TensorAccessor(s_a_args, a_addr);
         const auto s_b = TensorAccessor(s_b_args, b_addr);
         const auto s_sa = TensorAccessor(s_sa_args, sa_addr);
@@ -1079,19 +1067,501 @@ static inline void run_gdn_reader() {
         constexpr tt::CBIndex cb_b = tt::CBIndex::c_1;
         constexpr tt::CBIndex cb_sa = tt::CBIndex::c_2;
         constexpr tt::CBIndex cb_sdt = tt::CBIndex::c_3;
-        cb_reserve_back(cb_a, 1);
-        cb_reserve_back(cb_b, 1);
         cb_reserve_back(cb_sa, 1);
         cb_reserve_back(cb_sdt, 1);
-        noc_async_read_page(tm, s_a, get_write_ptr(cb_a));
-        noc_async_read_page(tm, s_b, get_write_ptr(cb_b));
         noc_async_read_page(0u, s_sa, get_write_ptr(cb_sa));
         noc_async_read_page(0u, s_sdt, get_write_ptr(cb_sdt));
         noc_async_read_barrier();
-        cb_push_back(cb_a, 1);
-        cb_push_back(cb_b, 1);
         cb_push_back(cb_sa, 1);
         cb_push_back(cb_sdt, 1);
+        for (uint32_t i = 0u; i < tm_cnt; ++i) {
+            uint32_t tm = tm_start + i;
+            cb_reserve_back(cb_a, 1);
+            cb_reserve_back(cb_b, 1);
+            noc_async_read_page(tm, s_a, get_write_ptr(cb_a));
+            noc_async_read_page(tm, s_b, get_write_ptr(cb_b));
+            noc_async_read_barrier();
+            cb_push_back(cb_a, 1);
+            cb_push_back(cb_b, 1);
+        }
+    } else if constexpr (STAGE == 4u) {
+        constexpr auto s_ctrl_args = TensorAccessorArgs<(STAGE - 4u) + 1u>();
+        constexpr auto s_raw_args = TensorAccessorArgs<s_ctrl_args.next_compile_time_args_offset()>();
+        constexpr auto s_cs_args = TensorAccessorArgs<s_raw_args.next_compile_time_args_offset()>();
+
+        uint32_t ctrl_addr = get_arg_val<uint32_t>(0);
+        uint32_t raw_addr = get_arg_val<uint32_t>(1);
+        uint32_t cs_addr = get_arg_val<uint32_t>(2);
+        uint32_t start_tile = get_arg_val<uint32_t>(3);
+        uint32_t num_tiles = get_arg_val<uint32_t>(4);
+
+        const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
+        const auto s_raw = TensorAccessor(s_raw_args, raw_addr);
+        const auto s_cs = TensorAccessor(s_cs_args, cs_addr);
+
+        uint32_t l1_ctrl = get_write_ptr(tt::CBIndex::c_0);
+        uint32_t l1_cs_old = get_write_ptr(tt::CBIndex::c_1);
+        uint32_t l1_raw = get_write_ptr(tt::CBIndex::c_2);
+        uint32_t l1_cs_new = get_write_ptr(tt::CBIndex::c_3);
+
+        uint64_t ctrl_noc0 = s_ctrl.get_noc_addr(0u);
+        noc_async_read(ctrl_noc0, l1_ctrl, 64u);
+        noc_async_read(ctrl_noc0 + 33152u, l1_ctrl + 33152u, 160u);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        const BhCtrlHeaderLocal* hdr = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl);
+        uint32_t n_acc = hdr->n_acc_prev;
+        if (n_acc == 0u) {
+            return;
+        }
+        if (n_acc > 32u) {
+            n_acc = 32u;
+        }
+        uint32_t pos0 = hdr->pos0;
+        uint32_t end_tile = start_tile + num_tiles;
+        constexpr uint32_t kB = 8u;
+        for (uint32_t t0 = start_tile; t0 < end_tile; t0 += kB) {
+            uint32_t cur = end_tile - t0;
+            if (cur > kB) {
+                cur = kB;
+            }
+            for (uint32_t i = 0u; i < cur; ++i) {
+                if (pos0 != 0u && n_acc < 3u) {
+                    noc_async_read_page(t0 + i, s_cs, l1_cs_old + (i << 11));
+                }
+                noc_async_read_page(t0 + i, s_raw, l1_raw + (i << 11));
+            }
+            noc_async_read_barrier();
+            for (uint32_t i = 0u; i < cur; ++i) {
+                uint32_t dst_addr = l1_cs_new + (i << 11);
+                zero_tile(dst_addr);
+                const uint16_t* sp = reinterpret_cast<const uint16_t*>(l1_cs_old + (i << 11));
+                const uint16_t* rp = reinterpret_cast<const uint16_t*>(l1_raw + (i << 11));
+                uint16_t* dp = reinterpret_cast<uint16_t*>(dst_addr);
+                for (uint32_t tap = 0u; tap < 3u; ++tap) {
+                    int32_t idx = static_cast<int32_t>(n_acc) - 3 + static_cast<int32_t>(tap);
+                    if (idx < 0) {
+                        if (pos0 != 0u) {
+                            copy_tile_row(sp, static_cast<uint32_t>(idx + 3), dp, tap);
+                        }
+                    } else {
+                        copy_tile_row(rp, static_cast<uint32_t>(hdr->prev_path[idx]) & 31u, dp, tap);
+                    }
+                }
+                const uint32_t f_cs = *reinterpret_cast<const volatile uint32_t*>(dst_addr + 2044u);
+                asm volatile("addi zero, %0, 0" :: "r"(f_cs) : "memory");
+                noc_async_write_page(t0 + i, s_cs, dst_addr);
+            }
+            noc_async_writes_flushed();
+        }
+        noc_async_write_barrier();
+    } else if constexpr (STAGE == 5u) {
+        constexpr auto s_ctrl_args = TensorAccessorArgs<(STAGE - 5u) + 1u>();
+        constexpr auto s_ss_args = TensorAccessorArgs<s_ctrl_args.next_compile_time_args_offset()>();
+        constexpr auto s_uk_args = TensorAccessorArgs<s_ss_args.next_compile_time_args_offset()>();
+        constexpr auto s_a_args = TensorAccessorArgs<s_uk_args.next_compile_time_args_offset()>();
+        constexpr auto s_adt_args = TensorAccessorArgs<s_a_args.next_compile_time_args_offset()>();
+
+        uint32_t ctrl_addr = get_arg_val<uint32_t>(0);
+        uint32_t ss_addr = get_arg_val<uint32_t>(1);
+        uint32_t uk_addr = get_arg_val<uint32_t>(2);
+        uint32_t a_addr = get_arg_val<uint32_t>(3);
+        uint32_t adt_addr = get_arg_val<uint32_t>(4);
+        uint32_t start_head = get_arg_val<uint32_t>(5);
+        uint32_t num_heads = get_arg_val<uint32_t>(6);
+
+        const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
+        const auto s_ss = TensorAccessor(s_ss_args, ss_addr);
+        const auto s_uk = TensorAccessor(s_uk_args, uk_addr);
+        const auto s_a = TensorAccessor(s_a_args, a_addr);
+        const auto s_adt = TensorAccessor(s_adt_args, adt_addr);
+
+        constexpr tt::CBIndex cb_s_in = tt::CBIndex::c_0;
+        constexpr tt::CBIndex cb_k_n = tt::CBIndex::c_2;
+        constexpr tt::CBIndex cb_vnew = tt::CBIndex::c_3;
+        constexpr tt::CBIndex cb_scal = tt::CBIndex::c_5;
+        constexpr tt::CBIndex cb_ctrl = tt::CBIndex::c_11;
+        constexpr tt::CBIndex cb_a_blk = tt::CBIndex::c_12;
+        constexpr tt::CBIndex cb_adt = tt::CBIndex::c_13;
+
+        uint32_t l1_ctrl = get_write_ptr(cb_ctrl);
+        uint32_t l1_a = get_write_ptr(cb_a_blk);
+        uint32_t l1_adt = get_write_ptr(cb_adt);
+
+        uint64_t ctrl_noc0 = s_ctrl.get_noc_addr(0u);
+        noc_async_read(ctrl_noc0, l1_ctrl, 64u);
+        noc_async_read(ctrl_noc0 + 33152u, l1_ctrl + 64u, 160u);
+        noc_async_read_page(0u, s_adt, l1_adt);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+
+        const BhCtrlHeaderLocal* hdr = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl);
+        const int32_t* prev_path = reinterpret_cast<const int32_t*>(l1_ctrl + 96u);
+        uint32_t n_acc = hdr->n_acc_prev;
+        if (n_acc > 32u) {
+            n_acc = 32u;
+        }
+        uint32_t pos0 = hdr->pos0;
+        const float* adt_p = reinterpret_cast<const float*>(l1_adt);
+        uint32_t path_mask = 0u;
+        for (uint32_t s = 0u; s < n_acc; ++s) {
+            path_mask |= (1u << (static_cast<uint32_t>(prev_path[s]) & 31u));
+        }
+
+        uint32_t cached_gi = 0xFFFFFFFFu;
+        uint32_t end_head = start_head + num_heads;
+        for (uint32_t hid = start_head; hid < end_head; ++hid) {
+            uint32_t gi = hid >> 5;
+            uint32_t vh = hid & 31u;
+            if (gi != cached_gi) {
+                cached_gi = gi;
+                noc_async_read_page(gi, s_a, l1_a);
+                noc_async_read_barrier();
+            }
+
+            float ssm_a_vh = adt_p[gi * 64u + vh];
+            float ssm_dt_vh = adt_p[gi * 64u + 32u + vh];
+            const uint16_t* ap = reinterpret_cast<const uint16_t*>(l1_a);
+            float G[32];
+            float acc = 0.0f;
+            for (uint32_t s = 0u; s < n_acc; ++s) {
+                uint32_t node = static_cast<uint32_t>(prev_path[s]) & 31u;
+                float a_val = bf16_to_f32(ap[tile_elem_off(node, vh)]);
+                acc += ssm_a_vh * fast_softplus_f32(a_val + ssm_dt_vh);
+                G[s] = acc;
+            }
+            float G_last = (n_acc > 0u) ? G[n_acc - 1u] : 0.0f;
+            uint16_t eg_last_bf16 = f32_to_bf16(fast_exp_f32(G_last));
+
+            cb_reserve_back(cb_scal, 5);
+            uint32_t l_scal = get_write_ptr(cb_scal);
+            zero_tile(l_scal + (3u << 11));
+            uint16_t* t_egdec = reinterpret_cast<uint16_t*>(l_scal + (3u << 11));
+            for (uint32_t s = 0u; s < n_acc; ++s) {
+                uint32_t node = static_cast<uint32_t>(prev_path[s]) & 31u;
+                t_egdec[tile_elem_off(node, 0u)] = f32_to_bf16(fast_exp_f32(G_last - G[s]));
+            }
+            fill_tile_bf16(l_scal + (4u << 11), eg_last_bf16);
+            const uint32_t f_sc = *reinterpret_cast<const volatile uint32_t*>(l_scal + (4u << 11) + 2044u);
+            asm volatile("addi zero, %0, 0" :: "r"(f_sc) : "memory");
+            cb_push_back(cb_scal, 5);
+
+            uint32_t uk_base = gi * 256u + vh * 8u;
+            uint32_t s_base = gi * 512u + vh * 16u;
+            cb_reserve_back(cb_k_n, 4);
+            cb_reserve_back(cb_vnew, 4);
+            cb_reserve_back(cb_s_in, 16);
+            uint32_t lk = get_write_ptr(cb_k_n);
+            uint32_t lv = get_write_ptr(cb_vnew);
+            uint32_t ls = get_write_ptr(cb_s_in);
+            for (uint32_t d = 0u; d < 4u; ++d) {
+                noc_async_read_page(uk_base + d, s_uk, lk + (d << 11));
+                noc_async_read_page(uk_base + 4u + d, s_uk, lv + (d << 11));
+            }
+            if (pos0 != 0u) {
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    noc_async_read_page(s_base + i, s_ss, ls + (i << 11));
+                }
+            }
+            noc_async_read_barrier();
+            if (pos0 == 0u) {
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    zero_tile(ls + (i << 11));
+                }
+            }
+            for (uint32_t d = 0u; d < 4u; ++d) {
+                uint16_t* vp = reinterpret_cast<uint16_t*>(lv + (d << 11));
+                for (uint32_t r = 0u; r < 32u; ++r) {
+                    if (((path_mask >> r) & 1u) == 0u) {
+                        zero_tile_row(vp, r);
+                    }
+                }
+            }
+            const uint32_t f_lv = *reinterpret_cast<const volatile uint32_t*>(lv + (3u << 11) + 2044u);
+            asm volatile("addi zero, %0, 0" :: "r"(f_lv) : "memory");
+            cb_push_back(cb_k_n, 4);
+            cb_push_back(cb_vnew, 4);
+            cb_push_back(cb_s_in, 16);
+        }
+    } else if constexpr (STAGE == 6u) {
+        constexpr auto s_ctrl_args = TensorAccessorArgs<(STAGE - 6u) + 1u>();
+        constexpr auto s_ts_args = TensorAccessorArgs<s_ctrl_args.next_compile_time_args_offset()>();
+        constexpr auto s_ss_args = TensorAccessorArgs<s_ts_args.next_compile_time_args_offset()>();
+
+        uint32_t ctrl_addr = get_arg_val<uint32_t>(0);
+        uint32_t ts_addr = get_arg_val<uint32_t>(1);
+        uint32_t ss_addr = get_arg_val<uint32_t>(2);
+        uint32_t start_head = get_arg_val<uint32_t>(3);
+        uint32_t num_heads = get_arg_val<uint32_t>(4);
+
+        const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
+        const auto s_ts = TensorAccessor(s_ts_args, ts_addr);
+        const auto s_ss = TensorAccessor(s_ss_args, ss_addr);
+
+        uint32_t l1_ctrl = get_write_ptr(tt::CBIndex::c_0);
+        uint32_t l1_buf = get_write_ptr(tt::CBIndex::c_1);
+
+        uint64_t ctrl_noc0 = s_ctrl.get_noc_addr(0u);
+        noc_async_read(ctrl_noc0, l1_ctrl, 64u);
+        noc_async_read(ctrl_noc0 + 33152u, l1_ctrl + 33152u, 160u);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        const BhCtrlHeaderLocal* hdr = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl);
+        uint32_t n_acc = hdr->n_acc_prev;
+        if (n_acc == 0u) {
+            return;
+        }
+        if (n_acc > 32u) {
+            n_acc = 32u;
+        }
+        uint32_t last_node = static_cast<uint32_t>(hdr->prev_path[n_acc - 1u]) & 31u;
+        uint32_t end_head = start_head + num_heads;
+        for (uint32_t hid = start_head; hid < end_head; ++hid) {
+            uint32_t gi = hid >> 5;
+            uint32_t vh = hid & 31u;
+            uint32_t src_base = ((gi * 32u + last_node) * 32u + vh) * 16u;
+            uint32_t dst_base = (gi * 32u + vh) * 16u;
+            for (uint32_t b0 = 0u; b0 < 16u; b0 += 8u) {
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    noc_async_read_page(src_base + b0 + j, s_ts, l1_buf + (j << 11));
+                }
+                noc_async_read_barrier();
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    noc_async_write_page(dst_base + b0 + j, s_ss, l1_buf + (j << 11));
+                }
+                noc_async_writes_flushed();
+            }
+        }
+        noc_async_write_barrier();
+    } else if constexpr (STAGE == 7u) {
+        constexpr auto s_ctrl_args = TensorAccessorArgs<(STAGE - 7u) + 1u>();
+        constexpr auto s_qkv_args = TensorAccessorArgs<s_ctrl_args.next_compile_time_args_offset()>();
+        constexpr auto s_a_args = TensorAccessorArgs<s_qkv_args.next_compile_time_args_offset()>();
+        constexpr auto s_b_args = TensorAccessorArgs<s_a_args.next_compile_time_args_offset()>();
+        constexpr auto s_mk_args = TensorAccessorArgs<s_b_args.next_compile_time_args_offset()>();
+
+        uint32_t ctrl_addr = get_arg_val<uint32_t>(0);
+        uint32_t qkv_addr = get_arg_val<uint32_t>(1);
+        uint32_t a_addr = get_arg_val<uint32_t>(2);
+        uint32_t b_addr = get_arg_val<uint32_t>(3);
+        uint32_t mk_addr = get_arg_val<uint32_t>(4);
+        uint32_t vh = get_arg_val<uint32_t>(5);
+        uint32_t m_tokens_rt = get_arg_val<uint32_t>(6);
+        uint32_t phase = get_arg_val<uint32_t>(7);
+
+        const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
+        const auto s_qkv = TensorAccessor(s_qkv_args, qkv_addr);
+        const auto s_a = TensorAccessor(s_a_args, a_addr);
+        const auto s_b = TensorAccessor(s_b_args, b_addr);
+        const auto s_mk = TensorAccessor(s_mk_args, mk_addr);
+
+        constexpr tt::CBIndex cb_qk_raw = tt::CBIndex::c_1;
+        constexpr tt::CBIndex cb_ab_raw = tt::CBIndex::c_2;
+        constexpr tt::CBIndex cb_v_raw = tt::CBIndex::c_3;
+        constexpr tt::CBIndex cb_ones = tt::CBIndex::c_7;
+        constexpr tt::CBIndex cb_masks = tt::CBIndex::c_9;
+        constexpr tt::CBIndex cb_ctrl = tt::CBIndex::c_11;
+        constexpr tt::CBIndex cb_cache = tt::CBIndex::c_12;
+
+        uint32_t l1_ctrl = get_write_ptr(cb_ctrl);
+        uint32_t l1_cache = get_write_ptr(cb_cache);
+        uint32_t l1_a_blk = l1_cache;
+        uint32_t l1_b_blk = l1_cache + (1u << 11);
+
+        noc_async_read(s_ctrl.get_noc_addr(0u), l1_ctrl, 64u);
+        cb_reserve_back(cb_masks, 10);
+        uint32_t l_mk = get_write_ptr(cb_masks);
+        for (uint32_t m = 0u; m < 10u; ++m) {
+            noc_async_read_page(m, s_mk, l_mk + (m << 11));
+        }
+        cb_reserve_back(cb_ones, 1);
+        uint32_t l_ones = get_write_ptr(cb_ones);
+        fill_tile_bf16(l_ones, 0x3F80u);
+        const uint32_t f_on = *reinterpret_cast<const volatile uint32_t*>(l_ones + 2044u);
+        asm volatile("addi zero, %0, 0" :: "r"(f_on) : "memory");
+        cb_push_back(cb_ones, 1);
+        noc_async_read_barrier();
+        cb_push_back(cb_masks, 10);
+        invalidate_l1_cache();
+
+        const BhCtrlHeaderLocal* hdr = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl);
+        uint32_t m_valid = hdr->m_tokens;
+        if (m_valid > m_tokens_rt) {
+            m_valid = m_tokens_rt;
+        }
+        uint32_t kh = vh & 15u;
+        uint32_t tm_cnt = (m_tokens_rt + 31u) >> 5;
+        for (uint32_t tm = phase; tm < tm_cnt; tm += 2u) {
+            uint32_t t_start = tm << 5;
+            uint32_t qkv_base = tm * 256u;
+            cb_reserve_back(cb_qk_raw, 8);
+            cb_reserve_back(cb_v_raw, 4);
+            uint32_t lq = get_write_ptr(cb_qk_raw);
+            uint32_t lk = lq + (4u << 11);
+            uint32_t lv = get_write_ptr(cb_v_raw);
+            noc_async_read_page(tm, s_a, l1_a_blk);
+            noc_async_read_page(tm, s_b, l1_b_blk);
+            for (uint32_t d = 0u; d < 4u; ++d) {
+                noc_async_read_page(qkv_base + kh * 4u + d, s_qkv, lq + (d << 11));
+                noc_async_read_page(qkv_base + 64u + kh * 4u + d, s_qkv, lk + (d << 11));
+                noc_async_read_page(qkv_base + 128u + vh * 4u + d, s_qkv, lv + (d << 11));
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_qk_raw, 8);
+            cb_push_back(cb_v_raw, 4);
+
+            uint32_t valid_rows = (m_valid > t_start) ? ((m_valid - t_start > 32u) ? 32u : (m_valid - t_start)) : 0u;
+            cb_reserve_back(cb_ab_raw, 2);
+            uint32_t l_abr = get_write_ptr(cb_ab_raw);
+            zero_tile(l_abr);
+            zero_tile(l_abr + 2048u);
+            const uint16_t* ap = reinterpret_cast<const uint16_t*>(l1_a_blk);
+            const uint16_t* bp = reinterpret_cast<const uint16_t*>(l1_b_blk);
+            uint16_t* dst_g = reinterpret_cast<uint16_t*>(l_abr);
+            uint16_t* dst_b = reinterpret_cast<uint16_t*>(l_abr + 2048u);
+            for (uint32_t r = 0u; r < valid_rows; ++r) {
+                uint32_t src_off = tile_elem_off(r, vh);
+                uint32_t dst_off = tile_elem_off(r, 0u);
+                dst_g[dst_off] = ap[src_off];
+                dst_b[dst_off] = bp[src_off];
+            }
+            const uint32_t f_ab = *reinterpret_cast<const volatile uint32_t*>(l_abr + 4092u);
+            asm volatile("addi zero, %0, 0" :: "r"(f_ab) : "memory");
+            cb_push_back(cb_ab_raw, 2);
+        }
+    } else if constexpr (STAGE == 8u) {
+        constexpr auto s_ctrl_args = TensorAccessorArgs<(STAGE - 8u) + 1u>();
+        constexpr auto s_z_args = TensorAccessorArgs<s_ctrl_args.next_compile_time_args_offset()>();
+        constexpr auto s_sn_args = TensorAccessorArgs<s_z_args.next_compile_time_args_offset()>();
+        constexpr auto s_ss_args = TensorAccessorArgs<s_sn_args.next_compile_time_args_offset()>();
+
+        uint32_t ctrl_addr = get_arg_val<uint32_t>(0);
+        uint32_t z_addr = get_arg_val<uint32_t>(1);
+        uint32_t sn_addr = get_arg_val<uint32_t>(2);
+        uint32_t ss_addr = get_arg_val<uint32_t>(3);
+        uint32_t vh = get_arg_val<uint32_t>(4);
+        uint32_t m_tokens_rt = get_arg_val<uint32_t>(5);
+        uint32_t ssm_tile_off = get_arg_val<uint32_t>(6);
+        uint32_t m0_x = get_arg_val<uint32_t>(7);
+        uint32_t m0_y = get_arg_val<uint32_t>(8);
+        uint32_t m1_x = get_arg_val<uint32_t>(9);
+        uint32_t m1_y = get_arg_val<uint32_t>(10);
+        uint32_t sync_l1_addr = get_arg_val<uint32_t>(11);
+        uint32_t rdy_sem_id = get_arg_val<uint32_t>(12);
+        uint32_t arr0_sem_id = get_arg_val<uint32_t>(13);
+        uint32_t arr1_sem_id = get_arg_val<uint32_t>(14);
+
+        const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
+        const auto s_z = TensorAccessor(s_z_args, z_addr);
+        const auto s_sn = TensorAccessor(s_sn_args, sn_addr);
+        const auto s_ss = TensorAccessor(s_ss_args, ss_addr);
+
+        constexpr tt::CBIndex cb_s_in = tt::CBIndex::c_0;
+        constexpr tt::CBIndex cb_pkt_0 = tt::CBIndex::c_1;
+        constexpr tt::CBIndex cb_pkt_1 = tt::CBIndex::c_2;
+        constexpr tt::CBIndex cb_z_raw = tt::CBIndex::c_3;
+        constexpr tt::CBIndex cb_sn = tt::CBIndex::c_6;
+        constexpr tt::CBIndex cb_inv_d = tt::CBIndex::c_8;
+        constexpr tt::CBIndex cb_ctrl = tt::CBIndex::c_11;
+
+        uint32_t l1_ctrl = get_write_ptr(cb_ctrl);
+        noc_async_read(s_ctrl.get_noc_addr(0u), l1_ctrl, 64u);
+        cb_reserve_back(cb_sn, 4);
+        uint32_t l_sn = get_write_ptr(cb_sn);
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            noc_async_read_page(d, s_sn, l_sn + (d << 11));
+        }
+        cb_reserve_back(cb_inv_d, 1);
+        uint32_t l_invd = get_write_ptr(cb_inv_d);
+        fill_tile_bf16(l_invd, 0x3C00u);
+        const uint32_t f_id = *reinterpret_cast<const volatile uint32_t*>(l_invd + 2044u);
+        asm volatile("addi zero, %0, 0" :: "r"(f_id) : "memory");
+        cb_push_back(cb_inv_d, 1);
+        noc_async_read_barrier();
+        cb_push_back(cb_sn, 4);
+        invalidate_l1_cache();
+
+        const BhCtrlHeaderLocal* hdr = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl);
+        uint32_t pos0 = hdr->pos0;
+        uint32_t tm_cnt = (m_tokens_rt + 31u) >> 5;
+        uint32_t n_even = (tm_cnt + 1u) >> 1;
+        uint32_t n_odd = tm_cnt >> 1;
+        uint32_t init0 = (n_even >= 2u) ? 2u : n_even;
+        uint32_t init1 = (n_odd >= 2u) ? 2u : n_odd;
+
+        uint32_t rdy_sem_addr = get_semaphore(rdy_sem_id);
+        uint32_t arr0_sem_addr = get_semaphore(arr0_sem_id);
+        uint32_t arr1_sem_addr = get_semaphore(arr1_sem_id);
+        volatile tt_l1_ptr uint32_t* arr0_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arr0_sem_addr);
+        volatile tt_l1_ptr uint32_t* arr1_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arr1_sem_addr);
+        uint64_t m0_rdy_noc = get_noc_addr(m0_x, m0_y, rdy_sem_addr);
+        uint64_t m1_rdy_noc = get_noc_addr(m1_x, m1_y, rdy_sem_addr);
+
+        uint32_t* msg = reinterpret_cast<uint32_t*>(l1_ctrl);
+        msg[0] = get_write_ptr(cb_pkt_0);
+        msg[4] = get_write_ptr(cb_pkt_1);
+        const uint32_t f_m = *reinterpret_cast<const volatile uint32_t*>(l1_ctrl + 16u);
+        asm volatile("addi zero, %0, 0" :: "r"(f_m) : "memory");
+        if (init0 > 0u) {
+            noc_async_write(l1_ctrl, get_noc_addr(m0_x, m0_y, sync_l1_addr + 512u), 4u);
+        }
+        if (init1 > 0u) {
+            noc_async_write(l1_ctrl + 16u, get_noc_addr(m1_x, m1_y, sync_l1_addr + 512u), 4u);
+        }
+        noc_async_write_barrier();
+        if (init0 > 0u) {
+            noc_semaphore_inc(m0_rdy_noc, init0);
+        }
+        if (init1 > 0u) {
+            noc_semaphore_inc(m1_rdy_noc, init1);
+        }
+        noc_async_atomic_barrier();
+
+        uint32_t s_base = ssm_tile_off + vh * 16u;
+        for (uint32_t b0 = 0u; b0 < 16u; b0 += 4u) {
+            cb_reserve_back(cb_s_in, 4);
+            uint32_t l_si = get_write_ptr(cb_s_in);
+            if (pos0 != 0u) {
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    noc_async_read_page(s_base + b0 + j, s_ss, l_si + (j << 11));
+                }
+                noc_async_read_barrier();
+            } else {
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    zero_tile(l_si + (j << 11));
+                }
+                const uint32_t f_s = *reinterpret_cast<const volatile uint32_t*>(l_si + (3u << 11) + 2044u);
+                asm volatile("addi zero, %0, 0" :: "r"(f_s) : "memory");
+            }
+            cb_push_back(cb_s_in, 4);
+        }
+
+        for (uint32_t tm = 0u; tm < tm_cnt; ++tm) {
+            uint32_t z_base = tm * 128u + vh * 4u;
+            cb_reserve_back(cb_z_raw, 4);
+            uint32_t lz = get_write_ptr(cb_z_raw);
+            for (uint32_t d = 0u; d < 4u; ++d) {
+                noc_async_read_page(z_base + d, s_z, lz + (d << 11));
+            }
+            uint32_t is_odd = tm & 1u;
+            uint32_t idx = tm >> 1;
+            tt::CBIndex cb_pkt = is_odd ? cb_pkt_1 : cb_pkt_0;
+            cb_reserve_back(cb_pkt, 18u);
+            if (idx >= 2u) {
+                noc_semaphore_inc(is_odd ? m1_rdy_noc : m0_rdy_noc, 1u);
+                noc_async_atomic_barrier();
+            }
+            noc_semaphore_wait_min(is_odd ? arr1_ptr : arr0_ptr, idx + 1u);
+            cb_push_back(cb_pkt, 18u);
+            noc_async_read_barrier();
+            cb_push_back(cb_z_raw, 4);
+        }
+        noc_semaphore_set(arr0_ptr, 0u);
+        { const uint32_t _sf = *(arr0_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
+        noc_semaphore_set(arr1_ptr, 0u);
+        { const uint32_t _sf = *(arr1_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
+        noc_async_write_barrier();
+        noc_async_atomic_barrier();
     }
 }
 

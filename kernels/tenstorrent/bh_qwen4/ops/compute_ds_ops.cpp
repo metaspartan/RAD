@@ -3,9 +3,11 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/matmul.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/bcast.h"
 #include "api/compute/reduce.h"
 #include "api/compute/binary_max_min.h"
+#include "api/compute/eltwise_unary/sqrt.h"
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
@@ -379,16 +381,21 @@ static inline void run_ds_compute() {
         if (sync_l1_addr != 0u) {
             volatile uint32_t* sp = reinterpret_cast<volatile uint32_t*>(sync_l1_addr);
             uint32_t v;
-            while ((v = sp[0]) == 0u) {
+            do {
                 asm volatile("fence" ::: "memory");
-            }
+                v = sp[0];
+            } while (v == 0u);
+            asm volatile("fence" ::: "memory");
             n_ring_blks = v - 1u;
 #if defined(TRISC_UNPACK)
             sp[16] = 1u;
+            { const uint32_t f = sp[16]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
 #elif defined(TRISC_MATH)
             sp[32] = 1u;
+            { const uint32_t f = sp[32]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
 #elif defined(TRISC_PACK)
             sp[48] = 1u;
+            { const uint32_t f = sp[48]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
 #endif
         }
 
@@ -453,13 +460,37 @@ static inline void run_ds_compute() {
         cb_pop_front(cb_q, d_tiles);
     } else if constexpr (DS_MODE == 3u) {
         constexpr tt::CBIndex cb_x = tt::CBIndex::c_0;
-        constexpr tt::CBIndex cb_cs = tt::CBIndex::c_1;
+        constexpr tt::CBIndex cb_cs_raw = tt::CBIndex::c_1;
+        constexpr tt::CBIndex cb_cs = tt::CBIndex::c_6;
         constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
         constexpr tt::CBIndex cb_t0 = tt::CBIndex::c_24;
         constexpr tt::CBIndex cb_t1 = tt::CBIndex::c_25;
 
-        compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_cs, cb_out);
+        compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_cs_raw, cb_out);
         cb_wait_front(cb_x, 4);
+        cb_wait_front(cb_cs_raw, 8);
+
+        mul_init(cb_cs_raw, cb_cs_raw);
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            uint32_t off = p << 1;
+            tile_regs_acquire();
+            mul_tiles(cb_cs_raw, cb_cs_raw, off + 0u, 4u + off + 0u, 0u);
+            mul_tiles(cb_cs_raw, cb_cs_raw, off + 1u, 4u + off + 1u, 1u);
+            mul_tiles(cb_cs_raw, cb_cs_raw, off + 1u, 4u + off + 0u, 2u);
+            mul_tiles(cb_cs_raw, cb_cs_raw, off + 0u, 4u + off + 1u, 3u);
+            sub_binary_tile_init();
+            sub_binary_tile(0u, 1u, 0u);
+            add_binary_tile_init();
+            add_binary_tile(2u, 3u, 2u);
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(cb_cs, 2);
+            pack_tile(0u, cb_cs);
+            pack_tile(2u, cb_cs);
+            cb_push_back(cb_cs, 2);
+            tile_regs_release();
+        }
+        cb_pop_front(cb_cs_raw, 8);
         cb_wait_front(cb_cs, 4);
 
         auto emit_rot = [&](uint32_t xa, uint32_t ca, uint32_t xb, uint32_t sb, bool is_sub) {
@@ -505,6 +536,153 @@ static inline void run_ds_compute() {
 
         cb_pop_front(cb_x, 4);
         cb_pop_front(cb_cs, 4);
+    } else if constexpr (DS_MODE == 7u) {
+        constexpr uint32_t rms_eps_bits = get_compile_time_arg_val((DS_MODE - 7u) + 1u);
+        constexpr tt::CBIndex cb_x = tt::CBIndex::c_0;
+        constexpr tt::CBIndex cb_cs_raw = tt::CBIndex::c_1;
+        constexpr tt::CBIndex cb_w = tt::CBIndex::c_4;
+        constexpr tt::CBIndex cb_scaler = tt::CBIndex::c_5;
+        constexpr tt::CBIndex cb_cs = tt::CBIndex::c_6;
+        constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
+        constexpr tt::CBIndex cb_t0 = tt::CBIndex::c_24;
+        constexpr tt::CBIndex cb_t1 = tt::CBIndex::c_25;
+        constexpr tt::CBIndex cb_normed = tt::CBIndex::c_26;
+
+        compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_w, cb_out);
+        cb_wait_front(cb_scaler, 1);
+        cb_wait_front(cb_x, 4);
+
+        mul_init(cb_x, cb_x);
+        tile_regs_acquire();
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            mul_tiles(cb_x, cb_x, d, d, d);
+        }
+        add_binary_tile_init();
+        add_binary_tile(0u, 2u, 0u);
+        add_binary_tile(1u, 3u, 1u);
+        add_binary_tile(0u, 1u, 0u);
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(cb_t0, 1);
+        pack_tile(0u, cb_t0);
+        cb_push_back(cb_t0, 1);
+        tile_regs_release();
+
+        cb_wait_front(cb_t0, 1);
+        reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_t0, cb_scaler, cb_t1);
+        tile_regs_acquire();
+        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_t0, cb_scaler, 0u, 0u, 0u);
+        binop_with_scalar_tile_init();
+        add_unary_tile(0u, rms_eps_bits);
+        sqrt_tile_init();
+        sqrt_tile(0u);
+        recip_tile_init();
+        recip_tile(0u);
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_pop_front(cb_t0, 1);
+        cb_reserve_back(cb_t1, 1);
+        pack_tile(0u, cb_t1);
+        cb_push_back(cb_t1, 1);
+        tile_regs_release();
+        reduce_uninit();
+
+        cb_wait_front(cb_t1, 1);
+        mul_bcast_cols_init(cb_x, cb_t1);
+        tile_regs_acquire();
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            mul_tiles_bcast_cols(cb_x, cb_t1, d, 0u, d);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_pop_front(cb_x, 4);
+        cb_pop_front(cb_t1, 1);
+        cb_reserve_back(cb_normed, 4);
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            pack_tile(d, cb_normed);
+        }
+        cb_push_back(cb_normed, 4);
+        tile_regs_release();
+
+        cb_wait_front(cb_normed, 4);
+        cb_wait_front(cb_w, 4);
+        mul_init(cb_normed, cb_w);
+        tile_regs_acquire();
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            mul_tiles(cb_normed, cb_w, d, d, d);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_pop_front(cb_normed, 4);
+        cb_pop_front(cb_w, 4);
+        cb_reserve_back(cb_normed, 4);
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            pack_tile(d, cb_normed);
+        }
+        cb_push_back(cb_normed, 4);
+        tile_regs_release();
+
+        cb_wait_front(cb_normed, 4);
+        cb_wait_front(cb_cs_raw, 8);
+        mul_init(cb_cs_raw, cb_cs_raw);
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            uint32_t off = p << 1;
+            tile_regs_acquire();
+            mul_tiles(cb_cs_raw, cb_cs_raw, off + 0u, 4u + off + 0u, 0u);
+            mul_tiles(cb_cs_raw, cb_cs_raw, off + 1u, 4u + off + 1u, 1u);
+            mul_tiles(cb_cs_raw, cb_cs_raw, off + 1u, 4u + off + 0u, 2u);
+            mul_tiles(cb_cs_raw, cb_cs_raw, off + 0u, 4u + off + 1u, 3u);
+            sub_binary_tile_init();
+            sub_binary_tile(0u, 1u, 0u);
+            add_binary_tile_init();
+            add_binary_tile(2u, 3u, 2u);
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(cb_cs, 2);
+            pack_tile(0u, cb_cs);
+            pack_tile(2u, cb_cs);
+            cb_push_back(cb_cs, 2);
+            tile_regs_release();
+        }
+        cb_pop_front(cb_cs_raw, 8);
+        cb_wait_front(cb_cs, 4);
+        mul_init(cb_normed, cb_cs);
+        tile_regs_acquire();
+        mul_tiles(cb_normed, cb_cs, 0u, 0u, 0u);
+        mul_tiles(cb_normed, cb_cs, 2u, 1u, 1u);
+        mul_tiles(cb_normed, cb_cs, 1u, 2u, 2u);
+        mul_tiles(cb_normed, cb_cs, 3u, 3u, 3u);
+        sub_binary_tile_init();
+        sub_binary_tile(0u, 1u, 0u);
+        sub_binary_tile(2u, 3u, 2u);
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(cb_out, 2);
+        pack_tile(0u, cb_out);
+        pack_tile(2u, cb_out);
+        cb_push_back(cb_out, 2);
+        tile_regs_release();
+
+        mul_init(cb_normed, cb_cs);
+        tile_regs_acquire();
+        mul_tiles(cb_normed, cb_cs, 2u, 0u, 0u);
+        mul_tiles(cb_normed, cb_cs, 0u, 1u, 1u);
+        mul_tiles(cb_normed, cb_cs, 3u, 2u, 2u);
+        mul_tiles(cb_normed, cb_cs, 1u, 3u, 3u);
+        add_binary_tile_init();
+        add_binary_tile(0u, 1u, 0u);
+        add_binary_tile(2u, 3u, 2u);
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(cb_out, 2);
+        pack_tile(0u, cb_out);
+        pack_tile(2u, cb_out);
+        cb_push_back(cb_out, 2);
+        tile_regs_release();
+
+        cb_pop_front(cb_normed, 4);
+        cb_pop_front(cb_cs, 4);
+        cb_pop_front(cb_scaler, 1);
     }
 }
 

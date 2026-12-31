@@ -278,7 +278,7 @@ fn load_bf16_dev(src: &WeightSource, name: &str) -> Result<DevBuf> {
     }
     let lin = src.load_linear_gpu(name, None, LinearFormat::Bf16)?;
     if lin.fmt == LinearFormat::Bf16 {
-        return Ok(lin.w);
+        return Ok(lin.into_weights());
     }
     let vals = src.load_f32(name)?;
     let bf: Vec<u16> = vals.iter().map(|&v| crate::weights::dequant::f32_to_bf16(v)).collect();

@@ -12,12 +12,24 @@ fn is_universal_backend() -> bool {
         .unwrap_or(false)
 }
 
+fn is_tt_backend() -> bool {
+    if let Ok(b) = env::var("RAD_BACKEND") {
+        if b.eq_ignore_ascii_case("tt") || b.eq_ignore_ascii_case("tenstorrent") {
+            return true;
+        }
+        if !b.is_empty() {
+            return false;
+        }
+    }
+    Path::new("/dev/tenstorrent/0").exists()
+}
+
 fn is_cuda_backend() -> bool {
     if let Ok(b) = env::var("RAD_BACKEND") {
         if b.eq_ignore_ascii_case("cuda") {
             return true;
         }
-        if b.eq_ignore_ascii_case("rocm") || b.eq_ignore_ascii_case("hip") {
+        if b.eq_ignore_ascii_case("rocm") || b.eq_ignore_ascii_case("hip") || b.eq_ignore_ascii_case("tt") || b.eq_ignore_ascii_case("tenstorrent") {
             return false;
         }
     }
@@ -279,11 +291,12 @@ static void* try_open_backend(const char* backend, const char* exe_dir, char* ch
         "%s/librad_ops_%s.so",
         "/usr/lib/rad/%s/librad_ops.so",
         "%s/../../kernels/%s/librad_ops.so",
+        "kernels/%s/librad_ops.so",
         NULL
     };
     char path[PATH_MAX];
     for (int i = 0; patterns[i] != NULL; ++i) {
-        if (i == 3) {
+        if (i == 3 || i == 5) {
             snprintf(path, sizeof(path), patterns[i], backend);
         } else {
             snprintf(path, sizeof(path), patterns[i], exe_dir, backend);
@@ -347,9 +360,12 @@ static void rad_universal_do_init(void) {
     } else {
         const char* forced = getenv("RAD_BACKEND");
         const char* forced_dev = getenv("RAD_DEVICE");
-        const char* order[3] = { "cuda", "rocm", "cpu" };
-        int n_try = 3;
-        if ((forced && strcasecmp(forced, "cpu") == 0) || (forced_dev && strcasecmp(forced_dev, "cpu") == 0)) {
+        const char* order[4] = { "cuda", "rocm", "tenstorrent", "cpu" };
+        int n_try = 4;
+        if (forced && (strcasecmp(forced, "tt") == 0 || strcasecmp(forced, "tenstorrent") == 0)) {
+            order[0] = "tenstorrent";
+            n_try = 1;
+        } else if ((forced && strcasecmp(forced, "cpu") == 0) || (forced_dev && strcasecmp(forced_dev, "cpu") == 0)) {
             order[0] = "cpu";
             n_try = 1;
         } else if (forced && (strcasecmp(forced, "cuda") == 0)) {
@@ -358,18 +374,26 @@ static void rad_universal_do_init(void) {
         } else if (forced && (strcasecmp(forced, "rocm") == 0 || strcasecmp(forced, "hip") == 0)) {
             order[0] = "rocm";
             n_try = 1;
+        } else if (access("/dev/tenstorrent/0", F_OK) == 0) {
+            order[0] = "tenstorrent";
+            order[1] = "cuda";
+            order[2] = "rocm";
+            order[3] = "cpu";
         } else if (access("/dev/nvidiactl", F_OK) == 0) {
             order[0] = "cuda";
             order[1] = "rocm";
-            order[2] = "cpu";
+            order[2] = "tenstorrent";
+            order[3] = "cpu";
         } else if (access("/dev/kfd", F_OK) == 0) {
             order[0] = "rocm";
             order[1] = "cuda";
-            order[2] = "cpu";
+            order[2] = "tenstorrent";
+            order[3] = "cpu";
         } else {
             order[0] = "cuda";
             order[1] = "rocm";
-            order[2] = "cpu";
+            order[2] = "tenstorrent";
+            order[3] = "cpu";
         }
         for (int i = 0; i < n_try && !handle; ++i) {
             handle = try_open_backend(order[i], exe_dir, chosen, sizeof(chosen));
@@ -379,8 +403,8 @@ static void rad_universal_do_init(void) {
 
     if (!handle) {
         fprintf(stderr,
-            "[rad] error: no compatible compute backend library found under %s/lib/{cuda,rocm,cpu}/librad_ops.so.\n"
-            "[rad] install CUDA, ROCm, or build kernels/cpu, or set RAD_BACKEND=cuda|rocm|cpu or RAD_OPS_LIB=/path/to/librad_ops.so\n",
+            "[rad] error: no compatible compute backend library found under %s/lib/{tenstorrent,cuda,rocm,cpu}/librad_ops.so.\n"
+            "[rad] install Tenstorrent TT-Metalium, CUDA, ROCm, or build kernels/cpu, or set RAD_BACKEND=tenstorrent|cuda|rocm|cpu or RAD_OPS_LIB=/path/to/librad_ops.so\n",
             exe_dir);
         exit(1);
     }
@@ -758,6 +782,14 @@ fn main() {
         let kernels_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("cpu");
         println!("cargo:rustc-link-search=native={}", kernels_dir.display());
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib/cpu");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", kernels_dir.display());
+        println!("cargo:rustc-link-lib=dylib=rad_ops");
+        println!("cargo:rerun-if-changed={}", kernels_dir.join("librad_ops.so").display());
+    } else if is_tt_backend() {
+        let kernels_dir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("tenstorrent");
+        println!("cargo:rustc-link-search=native={}", kernels_dir.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib/tenstorrent");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib");
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", kernels_dir.display());
         println!("cargo:rustc-link-lib=dylib=rad_ops");
         println!("cargo:rerun-if-changed={}", kernels_dir.join("librad_ops.so").display());

@@ -18,31 +18,39 @@ void kernel_main() {
     constexpr tt::CBIndex cb_route = tt::CBIndex::c_2;
     constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
 
-    uint32_t l1_route = get_write_ptr(cb_route);
-    noc_async_read(r_acc.get_noc_addr(0u), l1_route, BH_ROUTE_GRP_BYTES);
-    noc_async_read_barrier();
-
-    const BhRouteMeta* route = reinterpret_cast<const BhRouteMeta*>(l1_route);
+    cb_wait_front(cb_route, 1);
+    invalidate_l1_cache();
+    const BhRouteMeta* route = reinterpret_cast<const BhRouteMeta*>(get_read_ptr(cb_route));
     uint32_t n_groups = route->n_exp_groups;
     if (n_groups > BH_MAX_EXP_GROUPS) {
         n_groups = BH_MAX_EXP_GROUPS;
     }
 
-    for (uint32_t gi = sub_idx; gi < n_groups; gi += n_sub) {
+    uint32_t done_g = 0u;
+    uint32_t vjob = 0u;
+    for (uint32_t gi = 0u; gi < n_groups && done_g < 192u; ++gi) {
         const BhExpGroup& eg = route->exp_groups[gi];
-        uint32_t b_start = eg.b_start;
-        uint32_t b_cnt = eg.b_cnt;
-        for (uint32_t m = 0u; m < b_cnt; ++m) {
-            uint32_t bi = b_start + m;
-            cb_wait_front(cb_out, 8u);
-            uint32_t l1_r = get_read_ptr(cb_out);
-            uint32_t page_base = bi * 64u + bank_id * 8u;
-            for (uint32_t wi = 0u; wi < 8u; ++wi) {
-                noc_async_write_page(page_base + wi, d_acc, l1_r + wi * 2048u);
+        for (uint32_t off = 0u; off < eg.b_cnt && done_g < 192u; off += 8u) {
+            uint32_t c_cnt = (off + 8u <= eg.b_cnt) ? 8u : (eg.b_cnt - off);
+            if ((vjob % n_sub) == sub_idx) {
+                ++done_g;
+                uint32_t b_start = eg.b_start + off;
+                for (uint32_t m = 0u; m < c_cnt; ++m) {
+                    uint32_t bi = b_start + m;
+                    cb_wait_front(cb_out, 8u);
+                    uint32_t l1_r = get_read_ptr(cb_out);
+                    uint32_t page_base = bi * 64u + bank_id * 8u;
+                    for (uint32_t wi = 0u; wi < 8u; ++wi) {
+                        noc_async_write_page(page_base + wi, d_acc, l1_r + wi * 2048u);
+                    }
+                    noc_async_writes_flushed();
+                    cb_pop_front(cb_out, 8u);
+                }
             }
-            noc_async_writes_flushed();
-            cb_pop_front(cb_out, 8u);
+            ++vjob;
         }
     }
+    cb_pop_front(cb_route, 1);
     noc_async_write_barrier();
+    noc_async_atomic_barrier();
 }

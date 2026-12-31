@@ -524,13 +524,62 @@ impl StandardLlm {
                 Self::tt_upload_dense_f32(tt, src, 0, BhDenseSlot::OutHcUp, &format!("{base}.input_mix_weight_up.weight"), hc_bfp8)?;
             }
         }
+        let ds_shortlist_en = std::env::var("RAD_TT_DS_SHORTLIST").map(|v| v != "0").unwrap_or(true);
+        let ds_lm_bfp8 = std::env::var("RAD_TT_DS_LMHEAD_BFP8").map(|v| v != "0").unwrap_or(true);
+        let upload_shortlist = |mat_bf16: &[u16], v_out: usize, v_in: usize| -> Result<()> {
+            if !ds_shortlist_en || v_out < 65_536 {
+                return Ok(());
+            }
+            static QWEN4_DRAFT_BITS: &[u8] = include_bytes!("../qwen4_draft_vocab.bin");
+            let mut ids: Vec<i32> = Vec::with_capacity(64_000);
+            if v_out == 248_320 {
+                let pref = 49_152usize.min(v_out);
+                let mut seen = vec![false; v_out];
+                for tid in 0..pref {
+                    seen[tid] = true;
+                    ids.push(tid as i32);
+                }
+                for (bi, &byte) in QWEN4_DRAFT_BITS.iter().enumerate() {
+                    if byte == 0 {
+                        continue;
+                    }
+                    let base = bi * 8;
+                    for bit in 0..8 {
+                        if (byte & (1u8 << bit)) != 0 {
+                            let tid = base + bit;
+                            if tid < v_out && !seen[tid] {
+                                seen[tid] = true;
+                                ids.push(tid as i32);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let lim = 32_768usize.min(v_out);
+                for tid in 0..lim {
+                    ids.push(tid as i32);
+                }
+            }
+            if ids.len() >= 1024 && ids.len() < v_out {
+                let mut sub_bf16 = Vec::with_capacity(ids.len() * v_in);
+                for &tid in &ids {
+                    let row = tid as usize;
+                    sub_bf16.extend_from_slice(&mat_bf16[row * v_in..(row + 1) * v_in]);
+                }
+                tt.upload_ds_lm_head(&sub_bf16, &ids, ids.len(), v_in, ds_lm_bfp8)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            Ok(())
+        };
         if let Some(hn) = src.first_existing(&["output.weight", "lm_head.weight", "language_model.lm_head.weight"]) {
             let (lm_bf16, lm_out, lm_in) = Self::tt_load_bf16_matrix(src, hn)?;
             tt.upload_dense_bf16(0, BhDenseSlot::LmHead, &lm_bf16, lm_out, lm_in, lm_bfp8, false)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
+            upload_shortlist(&lm_bf16, lm_out, lm_in)?;
         } else {
             tt.upload_dense_bf16(0, BhDenseSlot::LmHead, &emb_bf16, emb_vocab, emb_dim, lm_bfp8, false)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
+            upload_shortlist(&emb_bf16, emb_vocab, emb_dim)?;
         }
         drop(emb_bf16);
         for i in 0..cfg.n_layer {
@@ -839,6 +888,10 @@ impl StandardLlm {
             let topk = cfg.n_expert_used.max(1);
             let n_ff_exp = cfg.n_ff_exp;
             let n_ff_sh = cfg.n_ff_shared.max(cfg.n_ff_exp);
+            let mut kv_tq_bits = Self::detect_kv_tq_bits(cfg.head_dim, load_lm_head);
+            if kv_tq_bits == 0 && max_ctx > 32768 {
+                kv_tq_bits = 4;
+            }
             if let Some(tt_raw) = rad_tenstorrent::qwen4_engine::TtQwen4Engine::try_create(
                 0,
                 cfg.n_layer as i32,
@@ -862,6 +915,7 @@ impl StandardLlm {
                 max_ctx as i32,
                 cfg.rms_eps,
             ) {
+                let _ = tt_raw.set_kv_tq_bits(kv_tq_bits);
                 struct TtSuppressGuard;
                 impl Drop for TtSuppressGuard {
                     fn drop(&mut self) {
@@ -963,7 +1017,7 @@ impl StandardLlm {
                     cfg,
                     max_ctx,
                     pos: 0,
-                    kv_tq_bits: 0,
+                    kv_tq_bits,
                     layer_offset: 0,
                     has_lm_head: true,
                     ar_host_buf: Vec::new(),
@@ -1164,7 +1218,7 @@ impl StandardLlm {
                     LinearFormat::F32 => 0,
                     LinearFormat::TtResident(_) => 0,
                 };
-                (emb_lin.w, f, None)
+                (emb_lin.into_weights(), f, None)
             }
         } else {
             let emb_lin = src.load_linear_gpu(emb_name, None, emb_fmt)?;
@@ -1178,7 +1232,7 @@ impl StandardLlm {
                 LinearFormat::F32 => 0,
                 LinearFormat::TtResident(_) => 0,
             };
-            (emb_lin.w, f, None)
+            (emb_lin.into_weights(), f, None)
         };
         let embed_norm_ones = if cfg.embed_rms_norm {
             Some(crate::weights::upload_f32(&vec![1.0f32; cfg.n_embd])?)

@@ -6,12 +6,24 @@ fn is_universal_backend() -> bool {
         .unwrap_or(false)
 }
 
+fn is_tt_backend() -> bool {
+    if let Ok(b) = env::var("RAD_BACKEND") {
+        if b.eq_ignore_ascii_case("tt") || b.eq_ignore_ascii_case("tenstorrent") {
+            return true;
+        }
+        if !b.is_empty() {
+            return false;
+        }
+    }
+    Path::new("/dev/tenstorrent/0").exists()
+}
+
 fn is_cuda_backend() -> bool {
     if let Ok(b) = env::var("RAD_BACKEND") {
         if b.eq_ignore_ascii_case("cuda") {
             return true;
         }
-        if b.eq_ignore_ascii_case("rocm") || b.eq_ignore_ascii_case("hip") {
+        if b.eq_ignore_ascii_case("rocm") || b.eq_ignore_ascii_case("hip") || b.eq_ignore_ascii_case("tt") || b.eq_ignore_ascii_case("tenstorrent") {
             return false;
         }
     }
@@ -73,6 +85,23 @@ fn main() {
         println!("cargo:rerun-if-changed={}", metal_dir.join("librad_ops.dylib").display());
     } else if is_universal_backend() {
         println!("cargo:rustc-link-lib=dylib=dl");
+    } else if env::var("RAD_BACKEND").ok().map(|s| s.eq_ignore_ascii_case("cpu")).unwrap_or(false) {
+        let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+        let cpu_kdir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("cpu");
+        println!("cargo:rustc-link-search=native={}", cpu_kdir.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib/cpu");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cpu_kdir.display());
+        println!("cargo:rustc-link-lib=dylib=rad_ops");
+        println!("cargo:rerun-if-changed={}", cpu_kdir.join("librad_ops.so").display());
+    } else if is_tt_backend() {
+        let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+        let tt_kdir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("tenstorrent");
+        println!("cargo:rustc-link-search=native={}", tt_kdir.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib/tenstorrent");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", tt_kdir.display());
+        println!("cargo:rustc-link-lib=dylib=rad_ops");
+        println!("cargo:rerun-if-changed={}", tt_kdir.join("librad_ops.so").display());
     } else if is_cuda_backend() {
         let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
         let cuda_kdir = manifest_dir.parent().unwrap().parent().unwrap().join("kernels").join("cuda");

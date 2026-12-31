@@ -31,6 +31,32 @@ pub struct GpuLinear {
     pub lora: Vec<GpuLoraAdapter>,
 }
 
+impl GpuLinear {
+    pub fn into_weights(mut self) -> DevBuf {
+        self.free_tt_resident();
+        let mut me = std::mem::ManuallyDrop::new(self);
+        unsafe {
+            let w = std::ptr::read(&me.w);
+            std::ptr::drop_in_place(&mut me.bias);
+            std::ptr::drop_in_place(&mut me.lora);
+            w
+        }
+    }
+
+    pub fn free_tt_resident(&mut self) {
+        if let LinearFormat::TtResident(handle) = self.fmt {
+            rad_tenstorrent::resident::free_linear(handle);
+            self.fmt = LinearFormat::F32;
+        }
+    }
+}
+
+impl Drop for GpuLinear {
+    fn drop(&mut self) {
+        self.free_tt_resident();
+    }
+}
+
 struct LoraScratch {
     d_h: Option<DevBuf>,
     d_dy: Option<DevBuf>,

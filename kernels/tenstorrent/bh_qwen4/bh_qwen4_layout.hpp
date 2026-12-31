@@ -7,8 +7,8 @@ constexpr uint32_t BH_TILE_BF16 = 2048u;
 constexpr uint32_t BH_TILE_BFP4 = 576u;
 constexpr uint32_t BH_TILE_BFP8 = 1088u;
 constexpr uint32_t BH_MAX_M_DEC = 32u;
-constexpr uint32_t BH_MAX_M_PF = 2048u;
-constexpr uint32_t BH_MAX_BUCKETS = 768u;
+constexpr uint32_t BH_MAX_M_PF = 4096u;
+constexpr uint32_t BH_MAX_BUCKETS = 1280u;
 constexpr uint32_t BH_MAX_EXP_GROUPS = 259u;
 constexpr uint32_t BH_TOPK_MOE = 8u;
 constexpr uint32_t BH_N_EXPERTS = 256u;
@@ -16,11 +16,17 @@ constexpr uint32_t BH_N_EMBD = 2048u;
 constexpr uint32_t BH_HC_MULT = 4u;
 constexpr uint32_t BH_HC_DIM = 8192u;
 constexpr uint32_t BH_N_FF_EXP = 512u;
-constexpr uint32_t BH_LMHEAD_CORES = 32u;
+constexpr uint32_t BH_LMHEAD_CORES = 64u;
 constexpr uint32_t BH_MM_SUB_CORES = 16u;
 constexpr uint32_t BH_ROUTE_GRP_BYTES = 16u + BH_MAX_EXP_GROUPS * 16u;
 constexpr uint32_t BH_ROUTE_FAST_BYTES = 16384u;
 constexpr uint32_t BH_ROUTER_TOP8_PAGE = 32u * 8u * 4u;
+constexpr uint32_t BH_KV_SLAB_TOKENS = 4096u;
+constexpr uint32_t BH_KV_SLAB_BLKS = 128u;
+constexpr uint32_t BH_MAX_KV_SLABS = 256u;
+constexpr uint32_t BH_KV_PAGE_TABLE_BYTES = 2048u;
+constexpr uint32_t BH_TQ3_BLK_BYTES = 3200u;
+constexpr uint32_t BH_GQA_SPLITK_S = 5u;
 
 struct BhCtrlHeader {
     uint32_t m_tokens;
@@ -28,15 +34,19 @@ struct BhCtrlHeader {
     uint32_t kv_len;
     uint32_t is_tree;
     uint32_t n_acc_prev;
-    uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
-    int32_t tok_ids[2048];
-    int32_t pos_ids[2048];
+    uint32_t ssm_in_slot;
+    uint32_t ssm_out_slot;
+    uint32_t ctrl_flags;
+    int32_t tok_ids[4096];
+    int32_t pos_ids[4096];
     int32_t parent[32];
     uint64_t anc_mask[32];
     int32_t prev_path[32];
+    uint32_t tail_pad[8];
 };
+
+constexpr uint32_t BH_SSM_RING_SLOTS = 33u;
+constexpr uint32_t BH_LM_TOP1_PAGE_BYTES = 32u * 12u;
 
 struct BhExpGroup {
     uint16_t exp;

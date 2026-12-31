@@ -61,6 +61,24 @@ KERNELS=(
     compute_audio_conv1d_snake_bh.cpp
     compute_3d_sparse_dit_bh.cpp
     compute_decision_pool_bh.cpp
+    bh_dit/reader_gemm_a_mcast.cpp
+    bh_dit/reader_gemm_b_writer_c.cpp
+    bh_dit/compute_gemm_bh.cpp
+    bh_dit/reader_vae_im2col.cpp
+    bh_dit/reader_flash_attn.cpp
+    bh_dit/compute_flash_attn.cpp
+    bh_dit/writer_flash_attn.cpp
+    bh_dit/reader_norm_adaln.cpp
+    bh_dit/compute_norm_adaln.cpp
+    bh_dit/writer_norm_adaln.cpp
+    bh_dit/reader_qk_norm_rope.cpp
+    bh_dit/compute_qk_norm_rope.cpp
+    bh_dit/writer_qk_norm_rope.cpp
+    bh_dit/reader_eltwise.cpp
+    bh_dit/compute_eltwise.cpp
+    bh_dit/writer_eltwise.cpp
+    bh_dit/kernel_vae_norm.cpp
+    bh_dit/kernel_vae_spatial.cpp
 )
 
 for k in "${KERNELS[@]}"; do
@@ -70,6 +88,7 @@ for k in "${KERNELS[@]}"; do
     fi
 done
 
-"${CXX}" "${FLAGS[@]}" "${SCRIPT_DIR}/rad_tt_host.cpp" "${SCRIPT_DIR}/rad_tt_qwen4_engine.cpp" "${LIBS[@]}" -o "${OUT}.tmp"
+"${CXX}" "${FLAGS[@]}" "${SCRIPT_DIR}/rad_tt_host.cpp" "${SCRIPT_DIR}/rad_tt_qwen4_engine.cpp" "${SCRIPT_DIR}/rad_tt_ops_bridge.cpp" "${LIBS[@]}" -o "${OUT}.tmp"
 mv -f "${OUT}.tmp" "${OUT}"
-echo "Built ${OUT} (${#KERNELS[@]} Blackhole kernels registered)"
+ln -sf librad_tt_ops.so "${SCRIPT_DIR}/librad_ops.so"
+echo "Built ${OUT} + librad_ops.so (${#KERNELS[@]} Blackhole kernels registered)"

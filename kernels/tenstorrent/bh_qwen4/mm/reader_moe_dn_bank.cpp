@@ -45,6 +45,7 @@ void kernel_main() {
     constexpr tt::CBIndex cb_wt = tt::CBIndex::c_3;
 
     const uint32_t b_tile_bytes = get_tile_size(cb_in1);
+    cb_reserve_back(cb_route, 1);
     uint32_t l1_route = get_write_ptr(cb_route);
 
     if constexpr (mcast_role == 2u) {
@@ -53,7 +54,9 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* recv_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(recv_sem_addr);
         uint64_t sender_sem_noc = get_noc_addr(sender_x, sender_y, sender_sem_addr);
         noc_semaphore_set(recv_sem_ptr, 0u);
+        { const uint32_t f = *recv_sem_ptr; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
         noc_semaphore_inc(sender_sem_noc, 1u);
+        noc_async_atomic_barrier();
         noc_semaphore_wait(recv_sem_ptr, 1u);
     } else {
         uint64_t r_noc0 = r_acc.get_noc_addr(0u);
@@ -64,6 +67,7 @@ void kernel_main() {
         } else {
             noc_async_read(r_noc0, l1_route, BH_ROUTE_FAST_BYTES);
             noc_async_read_barrier();
+            invalidate_l1_cache();
             const BhRouteMeta* rt0 = reinterpret_cast<const BhRouteMeta*>(l1_route);
             uint32_t nb0 = rt0->n_buckets;
             if (nb0 > BH_MAX_BUCKETS) {
@@ -87,22 +91,46 @@ void kernel_main() {
                 volatile tt_l1_ptr uint32_t* sender_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sender_sem_addr);
                 noc_semaphore_wait(sender_sem_ptr, total_dests);
                 noc_semaphore_set(sender_sem_ptr, 0u);
+                { const uint32_t f = *sender_sem_ptr; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
                 if (n_dests_a > 0u) {
-                    uint64_t dst_a = get_noc_multicast_addr(ax0, ay0, ax1, ay1, l1_route);
+                    uint32_t off = 0u;
+                    while (off < need_bytes) {
+                        uint32_t chunk = need_bytes - off;
+                        if (chunk > 32768u) {
+                            chunk = 32768u;
+                        }
+                        uint64_t dst_a = get_noc_multicast_addr(ax0, ay0, ax1, ay1, l1_route + off);
+                        noc_async_write_multicast(l1_route + off, dst_a, chunk, n_dests_a);
+                        off += chunk;
+                    }
+                }
+                if (n_dests_b > 0u) {
+                    uint32_t off = 0u;
+                    while (off < need_bytes) {
+                        uint32_t chunk = need_bytes - off;
+                        if (chunk > 32768u) {
+                            chunk = 32768u;
+                        }
+                        uint64_t dst_b = get_noc_multicast_addr(bx0, by0, bx1, by1, l1_route + off);
+                        noc_async_write_multicast(l1_route + off, dst_b, chunk, n_dests_b);
+                        off += chunk;
+                    }
+                }
+                noc_async_write_barrier();
+                if (n_dests_a > 0u) {
                     uint64_t sem_a = get_noc_multicast_addr(ax0, ay0, ax1, ay1, recv_sem_addr);
-                    noc_async_write_multicast(l1_route, dst_a, need_bytes, n_dests_a);
                     noc_semaphore_set_multicast(valid_sem_addr, sem_a, n_dests_a);
                 }
                 if (n_dests_b > 0u) {
-                    uint64_t dst_b = get_noc_multicast_addr(bx0, by0, bx1, by1, l1_route);
                     uint64_t sem_b = get_noc_multicast_addr(bx0, by0, bx1, by1, recv_sem_addr);
-                    noc_async_write_multicast(l1_route, dst_b, need_bytes, n_dests_b);
                     noc_semaphore_set_multicast(valid_sem_addr, sem_b, n_dests_b);
                 }
                 noc_async_writes_flushed();
             }
         }
     }
+    invalidate_l1_cache();
+    cb_push_back(cb_route, 1);
 
     const BhRouteMeta* route = reinterpret_cast<const BhRouteMeta*>(l1_route);
     uint32_t n_groups = route->n_exp_groups;
@@ -110,27 +138,59 @@ void kernel_main() {
         n_groups = BH_MAX_EXP_GROUPS;
     }
 
+    struct VJob {
+        uint16_t exp;
+        uint16_t b_start;
+        uint16_t b_cnt;
+    };
+    VJob my_jobs[192];
     volatile uint32_t* sp = reinterpret_cast<volatile uint32_t*>(sync_l1_addr);
     uint32_t my_n_groups = 0u;
-    for (uint32_t gi = sub_idx; gi < n_groups; gi += n_sub) {
-        if (my_n_groups < 192u) {
-            sp[64u + my_n_groups] = route->exp_groups[gi].b_cnt;
+    if (single_tok == 0u) {
+        uint32_t vjob = 0u;
+        for (uint32_t gi = 0u; gi < n_groups; ++gi) {
+            const BhExpGroup& eg = route->exp_groups[gi];
+            for (uint32_t off = 0u; off < eg.b_cnt; off += 8u) {
+                uint32_t cc = (off + 8u <= eg.b_cnt) ? 8u : (eg.b_cnt - off);
+                if ((vjob % n_sub) == sub_idx) {
+                    if (my_n_groups < 192u) {
+                        my_jobs[my_n_groups] = {eg.exp, static_cast<uint16_t>(eg.b_start + off), static_cast<uint16_t>(cc)};
+                        sp[64u + my_n_groups] = cc;
+                    }
+                    ++my_n_groups;
+                }
+                ++vjob;
+            }
         }
-        ++my_n_groups;
+    } else {
+        for (uint32_t gi = sub_idx; gi < n_groups; gi += n_sub) {
+            if (my_n_groups < 192u) {
+                const BhExpGroup& eg = route->exp_groups[gi];
+                my_jobs[my_n_groups] = {eg.exp, eg.b_start, eg.b_cnt};
+                sp[64u + my_n_groups] = eg.b_cnt;
+            }
+            ++my_n_groups;
+        }
     }
 
     sp[16] = 0u;
     sp[32] = 0u;
     sp[48] = 0u;
+    { const uint32_t f = sp[48]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
     asm volatile("fence rw, rw" ::: "memory");
     sp[0] = my_n_groups + 1u;
-    while (sp[16] == 0u || sp[32] == 0u || sp[48] == 0u) {
+    { const uint32_t f = sp[0]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
+    do {
         asm volatile("fence" ::: "memory");
-    }
+    } while (sp[16] == 0u || sp[32] == 0u || sp[48] == 0u);
     asm volatile("fence rw, rw" ::: "memory");
     sp[0] = 0u;
+    { const uint32_t f = sp[0]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
 
-    if (my_n_groups == 0u || kt == 0u) {
+    uint32_t lim_g = (my_n_groups <= 192u) ? my_n_groups : 192u;
+    if (lim_g == 0u || kt == 0u) {
+        noc_async_write_barrier();
+        noc_async_atomic_barrier();
         return;
     }
 
@@ -145,18 +205,16 @@ void kernel_main() {
     const uint64_t sender_sem_noc_a = get_noc_addr(sender_x, sender_y, sender_sem_addr_a);
     const uint64_t recv_sem_mcast_a = get_noc_multicast_addr(ax0, ay0, ax1, ay1, recv_sem_addr_a);
 
-    uint32_t done_g = 0u;
-    for (uint32_t gi = sub_idx; gi < n_groups && done_g < 192u; gi += n_sub, ++done_g) {
-        const BhExpGroup& eg = route->exp_groups[gi];
-        uint32_t exp_id = eg.exp;
-        uint32_t b_start = eg.b_start;
-        uint32_t b_cnt = eg.b_cnt;
-        uint32_t exp_base = w_dn_addr + exp_id * exp_dn_stride;
+    uint32_t first_exp = my_jobs[0].exp;
+    cb_reserve_back(cb_in1, full_b_tiles);
+    noc_async_read(get_noc_addr_from_bank_id<true>(bank_id, w_dn_addr + first_exp * exp_dn_stride), get_write_ptr(cb_in1), full_b_bytes);
 
-        cb_reserve_back(cb_in1, full_b_tiles);
-        uint32_t l1_b = get_write_ptr(cb_in1);
-        noc_async_read(get_noc_addr_from_bank_id<true>(bank_id, exp_base), l1_b, full_b_bytes);
+    for (uint32_t ji = 0u; ji < lim_g; ++ji) {
+        uint32_t b_start = my_jobs[ji].b_start;
+        uint32_t b_cnt = my_jobs[ji].b_cnt;
+        bool has_nxt = (ji + 1u < lim_g);
 
+        bool nxt_issued = false;
         for (uint32_t m = 0u; m < b_cnt; ++m) {
             uint32_t bi = b_start + m;
             uint32_t a_base = bi * kt;
@@ -165,7 +223,9 @@ void kernel_main() {
             uint32_t l1_a = get_write_ptr(cb_in0);
             if constexpr (mcast_role == 2u) {
                 noc_semaphore_set(recv_sem_ptr_a, 0u);
+                { const uint32_t f = *recv_sem_ptr_a; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
                 noc_semaphore_inc(sender_sem_noc_a, 1u);
+                noc_async_atomic_barrier();
                 if constexpr (preweight != 0u) {
                     const BhBucketMeta& bm = route->buckets[bi];
                     cb_reserve_back(cb_wt, 1u);
@@ -188,11 +248,18 @@ void kernel_main() {
                             wp[bh_tile_elem_off(r, 0u)] = bm.wt_bf16[r];
                         }
                     }
+                    const uint32_t f_wt = *reinterpret_cast<const volatile uint32_t*>(l1_w + 2044u);
+                    asm volatile("addi zero, %0, 0" :: "r"(f_wt) : "memory");
                     cb_push_back(cb_wt, 1u);
                 }
                 if (m == 0u) {
                     noc_async_read_barrier();
                     cb_push_back(cb_in1, full_b_tiles);
+                    if (has_nxt) {
+                        uint32_t nxt_exp = my_jobs[ji + 1u].exp;
+                        cb_reserve_back(cb_in1, full_b_tiles);
+                        noc_async_read(get_noc_addr_from_bank_id<true>(bank_id, w_dn_addr + nxt_exp * exp_dn_stride), get_write_ptr(cb_in1), full_b_bytes);
+                    }
                 }
                 noc_semaphore_wait(recv_sem_ptr_a, 1u);
                 cb_push_back(cb_in0, kt);
@@ -223,6 +290,8 @@ void kernel_main() {
                             wp[bh_tile_elem_off(r, 0u)] = bm.wt_bf16[r];
                         }
                     }
+                    const uint32_t f_wt = *reinterpret_cast<const volatile uint32_t*>(l1_w + 2044u);
+                    asm volatile("addi zero, %0, 0" :: "r"(f_wt) : "memory");
                     cb_push_back(cb_wt, 1u);
                 }
 
@@ -230,12 +299,20 @@ void kernel_main() {
                 if (m == 0u) {
                     cb_push_back(cb_in1, full_b_tiles);
                 }
+                if (has_nxt && !nxt_issued && (m + 1u == b_cnt)) {
+                    uint32_t nxt_exp = my_jobs[ji + 1u].exp;
+                    cb_reserve_back(cb_in1, full_b_tiles);
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank_id, w_dn_addr + nxt_exp * exp_dn_stride), get_write_ptr(cb_in1), full_b_bytes);
+                    nxt_issued = true;
+                }
                 if constexpr (mcast_role == 1u) {
                     if (n_dests_a > 0u) {
                         noc_semaphore_wait(sender_sem_ptr_a, n_dests_a);
                         noc_semaphore_set(sender_sem_ptr_a, 0u);
+                        { const uint32_t f = *sender_sem_ptr_a; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
                         uint64_t dst_a = get_noc_multicast_addr(ax0, ay0, ax1, ay1, l1_a);
                         noc_async_write_multicast(l1_a, dst_a, a_bytes, n_dests_a);
+                        noc_async_write_barrier();
                         noc_semaphore_set_multicast(valid_sem_addr_a, recv_sem_mcast_a, n_dests_a);
                         noc_async_writes_flushed();
                     }
@@ -243,5 +320,14 @@ void kernel_main() {
                 cb_push_back(cb_in0, kt);
             }
         }
+        if constexpr (mcast_role != 2u) {
+            if (has_nxt && !nxt_issued) {
+                uint32_t nxt_exp = my_jobs[ji + 1u].exp;
+                cb_reserve_back(cb_in1, full_b_tiles);
+                noc_async_read(get_noc_addr_from_bank_id<true>(bank_id, w_dn_addr + nxt_exp * exp_dn_stride), get_write_ptr(cb_in1), full_b_bytes);
+            }
+        }
     }
+    noc_async_write_barrier();
+    noc_async_atomic_barrier();
 }

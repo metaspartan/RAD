@@ -14,9 +14,11 @@ void kernel_main() {
 
     volatile uint32_t* sp = reinterpret_cast<volatile uint32_t*>(sync_l1_addr);
     uint32_t v;
-    while ((v = sp[0]) == 0u) {
+    do {
         asm volatile("fence" ::: "memory");
-    }
+        v = sp[0];
+    } while (v == 0u);
+    asm volatile("fence" ::: "memory");
     uint32_t my_n_groups = v - 1u;
     uint32_t grp_cnts[192];
     uint32_t lim = (my_n_groups <= 192u) ? my_n_groups : 192u;
@@ -25,10 +27,13 @@ void kernel_main() {
     }
 #if defined(TRISC_UNPACK)
     sp[16] = 1u;
+    { const uint32_t f = sp[16]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
 #elif defined(TRISC_MATH)
     sp[32] = 1u;
+    { const uint32_t f = sp[32]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
 #elif defined(TRISC_PACK)
     sp[48] = 1u;
+    { const uint32_t f = sp[48]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
 #endif
 
     if (my_n_groups == 0u || kt == 0u) {

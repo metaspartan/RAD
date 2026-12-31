@@ -139,6 +139,15 @@ int rad_tt_qwen4_upload_ds_selector(
     float softcap
 );
 
+int rad_tt_qwen4_upload_ds_lm_head(
+    int64_t handle,
+    const uint16_t* w_bf16,
+    const int32_t* id_map,
+    int n_sub,
+    int n_in,
+    int fmt_bfp8
+);
+
 int rad_tt_qwen4_finalize(
     int64_t handle,
     int has_dstreamer,
@@ -149,6 +158,10 @@ int rad_tt_qwen4_finalize(
     int ds_group_size,
     int ds_mask_id
 );
+
+int rad_tt_qwen4_set_ds_causal(int64_t handle, int causal_block);
+
+int rad_tt_qwen4_set_kv_tq_bits(int64_t handle, int kv_tq_bits);
 
 int rad_tt_qwen4_reset_seq(int64_t handle, int seq_id);
 
@@ -199,6 +212,19 @@ int rad_tt_qwen4_dstreamer_draft(
     int pos0,
     int k_len,
     int32_t* out_draft_toks
+);
+
+int rad_tt_qwen4_dstreamer_draft_tree(
+    int64_t handle,
+    int seq_id,
+    int32_t anchor_tok,
+    int pos0,
+    int tree_b,
+    int max_total,
+    int32_t* out_toks,
+    int32_t* out_parents,
+    int32_t* out_depths,
+    uint64_t* out_anc
 );
 
 }

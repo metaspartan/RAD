@@ -503,6 +503,15 @@ void rad_tt_shared_add_l1_bytes(uint64_t bytes) {
     g_tt_l1_allocated += bytes;
 }
 
+void rad_tt_shared_sub_dram_bytes(uint64_t bytes) {
+    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+    g_tt_dram_allocated = (g_tt_dram_allocated >= bytes) ? (g_tt_dram_allocated - bytes) : 0;
+}
+
+std::mutex& rad_tt_shared_exec_mutex() {
+    return g_tt_exec_mtx;
+}
+
 static void rad_tt_pack_compact_a_rm(const float* src, int rows, int cols, int kt, std::vector<uint16_t>& out) {
     if (rows == 1) {
         int pad_cols = kt * 32;
@@ -1216,6 +1225,23 @@ static int rad_tt_tp2_ccl_metalium(
 }
 #endif
 
+extern void rad_tt_bridge_shutdown();
+extern int rad_tt_bh_dit_adaln_mrope(
+    int dev_id, const float* x, const float* shift, const float* scale,
+    const float* gate, const float* residual, const float* cos_tab, const float* sin_tab,
+    float* out, int seq, int dim, int head_dim, int norm_kind, float eps);
+extern int rad_tt_bh_sdpa(
+    int dev_id, const float* q, const float* k, const float* v, float* out,
+    int q_len, int kv_len, int n_head, int n_head_kv, int dh, int is_causal);
+extern int rad_tt_bh_vae_gn_silu_conv2d(
+    int dev_id, const float* x, const float* gn_w, const float* gn_b,
+    const float* conv_w, const float* conv_b, float* out,
+    int c_in, int h, int w, int groups, int c_out,
+    int kh, int kw, int stride, int pad, float eps, int fuse_silu);
+extern int rad_tt_bh_rmsnorm_rope(
+    int dev_id, float* x, const float* weight, const float* cos_tab, const float* sin_tab,
+    int seq, int n_head, int head_dim, float eps);
+
 extern "C" {
 
 int rad_tt_device_count() {
@@ -1263,6 +1289,7 @@ int rad_tt_close_all() {
         g_tt_mm_plans.clear();
         g_tt_moe_plans.clear();
     }
+    rad_tt_bridge_shutdown();
     {
         std::lock_guard<std::mutex> wlk(g_tt_wt_mtx);
         g_tt_weights.clear();
@@ -1301,6 +1328,7 @@ uint64_t rad_tt_l1_bytes_allocated() {
 #endif
 }
 
+#ifdef RAD_WITH_TT_METAL
 static int64_t rad_tt_store_weight_words(
     int dev_id,
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev,
@@ -1358,6 +1386,7 @@ static int64_t rad_tt_store_weight_words(
     }
     return h;
 }
+#endif
 
 int64_t rad_tt_upload_weights_dev(int dev_id, const uint8_t* tiles, uint64_t n_bytes, int is_bfp4) {
     if (!tiles || n_bytes == 0) return -1;
@@ -2131,9 +2160,17 @@ int rad_tt_rmsnorm_rope_dev(
     int head_dim,
     float eps
 ) {
-    (void)dev_id;
     if (!x || !weight || seq <= 0 || dim <= 0 || head_dim <= 0) return -1;
     int n_heads = dim / head_dim;
+#ifdef RAD_WITH_TT_METAL
+    if (dev_id >= 0 && cos_tab && sin_tab && n_heads > 0) {
+        if (rad_tt_bh_rmsnorm_rope(dev_id, x, weight, cos_tab, sin_tab, seq, n_heads, head_dim, eps) == 0) {
+            return 0;
+        }
+    }
+#else
+    (void)dev_id;
+#endif
     int half = head_dim / 2;
     for (int s = 0; s < seq; ++s) {
         float* row = x + static_cast<size_t>(s) * dim;
@@ -2182,8 +2219,16 @@ int rad_tt_sdpa_dev(
     int head_dim,
     int causal
 ) {
-    (void)dev_id;
     if (!q || !k || !v || !out || seq_q <= 0 || seq_kv <= 0 || head_dim <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    if (dev_id >= 0) {
+        if (rad_tt_bh_sdpa(dev_id, q, k, v, out, seq_q, seq_kv, 1, 1, head_dim, causal) == 0) {
+            return 0;
+        }
+    }
+#else
+    (void)dev_id;
+#endif
     float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     const int tile_kv = 32;
     std::vector<float> acc(static_cast<size_t>(head_dim), 0.0f);
@@ -3277,8 +3322,16 @@ int rad_tt_dit_adaln_mrope_dev(
     int norm_kind,
     float eps
 ) {
-    (void)dev_id;
     if (!x || !out || seq <= 0 || dim <= 0 || head_dim <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    if (dev_id >= 0) {
+        if (rad_tt_bh_dit_adaln_mrope(dev_id, x, shift, scale, gate, residual, cos_tab, sin_tab, out, seq, dim, head_dim, norm_kind, eps) == 0) {
+            return 0;
+        }
+    }
+#else
+    (void)dev_id;
+#endif
     int n_heads = dim / head_dim;
     int half = head_dim / 2;
     for (int s = 0; s < seq; ++s) {
@@ -3391,9 +3444,31 @@ int rad_tt_mm_dit_attn_dev(
     int n_head,
     int dh
 ) {
-    (void)dev_id;
     if (!q_txt || !k_txt || !v_txt || !q_img || !k_img || !v_img || !out_txt || !out_img) return -1;
     if (seq_txt <= 0 || seq_img <= 0 || n_head <= 0 || dh <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    if (dev_id >= 0) {
+        int tot = seq_txt + seq_img;
+        size_t row_elems = static_cast<size_t>(n_head) * dh;
+        std::vector<float> q_cat(static_cast<size_t>(tot) * row_elems);
+        std::vector<float> k_cat(static_cast<size_t>(tot) * row_elems);
+        std::vector<float> v_cat(static_cast<size_t>(tot) * row_elems);
+        std::vector<float> o_cat(static_cast<size_t>(tot) * row_elems);
+        std::memcpy(q_cat.data(), q_txt, static_cast<size_t>(seq_txt) * row_elems * sizeof(float));
+        std::memcpy(q_cat.data() + static_cast<size_t>(seq_txt) * row_elems, q_img, static_cast<size_t>(seq_img) * row_elems * sizeof(float));
+        std::memcpy(k_cat.data(), k_txt, static_cast<size_t>(seq_txt) * row_elems * sizeof(float));
+        std::memcpy(k_cat.data() + static_cast<size_t>(seq_txt) * row_elems, k_img, static_cast<size_t>(seq_img) * row_elems * sizeof(float));
+        std::memcpy(v_cat.data(), v_txt, static_cast<size_t>(seq_txt) * row_elems * sizeof(float));
+        std::memcpy(v_cat.data() + static_cast<size_t>(seq_txt) * row_elems, v_img, static_cast<size_t>(seq_img) * row_elems * sizeof(float));
+        if (rad_tt_bh_sdpa(dev_id, q_cat.data(), k_cat.data(), v_cat.data(), o_cat.data(), tot, tot, n_head, n_head, dh, 0) == 0) {
+            std::memcpy(out_txt, o_cat.data(), static_cast<size_t>(seq_txt) * row_elems * sizeof(float));
+            std::memcpy(out_img, o_cat.data() + static_cast<size_t>(seq_txt) * row_elems, static_cast<size_t>(seq_img) * row_elems * sizeof(float));
+            return 0;
+        }
+    }
+#else
+    (void)dev_id;
+#endif
     tt_full_attn_range(q_txt, k_txt, v_txt, seq_txt, k_img, v_img, seq_img, out_txt, seq_txt, n_head, dh);
     tt_full_attn_range(q_img, k_txt, v_txt, seq_txt, k_img, v_img, seq_img, out_img, seq_img, n_head, dh);
     return 0;
@@ -3444,8 +3519,16 @@ int rad_tt_vae_groupnorm_silu_conv2d_dev(
     float eps,
     int fuse_silu
 ) {
-    (void)dev_id;
     if (!x || !conv_w || !out || c_in <= 0 || h <= 0 || w <= 0 || groups <= 0 || c_out <= 0 || kh <= 0 || kw <= 0 || stride <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    if (dev_id >= 0) {
+        if (rad_tt_bh_vae_gn_silu_conv2d(dev_id, x, gn_w, gn_b, conv_w, conv_b, out, c_in, h, w, groups, c_out, kh, kw, stride, pad, eps, fuse_silu) == 0) {
+            return 0;
+        }
+    }
+#else
+    (void)dev_id;
+#endif
     int hw = h * w;
     std::vector<float> act(static_cast<size_t>(c_in) * hw);
     int cpg = std::max(1, c_in / groups);
@@ -3728,6 +3811,13 @@ int rad_tt_video_dit_3d_rope_attn_dev(
         }
     }
     if (!factorized) {
+#ifdef RAD_WITH_TT_METAL
+        if (dev_id >= 0) {
+            if (rad_tt_bh_sdpa(dev_id, q_rot.data(), k_rot.data(), v, out, seq, seq, n_head, n_head, dh, 0) == 0) {
+                return 0;
+            }
+        }
+#endif
         tt_full_attn_range(q_rot.data(), k_rot.data(), v, seq, nullptr, nullptr, 0, out, seq, n_head, dh);
         return 0;
     }

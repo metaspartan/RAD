@@ -105,7 +105,10 @@ struct NativeQwen4Ops {
     upload_moe_expert: unsafe extern "C" fn(i64, i32, i32, *const f32, *const f32, *const f32, i32, i32) -> i32,
     commit_moe_layer: unsafe extern "C" fn(i64, i32) -> i32,
     upload_ds_selector: unsafe extern "C" fn(i64, *const u16, *const u16, i32, i32, f32) -> i32,
+    upload_ds_lm_head: Option<unsafe extern "C" fn(i64, *const u16, *const i32, i32, i32, i32) -> i32>,
     finalize: unsafe extern "C" fn(i64, i32, i32, *const i32, i32, i32, i32, i32) -> i32,
+    set_ds_causal: Option<unsafe extern "C" fn(i64, i32) -> i32>,
+    set_kv_tq_bits: Option<unsafe extern "C" fn(i64, i32) -> i32>,
     reset_seq: unsafe extern "C" fn(i64, i32) -> i32,
     prefill: unsafe extern "C" fn(i64, i32, *const i32, *const u16, i32, i32, *mut i32) -> i32,
     step_decode: unsafe extern "C" fn(i64, i32, i32, i32, *const u16, *mut i32) -> i32,
@@ -123,6 +126,9 @@ struct NativeQwen4Ops {
     ) -> i32,
     commit_tree: unsafe extern "C" fn(i64, i32, *const i32, i32, i32) -> i32,
     dstreamer_draft: unsafe extern "C" fn(i64, i32, i32, i32, i32, *mut i32) -> i32,
+    dstreamer_draft_tree: Option<
+        unsafe extern "C" fn(i64, i32, i32, i32, i32, i32, *mut i32, *mut i32, *mut i32, *mut u64) -> i32,
+    >,
 }
 
 #[cfg(unix)]
@@ -153,13 +159,17 @@ fn load_qwen4_ops() -> Option<&'static NativeQwen4Ops> {
                     upload_moe_expert: std::mem::transmute(sym(b"rad_tt_qwen4_upload_moe_expert\0")?),
                     commit_moe_layer: std::mem::transmute(sym(b"rad_tt_qwen4_commit_moe_layer\0")?),
                     upload_ds_selector: std::mem::transmute(sym(b"rad_tt_qwen4_upload_ds_selector\0")?),
+                    upload_ds_lm_head: sym(b"rad_tt_qwen4_upload_ds_lm_head\0").map(|p| std::mem::transmute(p)),
                     finalize: std::mem::transmute(sym(b"rad_tt_qwen4_finalize\0")?),
+                    set_ds_causal: sym(b"rad_tt_qwen4_set_ds_causal\0").map(|p| std::mem::transmute(p)),
+                    set_kv_tq_bits: sym(b"rad_tt_qwen4_set_kv_tq_bits\0").map(|p| std::mem::transmute(p)),
                     reset_seq: std::mem::transmute(sym(b"rad_tt_qwen4_reset_seq\0")?),
                     prefill: std::mem::transmute(sym(b"rad_tt_qwen4_prefill\0")?),
                     step_decode: std::mem::transmute(sym(b"rad_tt_qwen4_step_decode\0")?),
                     verify_tree: std::mem::transmute(sym(b"rad_tt_qwen4_verify_tree\0")?),
                     commit_tree: std::mem::transmute(sym(b"rad_tt_qwen4_commit_tree\0")?),
                     dstreamer_draft: std::mem::transmute(sym(b"rad_tt_qwen4_dstreamer_draft\0")?),
+                    dstreamer_draft_tree: sym(b"rad_tt_qwen4_dstreamer_draft_tree\0").map(|p| std::mem::transmute(p)),
                 })
             }
         })
@@ -500,6 +510,43 @@ impl TtQwen4Engine {
         }
     }
 
+    pub fn upload_ds_lm_head(
+        &self,
+        w_bf16: &[u16],
+        id_map: &[i32],
+        n_sub: usize,
+        n_in: usize,
+        fmt_bfp8: bool,
+    ) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.upload_ds_lm_head else {
+                return Ok(());
+            };
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    w_bf16.as_ptr(),
+                    id_map.as_ptr(),
+                    n_sub as i32,
+                    n_in as i32,
+                    if fmt_bfp8 { 1 } else { 0 },
+                )
+            };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_upload_ds_lm_head failed rc={rc}"));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (w_bf16, id_map, n_sub, n_in, fmt_bfp8);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
     pub fn finalize(
         &self,
         has_dstreamer: bool,
@@ -537,6 +584,48 @@ impl TtQwen4Engine {
         #[cfg(not(unix))]
         {
             let _ = (has_dstreamer, ds_n_layers, tap_layers, ds_k, ds_group_size, ds_mask_id);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn set_ds_causal(&self, causal_block: bool) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.set_ds_causal else {
+                return Ok(());
+            };
+            let rc = unsafe { f(self.handle, if causal_block { 1 } else { 0 }) };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_set_ds_causal failed rc={rc}"));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = causal_block;
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn set_kv_tq_bits(&self, kv_tq_bits: i32) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.set_kv_tq_bits else {
+                return Ok(());
+            };
+            let rc = unsafe { f(self.handle, kv_tq_bits) };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_set_kv_tq_bits failed rc={rc}"));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = kv_tq_bits;
             Err("rad_tt_qwen4 unsupported on this platform".to_string())
         }
     }
@@ -705,6 +794,59 @@ impl TtQwen4Engine {
         #[cfg(not(unix))]
         {
             let _ = (seq_id, anchor_tok, pos0, k_len);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn dstreamer_draft_tree(
+        &self,
+        seq_id: usize,
+        anchor_tok: i32,
+        pos0: usize,
+        tree_b: usize,
+        max_total: usize,
+    ) -> Result<Option<(Vec<i32>, Vec<i32>, Vec<i32>, Vec<u64>)>, String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.dstreamer_draft_tree else {
+                return Ok(None);
+            };
+            let cap = max_total.max(tree_b).clamp(1, 32);
+            let mut toks = vec![0i32; cap];
+            let mut parents = vec![0i32; cap];
+            let mut depths = vec![0i32; cap];
+            let mut anc = vec![0u64; cap];
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    seq_id as i32,
+                    anchor_tok,
+                    pos0 as i32,
+                    tree_b as i32,
+                    cap as i32,
+                    toks.as_mut_ptr(),
+                    parents.as_mut_ptr(),
+                    depths.as_mut_ptr(),
+                    anc.as_mut_ptr(),
+                )
+            };
+            if rc < 0 {
+                return Err(format!(
+                    "rad_tt_qwen4_dstreamer_draft_tree failed rc={rc} seq={seq_id} tree_b={tree_b} max={cap} pos0={pos0}"
+                ));
+            }
+            let n = (rc as usize).clamp(1, cap);
+            toks.truncate(n);
+            parents.truncate(n);
+            depths.truncate(n);
+            anc.truncate(n);
+            Ok(Some((toks, parents, depths, anc)))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_id, anchor_tok, pos0, tree_b, max_total);
             Err("rad_tt_qwen4 unsupported on this platform".to_string())
         }
     }

@@ -18,9 +18,10 @@ static inline void run_ds_writer() {
             uint32_t td = wid % n_tiles;
             cb_wait_front(cb_out, 1);
             noc_async_write_page(tm * n_tiles + td, s_out, get_read_ptr(cb_out));
-            noc_async_write_barrier();
+            noc_async_writes_flushed();
             cb_pop_front(cb_out, 1);
         }
+        noc_async_write_barrier();
     } else if constexpr (DS_MODE == 1u) {
         constexpr uint32_t d_tiles = get_compile_time_arg_val((DS_MODE - 1u) + 1u);
         constexpr auto s_out_args = TensorAccessorArgs<(DS_MODE - 1u) + 2u>();
@@ -37,8 +38,8 @@ static inline void run_ds_writer() {
         }
         noc_async_write_barrier();
         cb_pop_front(cb_out, d_tiles);
-    } else if constexpr (DS_MODE == 3u) {
-        constexpr auto s_out_args = TensorAccessorArgs<(DS_MODE - 3u) + 1u>();
+    } else if constexpr (DS_MODE == 3u || DS_MODE == 7u) {
+        constexpr auto s_out_args = TensorAccessorArgs<(DS_MODE - DS_MODE) + 1u>();
         uint32_t out_addr = get_arg_val<uint32_t>(0);
         uint32_t h = get_arg_val<uint32_t>(1);
         const auto s_out = TensorAccessor(s_out_args, out_addr);

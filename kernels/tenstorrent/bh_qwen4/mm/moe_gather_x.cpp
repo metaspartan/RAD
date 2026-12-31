@@ -25,22 +25,38 @@ static inline void gather_bucket_tile(
         uint32_t s1 = s0 + 128u;
         uint32_t d0 = ((r >> 4) << 8) + ((r & 15u) << 3);
         uint32_t d1 = d0 + 128u;
-        dst_tile[d0 + 0u] = src_tile[s0 + 0u];
-        dst_tile[d0 + 1u] = src_tile[s0 + 1u];
-        dst_tile[d0 + 2u] = src_tile[s0 + 2u];
-        dst_tile[d0 + 3u] = src_tile[s0 + 3u];
-        dst_tile[d0 + 4u] = src_tile[s0 + 4u];
-        dst_tile[d0 + 5u] = src_tile[s0 + 5u];
-        dst_tile[d0 + 6u] = src_tile[s0 + 6u];
-        dst_tile[d0 + 7u] = src_tile[s0 + 7u];
-        dst_tile[d1 + 0u] = src_tile[s1 + 0u];
-        dst_tile[d1 + 1u] = src_tile[s1 + 1u];
-        dst_tile[d1 + 2u] = src_tile[s1 + 2u];
-        dst_tile[d1 + 3u] = src_tile[s1 + 3u];
-        dst_tile[d1 + 4u] = src_tile[s1 + 4u];
-        dst_tile[d1 + 5u] = src_tile[s1 + 5u];
-        dst_tile[d1 + 6u] = src_tile[s1 + 6u];
-        dst_tile[d1 + 7u] = src_tile[s1 + 7u];
+        uint32_t a0 = src_tile[s0 + 0u];
+        uint32_t a1 = src_tile[s0 + 1u];
+        uint32_t a2 = src_tile[s0 + 2u];
+        uint32_t a3 = src_tile[s0 + 3u];
+        uint32_t a4 = src_tile[s0 + 4u];
+        uint32_t a5 = src_tile[s0 + 5u];
+        uint32_t a6 = src_tile[s0 + 6u];
+        uint32_t a7 = src_tile[s0 + 7u];
+        dst_tile[d0 + 0u] = a0;
+        dst_tile[d0 + 1u] = a1;
+        dst_tile[d0 + 2u] = a2;
+        dst_tile[d0 + 3u] = a3;
+        dst_tile[d0 + 4u] = a4;
+        dst_tile[d0 + 5u] = a5;
+        dst_tile[d0 + 6u] = a6;
+        dst_tile[d0 + 7u] = a7;
+        uint32_t b0 = src_tile[s1 + 0u];
+        uint32_t b1 = src_tile[s1 + 1u];
+        uint32_t b2 = src_tile[s1 + 2u];
+        uint32_t b3 = src_tile[s1 + 3u];
+        uint32_t b4 = src_tile[s1 + 4u];
+        uint32_t b5 = src_tile[s1 + 5u];
+        uint32_t b6 = src_tile[s1 + 6u];
+        uint32_t b7 = src_tile[s1 + 7u];
+        dst_tile[d1 + 0u] = b0;
+        dst_tile[d1 + 1u] = b1;
+        dst_tile[d1 + 2u] = b2;
+        dst_tile[d1 + 3u] = b3;
+        dst_tile[d1 + 4u] = b4;
+        dst_tile[d1 + 5u] = b5;
+        dst_tile[d1 + 6u] = b6;
+        dst_tile[d1 + 7u] = b7;
     }
 }
 
@@ -61,6 +77,7 @@ static inline void run_moe_gather_x() {
         uint32_t mt = get_arg_val<uint32_t>(4);
         uint32_t sub_b = get_arg_val<uint32_t>(5);
         uint32_t n_sub_b = get_arg_val<uint32_t>(6);
+        uint32_t k_stride = get_arg_val<uint32_t>(7);
         constexpr auto o_args = TensorAccessorArgs<(ROLE - 3u) + 1u>();
         const auto o_acc = TensorAccessor(o_args, out_addr, 2048u);
 
@@ -73,16 +90,17 @@ static inline void run_moe_gather_x() {
         }
         uint32_t slot = 0u;
         uint32_t step_b = n_sub_b << 1;
-        uint32_t end_k = start_k + num_k;
-        for (uint32_t k = start_k; k < end_k; ++k) {
+        for (uint32_t ki = 0u; ki < num_k; ++ki) {
+            uint32_t k = start_k + ki * k_stride;
             cb_wait_front(cb_sync, 1u);
+            invalidate_l1_cache();
             const BhRouteMeta* route = reinterpret_cast<const BhRouteMeta*>(l1_route);
             uint32_t n_buckets = route->n_buckets;
             if (n_buckets > BH_MAX_BUCKETS) {
                 n_buckets = BH_MAX_BUCKETS;
             }
             for (uint32_t bi = sub_b + n_sub_b; bi < n_buckets; bi += step_b) {
-                if (slot == 16u) {
+                if (slot == 8u) {
                     noc_async_writes_flushed();
                     slot = 0u;
                 }
@@ -121,6 +139,7 @@ static inline void run_moe_gather_x() {
         uint32_t sender_sem_id = get_arg_val<uint32_t>(21);
         uint32_t recv_sem_id = get_arg_val<uint32_t>(22);
         uint32_t valid_sem_id = get_arg_val<uint32_t>(23);
+        uint32_t k_stride = get_arg_val<uint32_t>(24);
 
         constexpr uint32_t route_page_bytes = static_cast<uint32_t>(sizeof(BhRouteMeta));
         constexpr auto r_args = TensorAccessorArgs<(ROLE - ROLE) + 1u>();
@@ -140,12 +159,14 @@ static inline void run_moe_gather_x() {
             volatile tt_l1_ptr uint32_t* recv_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(recv_sem_addr);
             uint64_t sender_sem_noc = get_noc_addr(sender_x, sender_y, sender_sem_addr);
             noc_semaphore_set(recv_sem_ptr, 0u);
+            { const uint32_t _sf = *(recv_sem_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
             noc_semaphore_inc(sender_sem_noc, 1u);
             noc_semaphore_wait(recv_sem_ptr, 1u);
         } else {
             uint64_t r_noc0 = r_acc.get_noc_addr(0u);
             noc_async_read(r_noc0, l1_route, BH_ROUTE_FAST_BYTES);
             noc_async_read_barrier();
+            invalidate_l1_cache();
             const BhRouteMeta* rt0 = reinterpret_cast<const BhRouteMeta*>(l1_route);
             uint32_t nb0 = rt0->n_buckets;
             if (nb0 > BH_MAX_BUCKETS) {
@@ -168,16 +189,32 @@ static inline void run_moe_gather_x() {
                     volatile tt_l1_ptr uint32_t* sender_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sender_sem_addr);
                     noc_semaphore_wait(sender_sem_ptr, total_dests);
                     noc_semaphore_set(sender_sem_ptr, 0u);
+                    { const uint32_t _sf = *(sender_sem_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
                     if (n_dests_a > 0u) {
-                        uint64_t dst_a = get_noc_multicast_addr(ax0, ay0, ax1, ay1, l1_route);
+                        uint32_t off = 0u;
+                        while (off < need_bytes) {
+                            uint32_t chk = need_bytes - off;
+                            if (chk > 32768u) chk = 32768u;
+                            noc_async_write_multicast(l1_route + off, get_noc_multicast_addr(ax0, ay0, ax1, ay1, l1_route + off), chk, n_dests_a);
+                            off += chk;
+                        }
+                    }
+                    if (n_dests_b > 0u) {
+                        uint32_t off = 0u;
+                        while (off < need_bytes) {
+                            uint32_t chk = need_bytes - off;
+                            if (chk > 32768u) chk = 32768u;
+                            noc_async_write_multicast(l1_route + off, get_noc_multicast_addr(bx0, by0, bx1, by1, l1_route + off), chk, n_dests_b);
+                            off += chk;
+                        }
+                    }
+                    noc_async_write_barrier();
+                    if (n_dests_a > 0u) {
                         uint64_t sem_a = get_noc_multicast_addr(ax0, ay0, ax1, ay1, recv_sem_addr);
-                        noc_async_write_multicast(l1_route, dst_a, need_bytes, n_dests_a);
                         noc_semaphore_set_multicast(valid_sem_addr, sem_a, n_dests_a);
                     }
                     if (n_dests_b > 0u) {
-                        uint64_t dst_b = get_noc_multicast_addr(bx0, by0, bx1, by1, l1_route);
                         uint64_t sem_b = get_noc_multicast_addr(bx0, by0, bx1, by1, recv_sem_addr);
-                        noc_async_write_multicast(l1_route, dst_b, need_bytes, n_dests_b);
                         noc_semaphore_set_multicast(valid_sem_addr, sem_b, n_dests_b);
                     }
                     noc_async_writes_flushed();
@@ -185,6 +222,7 @@ static inline void run_moe_gather_x() {
             }
         }
 
+        invalidate_l1_cache();
         const BhRouteMeta* route = reinterpret_cast<const BhRouteMeta*>(l1_route);
         uint32_t n_buckets = route->n_buckets;
         if (n_buckets > BH_MAX_BUCKETS) {
@@ -196,8 +234,8 @@ static inline void run_moe_gather_x() {
 
         uint32_t slot = 0u;
         uint32_t step_b = n_sub_b << 1;
-        uint32_t end_k = start_k + num_k;
-        for (uint32_t k = start_k; k < end_k; ++k) {
+        for (uint32_t ki = 0u; ki < num_k; ++ki) {
+            uint32_t k = start_k + ki * k_stride;
             for (uint32_t tm = 0u; tm < mt; ++tm) {
                 noc_async_read_page(tm * kt + k, x_acc, l1_xcache + (tm << 11));
             }
@@ -206,7 +244,7 @@ static inline void run_moe_gather_x() {
             cb_push_back(cb_sync, 1u);
 
             for (uint32_t bi = sub_b; bi < n_buckets; bi += step_b) {
-                if (slot == 16u) {
+                if (slot == 8u) {
                     noc_async_writes_flushed();
                     slot = 0u;
                 }

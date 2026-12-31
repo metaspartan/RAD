@@ -153,7 +153,7 @@ impl StandardLlm {
                 LinearFormat::F32 => 0,
                 LinearFormat::TtResident(_) => 0,
             };
-            (emb_lin.w, f)
+            (emb_lin.into_weights(), f)
         } else {
             (dev_alloc(16)?, 8)
         };

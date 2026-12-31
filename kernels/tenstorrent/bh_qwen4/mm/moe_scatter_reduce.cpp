@@ -7,22 +7,38 @@ static inline void scatter_row_bf16(const uint32_t* s32, uint32_t sr, uint32_t* 
     uint32_t s_off1 = s_off0 + 128u;
     uint32_t d_off0 = ((tr >> 4) << 8) + ((tr & 15u) << 3);
     uint32_t d_off1 = d_off0 + 128u;
-    d32[d_off0 + 0u] = s32[s_off0 + 0u];
-    d32[d_off0 + 1u] = s32[s_off0 + 1u];
-    d32[d_off0 + 2u] = s32[s_off0 + 2u];
-    d32[d_off0 + 3u] = s32[s_off0 + 3u];
-    d32[d_off0 + 4u] = s32[s_off0 + 4u];
-    d32[d_off0 + 5u] = s32[s_off0 + 5u];
-    d32[d_off0 + 6u] = s32[s_off0 + 6u];
-    d32[d_off0 + 7u] = s32[s_off0 + 7u];
-    d32[d_off1 + 0u] = s32[s_off1 + 0u];
-    d32[d_off1 + 1u] = s32[s_off1 + 1u];
-    d32[d_off1 + 2u] = s32[s_off1 + 2u];
-    d32[d_off1 + 3u] = s32[s_off1 + 3u];
-    d32[d_off1 + 4u] = s32[s_off1 + 4u];
-    d32[d_off1 + 5u] = s32[s_off1 + 5u];
-    d32[d_off1 + 6u] = s32[s_off1 + 6u];
-    d32[d_off1 + 7u] = s32[s_off1 + 7u];
+    uint32_t a0 = s32[s_off0 + 0u];
+    uint32_t a1 = s32[s_off0 + 1u];
+    uint32_t a2 = s32[s_off0 + 2u];
+    uint32_t a3 = s32[s_off0 + 3u];
+    uint32_t a4 = s32[s_off0 + 4u];
+    uint32_t a5 = s32[s_off0 + 5u];
+    uint32_t a6 = s32[s_off0 + 6u];
+    uint32_t a7 = s32[s_off0 + 7u];
+    d32[d_off0 + 0u] = a0;
+    d32[d_off0 + 1u] = a1;
+    d32[d_off0 + 2u] = a2;
+    d32[d_off0 + 3u] = a3;
+    d32[d_off0 + 4u] = a4;
+    d32[d_off0 + 5u] = a5;
+    d32[d_off0 + 6u] = a6;
+    d32[d_off0 + 7u] = a7;
+    uint32_t b0 = s32[s_off1 + 0u];
+    uint32_t b1 = s32[s_off1 + 1u];
+    uint32_t b2 = s32[s_off1 + 2u];
+    uint32_t b3 = s32[s_off1 + 3u];
+    uint32_t b4 = s32[s_off1 + 4u];
+    uint32_t b5 = s32[s_off1 + 5u];
+    uint32_t b6 = s32[s_off1 + 6u];
+    uint32_t b7 = s32[s_off1 + 7u];
+    d32[d_off1 + 0u] = b0;
+    d32[d_off1 + 1u] = b1;
+    d32[d_off1 + 2u] = b2;
+    d32[d_off1 + 3u] = b3;
+    d32[d_off1 + 4u] = b4;
+    d32[d_off1 + 5u] = b5;
+    d32[d_off1 + 6u] = b6;
+    d32[d_off1 + 7u] = b7;
 }
 
 static inline void zero_row_bf16(uint32_t* d32, uint32_t tr) {
@@ -71,20 +87,26 @@ void kernel_main() {
     uint32_t sender_sem_id = get_arg_val<uint32_t>(21);
     uint32_t recv_sem_id = get_arg_val<uint32_t>(22);
     uint32_t valid_sem_id = get_arg_val<uint32_t>(23);
+    uint32_t ci_stride = get_arg_val<uint32_t>(24);
 
     constexpr uint32_t mcast_role = get_compile_time_arg_val(0);
+    constexpr uint32_t do_weight = get_compile_time_arg_val(1);
+    constexpr uint32_t reuse_route = get_compile_time_arg_val(2);
     constexpr uint32_t route_page_bytes = static_cast<uint32_t>(sizeof(BhRouteMeta));
-    constexpr auto r_args = TensorAccessorArgs<1>();
+    constexpr auto r_args = TensorAccessorArgs<3>();
     const auto r_acc = TensorAccessor(r_args, route_addr, route_page_bytes);
     constexpr auto d_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
     const auto d_acc = TensorAccessor(d_args, down_addr, 2048u);
 
     constexpr tt::CBIndex cb_in0 = tt::CBIndex::c_0;
+    constexpr tt::CBIndex cb_wt = tt::CBIndex::c_1;
     constexpr tt::CBIndex cb_route = tt::CBIndex::c_2;
     constexpr tt::CBIndex cb_tile_tmp = tt::CBIndex::c_3;
     constexpr tt::CBIndex cb_scr = tt::CBIndex::c_4;
+    constexpr tt::CBIndex cb_sync_go = tt::CBIndex::c_5;
+    constexpr tt::CBIndex cb_sync_done = tt::CBIndex::c_6;
 
-    uint32_t l1_route = get_write_ptr(cb_route);
+    uint32_t l1_route = (reuse_route != 0u) ? get_write_ptr(cb_in0) : get_write_ptr(cb_route);
     uint32_t l1_tmp_base = get_write_ptr(cb_tile_tmp);
     uint32_t l1_scr = get_write_ptr(cb_scr);
 
@@ -94,12 +116,15 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* recv_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(recv_sem_addr);
         uint64_t sender_sem_noc = get_noc_addr(sender_x, sender_y, sender_sem_addr);
         noc_semaphore_set(recv_sem_ptr, 0u);
+        { const uint32_t _sf = *(recv_sem_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
         noc_semaphore_inc(sender_sem_noc, 1u);
+        noc_async_atomic_barrier();
         noc_semaphore_wait(recv_sem_ptr, 1u);
     } else {
         uint64_t r_noc0 = r_acc.get_noc_addr(0u);
         noc_async_read(r_noc0, l1_route, BH_ROUTE_FAST_BYTES);
         noc_async_read_barrier();
+        invalidate_l1_cache();
         const BhRouteMeta* rt0 = reinterpret_cast<const BhRouteMeta*>(l1_route);
         uint32_t nb0 = rt0->n_buckets;
         if (nb0 > BH_MAX_BUCKETS) {
@@ -122,16 +147,32 @@ void kernel_main() {
                 volatile tt_l1_ptr uint32_t* sender_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sender_sem_addr);
                 noc_semaphore_wait(sender_sem_ptr, total_dests);
                 noc_semaphore_set(sender_sem_ptr, 0u);
+                { const uint32_t _sf = *(sender_sem_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
                 if (n_dests_a > 0u) {
-                    uint64_t dst_a = get_noc_multicast_addr(ax0, ay0, ax1, ay1, l1_route);
+                    uint32_t off = 0u;
+                    while (off < need_bytes) {
+                        uint32_t chk = need_bytes - off;
+                        if (chk > 32768u) chk = 32768u;
+                        noc_async_write_multicast(l1_route + off, get_noc_multicast_addr(ax0, ay0, ax1, ay1, l1_route + off), chk, n_dests_a);
+                        off += chk;
+                    }
+                }
+                if (n_dests_b > 0u) {
+                    uint32_t off = 0u;
+                    while (off < need_bytes) {
+                        uint32_t chk = need_bytes - off;
+                        if (chk > 32768u) chk = 32768u;
+                        noc_async_write_multicast(l1_route + off, get_noc_multicast_addr(bx0, by0, bx1, by1, l1_route + off), chk, n_dests_b);
+                        off += chk;
+                    }
+                }
+                noc_async_write_barrier();
+                if (n_dests_a > 0u) {
                     uint64_t sem_a = get_noc_multicast_addr(ax0, ay0, ax1, ay1, recv_sem_addr);
-                    noc_async_write_multicast(l1_route, dst_a, need_bytes, n_dests_a);
                     noc_semaphore_set_multicast(valid_sem_addr, sem_a, n_dests_a);
                 }
                 if (n_dests_b > 0u) {
-                    uint64_t dst_b = get_noc_multicast_addr(bx0, by0, bx1, by1, l1_route);
                     uint64_t sem_b = get_noc_multicast_addr(bx0, by0, bx1, by1, recv_sem_addr);
-                    noc_async_write_multicast(l1_route, dst_b, need_bytes, n_dests_b);
                     noc_semaphore_set_multicast(valid_sem_addr, sem_b, n_dests_b);
                 }
                 noc_async_writes_flushed();
@@ -139,6 +180,7 @@ void kernel_main() {
         }
     }
 
+    invalidate_l1_cache();
     const BhRouteMeta* route = reinterpret_cast<const BhRouteMeta*>(l1_route);
     uint32_t n_buckets = route->n_buckets;
     if (n_buckets > BH_MAX_BUCKETS) {
@@ -152,29 +194,48 @@ void kernel_main() {
         m_tokens = BH_MAX_M_PF;
     }
     if (mt == 0u || ci_cnt == 0u || tm_cnt == 0u) {
+        noc_async_write_barrier();
+        noc_async_atomic_barrier();
         return;
     }
 
     const uint32_t n_slots = (has_shared != 0u) ? 9u : 8u;
     uint16_t* hit_bi = reinterpret_cast<uint16_t*>(l1_scr);
-    uint8_t* slot_cnt = reinterpret_cast<uint8_t*>(l1_scr + BH_MAX_BUCKETS * 2u);
+    uint8_t* slot_cnt = reinterpret_cast<uint8_t*>(l1_scr + 2560u);
+    uint16_t* lo_off = reinterpret_cast<uint16_t*>(l1_scr + 3584u);
+    uint16_t* hi_off = reinterpret_cast<uint16_t*>(l1_scr + 6148u);
+    uint32_t* lo_ent = reinterpret_cast<uint32_t*>(l1_scr + 8712u);
+    uint32_t* hi_ent = reinterpret_cast<uint32_t*>(l1_scr + 25096u);
 
     uint32_t tm_end = tm_start + tm_cnt;
-    bool single_pass = (tm_cnt <= chunk_mt);
+    bool single_pass = (tm_cnt == chunk_mt);
     uint32_t cached_n_hit = 0u;
     bool hit_cached = false;
+    bool use_fast_tbl = false;
+    uint32_t cb_pos = 0u;
 
     for (uint32_t ci_off = 0u; ci_off < ci_cnt; ++ci_off) {
-        const uint32_t core_idx = ci_start + ci_off;
-        for (uint32_t tm0 = tm_start; tm0 < tm_end; tm0 += chunk_mt) {
+        const uint32_t core_idx = ci_start + ci_off * ci_stride;
+        uint32_t tm0 = tm_start;
+        while (tm0 < tm_end) {
             uint32_t cur_mt = tm_end - tm0;
             if (cur_mt > chunk_mt) {
                 cur_mt = chunk_mt;
+            }
+            uint32_t contig = chunk_mt - cb_pos;
+            if (cur_mt > contig) {
+                cur_mt = contig;
             }
             uint32_t t_lo = tm0 << 5;
             uint32_t t_hi_raw = (tm0 + cur_mt) << 5;
             uint32_t t_hi = (m_tokens < t_hi_raw) ? m_tokens : t_hi_raw;
             uint32_t cur_toks = (t_hi > t_lo) ? (t_hi - t_lo) : 0u;
+            uint32_t mid_mt = (do_weight == 0u && cur_mt >= 2u) ? (cur_mt >> 1) : cur_mt;
+            uint32_t t_mid = (tm0 + mid_mt) << 5;
+            if (t_mid > t_hi) {
+                t_mid = t_hi;
+            }
+            uint32_t lo_toks = (t_mid > t_lo) ? (t_mid - t_lo) : 0u;
 
             uint32_t n_hit = 0u;
             if (single_pass && hit_cached) {
@@ -196,6 +257,62 @@ void kernel_main() {
                         hit_bi[n_hit++] = static_cast<uint16_t>(bi);
                     }
                 }
+                if constexpr (do_weight == 0u) {
+                    if (single_pass && cur_toks <= 1024u) {
+                        for (uint32_t i = 0u; i < cur_toks; ++i) {
+                            slot_cnt[i] = 0u;
+                        }
+                        uint32_t lc = 0u;
+                        uint32_t hc = 0u;
+                        bool overflow = false;
+                        for (uint32_t h = 0u; h < n_hit; ++h) {
+                            lo_off[h] = static_cast<uint16_t>(lc);
+                            hi_off[h] = static_cast<uint16_t>(hc);
+                            const BhBucketMeta& bm = route->buckets[hit_bi[h]];
+                            uint32_t cnt = bm.cnt;
+                            if (cnt > 32u) {
+                                cnt = 32u;
+                            }
+                            for (uint32_t r = 0u; r < cnt; ++r) {
+                                uint32_t tok = bm.tok[r];
+                                if (tok < t_lo) {
+                                    continue;
+                                }
+                                if (tok >= t_hi) {
+                                    break;
+                                }
+                                uint32_t rel = tok - t_lo;
+                                uint32_t s = slot_cnt[rel];
+                                if (s >= n_slots) {
+                                    continue;
+                                }
+                                slot_cnt[rel] = static_cast<uint8_t>(s + 1u);
+                                uint32_t tm_rel = rel >> 5;
+                                uint32_t tr = rel & 31u;
+                                uint32_t tile_idx = (n_slots == 8u) ? ((tm_rel << 3) + s) : (tm_rel * n_slots + s);
+                                uint32_t pk = (r << 16) | (tile_idx << 5) | tr;
+                                if (tok < t_mid) {
+                                    if (lc < 4096u) {
+                                        lo_ent[lc++] = pk;
+                                    } else {
+                                        overflow = true;
+                                    }
+                                } else {
+                                    if (hc < 4096u) {
+                                        hi_ent[hc++] = pk;
+                                    } else {
+                                        overflow = true;
+                                    }
+                                }
+                            }
+                        }
+                        lo_off[n_hit] = static_cast<uint16_t>(lc);
+                        hi_off[n_hit] = static_cast<uint16_t>(hc);
+                        use_fast_tbl = !overflow;
+                        const uint32_t f_tb = *reinterpret_cast<const volatile uint32_t*>(l1_scr + 25096u + ((hc > 0u) ? ((hc - 1u) << 2) : 0u));
+                        asm volatile("addi zero, %0, 0" :: "r"(f_tb) : "memory");
+                    }
+                }
                 if (single_pass) {
                     cached_n_hit = n_hit;
                     hit_cached = true;
@@ -205,13 +322,27 @@ void kernel_main() {
             uint32_t cur_tiles = cur_mt * n_slots;
             cb_reserve_back(cb_in0, cur_tiles);
             uint32_t l1_d = get_write_ptr(cb_in0);
-
-            for (uint32_t i = 0u; i < cur_toks; ++i) {
-                slot_cnt[i] = 0u;
+            uint32_t l1_w = 0u;
+            if constexpr (do_weight != 0u) {
+                cb_reserve_back(cb_wt, cur_tiles);
+                l1_w = get_write_ptr(cb_wt);
+                uint32_t* w32_init = reinterpret_cast<uint32_t*>(l1_w);
+                uint32_t w32_cnt = cur_tiles << 9;
+                for (uint32_t i = 0u; i < w32_cnt; ++i) {
+                    w32_init[i] = 0u;
+                }
             }
 
+            if (!use_fast_tbl) {
+                for (uint32_t i = 0u; i < cur_toks; ++i) {
+                    slot_cnt[i] = 0u;
+                }
+            }
+
+            constexpr uint32_t batch_lim = (reuse_route != 0u) ? 32u : 16u;
+            constexpr uint32_t buf_shift = (reuse_route != 0u) ? 16u : 15u;
             uint32_t cur_hi = 0u;
-            uint32_t cur_cnt = (n_hit >= 8u) ? 8u : n_hit;
+            uint32_t cur_cnt = (n_hit >= batch_lim) ? batch_lim : n_hit;
             uint32_t buf_idx = 0u;
             for (uint32_t k = 0u; k < cur_cnt; ++k) {
                 noc_async_read_page(static_cast<uint32_t>(hit_bi[k]) * 64u + core_idx, d_acc, l1_tmp_base + (k << 11));
@@ -220,40 +351,89 @@ void kernel_main() {
             while (cur_cnt > 0u) {
                 noc_async_read_barrier();
                 uint32_t nxt_hi = cur_hi + cur_cnt;
-                uint32_t nxt_cnt = (nxt_hi < n_hit) ? ((n_hit - nxt_hi >= 8u) ? 8u : (n_hit - nxt_hi)) : 0u;
+                uint32_t nxt_cnt = (nxt_hi < n_hit) ? ((n_hit - nxt_hi >= batch_lim) ? batch_lim : (n_hit - nxt_hi)) : 0u;
                 uint32_t nxt_buf = 1u - buf_idx;
-                uint32_t nxt_base = l1_tmp_base + (nxt_buf << 14);
+                uint32_t nxt_base = l1_tmp_base + (nxt_buf << buf_shift);
                 for (uint32_t k = 0u; k < nxt_cnt; ++k) {
                     noc_async_read_page(static_cast<uint32_t>(hit_bi[nxt_hi + k]) * 64u + core_idx, d_acc, nxt_base + (k << 11));
                 }
 
-                uint32_t cur_base = l1_tmp_base + (buf_idx << 14);
-                for (uint32_t k = 0u; k < cur_cnt; ++k) {
-                    const BhBucketMeta& bm = route->buckets[hit_bi[cur_hi + k]];
-                    uint32_t cnt = bm.cnt;
-                    if (cnt > 32u) {
-                        cnt = 32u;
-                    }
-                    const uint32_t* s32 = reinterpret_cast<const uint32_t*>(cur_base + (k << 11));
-                    for (uint32_t r = 0u; r < cnt; ++r) {
-                        uint32_t tok = bm.tok[r];
-                        if (tok < t_lo) {
+                if constexpr (do_weight == 0u) {
+                    cb_reserve_back(cb_sync_go, 1u);
+                    volatile uint32_t* msg = reinterpret_cast<volatile uint32_t*>(get_write_ptr(cb_sync_go));
+                    msg[0] = l1_d;
+                    msg[1] = t_lo;
+                    msg[2] = t_mid;
+                    msg[3] = t_hi;
+                    msg[4] = cur_hi;
+                    msg[5] = cur_cnt;
+                    msg[6] = buf_idx | (use_fast_tbl ? 2u : 0u) | ((reuse_route != 0u) ? 4u : 0u);
+                    msg[7] = n_slots;
+                    msg[8] = cur_mt;
+                    msg[9] = cur_toks;
+                    const uint32_t f_m = msg[9];
+                    asm volatile("addi zero, %0, 0" :: "r"(f_m) : "memory");
+                    cb_push_back(cb_sync_go, 1u);
+                }
+
+                uint32_t cur_base = l1_tmp_base + (buf_idx << buf_shift);
+                if (use_fast_tbl) {
+                    for (uint32_t k = 0u; k < cur_cnt; ++k) {
+                        uint32_t h = cur_hi + k;
+                        uint32_t e0 = lo_off[h];
+                        uint32_t e1 = lo_off[h + 1u];
+                        if (e0 == e1) {
                             continue;
                         }
-                        if (tok >= t_hi) {
-                            break;
+                        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(cur_base + (k << 11));
+                        for (uint32_t e = e0; e < e1; ++e) {
+                            uint32_t pk = lo_ent[e];
+                            uint32_t* d32 = reinterpret_cast<uint32_t*>(l1_d + ((pk & 0xFFE0u) << 6));
+                            scatter_row_bf16(s32, pk >> 16, d32, pk & 31u);
                         }
-                        uint32_t rel = tok - t_lo;
-                        uint32_t s = slot_cnt[rel];
-                        if (s >= n_slots) {
+                    }
+                } else {
+                    const bool is_mt1 = (mt == 1u);
+                    for (uint32_t k = 0u; k < cur_cnt; ++k) {
+                        const BhBucketMeta& bm = route->buckets[hit_bi[cur_hi + k]];
+                        uint32_t cnt = bm.cnt;
+                        if (cnt > 32u) {
+                            cnt = 32u;
+                        }
+                        if (cnt == 0u || bm.tok[0] >= t_mid) {
                             continue;
                         }
-                        slot_cnt[rel] = static_cast<uint8_t>(s + 1u);
-                        uint32_t tm_rel = rel >> 5;
-                        uint32_t tr = rel & 31u;
-                        uint32_t* d32 = reinterpret_cast<uint32_t*>(l1_d + ((tm_rel * n_slots + s) << 11));
-                        scatter_row_bf16(s32, (mt == 1u) ? tok : r, d32, tr);
+                        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(cur_base + (k << 11));
+                        for (uint32_t r = 0u; r < cnt; ++r) {
+                            uint32_t tok = bm.tok[r];
+                            if (tok < t_lo) {
+                                continue;
+                            }
+                            if (tok >= t_mid) {
+                                break;
+                            }
+                            uint32_t rel = tok - t_lo;
+                            uint32_t s = slot_cnt[rel];
+                            if (s >= n_slots) {
+                                continue;
+                            }
+                            slot_cnt[rel] = static_cast<uint8_t>(s + 1u);
+                            uint32_t tm_rel = rel >> 5;
+                            uint32_t tr = rel & 31u;
+                            uint32_t tile_idx = (n_slots == 8u) ? ((tm_rel << 3) + s) : (tm_rel * n_slots + s);
+                            uint32_t* d32 = reinterpret_cast<uint32_t*>(l1_d + (tile_idx << 11));
+                            scatter_row_bf16(s32, is_mt1 ? tok : r, d32, tr);
+                            if constexpr (do_weight != 0u) {
+                                uint16_t* w16 = reinterpret_cast<uint16_t*>(l1_w + (tile_idx << 11));
+                                w16[bh_tile_elem_off(tr, 0u)] = bm.wt_bf16[r];
+                            }
+                        }
                     }
+                }
+
+                if constexpr (do_weight == 0u) {
+                    cb_wait_front(cb_sync_done, 1u);
+                    cb_pop_front(cb_sync_done, 1u);
                 }
 
                 cur_hi = nxt_hi;
@@ -261,28 +441,73 @@ void kernel_main() {
                 buf_idx = nxt_buf;
             }
 
-            for (uint32_t rel = 0u; rel < cur_toks; ++rel) {
+            if constexpr (do_weight == 0u) {
+                cb_reserve_back(cb_sync_go, 1u);
+                volatile uint32_t* msg = reinterpret_cast<volatile uint32_t*>(get_write_ptr(cb_sync_go));
+                msg[0] = l1_d;
+                msg[1] = t_lo;
+                msg[2] = t_mid;
+                msg[3] = t_hi;
+                msg[4] = 0u;
+                msg[5] = 0u;
+                msg[6] = 0u;
+                msg[7] = n_slots;
+                msg[8] = cur_mt;
+                msg[9] = cur_toks;
+                const uint32_t f_m2 = msg[9];
+                asm volatile("addi zero, %0, 0" :: "r"(f_m2) : "memory");
+                cb_push_back(cb_sync_go, 1u);
+            }
+
+            uint32_t lo_total_rows = (do_weight == 0u) ? (mid_mt << 5) : (cur_mt << 5);
+            for (uint32_t rel = 0u; rel < lo_toks; ++rel) {
                 uint32_t sc = slot_cnt[rel];
                 if (sc < n_slots) {
                     uint32_t tm_rel = rel >> 5;
                     uint32_t tr = rel & 31u;
                     for (uint32_t s = sc; s < n_slots; ++s) {
-                        uint32_t* d32 = reinterpret_cast<uint32_t*>(l1_d + ((tm_rel * n_slots + s) << 11));
+                        uint32_t tile_idx = (n_slots == 8u) ? ((tm_rel << 3) + s) : (tm_rel * n_slots + s);
+                        uint32_t* d32 = reinterpret_cast<uint32_t*>(l1_d + (tile_idx << 11));
                         zero_row_bf16(d32, tr);
+                        if constexpr (do_weight != 0u) {
+                            uint16_t* w16 = reinterpret_cast<uint16_t*>(l1_w + (tile_idx << 11));
+                            w16[bh_tile_elem_off(tr, 0u)] = 0u;
+                        }
                     }
                 }
             }
-            uint32_t total_rows = cur_mt << 5;
-            for (uint32_t rel = cur_toks; rel < total_rows; ++rel) {
+            for (uint32_t rel = lo_toks; rel < lo_total_rows; ++rel) {
                 uint32_t tm_rel = rel >> 5;
                 uint32_t tr = rel & 31u;
                 for (uint32_t s = 0u; s < n_slots; ++s) {
-                    uint32_t* d32 = reinterpret_cast<uint32_t*>(l1_d + ((tm_rel * n_slots + s) << 11));
+                    uint32_t tile_idx = (n_slots == 8u) ? ((tm_rel << 3) + s) : (tm_rel * n_slots + s);
+                    uint32_t* d32 = reinterpret_cast<uint32_t*>(l1_d + (tile_idx << 11));
                     zero_row_bf16(d32, tr);
+                    if constexpr (do_weight != 0u) {
+                        uint16_t* w16 = reinterpret_cast<uint16_t*>(l1_w + (tile_idx << 11));
+                        w16[bh_tile_elem_off(tr, 0u)] = 0u;
+                    }
                 }
             }
 
+            if constexpr (do_weight == 0u) {
+                cb_wait_front(cb_sync_done, 1u);
+                cb_pop_front(cb_sync_done, 1u);
+            }
+
+            const uint32_t f_d = *reinterpret_cast<const volatile uint32_t*>(l1_d + (cur_tiles << 11) - 4u);
+            asm volatile("addi zero, %0, 0" :: "r"(f_d) : "memory");
             cb_push_back(cb_in0, cur_tiles);
+            if constexpr (do_weight != 0u) {
+                cb_push_back(cb_wt, cur_tiles);
+            }
+            cb_pos += cur_mt;
+            if (cb_pos >= chunk_mt) {
+                cb_pos = 0u;
+            }
+            tm0 += cur_mt;
         }
     }
+    noc_async_write_barrier();
+    noc_async_atomic_barrier();
 }
