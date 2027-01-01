@@ -6,7 +6,9 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/activations.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/pack.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "../bh_replay_mm.hpp"
 
 void kernel_main() {
     constexpr uint32_t inv_m_bits = get_compile_time_arg_val(0);
@@ -288,37 +290,34 @@ void kernel_main() {
                     reconfig_data_format<SrcOrder::Reverse>(cb_in0, cb_in1);
                 }
                 did_any = true;
+                bh_replay_mm_init(cb_in0, cb_in1, 4u, 8u);
+                UNPACK((bh_rflow::init(cb_in0, cb_in1, 4u, 8u)));
+                sigmoid_tile_init();
                 uint32_t mi = 0u;
-                if (cur_m >= 2u) {
-                    matmul_block_init(cb_in0, cb_in1, false, 4u, 2u, 8u);
-                    sigmoid_tile_init();
-                    for (; mi + 2u <= cur_m; mi += 2u) {
-                        uint32_t a_off = mi << 3;
-                        tile_regs_acquire();
-                        for (uint32_t ki = 0u; ki < 8u; ++ki) {
-                            matmul_block(cb_in0, cb_in1, a_off + ki, b_base + ki * 4u, 0u, false, 4u, 2u, 8u);
-                        }
-                        for (uint32_t s = 0u; s < 8u; ++s) {
-                            sigmoid_tile(s);
-                        }
-                        tile_regs_commit();
-                        tile_regs_wait();
-                        cb_reserve_back(cb_tmp4, 8u);
-                        for (uint32_t s = 0u; s < 8u; ++s) {
-                            pack_tile(s, cb_tmp4);
-                        }
-                        cb_push_back(cb_tmp4, 8u);
-                        tile_regs_release();
-                    }
-                }
-                if (mi < cur_m) {
-                    matmul_block_init(cb_in0, cb_in1, false, 4u, 1u, 8u);
-                    sigmoid_tile_init();
+                for (; mi + 2u <= cur_m; mi += 2u) {
                     uint32_t a_off = mi << 3;
                     tile_regs_acquire();
-                    for (uint32_t ki = 0u; ki < 8u; ++ki) {
-                        matmul_block(cb_in0, cb_in1, a_off + ki, b_base + ki * 4u, 0u, false, 4u, 1u, 8u);
+                    UNPACK((bh_rflow::row(cb_in0, cb_in1, a_off, b_base)));
+                    bh_replay_mm_math(0u, 4u, 8u);
+                    UNPACK((bh_rflow::row(cb_in0, cb_in1, a_off + 8u, b_base)));
+                    bh_replay_mm_math(4u, 4u, 8u);
+                    for (uint32_t s = 0u; s < 8u; ++s) {
+                        sigmoid_tile(s);
                     }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    cb_reserve_back(cb_tmp4, 8u);
+                    for (uint32_t s = 0u; s < 8u; ++s) {
+                        pack_tile(s, cb_tmp4);
+                    }
+                    cb_push_back(cb_tmp4, 8u);
+                    tile_regs_release();
+                }
+                if (mi < cur_m) {
+                    uint32_t a_off = mi << 3;
+                    tile_regs_acquire();
+                    UNPACK((bh_rflow::row(cb_in0, cb_in1, a_off, b_base)));
+                    bh_replay_mm_math(0u, 4u, 8u);
                     for (uint32_t s = 0u; s < 4u; ++s) {
                         sigmoid_tile(s);
                     }
@@ -337,10 +336,12 @@ void kernel_main() {
                     cb_push_back(cb_tmp4, pad_t);
                 }
 
+                UNPACK((bh_rflow::reset()));
                 cb_wait_front(cb_norm, n_tiles);
                 cb_wait_front(cb_tmp4, 32u);
                 reconfig_data_format<SrcOrder::Regular>(cb_norm, cb_tmp4);
                 mul_init(cb_norm, cb_tmp4);
+                pack_reconfig_data_format(cb_out);
                 for (uint32_t mj = 0u; mj < cur_m; ++mj) {
                     uint32_t t_base = mj << 2;
                     tile_regs_acquire();
@@ -360,6 +361,7 @@ void kernel_main() {
                     cb_push_back(cb_out, 1u);
                     tile_regs_release();
                 }
+                pack_reconfig_data_format(cb_tmp4);
                 cb_pop_front(cb_norm, n_tiles);
                 cb_pop_front(cb_tmp4, 32u);
             }

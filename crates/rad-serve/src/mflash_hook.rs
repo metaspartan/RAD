@@ -17,6 +17,9 @@ pub(crate) fn open_mflash_for_std(
     metrics: &Metrics,
     ui: &UiTelemetry,
 ) -> Option<SharedMFlashKv> {
+    if engine.tt_qwen4.is_some() {
+        return None;
+    }
     if std::env::var("RAD_MFLASHKV").map(|v| v == "0").unwrap_or(false) {
         return None;
     }

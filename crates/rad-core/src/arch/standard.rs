@@ -499,7 +499,7 @@ impl StandardLlm {
         }
         let lm_bfp8 = std::env::var("RAD_TT_LMHEAD_BFP8").map(|v| v == "1").unwrap_or(false);
         let dense_bfp8 = std::env::var("RAD_TT_DENSE_BFP8").map(|v| v == "1").unwrap_or(false);
-        let hc_bfp8 = std::env::var("RAD_TT_HC_BFP8").map(|v| v != "0").unwrap_or(true);
+        let hc_bfp8 = std::env::var("RAD_TT_HC_BFP8").map(|v| v != "0").unwrap_or(false);
         if is_gguf {
             if src.has_tensor("output_hc_norm.weight") {
                 Self::tt_upload_vec(tt, src, 0, BhVecSlot::OutHcNorm, "output_hc_norm.weight", 0.0)?;
@@ -660,6 +660,16 @@ impl StandardLlm {
                     if src.has_tensor(&format!("{p}.attn_k_norm.weight")) {
                         Self::tt_upload_vec(tt, src, li, BhVecSlot::GqaKNorm, &format!("{p}.attn_k_norm.weight"), 0.0)?;
                     }
+                    if src.has_tensor(&format!("{p}.indexer.q_proj.weight")) && src.has_tensor(&format!("{p}.indexer.k_proj.weight")) {
+                        Self::tt_upload_dense_f32(tt, src, li, BhDenseSlot::GqaIdxQ, &format!("{p}.indexer.q_proj.weight"), true)?;
+                        Self::tt_upload_dense_f32(tt, src, li, BhDenseSlot::GqaIdxK, &format!("{p}.indexer.k_proj.weight"), true)?;
+                        if src.has_tensor(&format!("{p}.indexer.q_norm.weight")) {
+                            Self::tt_upload_vec(tt, src, li, BhVecSlot::GqaIdxQNorm, &format!("{p}.indexer.q_norm.weight"), 0.0)?;
+                        }
+                        if src.has_tensor(&format!("{p}.indexer.k_norm.weight")) {
+                            Self::tt_upload_vec(tt, src, li, BhVecSlot::GqaIdxKNorm, &format!("{p}.indexer.k_norm.weight"), 0.0)?;
+                        }
+                    }
                 }
                 let router_n = format!("{p}.ffn_gate_inp.weight");
                 let sh_gw_n = format!("{p}.ffn_gate_inp_shexp.weight");
@@ -774,6 +784,25 @@ impl StandardLlm {
                     }
                     if src.has_tensor(&format!("{p}.self_attn.k_norm.weight")) {
                         Self::tt_upload_vec(tt, src, li, BhVecSlot::GqaKNorm, &format!("{p}.self_attn.k_norm.weight"), 0.0)?;
+                    }
+                    let idx_p = if src.has_tensor(&format!("{p}.self_attn.indexer.q_proj.weight")) {
+                        Some(format!("{p}.self_attn.indexer"))
+                    } else if src.has_tensor(&format!("{p}.indexer.q_proj.weight")) {
+                        Some(format!("{p}.indexer"))
+                    } else {
+                        None
+                    };
+                    if let Some(ip) = idx_p {
+                        if src.has_tensor(&format!("{ip}.k_proj.weight")) {
+                            Self::tt_upload_dense_f32(tt, src, li, BhDenseSlot::GqaIdxQ, &format!("{ip}.q_proj.weight"), true)?;
+                            Self::tt_upload_dense_f32(tt, src, li, BhDenseSlot::GqaIdxK, &format!("{ip}.k_proj.weight"), true)?;
+                            if src.has_tensor(&format!("{ip}.q_norm.weight")) {
+                                Self::tt_upload_vec(tt, src, li, BhVecSlot::GqaIdxQNorm, &format!("{ip}.q_norm.weight"), 0.0)?;
+                            }
+                            if src.has_tensor(&format!("{ip}.k_norm.weight")) {
+                                Self::tt_upload_vec(tt, src, li, BhVecSlot::GqaIdxKNorm, &format!("{ip}.k_norm.weight"), 0.0)?;
+                            }
+                        }
                     }
                 }
                 let moe_p = if src.has_tensor(&format!("{p}.block_sparse_moe.gate.weight")) {
@@ -2093,7 +2122,7 @@ impl StandardLlm {
     }
 
     pub fn gpu_in_place_supported(&self) -> bool {
-        self.looped.is_none() && self.tp_world <= 1
+        self.tt_qwen4.is_none() && self.looped.is_none() && self.tp_world <= 1
     }
 
     pub fn clear_gpu_in_place_snap(&mut self) {
@@ -2204,6 +2233,9 @@ impl StandardLlm {
     }
 
     pub fn restore_gpu_in_place_snap(&mut self, exact: bool) -> Result<(usize, i32)> {
+        if self.tt_qwen4.is_some() {
+            anyhow::bail!("gpu in-place snapshot unsupported on tt_qwen4");
+        }
         self.flush_pending_multi_gdn_commit();
         self.seq0_clean = false;
         let owner_key = self.cur.ptr as usize;
@@ -4832,6 +4864,9 @@ impl StandardLlm {
         Ok((h, tok))
     }
     pub fn copy_logits(&mut self) -> Result<Vec<f32>> {
+        if self.tt_qwen4.is_some() {
+            anyhow::bail!("copy_logits unsupported on tt_qwen4");
+        }
         self.materialize_logits_if_screened()?;
         let mut out = vec![0.0f32; self.cfg.vocab_size];
         let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };

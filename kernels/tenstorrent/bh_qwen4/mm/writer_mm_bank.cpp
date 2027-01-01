@@ -693,22 +693,26 @@ static inline void run_writer_mm_bank() {
         } else if (role == 3u) {
             cb_wait_front(cb_dout, 1u);
             uint32_t l1_d = get_read_ptr(cb_dout);
+            invalidate_l1_cache();
             uint16_t* ig_p = reinterpret_cast<uint16_t*>(l1_d);
             for (uint32_t r = 0u; r < 32u; ++r) {
                 for (uint32_t c = 4u; c < 32u; ++c) {
                     ig_p[bh_tile_elem_off(r, c)] = 0u;
                 }
             }
+            { const uint32_t f_ig = *reinterpret_cast<const volatile uint32_t*>(l1_d + 2044u); asm volatile("addi zero, %0, 0" :: "r"(f_ig) : "memory"); }
             noc_async_write_page(0u, ig_acc, l1_d);
             noc_async_write_barrier();
             cb_pop_front(cb_dout, 1u);
         } else if (role == 1u) {
             cb_wait_front(cb_dout, 1u);
+            invalidate_l1_cache();
             const uint32_t* src32 = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_dout));
             uint32_t* dst32 = reinterpret_cast<uint32_t*>(l1_in0);
             for (uint32_t i = 0u; i < 512u; ++i) {
                 dst32[i] = src32[i];
             }
+            { const uint32_t f_d0 = *reinterpret_cast<const volatile uint32_t*>(l1_in0 + 2044u); asm volatile("addi zero, %0, 0" :: "r"(f_d0) : "memory"); }
             cb_pop_front(cb_dout, 1u);
             noc_semaphore_wait(sem_p1_ptr, 7u);
             noc_semaphore_set(sem_p1_ptr, 0u);

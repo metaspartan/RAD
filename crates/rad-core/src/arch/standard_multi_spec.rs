@@ -21,13 +21,134 @@ impl Drop for Bf16SuppressGuard {
     }
 }
 
+fn tt_suffix_propose_1tok(hist: &[i32], anchor_tok: i32) -> i32 {
+    let n = hist.len();
+    if n == 0 {
+        return anchor_tok;
+    }
+    let max_ctx = n.min(3);
+    for ctx_len in (1..=max_ctx).rev() {
+        let start = n.saturating_sub(ctx_len);
+        let tail = &hist[start..n];
+        let search_end = n.saturating_sub(1);
+        if search_end <= ctx_len {
+            continue;
+        }
+        for pos in (ctx_len..=search_end).rev() {
+            if hist[pos] == anchor_tok && hist[pos - ctx_len..pos] == *tail && pos + 1 < n {
+                return hist[pos + 1];
+            }
+        }
+    }
+    for pos in (0..n.saturating_sub(1)).rev() {
+        if hist[pos] == anchor_tok {
+            return hist[pos + 1];
+        }
+    }
+    anchor_tok
+}
+
 impl StandardLlm {
     pub fn supports_multi_spec(&self) -> bool {
+        if let Some(ref tt) = self.tt_qwen4 {
+            return tt.is_finalized()
+                && tt.supports_batch_pair()
+                && std::env::var("RAD_TT_MULTI_SPEC").map(|v| v == "1").unwrap_or(false);
+        }
         self.looped.is_none()
             && self.layers.iter().all(|l| {
                 matches!(l.attn, StdAttn::Gqa(_) | StdAttn::Gdn(_))
                     && matches!(l.ffn, StdFfn::Dense(_) | StdFfn::MoeStacked(_))
             })
+    }
+
+    pub fn tt_draft_multi_1step(
+        &self,
+        seqs: &[usize],
+        anchor_toks: &[i32],
+        histories: Option<&[&[i32]]>,
+    ) -> Result<Vec<i32>> {
+        let n = seqs.len();
+        if n == 0 || n > 8 || anchor_toks.len() != n {
+            anyhow::bail!("invalid tt_draft_multi_1step args n={n}");
+        }
+        if let Some(ref tt) = self.tt_qwen4 {
+            if tt.supports_dstreamer_draft_multi() {
+                let seq_ids_i32: Vec<i32> = seqs.iter().map(|&sq| sq as i32).collect();
+                let pos0s_i32: Vec<i32> = seqs.iter().map(|&sq| self.seq_pos(sq) as i32).collect();
+                if let Some(drafts) = tt
+                    .dstreamer_draft_multi_1step(&seq_ids_i32, anchor_toks, &pos0s_i32)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                {
+                    if drafts.len() == n {
+                        return Ok(drafts);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(n);
+        for u in 0..n {
+            let proposed = histories
+                .and_then(|hs| hs.get(u))
+                .map(|h| tt_suffix_propose_1tok(h, anchor_toks[u]))
+                .unwrap_or(anchor_toks[u]);
+            out.push(proposed);
+        }
+        Ok(out)
+    }
+
+    pub fn tt_step_multi_pair_spec(
+        &mut self,
+        seqs: &[usize],
+        anchor_toks: &[i32],
+        draft_toks: &[i32],
+    ) -> Result<(Vec<i32>, Vec<i32>, Vec<bool>)> {
+        let n = seqs.len();
+        if n == 0 || n > 8 || anchor_toks.len() != n || draft_toks.len() != n {
+            anyhow::bail!("invalid tt_step_multi_pair_spec args n={n}");
+        }
+        let Some(tt) = self.tt_qwen4.clone() else {
+            anyhow::bail!("tt_step_multi_pair_spec requires tt_qwen4");
+        };
+        let max_s = self.multi.as_ref().map(|m| m.max_seqs).unwrap_or(1);
+        let mut seq_ids_i32 = Vec::with_capacity(n);
+        let mut pos0s_i32 = Vec::with_capacity(n);
+        let mut ple_batch = Vec::new();
+        for u in 0..n {
+            let sq = seqs[u];
+            if sq >= max_s {
+                anyhow::bail!("seq {sq} >= max_seqs {max_s}");
+            }
+            let p0 = self.seq_pos(sq);
+            if p0 + 2 >= self.slot_max_ctx(sq) {
+                anyhow::bail!("tt pair spec ctx overflow seq={sq}");
+            }
+            seq_ids_i32.push(sq as i32);
+            pos0s_i32.push(p0 as i32);
+            let pair = [anchor_toks[u], draft_toks[u]];
+            let row_ple = self.tt_gather_ple_seq(sq, &pair);
+            if !row_ple.is_empty() {
+                ple_batch.extend_from_slice(&row_ple);
+            }
+        }
+        let (a_preds, d_preds, accepted) = tt
+            .step_decode_batch_pair(&seq_ids_i32, anchor_toks, draft_toks, &pos0s_i32, &ple_batch, true)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        for u in 0..n {
+            let sq = seqs[u];
+            let step = if accepted[u] { 2usize } else { 1usize };
+            if sq == 0 {
+                self.pos += step;
+            } else if let Some(ref mut m) = self.multi {
+                m.extra[sq - 1].pos += step;
+            }
+            if accepted[u] {
+                self.tt_advance_ple_prev(sq, &[anchor_toks[u], draft_toks[u]]);
+            } else {
+                self.tt_advance_ple_prev(sq, &[anchor_toks[u]]);
+            }
+        }
+        Ok((a_preds, d_preds, accepted))
     }
 
     pub fn prefill_seq_chunk_with_ubtree(
@@ -193,6 +314,56 @@ impl StandardLlm {
         }
         if !self.supports_multi_spec() {
             anyhow::bail!("model does not support multi spec");
+        }
+        if let Some(tt) = self.tt_qwen4.clone() {
+            let Some(chains) = chains_opt else {
+                anyhow::bail!("tt_qwen4 verify_multi_chains requires host chains");
+            };
+            if n_users > 8 {
+                anyhow::bail!("tt_qwen4 verify_multi_chains n_users={n_users} > 8");
+            }
+            let max_s = self.multi.as_ref().map(|m| m.max_seqs).unwrap_or(1);
+            let mut seq_ids_i32 = Vec::with_capacity(n_users);
+            let mut anchor_toks = Vec::with_capacity(n_users);
+            let mut draft_toks = Vec::with_capacity(n_users);
+            let mut pos0s_i32 = Vec::with_capacity(n_users);
+            let mut ple_batch = Vec::new();
+            for u in 0..n_users {
+                let sq = seqs[u];
+                if sq >= max_s {
+                    anyhow::bail!("seq {sq} >= max_seqs {max_s}");
+                }
+                let ch = &chains[u];
+                if ch.is_empty() || ch.len() > 2 {
+                    anyhow::bail!("tt_qwen4 verify_multi_chains requires chain len 1..=2, got {}", ch.len());
+                }
+                let p0 = self.seq_pos(sq);
+                if p0 + ch.len() >= self.slot_max_ctx(sq) {
+                    anyhow::bail!("multi spec ctx overflow seq={sq}");
+                }
+                let a_tok = ch[0];
+                let d_tok = if ch.len() >= 2 { ch[1] } else { a_tok };
+                seq_ids_i32.push(sq as i32);
+                anchor_toks.push(a_tok);
+                draft_toks.push(d_tok);
+                pos0s_i32.push(p0 as i32);
+                let row_ple = self.tt_gather_ple_seq(sq, &[a_tok, d_tok]);
+                if !row_ple.is_empty() {
+                    ple_batch.extend_from_slice(&row_ple);
+                }
+            }
+            let (a_preds, d_preds, _) = tt
+                .step_decode_batch_pair(&seq_ids_i32, &anchor_toks, &draft_toks, &pos0s_i32, &ple_batch, false)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut preds = Vec::with_capacity(n_users);
+            for u in 0..n_users {
+                if chains[u].len() >= 2 {
+                    preds.push(vec![a_preds[u], d_preds[u]]);
+                } else {
+                    preds.push(vec![a_preds[u]]);
+                }
+            }
+            return Ok((chains.to_vec(), preds));
         }
         let max_s = self.multi.as_ref().map(|m| m.max_seqs).unwrap_or(1);
         let mut offsets = Vec::with_capacity(n_users);
@@ -1720,6 +1891,25 @@ impl StandardLlm {
         acc_tokens: &[Vec<i32>],
     ) -> Result<()> {
         let n_users = seqs.len();
+        if let Some(tt) = self.tt_qwen4.clone() {
+            let seq_ids_i32: Vec<i32> = seqs.iter().map(|&sq| sq as i32).collect();
+            let acc_lens_i32: Vec<i32> = acc_lens.iter().map(|&a| (a.clamp(1, 2)) as i32).collect();
+            tt.commit_batch_pair(&seq_ids_i32, &acc_lens_i32)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            for u in 0..n_users {
+                let sq = seqs[u];
+                let n_acc = acc_lens[u];
+                if sq == 0 {
+                    self.pos += n_acc;
+                } else if let Some(ref mut m) = self.multi {
+                    m.extra[sq - 1].pos += n_acc;
+                }
+                if u < acc_tokens.len() && !acc_tokens[u].is_empty() {
+                    self.tt_advance_ple_prev(sq, &acc_tokens[u]);
+                }
+            }
+            return Ok(());
+        }
         let st = self.tree_state.as_ref().ok_or_else(|| anyhow::anyhow!("missing tree state"))?;
         let d_path_ptr = st.d_path.ptr as *const i32;
         let s = self.stream;
@@ -2012,6 +2202,21 @@ impl StandardLlm {
         mut dr_opt: Option<&mut UBTreeDrafter>,
         mut ds_opt: Option<&mut crate::dstreamer::DStreamerDrafter>,
     ) -> Result<Vec<i32>> {
+        if self.tt_qwen4.is_some() {
+            let n_users = seqs.len();
+            if n_users == 0 || n_users != prompts.len() {
+                anyhow::bail!("invalid prefill_multi_seqs args");
+            }
+            let mut first_toks = Vec::with_capacity(n_users);
+            for u in 0..n_users {
+                let sq = seqs[u];
+                if let Some(ref mut ds) = ds_opt {
+                    ds.reset_ring_seq(sq);
+                }
+                first_toks.push(self.prefill_seq(sq, prompts[u])?);
+            }
+            return Ok(first_toks);
+        }
         let _bf16_guard = Bf16SuppressGuard::enter();
         self.flush_pending_multi_gdn_commit();
         let n_users = seqs.len();
@@ -2813,6 +3018,9 @@ impl StandardLlm {
         pf_sample_cfgs: &[Option<(f32, i32, f32, f32, u64)>],
         mut dr_opt: Option<&mut UBTreeDrafter>,
     ) -> Result<(Vec<Vec<i32>>, Vec<i32>)> {
+        if self.tt_qwen4.is_some() {
+            anyhow::bail!("mixed_verify_and_prefill unsupported on tt_qwen4");
+        }
         let _bf16_guard = Bf16SuppressGuard::enter();
         let n_dec = dec_seqs.len();
         let n_pf = pf_seqs.len();
@@ -3619,7 +3827,8 @@ impl StandardLlm {
     }
 
     pub fn warm_multi_verify_graphs(&mut self, dr: &mut UBTreeDrafter, configs: &[(usize, usize)]) {
-        if cfg!(target_os = "macos")
+        if self.tt_qwen4.is_some()
+            || cfg!(target_os = "macos")
             || std::env::var("RAD_MULTI_GRAPH").map(|v| v == "0").unwrap_or(false)
             || std::env::var("RAD_STD_NO_GRAPH").map(|v| v == "1").unwrap_or(false)
         {

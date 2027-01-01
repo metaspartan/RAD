@@ -1,6 +1,20 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
+FORCE_INLINE void bh_mm_mcast_write(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t dests) {
+    ncrisc_noc_fast_write_any_len<noc_mode>(
+        noc_index, write_cmd_buf, src, dst, bytes,
+        NOC_MULTICAST_WRITE_VC, true, false, dests, false
+    );
+}
+
+FORCE_INLINE void bh_mm_mcast_flag(uint32_t src, uint64_t dst, uint32_t dests) {
+    ncrisc_noc_fast_write_any_len<noc_mode>(
+        noc_index, write_reg_cmd_buf, src, dst, 4u,
+        NOC_MULTICAST_WRITE_VC, true, false, dests, false
+    );
+}
+
 template <uint32_t IS_L1, uint32_t HAS_RES, uint32_t A_MCAST, typename AAcc, typename BAcc, typename RAcc>
 static inline void run_mm_bank(
     const AAcc& a_acc,
@@ -75,12 +89,13 @@ static inline void run_mm_bank(
                     noc_semaphore_wait(sender_sem_ptr, n_dests);
                     noc_semaphore_set(sender_sem_ptr, 0u);
                     { const uint32_t _sf = *(sender_sem_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
-                    noc_async_write_multicast(
+                    bh_mm_mcast_write(
                         l1_a_base,
                         get_noc_multicast_addr(mx0, my0, mx1, my1, l1_a_base),
                         kt << 11,
                         n_dests);
-                    noc_semaphore_set_multicast(valid_sem_addr, recv_sem_mcast, n_dests);
+                    noc_async_write_barrier();
+                    bh_mm_mcast_flag(valid_sem_addr, recv_sem_mcast, n_dests);
                     noc_async_writes_flushed();
                 }
             }

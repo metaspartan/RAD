@@ -1245,7 +1245,7 @@ pub(crate) fn run_standard_worker(
         let suffix_enabled = le.suffix_enabled;
 
         let rt_cfg = ui.get_settings();
-        let prefix_cache_enabled = rt_cfg.prefix_cache_enabled;
+        let prefix_cache_enabled = rt_cfg.prefix_cache_enabled && engine.tt_qwen4.is_none();
         let runtime_spec_enabled = rt_cfg.spec_enabled;
         if prefix_cache_enabled && !pending.is_empty() {
             crate::mflash_hook::mflash_prefetch_pending(
@@ -1264,7 +1264,8 @@ pub(crate) fn run_standard_worker(
         if active.len() >= 2 || pending.len() >= 2 {
             last_multi_at = Some(Instant::now());
         }
-        if prefilling.is_empty() && !pending.is_empty() && free_seqs.len() >= 2 && engine.supports_multi_spec() {
+        let tt_batch_prefill = engine.tt_qwen4.is_some();
+        if prefilling.is_empty() && !pending.is_empty() && free_seqs.len() >= 2 && (engine.supports_multi_spec() || tt_batch_prefill) {
             let recent_multi = last_multi_at.map(|t| t.elapsed() < std::time::Duration::from_secs(2)).unwrap_or(false);
             if active.is_empty() && (pending.len() >= 2 || recent_multi) && pending[0].prompt_ids.len() <= 2048 && !pending[0].echo_logprobs && !pending[0].json_grammar {
                 let max_polls = if free_seqs.len() >= 32 { 60 } else { 10 };
@@ -1287,7 +1288,7 @@ pub(crate) fn run_standard_worker(
                 let mut sum_tok = 0usize;
                 for j in pending.iter().take(batch_lim) {
                     let pn = j.prompt_ids.len();
-                    if pn == 0 || pn > 2048 || pn >= engine.max_ctx || !j.images.is_empty() || j.echo_logprobs || j.json_grammar || sum_tok + pn > engine.max_batch { break; }
+                    if pn == 0 || pn > 2048 || pn >= engine.max_ctx || !j.images.is_empty() || j.echo_logprobs || j.json_grammar || (!tt_batch_prefill && sum_tok + pn > engine.max_batch) { break; }
                     sum_tok += pn;
                     take_n += 1;
                 }
@@ -1304,7 +1305,7 @@ pub(crate) fn run_standard_worker(
                 let jobs: Vec<GenJob> = pending.drain(..take_n).collect();
                 let seqs: Vec<usize> = (0..take_n).map(|_| free_seqs.pop().unwrap()).collect();
                 let total_after = active.len() + take_n;
-                let want_ubt_batch = runtime_spec_enabled && total_after <= max_multi_spec_users && ubtree.as_ref().map(|dr| seqs.iter().all(|&sq| sq < dr.multi_max_seqs())).unwrap_or(false);
+                let want_ubt_batch = !tt_batch_prefill && runtime_spec_enabled && total_after <= max_multi_spec_users && ubtree.as_ref().map(|dr| seqs.iter().all(|&sq| sq < dr.multi_max_seqs())).unwrap_or(false);
                 let want_ds_batch = runtime_spec_enabled && total_after <= max_multi_spec_users && dstreamer.as_ref().map(|ds| ds.has_tap_ring()).unwrap_or(false);
                 let tp = Instant::now();
                 metrics.requests_prefilling.store(take_n as i64, Ordering::Relaxed);
@@ -2087,6 +2088,14 @@ pub(crate) fn run_standard_worker(
                         } else {
                             t_arg
                         };
+                        if eng.tt_qwen4.is_some() {
+                            while let Ok(j) = rx.try_recv() {
+                                pending.push(j);
+                            }
+                            if !pending.is_empty() || !active.is_empty() {
+                                return first;
+                            }
+                        }
                         let pp_s_now = tp.elapsed().as_secs_f64();
                         ds_early_pp_s = pp_s_now;
                         let _ = job.tx.send(GenEvent::Prefill { prompt_n, cached_n, pp_ms: pp_s_now * 1000.0 });
@@ -2538,6 +2547,14 @@ pub(crate) fn run_standard_worker(
                 loop_checked_len: 0,
             });
             metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
+            if engine.tt_qwen4.is_some() {
+                while let Ok(job) = rx.try_recv() {
+                    pending.push(job);
+                }
+                if active.len() >= 2 || pending.len() >= 2 {
+                    last_multi_at = Some(Instant::now());
+                }
+            }
         }
 
         if !prefilling.is_empty() {
@@ -3861,7 +3878,12 @@ pub(crate) fn run_standard_worker(
             } else {
                 base_k
             };
-            let max_k = env_mk.unwrap_or(default_mk).min(ds.cfg.n_mask).max(2);
+            let is_tt_q4 = engine.tt_qwen4.is_some();
+            let max_k = if is_tt_q4 {
+                2usize
+            } else {
+                env_mk.unwrap_or(default_mk).min(ds.cfg.n_mask).max(2)
+            };
             let seqs: Vec<usize> = active.iter().map(|s| s.seq).collect();
             let anchor_toks: Vec<i32> = active.iter().map(|s| s.cur_tok).collect();
             let pos0s: Vec<usize> = seqs.iter().map(|&sq| engine.seq_pos(sq)).collect();
@@ -3891,7 +3913,8 @@ pub(crate) fn run_standard_worker(
                 let hetero_b_c8 = std::env::var("RAD_HETERO_B_C8").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).clamp(16, 64);
                 let hetero_b_c7 = std::env::var("RAD_HETERO_B_C7").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).clamp(14, 56);
                 let hetero_init_k = std::env::var("RAD_HETERO_INIT_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 4);
-                let want_hetero = hetero_on
+                let want_hetero = !is_tt_q4
+                    && hetero_on
                     && ds.has_tap_ring()
                     && ds.has_df2_selector()
                     && env_mk.is_none()
@@ -3967,7 +3990,8 @@ pub(crate) fn run_standard_worker(
                 } else {
                     None
                 };
-                let can_chain_dev = tp_ref.is_none()
+                let can_chain_dev = !is_tt_q4
+                    && tp_ref.is_none()
                     && n_u >= 1
                     && !engine.has_ple()
                     && ds.has_df2_selector()

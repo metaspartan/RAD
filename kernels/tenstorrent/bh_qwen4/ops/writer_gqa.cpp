@@ -8,9 +8,9 @@ struct BhCtrlHeaderWr {
     uint32_t kv_len;
     uint32_t is_tree;
     uint32_t n_acc_prev;
-    uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
+    uint32_t ssm_in_slot;
+    uint32_t ssm_out_slot;
+    uint32_t ctrl_flags;
     int32_t tok_ids[4096];
     int32_t pos_ids[4096];
     int32_t parent[32];
@@ -301,13 +301,14 @@ static inline void run_gqa_writer() {
 
         const auto s_out = TensorAccessor(s_out_args, out_addr);
         constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
+        const uint32_t out_tb = get_tile_size(cb_out);
 
         for (uint32_t tm = 0u; tm < mt_rt; ++tm) {
             uint32_t out_base = tm * 128u + h * 8u;
             cb_wait_front(cb_out, 8);
             uint32_t l_out = get_read_ptr(cb_out);
             for (uint32_t d = 0u; d < 8u; ++d) {
-                noc_async_write_page(out_base + d, s_out, l_out + (d << 11));
+                noc_async_write_page(out_base + d, s_out, l_out + d * out_tb);
             }
             noc_async_writes_flushed();
             cb_pop_front(cb_out, 8);
@@ -452,6 +453,7 @@ static inline void run_gqa_writer() {
 
         const auto s_out = TensorAccessor(s_out_args, out_addr);
         constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
+        const uint32_t out_tb = get_tile_size(cb_out);
 
         for (uint32_t row = 0u; row * n_grp < mt_rt; ++row) {
             uint32_t tm = ((row & 1u) == 0u) ? (row * n_grp + grp_id) : (row * n_grp + (n_grp - 1u - grp_id));
@@ -462,7 +464,7 @@ static inline void run_gqa_writer() {
             cb_wait_front(cb_out, 8);
             uint32_t l_out = get_read_ptr(cb_out);
             for (uint32_t d = 0u; d < 8u; ++d) {
-                noc_async_write_page(out_base + d, s_out, l_out + (d << 11));
+                noc_async_write_page(out_base + d, s_out, l_out + d * out_tb);
             }
             noc_async_writes_flushed();
             cb_pop_front(cb_out, 8);

@@ -288,9 +288,14 @@ pub mod resident {
     use std::sync::OnceLock;
 
     pub fn is_tt_backend_requested() -> bool {
+        let mut any_set = false;
         for k in ["RAD_BACKEND", "RAD_DEVICE"] {
             if let Ok(v) = std::env::var(k) {
                 let s = v.trim().to_ascii_lowercase();
+                if s.is_empty() {
+                    continue;
+                }
+                any_set = true;
                 if s == "tt"
                     || s == "tenstorrent"
                     || s == "blackhole"
@@ -303,6 +308,11 @@ pub mod resident {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        if !any_set && std::path::Path::new("/dev/tenstorrent/0").exists() {
+            return true;
+        }
+        let _ = any_set;
         false
     }
 

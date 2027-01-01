@@ -17,6 +17,7 @@ static inline void run_hc_writer() {
         uint32_t num_work = get_arg_val<uint32_t>(2);
         const auto s_out = TensorAccessor(s_out_args, out_addr);
         constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
+        const uint32_t out_tb = get_tile_size(cb_out);
 
         uint32_t end_work = start_work + num_work;
         for (uint32_t wid = start_work; wid < end_work; ++wid) {
@@ -28,7 +29,7 @@ static inline void run_hc_writer() {
                 cb_wait_front(cb_out, cur);
                 uint32_t l_out = get_read_ptr(cb_out);
                 for (uint32_t j = 0; j < cur; ++j) {
-                    noc_async_write_page(base + ti + j, s_out, l_out + (j << 11));
+                    noc_async_write_page(base + ti + j, s_out, l_out + j * out_tb);
                 }
                 noc_async_writes_flushed();
                 cb_pop_front(cb_out, cur);
@@ -57,12 +58,14 @@ static inline void run_hc_writer() {
             }
             cb_wait_front(cb_out, 1);
             uint32_t l_ig = get_read_ptr(cb_out);
+            invalidate_l1_cache();
             uint16_t* ig_p = reinterpret_cast<uint16_t*>(l_ig);
             for (uint32_t r = 0; r < 32u; ++r) {
                 for (uint32_t c = 4u; c < 32u; ++c) {
                     ig_p[tile_elem_off(r, c)] = 0u;
                 }
             }
+            { const uint32_t f_ig = *reinterpret_cast<const volatile uint32_t*>(l_ig + 2044u); asm volatile("addi zero, %0, 0" :: "r"(f_ig) : "memory"); }
             noc_async_write_page(tm, s_ig, l_ig);
             noc_async_write_barrier();
             cb_pop_front(cb_out, 1);
@@ -192,6 +195,7 @@ static inline void run_hc_writer() {
         const auto s_norm_out = TensorAccessor(s_norm_args, norm_out_addr);
         constexpr tt::CBIndex cb_st_out = tt::CBIndex::c_16;
         constexpr tt::CBIndex cb_norm_out = tt::CBIndex::c_17;
+        const uint32_t norm_tb = get_tile_size(cb_norm_out);
 
         uint32_t tm_end = tm_start + num_tm;
         for (uint32_t tm = tm_start; tm < tm_end; ++tm) {
@@ -211,7 +215,7 @@ static inline void run_hc_writer() {
                 cb_wait_front(cb_norm_out, cur);
                 uint32_t l_out = get_read_ptr(cb_norm_out);
                 for (uint32_t j = 0u; j < cur; ++j) {
-                    noc_async_write_page(base + ti + j, s_norm_out, l_out + (j << 11));
+                    noc_async_write_page(base + ti + j, s_norm_out, l_out + j * norm_tb);
                 }
                 noc_async_writes_flushed();
                 cb_pop_front(cb_norm_out, cur);
@@ -276,11 +280,13 @@ static inline void run_hc_writer() {
         uint32_t l_part = get_read_ptr(cb_part_out);
         if (sub == 0u) {
             cb_reserve_back(cb_red, 8);
+            invalidate_l1_cache();
             uint32_t* dst32 = reinterpret_cast<uint32_t*>(l1_red);
             const uint32_t* src32 = reinterpret_cast<const uint32_t*>(l_part);
             for (uint32_t i = 0u; i < 512u; ++i) {
                 dst32[i] = src32[i];
             }
+            { const uint32_t f_rd = *reinterpret_cast<const volatile uint32_t*>(l1_red + 2044u); asm volatile("addi zero, %0, 0" :: "r"(f_rd) : "memory"); }
             cb_pop_front(cb_part_out, 1);
             if (n_dests > 0u) {
                 noc_semaphore_wait(gather_sem_ptr, n_dests);
@@ -303,11 +309,13 @@ static inline void run_hc_writer() {
                 noc_async_write_barrier();
                 noc_semaphore_set_multicast(valid_sem_addr, sem_mcast, n_dests);
             }
+            invalidate_l1_cache();
             uint32_t* id32 = reinterpret_cast<uint32_t*>(l_ii);
             const uint32_t* is32 = reinterpret_cast<const uint32_t*>(l_io);
             for (uint32_t i = 0u; i < 512u; ++i) {
                 id32[i] = is32[i];
             }
+            { const uint32_t f_ii = *reinterpret_cast<const volatile uint32_t*>(l_ii + 2044u); asm volatile("addi zero, %0, 0" :: "r"(f_ii) : "memory"); }
             if (n_dests > 0u) {
                 noc_async_write_barrier();
             }

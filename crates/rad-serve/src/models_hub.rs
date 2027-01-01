@@ -319,7 +319,7 @@ pub(crate) const MODEL_REGISTRY: &[ModelAliasEntry] = &[
         companion_repo: Some("RadixArk/Qwen4-35B-A3B-Dflash2"),
         companion_dir: Some("dflash2"),
         prefer_q8: false,
-        description: "LuceQwen4-35B-Fast UD-Q4_K_XL (concise-reasoning Qwen4-35B-A3B + embedded blk.40 MTP + DFlash2)",
+        description: "LuceQwen4-35B-Fast UD-Q4_K_XL (36.2 GB: 24.7 GB GPU + 11.5 GB PLE · 32GB GPU / Blackhole / R9700 · concise-reasoning + MTP + DFlash2)",
     },
     ModelAliasEntry {
         name: "luceqwen4-35b-fast-iq4nl",
@@ -334,7 +334,7 @@ pub(crate) const MODEL_REGISTRY: &[ModelAliasEntry] = &[
         companion_repo: Some("RadixArk/Qwen4-35B-A3B-Dflash2"),
         companion_dir: Some("dflash2"),
         prefer_q8: false,
-        description: "LuceQwen4-35B-Fast IQ4_NL compact 24GB build (concise-reasoning Qwen4-35B-A3B + MTP + DFlash2)",
+        description: "LuceQwen4-35B-Fast IQ4_NL (32.2 GB: 20.7 GB GPU + 11.5 GB PLE · 24GB+ GPU · concise-reasoning + MTP + DFlash2)",
     },
     ModelAliasEntry {
         name: "luceqwen4-35b-fast-q8",
@@ -349,7 +349,7 @@ pub(crate) const MODEL_REGISTRY: &[ModelAliasEntry] = &[
         companion_repo: Some("RadixArk/Qwen4-35B-A3B-Dflash2"),
         companion_dir: Some("dflash2"),
         prefer_q8: true,
-        description: "LuceQwen4-35B-Fast Q8_0 full-precision build (concise-reasoning Qwen4-35B-A3B + MTP + DFlash2)",
+        description: "LuceQwen4-35B-Fast Q8_0 (60.0 GB: 38.2 GB GPU + 21.8 GB PLE · 64GB+ Unified / 2x GPU · concise-reasoning + MTP + DFlash2)",
     },
     ModelAliasEntry {
         name: "qwen4-35b-a3b-gsq-iq3xxs",
@@ -436,7 +436,157 @@ pub(crate) const MODEL_REGISTRY: &[ModelAliasEntry] = &[
         companion_repo: Some("RadixArk/Qwen4-35B-A3B-Dflash2"),
         companion_dir: Some("dflash2"),
         prefer_q8: false,
-        description: "ukisai Swift-Qwen4-35B-A3B GSQ-RCO IQ2_S (13.4 GB VRAM for 16 GB GPUs + Q8_0 n-gram + DFlash 2)",
+        description: "ukisai Swift-Qwen4-35B-A3B GSQ-RCO IQ2_S (35.1 GB: 13.4 GB GPU + 21.8 GB Q8_0 n-gram · 16GB GPU / RTX 5080 + DFlash2)",
+    },
+    ModelAliasEntry {
+        name: "swift-qwen4-35b-a3b-gsq-q4ks",
+        aliases: &["swift-qwen4-q4ks", "swift-qwen4-24gb", "swift-qwen4-gsq-q4"],
+        modality: ModelModality::Llm,
+        repo: "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF",
+        files: &[
+            "Swift-Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf",
+            "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf_file",
+        ],
+        primary_file: Some("Swift-Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf"),
+        companion_repo: Some("RadixArk/Qwen4-35B-A3B-Dflash2"),
+        companion_dir: Some("dflash2"),
+        prefer_q8: false,
+        description: "ukisai Swift-Qwen4-35B-A3B GSQ-RCO Q4_K_S (42.7 GB: 20.9 GB GPU + 21.8 GB Q8_0 n-gram · 24-32GB GPU + DFlash2)",
+    },
+    ModelAliasEntry {
+        name: "swift-qwen4-35b-uncensored",
+        aliases: &[
+            "swift-qwen4-uncensored",
+            "swift-qwen4-heretic",
+            "swift-qwen4-35b-heretic",
+            "swift-qwen4-35b-a3b-uncensored",
+            "swift-qwen4-35b-uncensored:q4xl",
+        ],
+        modality: ModelModality::Llm,
+        repo: "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF",
+        files: &[
+            "Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-Q4_K_XL-00001-of-00002.gguf",
+            "Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-Q4_K_XL-00002-of-00002.gguf",
+        ],
+        primary_file: Some("Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-Q4_K_XL-00001-of-00002.gguf"),
+        companion_repo: Some("RadixArk/Qwen4-35B-A3B-Dflash2"),
+        companion_dir: Some("dflash2"),
+        prefer_q8: false,
+        description: "Abliterated Swift-Qwen4-35B-A3B Heretic UD-Q4_K_XL (36.2 GB: 24.7 GB GPU + 11.5 GB PLE · 32GB GPU / Blackhole p150a / R9700 / Mac)",
+    },
+    ModelAliasEntry {
+        name: "swift-qwen4-35b-uncensored-iq4xs",
+        aliases: &[
+            "swift-qwen4-uncensored-iq4xs",
+            "swift-qwen4-heretic-iq4xs",
+            "swift-qwen4-35b-uncensored:iq4xs",
+        ],
+        modality: ModelModality::Llm,
+        repo: "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF",
+        files: &[
+            "Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-IQ4_XS-00001-of-00002.gguf",
+            "Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-IQ4_XS-00002-of-00002.gguf",
+        ],
+        primary_file: Some("Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-IQ4_XS-00001-of-00002.gguf"),
+        companion_repo: Some("RadixArk/Qwen4-35B-A3B-Dflash2"),
+        companion_dir: Some("dflash2"),
+        prefer_q8: false,
+        description: "Abliterated Swift-Qwen4-35B-A3B Heretic UD-IQ4_XS (32.0 GB: 20.5 GB GPU + 11.5 GB PLE · 24GB+ GPU)",
+    },
+    ModelAliasEntry {
+        name: "swift-qwen4-35b-uncensored-iq2s",
+        aliases: &[
+            "swift-qwen4-uncensored-iq2s",
+            "swift-qwen4-uncensored-16gb",
+            "swift-qwen4-heretic-iq2s",
+            "swift-qwen4-35b-uncensored:iq2s",
+        ],
+        modality: ModelModality::Llm,
+        repo: "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF",
+        files: &[
+            "Swift-Qwen4-35B-A3B-Uncensored-Heretic-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+            "Swift-Qwen4-35B-A3B-Uncensored-Heretic-GSQ-RCO-IQ2_S-00002-of-00002.gguf",
+        ],
+        primary_file: Some("Swift-Qwen4-35B-A3B-Uncensored-Heretic-GSQ-RCO-IQ2_S-00001-of-00002.gguf"),
+        companion_repo: Some("RadixArk/Qwen4-35B-A3B-Dflash2"),
+        companion_dir: Some("dflash2"),
+        prefer_q8: false,
+        description: "Abliterated Swift-Qwen4-35B-A3B Heretic GSQ-RCO IQ2_S (24.9 GB: 13.4 GB GPU + 11.5 GB PLE · 16GB GPU / RTX 5080)",
+    },
+    ModelAliasEntry {
+        name: "qwen4-35b-uncensored",
+        aliases: &[
+            "qwen4-35b-a3b-uncensored",
+            "qwen4-uncensored",
+            "qwen4-abliterated",
+            "qwen4-35b-abliterated",
+            "qwen4-35b-uncensored:q4",
+        ],
+        modality: ModelModality::Llm,
+        repo: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        files: &[
+            "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
+            "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf",
+        ],
+        primary_file: Some("Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"),
+        companion_repo: Some("RadixArk/Qwen4-35B-A3B-Dflash2"),
+        companion_dir: Some("dflash2"),
+        prefer_q8: false,
+        description: "AtomicChat Uncensored Qwen4-35B-A3B AD-Q4_K_M (38.6 GB: 24.5 GB GPU + 14.1 GB PLE · 32GB GPU / Blackhole / R9700 / Mac)",
+    },
+    ModelAliasEntry {
+        name: "qwen4-35b-uncensored-iq2xs",
+        aliases: &[
+            "qwen4-uncensored-16gb",
+            "qwen4-uncensored-iq2xs",
+            "qwen4-35b-uncensored:iq2xs",
+        ],
+        modality: ModelModality::Llm,
+        repo: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        files: &[
+            "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00001-of-00002.gguf",
+            "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00002-of-00002.gguf",
+        ],
+        primary_file: Some("Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00001-of-00002.gguf"),
+        companion_repo: Some("RadixArk/Qwen4-35B-A3B-Dflash2"),
+        companion_dir: Some("dflash2"),
+        prefer_q8: false,
+        description: "AtomicChat Uncensored Qwen4-35B-A3B AD-IQ2_XS (24.2 GB: 12.7 GB GPU + 11.5 GB PLE · 16GB GPU / RTX 5080)",
+    },
+    ModelAliasEntry {
+        name: "deepseek-v4.1-flash-uncensored-janght3",
+        aliases: &[
+            "deepseek-v4.1-uncensored",
+            "ds4.1-uncensored",
+            "ds4-uncensored",
+            "deepseek-v4.1-flash-janght3",
+            "deepseek-v4.1-abliterated",
+        ],
+        modality: ModelModality::Llm,
+        repo: "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "DealignAI DeepSeek-V4.1-Flash-1214 Uncensored JANGHT 3.0 (412 GB w/ 203 GB Engram + DSpark · 2x DGX Spark TP=2 / 256GB+ · 1M ctx)",
+    },
+    ModelAliasEntry {
+        name: "deepseek-v4.1-flash-uncensored-janght1.4",
+        aliases: &[
+            "deepseek-v4.1-uncensored-1.4",
+            "ds4.1-uncensored-1.4",
+            "deepseek-v4.1-flash-janght1.4",
+            "deepseek-v4.1-abliterated-1.4",
+        ],
+        modality: ModelModality::Llm,
+        repo: "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4",
+        files: &[],
+        primary_file: None,
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "DealignAI DeepSeek-V4.1-Flash-1214 Uncensored JANGHT 1.4 (305 GB w/ 203 GB Engram + DSpark · 1x DGX Spark 128GB / M5 Max 128GB · 1M ctx)",
     },
     ModelAliasEntry {
         name: "qwen4-35b-a3b-oq4e-mtp",
@@ -552,18 +702,39 @@ pub(crate) const MODEL_REGISTRY: &[ModelAliasEntry] = &[
             "muse-glimmer-uncensored",
             "glimmer-1.5-uncensored",
             "glimmer-uncensored",
+            "muse-glimmer-abliterated",
         ],
         modality: ModelModality::Llm,
         repo: "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
         files: &[
-            "standard/Muse-Glimmer-1.5-30B-Standard-Q4_K_M.gguf",
+            "Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf",
+            "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
             "mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf",
         ],
-        primary_file: Some("standard/Muse-Glimmer-1.5-30B-Standard-Q4_K_M.gguf"),
+        primary_file: Some("Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf"),
         companion_repo: None,
         companion_dir: None,
         prefer_q8: false,
-        description: "AtomicChat Muse-Glimmer-1.5-30B Uncensored GGUF (Q4_K_M + F16 ViT-G/14 mmproj)",
+        description: "AtomicChat Uncensored Muse-Glimmer-1.5-30B Q4_K_M (22.4 GB: 16.9 GB LLM + 1.6 GB DFlash + 3.8 GB ViT mmproj · 24-32GB GPU)",
+    },
+    ModelAliasEntry {
+        name: "muse-glimmer-1.5-30b-uncensored-iq2s",
+        aliases: &[
+            "muse-glimmer-uncensored-16gb",
+            "muse-glimmer-uncensored-iq2s",
+            "glimmer-uncensored-16gb",
+        ],
+        modality: ModelModality::Llm,
+        repo: "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
+        files: &[
+            "Muse-Glimmer-1.5-30B-Uncensored-IQ2_S.gguf",
+            "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
+        ],
+        primary_file: Some("Muse-Glimmer-1.5-30B-Uncensored-IQ2_S.gguf"),
+        companion_repo: None,
+        companion_dir: None,
+        prefer_q8: false,
+        description: "AtomicChat Uncensored Muse-Glimmer-1.5-30B IQ2_S (10.7 GB: 9.1 GB LLM + 1.6 GB DFlash · 12-16GB GPU / RTX 5080)",
     },
     ModelAliasEntry {
         name: "ernie-5.5-flash",
@@ -1498,15 +1669,43 @@ pub(crate) fn run_pull_cmd(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn run_list_cmd() -> Result<()> {
+pub(crate) fn is_uncensored_entry(entry: &ModelAliasEntry) -> bool {
+    let hay = format!(
+        "{} {} {} {}",
+        entry.name,
+        entry.repo,
+        entry.description,
+        entry.aliases.join(" ")
+    )
+    .to_ascii_lowercase();
+    hay.contains("uncensored")
+        || hay.contains("abliterat")
+        || hay.contains("heretic")
+        || hay.contains("dealignai")
+}
+
+pub(crate) fn run_list_cmd(args: &[String]) -> Result<()> {
     let root = models_cache_root();
+    let filter = args.first().map(|s| s.trim().to_ascii_lowercase());
     println!("RAD Model Aliases (cache: {})", root.display());
     println!();
-    println!("{:<22} {:<7} {:<10} {:<40} {}", "ALIAS", "TYPE", "STATUS", "HUGGINGFACE REPO", "DESCRIPTION");
+    println!("{:<38} {:<7} {:<10} {:<56} {}", "ALIAS", "TYPE", "STATUS", "HUGGINGFACE REPO", "DESCRIPTION");
     for entry in MODEL_REGISTRY {
+        if let Some(ref flt) = filter {
+            if flt == "uncensored" || flt == "abliterated" || flt == "heretic" {
+                if !is_uncensored_entry(entry) {
+                    continue;
+                }
+            } else if entry.modality.as_str() != flt.as_str()
+                && !entry.name.to_ascii_lowercase().contains(flt.as_str())
+                && !entry.repo.to_ascii_lowercase().contains(flt.as_str())
+            {
+                continue;
+            }
+        }
         let status = if find_existing_local_alias(entry).is_some() { "cached" } else { "remote" };
         println!(
-            "{:<22} {:<7} {:<10} {:<40} {}",
+            "{:<38} {:<7} {:<10} {:<56} {}",
             entry.name,
             entry.modality.as_str(),
             status,
@@ -1516,10 +1715,11 @@ pub(crate) fn run_list_cmd() -> Result<()> {
     }
     println!();
     println!("Examples:");
+    println!("  rad list uncensored");
+    println!("  rad pull swift-qwen4-35b-uncensored");
+    println!("  rad pull qwen4-35b-uncensored");
+    println!("  rad pull deepseek-v4.1-flash-uncensored-janght3");
+    println!("  rad serve luceqwen4-35b-fast");
     println!("  rad serve z-image-turbo");
-    println!("  rad serve qwen-image-2.1-turbo");
-    println!("  rad serve inkling-2-mini");
-    println!("  rad pull Tongyi-MAI/Z-Image-Turbo");
-    println!("  rad imagine --image-model z-image-turbo \"A neon sign reading RAD\" -o out.png");
     Ok(())
 }

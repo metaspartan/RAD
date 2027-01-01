@@ -17,6 +17,8 @@ enum BhDenseSlot : int32_t {
     BH_SLOT_GQA_WK = 31,
     BH_SLOT_GQA_WV = 32,
     BH_SLOT_GQA_WO = 33,
+    BH_SLOT_GQA_IDX_Q = 34,
+    BH_SLOT_GQA_IDX_K = 35,
     BH_SLOT_ROUTER = 40,
     BH_SLOT_SH_GATE = 41,
     BH_SLOT_SH_UP = 42,
@@ -47,6 +49,8 @@ enum BhVecSlot : int32_t {
     BH_VEC_GDN_SSM_NORM = 23,
     BH_VEC_GQA_Q_NORM = 30,
     BH_VEC_GQA_K_NORM = 31,
+    BH_VEC_GQA_IDX_Q_NORM = 32,
+    BH_VEC_GQA_IDX_K_NORM = 33,
     BH_VEC_SH_GATE_W = 40,
     BH_VEC_PLE_NORM_KEY = 50,
     BH_VEC_PLE_NORM_QUERY = 51,
@@ -182,6 +186,46 @@ int rad_tt_qwen4_step_decode(
     int pos,
     const uint16_t* ple_emb_bf16,
     int32_t* out_next_tok
+);
+
+int rad_tt_qwen4_step_decode_batch(
+    int64_t handle,
+    const int32_t* seq_ids,
+    const int32_t* tok_ids,
+    const int32_t* poss,
+    const uint16_t* ple_emb_bf16,
+    int b,
+    int32_t* out_next_toks
+);
+
+int rad_tt_qwen4_step_decode_batch_pair(
+    int64_t handle,
+    const int32_t* seq_ids,
+    const int32_t* anchor_toks,
+    const int32_t* draft_toks,
+    const int32_t* pos0s,
+    const uint16_t* ple_emb_bf16,
+    int n_seqs,
+    int auto_commit,
+    int32_t* out_anchor_preds,
+    int32_t* out_draft_preds,
+    int32_t* out_accepted
+);
+
+int rad_tt_qwen4_commit_batch_pair(
+    int64_t handle,
+    const int32_t* seq_ids,
+    const int32_t* acc_lens,
+    int n_seqs
+);
+
+int rad_tt_qwen4_dstreamer_draft_multi(
+    int64_t handle,
+    const int32_t* seq_ids,
+    const int32_t* anchor_toks,
+    const int32_t* pos0s,
+    int n_seqs,
+    int32_t* out_draft_toks
 );
 
 int rad_tt_qwen4_verify_tree(

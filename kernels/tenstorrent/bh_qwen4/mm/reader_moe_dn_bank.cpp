@@ -37,13 +37,13 @@ void kernel_main() {
     constexpr auto r_args = TensorAccessorArgs<2>();
     const auto r_acc = TensorAccessor(r_args, route_addr, route_page_bytes);
     constexpr auto a_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
-    const auto a_acc = TensorAccessor(a_args, act_addr, 2048u);
-
     constexpr tt::CBIndex cb_in0 = tt::CBIndex::c_0;
     constexpr tt::CBIndex cb_in1 = tt::CBIndex::c_1;
     constexpr tt::CBIndex cb_route = tt::CBIndex::c_2;
     constexpr tt::CBIndex cb_wt = tt::CBIndex::c_3;
 
+    const uint32_t a_tb = get_tile_size(cb_in0);
+    const auto a_acc = TensorAccessor(a_args, act_addr, a_tb);
     const uint32_t b_tile_bytes = get_tile_size(cb_in1);
     cb_reserve_back(cb_route, 1);
     uint32_t l1_route = get_write_ptr(cb_route);
@@ -181,11 +181,19 @@ void kernel_main() {
     sp[0] = my_n_groups + 1u;
     { const uint32_t f = sp[0]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
     do {
+        invalidate_l1_cache();
         asm volatile("fence" ::: "memory");
     } while (sp[16] == 0u || sp[32] == 0u || sp[48] == 0u);
     asm volatile("fence rw, rw" ::: "memory");
     sp[0] = 0u;
-    { const uint32_t f = sp[0]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
+    sp[16] = 0u;
+    sp[32] = 0u;
+    sp[48] = 0u;
+    uint32_t clr_lim = (my_n_groups <= 192u) ? my_n_groups : 192u;
+    for (uint32_t g = 0u; g < clr_lim; ++g) {
+        sp[64u + g] = 0u;
+    }
+    { const uint32_t f = sp[63u + (clr_lim ? clr_lim : 1u)]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
 
     uint32_t lim_g = (my_n_groups <= 192u) ? my_n_groups : 192u;
     if (lim_g == 0u || kt == 0u) {
@@ -196,7 +204,7 @@ void kernel_main() {
 
     const uint32_t full_b_tiles = kt * 8u;
     const uint32_t full_b_bytes = full_b_tiles * b_tile_bytes;
-    const uint32_t a_bytes = kt * 2048u;
+    const uint32_t a_bytes = kt * a_tb;
     const uint32_t sender_sem_addr_a = get_semaphore(sender_sem_id);
     const uint32_t recv_sem_addr_a = get_semaphore(recv_sem_id);
     const uint32_t valid_sem_addr_a = get_semaphore(valid_sem_id);
@@ -265,7 +273,7 @@ void kernel_main() {
                 cb_push_back(cb_in0, kt);
             } else {
                 for (uint32_t ki = 0u; ki < kt; ++ki) {
-                    noc_async_read_page(a_base + ki, a_acc, l1_a + (ki << 11));
+                    noc_async_read_page(a_base + ki, a_acc, l1_a + ki * a_tb);
                 }
 
                 if constexpr (preweight != 0u) {

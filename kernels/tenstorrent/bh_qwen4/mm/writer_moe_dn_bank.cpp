@@ -13,10 +13,10 @@ void kernel_main() {
     constexpr auto r_args = TensorAccessorArgs<0>();
     const auto r_acc = TensorAccessor(r_args, route_addr, route_page_bytes);
     constexpr auto d_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
-    const auto d_acc = TensorAccessor(d_args, down_addr, 2048u);
-
     constexpr tt::CBIndex cb_route = tt::CBIndex::c_2;
     constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
+    const uint32_t d_tb = get_tile_size(cb_out);
+    const auto d_acc = TensorAccessor(d_args, down_addr, d_tb);
 
     cb_wait_front(cb_route, 1);
     invalidate_l1_cache();
@@ -41,7 +41,7 @@ void kernel_main() {
                     uint32_t l1_r = get_read_ptr(cb_out);
                     uint32_t page_base = bi * 64u + bank_id * 8u;
                     for (uint32_t wi = 0u; wi < 8u; ++wi) {
-                        noc_async_write_page(page_base + wi, d_acc, l1_r + wi * 2048u);
+                        noc_async_write_page(page_base + wi, d_acc, l1_r + wi * d_tb);
                     }
                     noc_async_writes_flushed();
                     cb_pop_front(cb_out, 8u);

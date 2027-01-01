@@ -8,10 +8,12 @@
 #include "api/compute/reduce.h"
 #include "api/compute/binary_max_min.h"
 #include "api/compute/eltwise_unary/sqrt.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/activations.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/pack.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 
 static __attribute__((noinline)) void reconfig_rev(tt::CBIndex cb0, tt::CBIndex cb1) {
@@ -54,36 +56,23 @@ static __attribute__((noinline)) void update_max_alpha(
     copy_tile(cb_tmp, 0, 1);
     binary_max_tile_init();
     binary_max_tile(0, 1, 2);
-    tile_regs_commit();
-    tile_regs_wait();
-    cb_pop_front(cb_tmp, 1);
-    cb_reserve_back(cb_mn, 1);
-    pack_tile(2, cb_mn);
-    cb_push_back(cb_mn, 1);
-    tile_regs_release();
-
-    cb_wait_front(cb_mn, 1);
-    sub_init(cb_mp, cb_mn);
-    tile_regs_acquire();
-    sub_tiles(cb_mp, cb_mn, 0, 0, 0);
+    sub_binary_tile_init();
+    sub_binary_tile(0, 2, 0);
     exp_tile_init();
     exp_tile(0);
     tile_regs_commit();
     tile_regs_wait();
     cb_pop_front(cb_mp, 1);
-    cb_reserve_back(cb_alpha, 1);
-    pack_tile(0, cb_alpha);
-    cb_push_back(cb_alpha, 1);
-    tile_regs_release();
-
-    copy_init(cb_mn);
-    tile_regs_acquire();
-    copy_tile(cb_mn, 0, 0);
-    tile_regs_commit();
-    tile_regs_wait();
+    cb_pop_front(cb_tmp, 1);
+    cb_reserve_back(cb_mn, 1);
     cb_reserve_back(cb_mp, 1);
-    pack_tile(0, cb_mp);
+    cb_reserve_back(cb_alpha, 1);
+    pack_tile(2, cb_mn);
+    pack_tile(2, cb_mp);
+    pack_tile(0, cb_alpha);
+    cb_push_back(cb_mn, 1);
     cb_push_back(cb_mp, 1);
+    cb_push_back(cb_alpha, 1);
     tile_regs_release();
 }
 
@@ -93,27 +82,20 @@ static __attribute__((noinline)) void update_l_acc(
     tt::CBIndex cb_acc,
     tt::CBIndex cb_tmp
 ) {
+    (void)cb_tmp;
     cb_wait_front(cb_l, 1);
     cb_wait_front(cb_alpha, 1);
+    cb_wait_front(cb_acc, 1);
     mul_init(cb_l, cb_alpha);
     tile_regs_acquire();
     mul_tiles(cb_l, cb_alpha, 0, 0, 0);
+    copy_init(cb_acc);
+    copy_tile(cb_acc, 0, 1);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
     tile_regs_commit();
     tile_regs_wait();
     cb_pop_front(cb_l, 1);
-    cb_reserve_back(cb_tmp, 1);
-    pack_tile(0, cb_tmp);
-    cb_push_back(cb_tmp, 1);
-    tile_regs_release();
-
-    cb_wait_front(cb_tmp, 1);
-    cb_wait_front(cb_acc, 1);
-    add_init(cb_tmp, cb_acc);
-    tile_regs_acquire();
-    add_tiles(cb_tmp, cb_acc, 0, 0, 0);
-    tile_regs_commit();
-    tile_regs_wait();
-    cb_pop_front(cb_tmp, 1);
     cb_pop_front(cb_acc, 1);
     cb_reserve_back(cb_l, 1);
     pack_tile(0, cb_l);
@@ -172,55 +154,21 @@ static __attribute__((noinline)) void sq_sum_8_to_1(
     tt::CBIndex cb_norm,
     tt::CBIndex cb_tmp
 ) {
+    (void)cb_norm;
     mul_init(cb_x, cb_x);
     tile_regs_acquire();
     for (uint32_t d = 0u; d < 8u; ++d) {
         mul_tiles(cb_x, cb_x, d, d, d);
     }
-    tile_regs_commit();
-    tile_regs_wait();
-    cb_reserve_back(cb_norm, 8);
-    for (uint32_t d = 0u; d < 8u; ++d) {
-        pack_tile(d, cb_norm);
-    }
-    cb_push_back(cb_norm, 8);
-    tile_regs_release();
-
-    cb_wait_front(cb_norm, 8);
-    add_init(cb_norm, cb_norm);
-    tile_regs_acquire();
+    add_binary_tile_init();
     for (uint32_t d = 0u; d < 4u; ++d) {
-        add_tiles(cb_norm, cb_norm, d, d + 4u, d);
+        add_binary_tile(d, d + 4u, d);
     }
+    add_binary_tile(0u, 2u, 0u);
+    add_binary_tile(1u, 3u, 1u);
+    add_binary_tile(0u, 1u, 0u);
     tile_regs_commit();
     tile_regs_wait();
-    cb_pop_front(cb_norm, 8);
-    cb_reserve_back(cb_norm, 4);
-    for (uint32_t d = 0u; d < 4u; ++d) {
-        pack_tile(d, cb_norm);
-    }
-    cb_push_back(cb_norm, 4);
-    tile_regs_release();
-
-    cb_wait_front(cb_norm, 4);
-    tile_regs_acquire();
-    add_tiles(cb_norm, cb_norm, 0, 2, 0);
-    add_tiles(cb_norm, cb_norm, 1, 3, 1);
-    tile_regs_commit();
-    tile_regs_wait();
-    cb_pop_front(cb_norm, 4);
-    cb_reserve_back(cb_norm, 2);
-    pack_tile(0, cb_norm);
-    pack_tile(1, cb_norm);
-    cb_push_back(cb_norm, 2);
-    tile_regs_release();
-
-    cb_wait_front(cb_norm, 2);
-    tile_regs_acquire();
-    add_tiles(cb_norm, cb_norm, 0, 1, 0);
-    tile_regs_commit();
-    tile_regs_wait();
-    cb_pop_front(cb_norm, 2);
     cb_reserve_back(cb_tmp, 1);
     pack_tile(0, cb_tmp);
     cb_push_back(cb_tmp, 1);
@@ -277,10 +225,8 @@ static __attribute__((noinline)) void rmsnorm_rope_8(
     reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_tmp, cb_inv, 0, 0, 0);
     binop_with_scalar_tile_init();
     add_unary_tile(0, 0x358637BDu);
-    sqrt_tile_init();
-    sqrt_tile(0);
-    recip_tile_init();
-    recip_tile(0);
+    rsqrt_tile_init();
+    rsqrt_tile(0);
     tile_regs_commit();
     tile_regs_wait();
     cb_pop_front(cb_tmp, 1);
@@ -303,14 +249,17 @@ static __attribute__((noinline)) void rmsnorm_rope_8(
     tile_regs_wait();
     cb_pop_front(cb_norm, 8);
     cb_pop_front(cb_w, 8);
-    cb_reserve_back(cb_norm, 8);
-    for (uint32_t d = 0u; d < 8u; ++d) {
-        pack_tile(d, cb_norm);
+    cb_reserve_back(cb_norm, 2);
+    pack_tile(0, cb_norm);
+    pack_tile(1, cb_norm);
+    cb_push_back(cb_norm, 2);
+    cb_reserve_back(cb_dst, 8);
+    for (uint32_t d = 2u; d < 8u; ++d) {
+        pack_tile<true>(d, cb_dst, d);
     }
-    cb_push_back(cb_norm, 8);
     tile_regs_release();
 
-    cb_wait_front(cb_norm, 8);
+    cb_wait_front(cb_norm, 2);
     mul_init(cb_norm, cb_cs_comb);
     tile_regs_acquire();
     mul_tiles(cb_norm, cb_cs_comb, 0, 0, 0);
@@ -323,25 +272,16 @@ static __attribute__((noinline)) void rmsnorm_rope_8(
     add_binary_tile(2, 3, 2);
     tile_regs_commit();
     tile_regs_wait();
-    cb_reserve_back(cb_dst, 8);
-    pack_tile(0, cb_dst);
-    pack_tile(2, cb_dst);
-    tile_regs_release();
-
-    copy_init(cb_norm);
-    tile_regs_acquire();
-    for (uint32_t d = 2u; d < 8u; ++d) {
-        copy_tile(cb_norm, d, d - 2u);
-    }
-    tile_regs_commit();
-    tile_regs_wait();
-    for (uint32_t d = 0u; d < 6u; ++d) {
-        pack_tile(d, cb_dst);
-    }
+    pack_tile<true>(0, cb_dst, 0);
+    pack_tile<true>(2, cb_dst, 1);
     cb_push_back(cb_dst, 8);
     tile_regs_release();
 
-    cb_pop_front(cb_norm, 8);
+    cb_pop_front(cb_norm, 2);
+    cb_reserve_back(cb_norm, 6);
+    cb_push_back(cb_norm, 6);
+    cb_wait_front(cb_norm, 6);
+    cb_pop_front(cb_norm, 6);
     cb_pop_front(cb_cs_comb, 2);
 }
 
@@ -573,8 +513,18 @@ static __attribute__((noinline)) void flash_step_8(
         cb_wait_front(cb_p, 1);
     }
 
+    (void)cb_tmp8;
     if (!first_blk) {
-        rescale_o_8(cb_o, cb_alpha, cb_tmp8);
+        cb_wait_front(cb_o, 8);
+        mul_bcast_cols_init(cb_o, cb_alpha);
+        tile_regs_acquire();
+        for (uint32_t d = 0u; d < 8u; ++d) {
+            mul_tiles_bcast_cols(cb_o, cb_alpha, d, 0, d);
+        }
+        cb_pop_front(cb_o, 8);
+        cb_pop_front(cb_alpha, 1);
+    } else {
+        tile_regs_acquire();
     }
 
     cb_wait_front(cb_v, 8);
@@ -582,7 +532,6 @@ static __attribute__((noinline)) void flash_step_8(
         reconfig_rev(cb_p, cb_v);
     }
     matmul_init(cb_p, cb_v, 0);
-    tile_regs_acquire();
     for (uint32_t d = 0u; d < 8u; ++d) {
         matmul_tiles(cb_p, cb_v, 0, d, d);
     }
@@ -598,9 +547,6 @@ static __attribute__((noinline)) void flash_step_8(
         reconfig_reg(cb_o, cb_o);
     }
 
-    if (!first_blk) {
-        add_o_8(cb_tmp8, cb_o);
-    }
     cb_pop_front(cb_p, 1);
     cb_pop_front(cb_v, 8);
     first_blk = 0u;
@@ -727,13 +673,23 @@ static __attribute__((noinline)) void flash_step_8_x4(
 
     reduce_p_sum_step(cb_tmp, cb_ones, cb_l, cb_alpha, cb_acc, cb_tmp, first_blk, 1u);
 
-    if (!first_blk) {
-        rescale_o_8(cb_o, cb_alpha, cb_tmp8);
-    }
-
+    (void)cb_tmp8;
     if constexpr (KV_MODE == 3u) {
         mul_bcast_rows_inplace(cb_p, cb_v_sc, 4u);
         cb_wait_front(cb_p, 4);
+    }
+
+    if (!first_blk) {
+        cb_wait_front(cb_o, 8);
+        mul_bcast_cols_init(cb_o, cb_alpha);
+        tile_regs_acquire();
+        for (uint32_t d = 0u; d < 8u; ++d) {
+            mul_tiles_bcast_cols(cb_o, cb_alpha, d, 0, d);
+        }
+        cb_pop_front(cb_o, 8);
+        cb_pop_front(cb_alpha, 1);
+    } else {
+        tile_regs_acquire();
     }
 
     cb_wait_front(cb_v, 32);
@@ -741,7 +697,6 @@ static __attribute__((noinline)) void flash_step_8_x4(
         reconfig_rev(cb_p, cb_v);
     }
     matmul_block_init(cb_p, cb_v, false, 8u, 1u, 4u);
-    tile_regs_acquire();
     for (uint32_t j = 0u; j < 4u; ++j) {
         matmul_block(cb_p, cb_v, j, j << 3, 0u, false, 8u, 1u, 4u);
     }
@@ -758,9 +713,6 @@ static __attribute__((noinline)) void flash_step_8_x4(
         reconfig_reg(cb_o, cb_o);
     }
 
-    if (!first_blk) {
-        add_o_8(cb_tmp8, cb_o);
-    }
     cb_pop_front(cb_p, 4);
     first_blk = 0u;
 }
@@ -791,23 +743,12 @@ static __attribute__((noinline)) void finalize_o_gate_8(
     cb_wait_front(cb_l, 1);
     rescale_o_8(cb_o, cb_l, cb_tmp8);
 
+    tt::CBIndex cb_val_src = cb_tmp8;
+    tt::CBIndex cb_sig_dst = cb_o;
     if constexpr (KV_MODE != 0u) {
-        fwht_rotate_8(cb_tmp8, cb_fwht, 1u, cb_o, false, cb_out);
-        cb_wait_front(cb_o, 8);
-        copy_init(cb_o);
-        tile_regs_acquire();
-        for (uint32_t d = 0u; d < 8u; ++d) {
-            copy_tile(cb_o, d, d);
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        cb_pop_front(cb_o, 8);
-        cb_reserve_back(cb_tmp8, 8);
-        for (uint32_t d = 0u; d < 8u; ++d) {
-            pack_tile(d, cb_tmp8);
-        }
-        cb_push_back(cb_tmp8, 8);
-        tile_regs_release();
+        fwht_rotate_8(cb_tmp8, cb_fwht, 1u, cb_o, false, cb_o);
+        cb_val_src = cb_o;
+        cb_sig_dst = cb_tmp8;
     }
 
     cb_wait_front(cb_gate, 8);
@@ -823,29 +764,31 @@ static __attribute__((noinline)) void finalize_o_gate_8(
     tile_regs_commit();
     tile_regs_wait();
     cb_pop_front(cb_gate, 8);
-    cb_reserve_back(cb_o, 8);
+    cb_reserve_back(cb_sig_dst, 8);
     for (uint32_t d = 0u; d < 8u; ++d) {
-        pack_tile(d, cb_o);
+        pack_tile(d, cb_sig_dst);
     }
-    cb_push_back(cb_o, 8);
+    cb_push_back(cb_sig_dst, 8);
     tile_regs_release();
 
-    cb_wait_front(cb_tmp8, 8);
-    cb_wait_front(cb_o, 8);
-    mul_init(cb_tmp8, cb_o);
+    cb_wait_front(cb_val_src, 8);
+    cb_wait_front(cb_sig_dst, 8);
+    mul_init(cb_val_src, cb_sig_dst);
     tile_regs_acquire();
     for (uint32_t d = 0u; d < 8u; ++d) {
-        mul_tiles(cb_tmp8, cb_o, d, d, d);
+        mul_tiles(cb_val_src, cb_sig_dst, d, d, d);
     }
     tile_regs_commit();
     tile_regs_wait();
-    cb_pop_front(cb_tmp8, 8);
-    cb_pop_front(cb_o, 8);
+    cb_pop_front(cb_val_src, 8);
+    cb_pop_front(cb_sig_dst, 8);
+    pack_reconfig_data_format(cb_out);
     cb_reserve_back(cb_out, 8);
     for (uint32_t d = 0u; d < 8u; ++d) {
         pack_tile(d, cb_out);
     }
     cb_push_back(cb_out, 8);
+    pack_reconfig_data_format(cb_o);
     tile_regs_release();
 }
 
@@ -861,8 +804,10 @@ static constexpr uint32_t opt_gqa_c_ct_arg() {
 void kernel_main() {
     constexpr uint32_t mode = get_compile_time_arg_val(0);
     constexpr uint32_t is_kv_sender = opt_gqa_c_ct_arg<((mode == 0u || mode == 4u) ? 1u : 0u), 1u>();
-    constexpr uint32_t kv_mode = opt_gqa_c_ct_arg<((mode == 0u || mode == 4u) ? 1u : 0u), 2u>()
+    constexpr uint32_t kv_raw = opt_gqa_c_ct_arg<((mode == 0u || mode == 4u) ? 1u : 0u), 2u>()
         + opt_gqa_c_ct_arg<((mode == 2u || mode == 3u || mode == 5u) ? 1u : 0u), 1u>();
+    constexpr uint32_t kv_mode = kv_raw & 15u;
+    constexpr uint32_t use_qsa = (kv_raw >> 4) & 1u;
     constexpr uint32_t is_split0 = opt_gqa_c_ct_arg<(mode == 4u ? 1u : 0u), 3u>();
 
     if constexpr (mode == 1u) {
@@ -1101,7 +1046,7 @@ void kernel_main() {
         constexpr tt::CBIndex cb_acc = tt::CBIndex::c_30;
         constexpr tt::CBIndex cb_tmp8 = tt::CBIndex::c_31;
 
-        compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q, cb_q, cb_out);
+        compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q, cb_q, cb_o);
         cb_wait_front(cb_inv, 1);
         cb_wait_front(cb_ones, 1);
         if constexpr (kv_mode != 0u) {
@@ -1113,7 +1058,7 @@ void kernel_main() {
             for (uint32_t tm = tm_start; tm < tm_end; ++tm) {
                 rmsnorm_rope_8(cb_x, cb_w, cb_cs, cb_cs_comb, cb_inv, cb_tmp, cb_acc, cb_tmp8, cb_q);
                 if constexpr (kv_mode != 0u) {
-                    fwht_rotate_8(cb_q, cb_fwht, 0u, cb_q, false, cb_out);
+                    fwht_rotate_8(cb_q, cb_fwht, 0u, cb_q, false, cb_o);
                 }
                 cb_wait_front(cb_q, 8);
                 uint32_t first_blk = 1u;
@@ -1132,16 +1077,16 @@ void kernel_main() {
                                 rmsnorm_rope_8(cb_x, cb_w, cb_cs, cb_cs_comb, cb_inv, cb_tmp, cb_acc, cb_tmp8, cb_kr_fb);
                             } else if constexpr (kv_mode == 4u) {
                                 rmsnorm_rope_8(cb_x, cb_w, cb_cs, cb_cs_comb, cb_inv, cb_tmp, cb_acc, cb_tmp8, cb_rot);
-                                fwht_rotate_8(cb_rot, cb_fwht, 0u, cb_kr_fb, true, cb_out);
+                                fwht_rotate_8(cb_rot, cb_fwht, 0u, cb_kr_fb, true, cb_o);
                             } else {
                                 rmsnorm_rope_8(cb_x, cb_w, cb_cs, cb_cs_comb, cb_inv, cb_tmp, cb_acc, cb_tmp8, cb_rot);
-                                fwht_rotate_8(cb_rot, cb_fwht, 0u, cb_rot, false, cb_out);
+                                fwht_rotate_8(cb_rot, cb_fwht, 0u, cb_rot, false, cb_o);
                                 tq3_norm_8(cb_rot, cb_inv, cb_tmp, cb_acc, cb_tmp8, cb_kr_fb, cb_sc_fb);
                             }
                             if constexpr (kv_mode == 4u) {
-                                fwht_rotate_8(cb_x, cb_fwht, 0u, cb_vr_fb, true, cb_out);
+                                fwht_rotate_8(cb_x, cb_fwht, 0u, cb_vr_fb, true, cb_o);
                             } else if constexpr (kv_mode == 3u) {
-                                fwht_rotate_8(cb_x, cb_fwht, 0u, cb_rot, false, cb_out);
+                                fwht_rotate_8(cb_x, cb_fwht, 0u, cb_rot, false, cb_o);
                                 tq3_norm_8(cb_rot, cb_inv, cb_tmp, cb_acc, cb_tmp8, cb_vr_fb, cb_sc_fb);
                             }
                         }
@@ -1217,24 +1162,54 @@ void kernel_main() {
                 }
                 rmsnorm_rope_8(cb_x, cb_w, cb_cs, cb_cs_comb, cb_inv, cb_tmp, cb_acc, cb_tmp8, cb_q);
                 if constexpr (kv_mode != 0u) {
-                    fwht_rotate_8(cb_q, cb_fwht, 0u, cb_q, false, cb_out);
+                    fwht_rotate_8(cb_q, cb_fwht, 0u, cb_q, false, cb_o);
                 }
                 cb_wait_front(cb_q, 8);
                 uint32_t first_blk = 1u;
-                for (uint32_t blk = 0u; blk < past_b4; blk += 4u) {
-                    flash_step_8_x4<kv_mode>(cb_q, cb_k_blk, cb_v_blk, cb_k_sc, cb_v_sc, cb_ones, cb_sc4, cb_mp, cb_mn, cb_o, cb_l, cb_alpha, cb_p4, cb_tmp, cb_acc, cb_tmp8, first_blk);
+                uint32_t n_sel = 0u;
+                if constexpr (use_qsa != 0u) {
+                    uint32_t sv;
+                    do {
+                        asm volatile("fence" ::: "memory");
+                        sv = sp[0];
+                    } while (sv == 0u);
+                    asm volatile("fence" ::: "memory");
+                    n_sel = sv & 0x7FFFFFFFu;
+#if defined(TRISC_UNPACK)
+                    sp[16] = 1u;
+                    { const uint32_t f = sp[16]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
+#elif defined(TRISC_MATH)
+                    sp[32] = 1u;
+                    { const uint32_t f = sp[32]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
+#elif defined(TRISC_PACK)
+                    sp[48] = 1u;
+                    { const uint32_t f = sp[48]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
+#endif
                 }
-                for (uint32_t blk = past_b4; blk < n_past_blks; ++blk) {
-                    uint32_t hm = (has_part_past != 0u && blk == n_full_past) ? 1u : 0u;
-                    flash_step_8<kv_mode>(cb_q, cb_k_1, cb_v_1, cb_k_sc, cb_v_sc, cb_ones, cb_mask, cb_sc, cb_mp, cb_mn, cb_o, cb_l, cb_alpha, cb_p, cb_tmp, cb_acc, cb_tmp8, hm, first_blk);
-                }
-                uint32_t cur_b4 = tm & ~3u;
-                for (uint32_t tm_k = 0u; tm_k < cur_b4; tm_k += 4u) {
-                    flash_step_8_x4<kv_mode>(cb_q, cb_k_blk, cb_v_blk, cb_k_sc, cb_v_sc, cb_ones, cb_sc4, cb_mp, cb_mn, cb_o, cb_l, cb_alpha, cb_p4, cb_tmp, cb_acc, cb_tmp8, first_blk);
-                }
-                for (uint32_t tm_k = cur_b4; tm_k <= tm; ++tm_k) {
-                    uint32_t hm = (tm_k == tm) ? 1u : 0u;
-                    flash_step_8<kv_mode>(cb_q, cb_k_1, cb_v_1, cb_k_sc, cb_v_sc, cb_ones, cb_mask, cb_sc, cb_mp, cb_mn, cb_o, cb_l, cb_alpha, cb_p, cb_tmp, cb_acc, cb_tmp8, hm, first_blk);
+                if (n_sel > 0u) {
+                    for (uint32_t si = 0u; si < n_sel; si += 4u) {
+                        flash_step_8_x4<kv_mode>(cb_q, cb_k_blk, cb_v_blk, cb_k_sc, cb_v_sc, cb_ones, cb_sc4, cb_mp, cb_mn, cb_o, cb_l, cb_alpha, cb_p4, cb_tmp, cb_acc, cb_tmp8, first_blk);
+                    }
+                    if (has_part_past != 0u) {
+                        flash_step_8<kv_mode>(cb_q, cb_k_1, cb_v_1, cb_k_sc, cb_v_sc, cb_ones, cb_mask, cb_sc, cb_mp, cb_mn, cb_o, cb_l, cb_alpha, cb_p, cb_tmp, cb_acc, cb_tmp8, 1u, first_blk);
+                    }
+                    flash_step_8<kv_mode>(cb_q, cb_k_1, cb_v_1, cb_k_sc, cb_v_sc, cb_ones, cb_mask, cb_sc, cb_mp, cb_mn, cb_o, cb_l, cb_alpha, cb_p, cb_tmp, cb_acc, cb_tmp8, 1u, first_blk);
+                } else {
+                    for (uint32_t blk = 0u; blk < past_b4; blk += 4u) {
+                        flash_step_8_x4<kv_mode>(cb_q, cb_k_blk, cb_v_blk, cb_k_sc, cb_v_sc, cb_ones, cb_sc4, cb_mp, cb_mn, cb_o, cb_l, cb_alpha, cb_p4, cb_tmp, cb_acc, cb_tmp8, first_blk);
+                    }
+                    for (uint32_t blk = past_b4; blk < n_past_blks; ++blk) {
+                        uint32_t hm = (has_part_past != 0u && blk == n_full_past) ? 1u : 0u;
+                        flash_step_8<kv_mode>(cb_q, cb_k_1, cb_v_1, cb_k_sc, cb_v_sc, cb_ones, cb_mask, cb_sc, cb_mp, cb_mn, cb_o, cb_l, cb_alpha, cb_p, cb_tmp, cb_acc, cb_tmp8, hm, first_blk);
+                    }
+                    uint32_t cur_b4 = tm & ~3u;
+                    for (uint32_t tm_k = 0u; tm_k < cur_b4; tm_k += 4u) {
+                        flash_step_8_x4<kv_mode>(cb_q, cb_k_blk, cb_v_blk, cb_k_sc, cb_v_sc, cb_ones, cb_sc4, cb_mp, cb_mn, cb_o, cb_l, cb_alpha, cb_p4, cb_tmp, cb_acc, cb_tmp8, first_blk);
+                    }
+                    for (uint32_t tm_k = cur_b4; tm_k <= tm; ++tm_k) {
+                        uint32_t hm = (tm_k == tm) ? 1u : 0u;
+                        flash_step_8<kv_mode>(cb_q, cb_k_1, cb_v_1, cb_k_sc, cb_v_sc, cb_ones, cb_mask, cb_sc, cb_mp, cb_mn, cb_o, cb_l, cb_alpha, cb_p, cb_tmp, cb_acc, cb_tmp8, hm, first_blk);
+                    }
                 }
                 cb_wait_front(cb_mp, 1);
                 cb_pop_front(cb_mp, 1);

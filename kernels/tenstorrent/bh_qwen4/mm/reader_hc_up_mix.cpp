@@ -212,8 +212,9 @@ void kernel_main() {
     uint32_t n_td = get_arg_val<uint32_t>(6);
     uint32_t et = get_arg_val<uint32_t>(7);
 
+    const uint32_t n_tb = get_tile_size(cb_norm);
     const auto a_acc = TensorAccessor(a_args, a_addr, 2048u);
-    const auto n_acc = TensorAccessor(n_args, norm_addr, 2048u);
+    const auto n_acc = TensorAccessor(n_args, norm_addr, n_tb);
 
     if (n_td == 0u) {
         return;
@@ -309,9 +310,9 @@ void kernel_main() {
                 uint32_t l1_n0 = get_write_ptr(cb_norm);
                 for (uint32_t mi = 0u; mi < cur_m; ++mi) {
                     uint32_t row_base = (tm0 + mi) * hct + start_td;
-                    uint32_t dst_base = l1_n0 + (mi << 13);
+                    uint32_t dst_base = l1_n0 + (mi << 2) * n_tb;
                     for (uint32_t s = 0u; s < 4u; ++s) {
-                        noc_async_read_page(row_base + s * et, n_acc, dst_base + (s << 11));
+                        noc_async_read_page(row_base + s * et, n_acc, dst_base + s * n_tb);
                     }
                 }
                 noc_semaphore_wait(recv_sem_ptr, 1u);
@@ -324,9 +325,9 @@ void kernel_main() {
                     uint32_t l1_n = get_write_ptr(cb_norm);
                     for (uint32_t mi = 0u; mi < cur_m; ++mi) {
                         uint32_t row_base = (tm0 + mi) * hct + td;
-                        uint32_t dst_base = l1_n + (mi << 13);
+                        uint32_t dst_base = l1_n + (mi << 2) * n_tb;
                         for (uint32_t s = 0u; s < 4u; ++s) {
-                            noc_async_read_page(row_base + s * et, n_acc, dst_base + (s << 11));
+                            noc_async_read_page(row_base + s * et, n_acc, dst_base + s * n_tb);
                         }
                     }
                     noc_async_read_barrier();
@@ -342,9 +343,9 @@ void kernel_main() {
                         noc_async_read_page(a_base + ki, a_acc, dst_a + (ki << 11));
                     }
                     uint32_t row_base = (tm0 + mi) * hct + start_td;
-                    uint32_t dst_base = l1_n0 + (mi << 13);
+                    uint32_t dst_base = l1_n0 + (mi << 2) * n_tb;
                     for (uint32_t s = 0u; s < 4u; ++s) {
-                        noc_async_read_page(row_base + s * et, n_acc, dst_base + (s << 11));
+                        noc_async_read_page(row_base + s * et, n_acc, dst_base + s * n_tb);
                     }
                 }
                 noc_async_read_barrier();
@@ -386,9 +387,9 @@ void kernel_main() {
                     uint32_t l1_n = get_write_ptr(cb_norm);
                     for (uint32_t mi = 0u; mi < cur_m; ++mi) {
                         uint32_t row_base = (tm0 + mi) * hct + td;
-                        uint32_t dst_base = l1_n + (mi << 13);
+                        uint32_t dst_base = l1_n + (mi << 2) * n_tb;
                         for (uint32_t s = 0u; s < 4u; ++s) {
-                            noc_async_read_page(row_base + s * et, n_acc, dst_base + (s << 11));
+                            noc_async_read_page(row_base + s * et, n_acc, dst_base + s * n_tb);
                         }
                     }
                     noc_async_read_barrier();

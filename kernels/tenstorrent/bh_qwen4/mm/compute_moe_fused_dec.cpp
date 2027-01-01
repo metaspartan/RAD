@@ -13,6 +13,7 @@ void kernel_main() {
     constexpr uint32_t is_sh_col = get_compile_time_arg_val(0);
     constexpr uint32_t sh_dn_sub4 = get_compile_time_arg_val(1);
     constexpr uint32_t n_sub_moe = get_compile_time_arg_val(2);
+    constexpr uint32_t moe_16u = get_compile_time_arg_val(3);
 
     constexpr tt::CBIndex cb_x = tt::CBIndex::c_0;
     constexpr tt::CBIndex cb_w = tt::CBIndex::c_1;
@@ -142,19 +143,35 @@ void kernel_main() {
             if (g > 0u) {
                 reconfig_data_format<SrcOrder::Reverse>(cb_x, cb_w);
             }
-            matmul_block_init(cb_x, cb_w, false, 4u, 1u, 64u);
-            silu_glu_tile_init();
-            tile_regs_acquire();
-            for (uint32_t ck = 0u; ck < 4u; ++ck) {
-                cb_wait_front(cb_w, (ck + 1u) * 64u);
-                uint32_t k0 = ck << 4;
-                for (uint32_t ki = 0u; ki < 16u; ++ki) {
-                    uint32_t k = k0 + ki;
-                    matmul_block(cb_x, cb_w, k, k * 4u, 0u, false, 4u, 1u, 64u);
+            if constexpr (moe_16u != 0u) {
+                matmul_block_init(cb_x, cb_w, false, 2u, 1u, 64u);
+                silu_glu_tile_init();
+                tile_regs_acquire();
+                cb_wait_front(cb_w, 128u);
+                for (uint32_t k = 0u; k < 64u; ++k) {
+                    matmul_block(cb_x, cb_w, k, k << 1, 0u, false, 2u, 1u, 64u);
                 }
+                cb_wait_front(cb_w, 256u);
+                for (uint32_t k = 0u; k < 64u; ++k) {
+                    matmul_block(cb_x, cb_w, k, 128u + (k << 1), 2u, false, 2u, 1u, 64u);
+                }
+                silu_glu_tile(0u, 1u, 4u);
+                silu_glu_tile(2u, 3u, 5u);
+            } else {
+                matmul_block_init(cb_x, cb_w, false, 4u, 1u, 64u);
+                silu_glu_tile_init();
+                tile_regs_acquire();
+                for (uint32_t ck = 0u; ck < 4u; ++ck) {
+                    cb_wait_front(cb_w, (ck + 1u) * 64u);
+                    uint32_t k0 = ck << 4;
+                    for (uint32_t ki = 0u; ki < 16u; ++ki) {
+                        uint32_t k = k0 + ki;
+                        matmul_block(cb_x, cb_w, k, k * 4u, 0u, false, 4u, 1u, 64u);
+                    }
+                }
+                silu_glu_tile(0u, 2u, 4u);
+                silu_glu_tile(1u, 3u, 5u);
             }
-            silu_glu_tile(0u, 2u, 4u);
-            silu_glu_tile(1u, 3u, 5u);
             tile_regs_commit();
             tile_regs_wait();
             cb_reserve_back(cb_act_loc, 2u);

@@ -2,7 +2,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "../bh_qwen4_layout.hpp"
 
-template <uint32_t mcast_role, uint32_t is_sh_col, uint32_t sh_dn_rm>
+template <uint32_t mcast_role, uint32_t is_sh_col, uint32_t sh_dn_rm, uint32_t moe_16u>
 static inline void run_reader_moe_fused_dec() {
     uint32_t route_addr = get_arg_val<uint32_t>(0);
     uint32_t x_addr = get_arg_val<uint32_t>(1);
@@ -27,7 +27,7 @@ static inline void run_reader_moe_fused_dec() {
 
     constexpr uint32_t route_page_bytes = static_cast<uint32_t>(sizeof(BhRouteMeta));
     constexpr uint32_t max_dec_route_bytes = 41216u;
-    constexpr auto r_args = TensorAccessorArgs<3>();
+    constexpr auto r_args = TensorAccessorArgs<4>();
     const auto r_acc = TensorAccessor(r_args, route_addr, route_page_bytes);
     constexpr auto x_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
     const auto x_acc = TensorAccessor(x_args, x_addr, 2048u);
@@ -188,11 +188,16 @@ static inline void run_reader_moe_fused_dec() {
     sp[0] = my_n_groups + 1u;
     { const uint32_t f = sp[0]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
     do {
+        invalidate_l1_cache();
         asm volatile("fence" ::: "memory");
     } while (sp[8] == 0u || sp[16] == 0u || sp[32] == 0u || sp[48] == 0u);
     asm volatile("fence rw, rw" ::: "memory");
     sp[0] = 0u;
-    { const uint32_t f = sp[0]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
+    sp[8] = 0u;
+    sp[16] = 0u;
+    sp[32] = 0u;
+    sp[48] = 0u;
+    { const uint32_t f = sp[48]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
 
     const uint32_t chunk_bytes = 64u * b_tile_bytes;
     auto issue_pair = [&](uint32_t dram_addr, uint32_t l1_dst) {
@@ -276,6 +281,27 @@ static inline void run_reader_moe_fused_dec() {
         w_slot = (w_slot == 2u) ? 0u : (w_slot + 1u);
         ++in_flight;
     };
+    auto push_read_gu = [&](uint32_t exp_id, uint32_t half_u) {
+        cb_reserve_back(cb_w, (in_flight + 1u) << 7);
+        uint32_t trid = 1u + (trid_head & 3u);
+        ++trid_head;
+        noc_async_read_set_trid(trid);
+        uint32_t l1_dst = w_base + w_slot * w_stride;
+        if constexpr (moe_16u != 0u) {
+            uint32_t u = (bank_id << 1) + half_u;
+            uint32_t gu_base = w_gu_addr + exp_id * exp_gu_stride + u * 9216u;
+            for (uint32_t pg = 0u; pg < 16u; ++pg) {
+                uint32_t b = (u + pg) & 7u;
+                uint32_t off = (pg >> 3) * 4608u;
+                noc_async_read_one_packet(get_noc_addr_from_bank_id<true>(b, gu_base + off), l1_dst + pg * 4608u, 4608u);
+            }
+        } else {
+            uint32_t gu_base = w_gu_addr + exp_id * exp_gu_stride + ((half_u != 0u) ? (2u * chunk_bytes) : 0u);
+            issue_pair(gu_base, l1_dst);
+        }
+        w_slot = (w_slot == 2u) ? 0u : (w_slot + 1u);
+        ++in_flight;
+    };
     auto drain_one = [&]() {
         uint32_t trid = 1u + (trid_tail & 3u);
         ++trid_tail;
@@ -285,9 +311,8 @@ static inline void run_reader_moe_fused_dec() {
     };
 
     uint32_t first_exp = route->exp_groups[sub_idx].exp;
-    uint32_t first_gu_base = w_gu_addr + first_exp * exp_gu_stride;
-    push_read(first_gu_base);
-    push_read(first_gu_base + 2u * chunk_bytes);
+    push_read_gu(first_exp, 0u);
+    push_read_gu(first_exp, 1u);
 
     for (uint32_t gi = sub_idx; gi < n_groups; gi += n_sub) {
         const BhExpGroup& eg = route->exp_groups[gi];
@@ -303,10 +328,9 @@ static inline void run_reader_moe_fused_dec() {
 
         if (has_nxt) {
             uint32_t nxt_exp = route->exp_groups[nxt_gi].exp;
-            uint32_t nxt_gu_base = w_gu_addr + nxt_exp * exp_gu_stride;
-            push_read(nxt_gu_base);
+            push_read_gu(nxt_exp, 0u);
             drain_one();
-            push_read(nxt_gu_base + 2u * chunk_bytes);
+            push_read_gu(nxt_exp, 1u);
         } else if constexpr (is_sh_col == 2u) {
             uint32_t sh_gu_addr = get_arg_val<uint32_t>(20);
             push_read(sh_gu_addr);
@@ -353,5 +377,6 @@ void kernel_main() {
     constexpr uint32_t mcast_role = get_compile_time_arg_val(0);
     constexpr uint32_t is_sh_col = get_compile_time_arg_val(1);
     constexpr uint32_t sh_dn_rm = get_compile_time_arg_val(2);
-    run_reader_moe_fused_dec<mcast_role, is_sh_col, sh_dn_rm>();
+    constexpr uint32_t moe_16u = get_compile_time_arg_val(3);
+    run_reader_moe_fused_dec<mcast_role, is_sh_col, sh_dn_rm, moe_16u>();
 }

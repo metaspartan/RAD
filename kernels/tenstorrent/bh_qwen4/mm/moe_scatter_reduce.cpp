@@ -62,6 +62,59 @@ static inline void zero_row_bf16(uint32_t* d32, uint32_t tr) {
     d32[d_off1 + 7u] = 0u;
 }
 
+static inline uint32_t mul1088_r(uint32_t x) {
+    return (x << 10) + (x << 6);
+}
+
+static inline void scatter_row_bfp8(const uint8_t* s8, uint32_t sr, uint8_t* d8, uint32_t tr) {
+    uint32_t sf0 = (sr >> 4) << 1;
+    uint32_t sr16 = sr & 15u;
+    uint32_t df0 = (tr >> 4) << 1;
+    uint32_t tr16 = tr & 15u;
+    d8[(df0 << 4) + tr16] = s8[(sf0 << 4) + sr16];
+    d8[((df0 + 1u) << 4) + tr16] = s8[((sf0 + 1u) << 4) + sr16];
+    const uint32_t* s32 = reinterpret_cast<const uint32_t*>(s8);
+    uint32_t* d32 = reinterpret_cast<uint32_t*>(d8);
+    uint32_t s_off0 = 16u + (sf0 << 6) + (sr16 << 2);
+    uint32_t s_off1 = s_off0 + 64u;
+    uint32_t d_off0 = 16u + (df0 << 6) + (tr16 << 2);
+    uint32_t d_off1 = d_off0 + 64u;
+    uint32_t a0 = s32[s_off0 + 0u];
+    uint32_t a1 = s32[s_off0 + 1u];
+    uint32_t a2 = s32[s_off0 + 2u];
+    uint32_t a3 = s32[s_off0 + 3u];
+    d32[d_off0 + 0u] = a0;
+    d32[d_off0 + 1u] = a1;
+    d32[d_off0 + 2u] = a2;
+    d32[d_off0 + 3u] = a3;
+    uint32_t b0 = s32[s_off1 + 0u];
+    uint32_t b1 = s32[s_off1 + 1u];
+    uint32_t b2 = s32[s_off1 + 2u];
+    uint32_t b3 = s32[s_off1 + 3u];
+    d32[d_off1 + 0u] = b0;
+    d32[d_off1 + 1u] = b1;
+    d32[d_off1 + 2u] = b2;
+    d32[d_off1 + 3u] = b3;
+}
+
+static inline void zero_row_bfp8(uint8_t* d8, uint32_t tr) {
+    uint32_t df0 = (tr >> 4) << 1;
+    uint32_t tr16 = tr & 15u;
+    d8[(df0 << 4) + tr16] = 0u;
+    d8[((df0 + 1u) << 4) + tr16] = 0u;
+    uint32_t* d32 = reinterpret_cast<uint32_t*>(d8);
+    uint32_t d_off0 = 16u + (df0 << 6) + (tr16 << 2);
+    uint32_t d_off1 = d_off0 + 64u;
+    d32[d_off0 + 0u] = 0u;
+    d32[d_off0 + 1u] = 0u;
+    d32[d_off0 + 2u] = 0u;
+    d32[d_off0 + 3u] = 0u;
+    d32[d_off1 + 0u] = 0u;
+    d32[d_off1 + 1u] = 0u;
+    d32[d_off1 + 2u] = 0u;
+    d32[d_off1 + 3u] = 0u;
+}
+
 void kernel_main() {
     uint32_t route_addr = get_arg_val<uint32_t>(0);
     uint32_t down_addr = get_arg_val<uint32_t>(1);
@@ -96,8 +149,6 @@ void kernel_main() {
     constexpr auto r_args = TensorAccessorArgs<3>();
     const auto r_acc = TensorAccessor(r_args, route_addr, route_page_bytes);
     constexpr auto d_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
-    const auto d_acc = TensorAccessor(d_args, down_addr, 2048u);
-
     constexpr tt::CBIndex cb_in0 = tt::CBIndex::c_0;
     constexpr tt::CBIndex cb_wt = tt::CBIndex::c_1;
     constexpr tt::CBIndex cb_route = tt::CBIndex::c_2;
@@ -105,6 +156,10 @@ void kernel_main() {
     constexpr tt::CBIndex cb_scr = tt::CBIndex::c_4;
     constexpr tt::CBIndex cb_sync_go = tt::CBIndex::c_5;
     constexpr tt::CBIndex cb_sync_done = tt::CBIndex::c_6;
+
+    const uint32_t d_tb = get_tile_size(cb_in0);
+    const bool is_bfp8 = (d_tb == 1088u);
+    const auto d_acc = TensorAccessor(d_args, down_addr, d_tb);
 
     uint32_t l1_route = (reuse_route != 0u) ? get_write_ptr(cb_in0) : get_write_ptr(cb_route);
     uint32_t l1_tmp_base = get_write_ptr(cb_tile_tmp);
@@ -202,10 +257,10 @@ void kernel_main() {
     const uint32_t n_slots = (has_shared != 0u) ? 9u : 8u;
     uint16_t* hit_bi = reinterpret_cast<uint16_t*>(l1_scr);
     uint8_t* slot_cnt = reinterpret_cast<uint8_t*>(l1_scr + 2560u);
-    uint16_t* lo_off = reinterpret_cast<uint16_t*>(l1_scr + 3584u);
-    uint16_t* hi_off = reinterpret_cast<uint16_t*>(l1_scr + 6148u);
-    uint32_t* lo_ent = reinterpret_cast<uint32_t*>(l1_scr + 8712u);
-    uint32_t* hi_ent = reinterpret_cast<uint32_t*>(l1_scr + 25096u);
+    uint16_t* lo_off = reinterpret_cast<uint16_t*>(l1_scr + 4608u);
+    uint16_t* hi_off = reinterpret_cast<uint16_t*>(l1_scr + 7172u);
+    uint32_t* lo_ent = reinterpret_cast<uint32_t*>(l1_scr + 9736u);
+    uint32_t* hi_ent = reinterpret_cast<uint32_t*>(l1_scr + 42504u);
 
     uint32_t tm_end = tm_start + tm_cnt;
     bool single_pass = (tm_cnt == chunk_mt);
@@ -258,7 +313,7 @@ void kernel_main() {
                     }
                 }
                 if constexpr (do_weight == 0u) {
-                    if (single_pass && cur_toks <= 1024u) {
+                    if (single_pass && cur_toks <= 2048u) {
                         for (uint32_t i = 0u; i < cur_toks; ++i) {
                             slot_cnt[i] = 0u;
                         }
@@ -292,13 +347,13 @@ void kernel_main() {
                                 uint32_t tile_idx = (n_slots == 8u) ? ((tm_rel << 3) + s) : (tm_rel * n_slots + s);
                                 uint32_t pk = (r << 16) | (tile_idx << 5) | tr;
                                 if (tok < t_mid) {
-                                    if (lc < 4096u) {
+                                    if (lc < 8192u) {
                                         lo_ent[lc++] = pk;
                                     } else {
                                         overflow = true;
                                     }
                                 } else {
-                                    if (hc < 4096u) {
+                                    if (hc < 8192u) {
                                         hi_ent[hc++] = pk;
                                     } else {
                                         overflow = true;
@@ -309,7 +364,7 @@ void kernel_main() {
                         lo_off[n_hit] = static_cast<uint16_t>(lc);
                         hi_off[n_hit] = static_cast<uint16_t>(hc);
                         use_fast_tbl = !overflow;
-                        const uint32_t f_tb = *reinterpret_cast<const volatile uint32_t*>(l1_scr + 25096u + ((hc > 0u) ? ((hc - 1u) << 2) : 0u));
+                        const uint32_t f_tb = *reinterpret_cast<const volatile uint32_t*>(l1_scr + 42504u + ((hc > 0u) ? ((hc - 1u) << 2) : 0u));
                         asm volatile("addi zero, %0, 0" :: "r"(f_tb) : "memory");
                     }
                 }
@@ -339,13 +394,13 @@ void kernel_main() {
                 }
             }
 
-            constexpr uint32_t batch_lim = (reuse_route != 0u) ? 32u : 16u;
-            constexpr uint32_t buf_shift = (reuse_route != 0u) ? 16u : 15u;
+            const uint32_t batch_lim = is_bfp8 ? ((reuse_route != 0u) ? 64u : 32u) : ((reuse_route != 0u) ? 32u : 16u);
+            const uint32_t buf_stride = batch_lim * d_tb;
             uint32_t cur_hi = 0u;
             uint32_t cur_cnt = (n_hit >= batch_lim) ? batch_lim : n_hit;
             uint32_t buf_idx = 0u;
             for (uint32_t k = 0u; k < cur_cnt; ++k) {
-                noc_async_read_page(static_cast<uint32_t>(hit_bi[k]) * 64u + core_idx, d_acc, l1_tmp_base + (k << 11));
+                noc_async_read_page(static_cast<uint32_t>(hit_bi[k]) * 64u + core_idx, d_acc, l1_tmp_base + k * d_tb);
             }
 
             while (cur_cnt > 0u) {
@@ -353,9 +408,9 @@ void kernel_main() {
                 uint32_t nxt_hi = cur_hi + cur_cnt;
                 uint32_t nxt_cnt = (nxt_hi < n_hit) ? ((n_hit - nxt_hi >= batch_lim) ? batch_lim : (n_hit - nxt_hi)) : 0u;
                 uint32_t nxt_buf = 1u - buf_idx;
-                uint32_t nxt_base = l1_tmp_base + (nxt_buf << buf_shift);
+                uint32_t nxt_base = l1_tmp_base + (nxt_buf ? buf_stride : 0u);
                 for (uint32_t k = 0u; k < nxt_cnt; ++k) {
-                    noc_async_read_page(static_cast<uint32_t>(hit_bi[nxt_hi + k]) * 64u + core_idx, d_acc, nxt_base + (k << 11));
+                    noc_async_read_page(static_cast<uint32_t>(hit_bi[nxt_hi + k]) * 64u + core_idx, d_acc, nxt_base + k * d_tb);
                 }
 
                 if constexpr (do_weight == 0u) {
@@ -376,20 +431,37 @@ void kernel_main() {
                     cb_push_back(cb_sync_go, 1u);
                 }
 
-                uint32_t cur_base = l1_tmp_base + (buf_idx << buf_shift);
+                uint32_t cur_base = l1_tmp_base + (buf_idx ? buf_stride : 0u);
                 if (use_fast_tbl) {
-                    for (uint32_t k = 0u; k < cur_cnt; ++k) {
-                        uint32_t h = cur_hi + k;
-                        uint32_t e0 = lo_off[h];
-                        uint32_t e1 = lo_off[h + 1u];
-                        if (e0 == e1) {
-                            continue;
+                    if (is_bfp8) {
+                        for (uint32_t k = 0u; k < cur_cnt; ++k) {
+                            uint32_t h = cur_hi + k;
+                            uint32_t e0 = lo_off[h];
+                            uint32_t e1 = lo_off[h + 1u];
+                            if (e0 == e1) {
+                                continue;
+                            }
+                            const uint8_t* s8 = reinterpret_cast<const uint8_t*>(cur_base + mul1088_r(k));
+                            for (uint32_t e = e0; e < e1; ++e) {
+                                uint32_t pk = lo_ent[e];
+                                uint8_t* d8 = reinterpret_cast<uint8_t*>(l1_d + mul1088_r((pk >> 5) & 0x7FFu));
+                                scatter_row_bfp8(s8, pk >> 16, d8, pk & 31u);
+                            }
                         }
-                        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(cur_base + (k << 11));
-                        for (uint32_t e = e0; e < e1; ++e) {
-                            uint32_t pk = lo_ent[e];
-                            uint32_t* d32 = reinterpret_cast<uint32_t*>(l1_d + ((pk & 0xFFE0u) << 6));
-                            scatter_row_bf16(s32, pk >> 16, d32, pk & 31u);
+                    } else {
+                        for (uint32_t k = 0u; k < cur_cnt; ++k) {
+                            uint32_t h = cur_hi + k;
+                            uint32_t e0 = lo_off[h];
+                            uint32_t e1 = lo_off[h + 1u];
+                            if (e0 == e1) {
+                                continue;
+                            }
+                            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(cur_base + (k << 11));
+                            for (uint32_t e = e0; e < e1; ++e) {
+                                uint32_t pk = lo_ent[e];
+                                uint32_t* d32 = reinterpret_cast<uint32_t*>(l1_d + ((pk & 0xFFE0u) << 6));
+                                scatter_row_bf16(s32, pk >> 16, d32, pk & 31u);
+                            }
                         }
                     }
                 } else {
@@ -403,7 +475,7 @@ void kernel_main() {
                         if (cnt == 0u || bm.tok[0] >= t_mid) {
                             continue;
                         }
-                        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(cur_base + (k << 11));
+                        const uint32_t s_addr = cur_base + k * d_tb;
                         for (uint32_t r = 0u; r < cnt; ++r) {
                             uint32_t tok = bm.tok[r];
                             if (tok < t_lo) {
@@ -421,8 +493,11 @@ void kernel_main() {
                             uint32_t tm_rel = rel >> 5;
                             uint32_t tr = rel & 31u;
                             uint32_t tile_idx = (n_slots == 8u) ? ((tm_rel << 3) + s) : (tm_rel * n_slots + s);
-                            uint32_t* d32 = reinterpret_cast<uint32_t*>(l1_d + (tile_idx << 11));
-                            scatter_row_bf16(s32, is_mt1 ? tok : r, d32, tr);
+                            if (is_bfp8) {
+                                scatter_row_bfp8(reinterpret_cast<const uint8_t*>(s_addr), is_mt1 ? tok : r, reinterpret_cast<uint8_t*>(l1_d + tile_idx * 1088u), tr);
+                            } else {
+                                scatter_row_bf16(reinterpret_cast<const uint32_t*>(s_addr), is_mt1 ? tok : r, reinterpret_cast<uint32_t*>(l1_d + (tile_idx << 11)), tr);
+                            }
                             if constexpr (do_weight != 0u) {
                                 uint16_t* w16 = reinterpret_cast<uint16_t*>(l1_w + (tile_idx << 11));
                                 w16[bh_tile_elem_off(tr, 0u)] = bm.wt_bf16[r];
@@ -467,8 +542,11 @@ void kernel_main() {
                     uint32_t tr = rel & 31u;
                     for (uint32_t s = sc; s < n_slots; ++s) {
                         uint32_t tile_idx = (n_slots == 8u) ? ((tm_rel << 3) + s) : (tm_rel * n_slots + s);
-                        uint32_t* d32 = reinterpret_cast<uint32_t*>(l1_d + (tile_idx << 11));
-                        zero_row_bf16(d32, tr);
+                        if (is_bfp8) {
+                            zero_row_bfp8(reinterpret_cast<uint8_t*>(l1_d + tile_idx * 1088u), tr);
+                        } else {
+                            zero_row_bf16(reinterpret_cast<uint32_t*>(l1_d + (tile_idx << 11)), tr);
+                        }
                         if constexpr (do_weight != 0u) {
                             uint16_t* w16 = reinterpret_cast<uint16_t*>(l1_w + (tile_idx << 11));
                             w16[bh_tile_elem_off(tr, 0u)] = 0u;
@@ -481,8 +559,11 @@ void kernel_main() {
                 uint32_t tr = rel & 31u;
                 for (uint32_t s = 0u; s < n_slots; ++s) {
                     uint32_t tile_idx = (n_slots == 8u) ? ((tm_rel << 3) + s) : (tm_rel * n_slots + s);
-                    uint32_t* d32 = reinterpret_cast<uint32_t*>(l1_d + (tile_idx << 11));
-                    zero_row_bf16(d32, tr);
+                    if (is_bfp8) {
+                        zero_row_bfp8(reinterpret_cast<uint8_t*>(l1_d + tile_idx * 1088u), tr);
+                    } else {
+                        zero_row_bf16(reinterpret_cast<uint32_t*>(l1_d + (tile_idx << 11)), tr);
+                    }
                     if constexpr (do_weight != 0u) {
                         uint16_t* w16 = reinterpret_cast<uint16_t*>(l1_w + (tile_idx << 11));
                         w16[bh_tile_elem_off(tr, 0u)] = 0u;
@@ -495,7 +576,7 @@ void kernel_main() {
                 cb_pop_front(cb_sync_done, 1u);
             }
 
-            const uint32_t f_d = *reinterpret_cast<const volatile uint32_t*>(l1_d + (cur_tiles << 11) - 4u);
+            const uint32_t f_d = *reinterpret_cast<const volatile uint32_t*>(l1_d + cur_tiles * d_tb - 4u);
             asm volatile("addi zero, %0, 0" :: "r"(f_d) : "memory");
             cb_push_back(cb_in0, cur_tiles);
             if constexpr (do_weight != 0u) {

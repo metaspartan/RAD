@@ -1891,7 +1891,7 @@ async fn async_main() -> anyhow::Result<()> {
             "eval" => return train_eval_cmd::run_eval_cmd(&raw_args[1..]),
             "weightdojo" | "dojo" => return weightdojo_cmd::run_weightdojo_cmd(&raw_args[1..]),
             "pull" => return models_hub::run_pull_cmd(&raw_args[1..]),
-            "list" | "models" => return models_hub::run_list_cmd(),
+            "list" | "models" => return models_hub::run_list_cmd(&raw_args[1..]),
             _ => {}
         }
     }

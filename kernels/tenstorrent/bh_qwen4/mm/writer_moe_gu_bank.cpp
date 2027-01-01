@@ -14,12 +14,12 @@ void kernel_main() {
     constexpr auto r_args = TensorAccessorArgs<1>();
     const auto r_acc = TensorAccessor(r_args, route_addr, route_page_bytes);
     constexpr auto a_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
-    const auto a_acc = TensorAccessor(a_args, act_addr, 2048u);
-
     constexpr tt::CBIndex cb_route = tt::CBIndex::c_2;
     constexpr tt::CBIndex cb_st0_go = tt::CBIndex::c_6;
     constexpr tt::CBIndex cb_st0_done = tt::CBIndex::c_7;
     constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
+    const uint32_t a_tb = get_tile_size(cb_out);
+    const auto a_acc = TensorAccessor(a_args, act_addr, a_tb);
 
     if constexpr (dist_x_helper == 1u) {
         for (;;) {
@@ -94,10 +94,11 @@ void kernel_main() {
         n_groups = BH_MAX_EXP_GROUPS;
     }
 
-    if constexpr (dist_x_helper == 2u) {
+    if constexpr (dist_x_helper == 2u || dist_x_helper == 3u) {
+        constexpr uint32_t n_h_words = (dist_x_helper == 3u) ? 26u : 46u;
         uint8_t hx[92];
         uint8_t hy[92];
-        for (uint32_t w = 0u; w < 46u; ++w) {
+        for (uint32_t w = 0u; w < n_h_words; ++w) {
             uint32_t pk = get_arg_val<uint32_t>(5u + w);
             hx[(w << 1) + 0u] = static_cast<uint8_t>((pk >> 8) & 0xFFu);
             hy[(w << 1) + 0u] = static_cast<uint8_t>(pk & 0xFFu);
@@ -131,7 +132,7 @@ void kernel_main() {
                     uint32_t l1_r = get_read_ptr(cb_out);
                     uint32_t page_base = static_cast<uint32_t>(my_bis[written_m]) * 16u + bank_id * 2u;
                     noc_async_write_page(page_base + 0u, a_acc, l1_r);
-                    noc_async_write_page(page_base + 1u, a_acc, l1_r + 2048u);
+                    noc_async_write_page(page_base + 1u, a_acc, l1_r + a_tb);
                     noc_async_writes_flushed();
                     cb_pop_front(cb_out, 2u);
                     ++written_m;
@@ -158,8 +159,15 @@ void kernel_main() {
                 uint32_t tok = bm.tok[r];
                 uint32_t tm = tok >> 5;
                 uint32_t tr = tok & 31u;
-                uint32_t hid = tm >> 1;
-                uint32_t slot = tm & 1u;
+                uint32_t hid = 0u;
+                uint32_t slot = 0u;
+                if constexpr (dist_x_helper == 3u) {
+                    slot = (tm >= 104u) ? 2u : ((tm >= 52u) ? 1u : 0u);
+                    hid = tm - slot * 52u;
+                } else {
+                    hid = tm >> 1;
+                    slot = tm & 1u;
+                }
                 uint32_t src_addr = x_hold_base + (((slot << 2) + kp) << 15) + (tr << 10);
                 noc_async_read(get_noc_addr(hx[hid], hy[hid], src_addr), l1_rm + (r << 10), 1024u);
             }
@@ -170,7 +178,7 @@ void kernel_main() {
                 uint32_t l1_r = get_read_ptr(cb_out);
                 uint32_t page_base = static_cast<uint32_t>(my_bis[written_m]) * 16u + bank_id * 2u;
                 noc_async_write_page(page_base + 0u, a_acc, l1_r);
-                noc_async_write_page(page_base + 1u, a_acc, l1_r + 2048u);
+                noc_async_write_page(page_base + 1u, a_acc, l1_r + a_tb);
                 noc_async_writes_flushed();
                 cb_pop_front(cb_out, 2u);
                 ++written_m;
@@ -181,7 +189,7 @@ void kernel_main() {
             uint32_t l1_r = get_read_ptr(cb_out);
             uint32_t page_base = static_cast<uint32_t>(my_bis[written_m]) * 16u + bank_id * 2u;
             noc_async_write_page(page_base + 0u, a_acc, l1_r);
-            noc_async_write_page(page_base + 1u, a_acc, l1_r + 2048u);
+            noc_async_write_page(page_base + 1u, a_acc, l1_r + a_tb);
             noc_async_writes_flushed();
             cb_pop_front(cb_out, 2u);
             ++written_m;
@@ -202,7 +210,7 @@ void kernel_main() {
                         uint32_t l1_r = get_read_ptr(cb_out);
                         uint32_t page_base = bi * 16u + bank_id * 2u;
                         noc_async_write_page(page_base + 0u, a_acc, l1_r);
-                        noc_async_write_page(page_base + 1u, a_acc, l1_r + 2048u);
+                        noc_async_write_page(page_base + 1u, a_acc, l1_r + a_tb);
                         noc_async_writes_flushed();
                         cb_pop_front(cb_out, 2u);
                     }
@@ -221,7 +229,7 @@ void kernel_main() {
                 uint32_t l1_r = get_read_ptr(cb_out);
                 uint32_t page_base = bi * 16u + bank_id * 2u;
                 noc_async_write_page(page_base + 0u, a_acc, l1_r);
-                noc_async_write_page(page_base + 1u, a_acc, l1_r + 2048u);
+                noc_async_write_page(page_base + 1u, a_acc, l1_r + a_tb);
                 noc_async_writes_flushed();
                 cb_pop_front(cb_out, 2u);
             }

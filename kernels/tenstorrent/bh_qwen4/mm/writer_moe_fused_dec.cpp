@@ -92,6 +92,7 @@ static inline void run_writer_moe_fused_dec() {
         if (n_bot > 0u) {
             noc_async_write_multicast(l1_loc, get_noc_multicast_addr(bx0, by0, bx1, by1, dst_off), 4096u, n_bot);
         }
+        invalidate_l1_cache();
         const uint32_t* s32 = reinterpret_cast<const uint32_t*>(l1_loc);
         uint32_t* d32 = reinterpret_cast<uint32_t*>(dst_off);
         for (uint32_t i = 0u; i < 1024u; ++i) {

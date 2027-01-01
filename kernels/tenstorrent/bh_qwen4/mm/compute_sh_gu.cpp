@@ -4,6 +4,7 @@
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/silu_glu.h"
+#include "../bh_replay_mm.hpp"
 
 void kernel_main() {
     uint32_t kt = get_arg_val<uint32_t>(0);
@@ -25,16 +26,20 @@ void kernel_main() {
 
     if constexpr (pf_mode != 0u) {
         uint32_t b_full = kt * 4u;
-        matmul_block_init(cb_in0, cb_in1, false, 4u, 1u, block_k);
+        uint32_t last_k = 0u;
         cb_wait_front(cb_in1, b_full);
         for (uint32_t m = 0u; m < n_pairs; ++m) {
             tile_regs_acquire();
             for (uint32_t k0 = 0u; k0 < kt; k0 += block_k) {
                 uint32_t cur_k = (k0 + block_k <= kt) ? block_k : (kt - k0);
-                cb_wait_front(cb_in0, cur_k);
-                for (uint32_t ki = 0u; ki < cur_k; ++ki) {
-                    matmul_block(cb_in0, cb_in1, ki, (k0 + ki) * 4u, 0u, false, 4u, 1u, cur_k);
+                if (cur_k != last_k) {
+                    bh_replay_mm_init(cb_in0, cb_in1, 4u, cur_k);
+                    UNPACK((bh_rflow::init(cb_in0, cb_in1, 4u, cur_k)));
+                    last_k = cur_k;
                 }
+                cb_wait_front(cb_in0, cur_k);
+                UNPACK((bh_rflow::row(cb_in0, cb_in1, 0u, k0 * 4u)));
+                bh_replay_mm_math(0u, 4u, cur_k);
                 cb_pop_front(cb_in0, cur_k);
             }
             silu_glu_tile(0u, 2u, 4u);

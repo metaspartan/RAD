@@ -624,6 +624,7 @@
             <div class="mod-tabs" id="localModTabs">
               <button class="f-btn active" data-mod="all">All</button>
               <button class="f-btn" data-mod="llm">LLM</button>
+              <button class="f-btn" data-mod="uncensored">Uncensored</button>
               <button class="f-btn" data-mod="drafter">Drafters</button>
               <button class="f-btn" data-mod="voice">Voice &amp; TTS</button>
               <button class="f-btn" data-mod="music">Music</button>
@@ -784,6 +785,7 @@
             <div class="mod-tabs" id="catalogModTabs">
               <button class="f-btn active" data-cmod="all">All</button>
               <button class="f-btn" data-cmod="llm">LLM</button>
+              <button class="f-btn" data-cmod="uncensored">Uncensored / Abliterated</button>
               <button class="f-btn" data-cmod="drafter">Drafters</button>
               <button class="f-btn" data-cmod="voice">Voice &amp; TTS</button>
               <button class="f-btn" data-cmod="music">Music</button>
@@ -796,6 +798,9 @@
         </div>
         <div class="drafter-info-banner hidden" id="catalogDrafterNote">
           <strong>One drafter checkpoint, both engines:</strong> For <strong>Qwen4-35B-A3B</strong>, <strong>Muse-Glimmer-1.5-30B</strong>, and <strong>Inkling-2-Mini</strong>, pull the model's drafter weights once — RAD runs the same checkpoint in either <strong>dStreamer</strong> or <strong>DFlash-2</strong> mode (switch via <em>Engine</em> in Studio). Apple's standalone <code>apple/dStreamer</code> adapters are published only for Qwen3-4B.
+        </div>
+        <div class="drafter-info-banner hidden" id="catalogUncensoredNote">
+          <strong>Uncensored / Abliterated One-Click Hub:</strong> Verified HuggingFace presets with exact split GGUF / JANGHT weights, total sizes, and GPU VRAM fit tags (16GB RTX 5080, 24–32GB Blackhole / R9700 / Mac, 128–256GB DGX Spark). Click <strong>Pull</strong> to download directly or run <code>rad list uncensored</code> / <code>rad pull &lt;alias&gt;</code> in CLI.
         </div>
         <div class="table-wrap">
           <table class="tbl">

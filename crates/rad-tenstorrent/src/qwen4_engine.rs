@@ -21,6 +21,8 @@ pub enum BhDenseSlot {
     GqaWk = 31,
     GqaWv = 32,
     GqaWo = 33,
+    GqaIdxQ = 34,
+    GqaIdxK = 35,
     Router = 40,
     ShGate = 41,
     ShUp = 42,
@@ -53,6 +55,8 @@ pub enum BhVecSlot {
     GdnSsmNorm = 23,
     GqaQNorm = 30,
     GqaKNorm = 31,
+    GqaIdxQNorm = 32,
+    GqaIdxKNorm = 33,
     ShGateW = 40,
     PleNormKey = 50,
     PleNormQuery = 51,
@@ -112,6 +116,28 @@ struct NativeQwen4Ops {
     reset_seq: unsafe extern "C" fn(i64, i32) -> i32,
     prefill: unsafe extern "C" fn(i64, i32, *const i32, *const u16, i32, i32, *mut i32) -> i32,
     step_decode: unsafe extern "C" fn(i64, i32, i32, i32, *const u16, *mut i32) -> i32,
+    step_decode_batch: Option<
+        unsafe extern "C" fn(i64, *const i32, *const i32, *const i32, *const u16, i32, *mut i32) -> i32,
+    >,
+    step_decode_batch_pair: Option<
+        unsafe extern "C" fn(
+            i64,
+            *const i32,
+            *const i32,
+            *const i32,
+            *const i32,
+            *const u16,
+            i32,
+            i32,
+            *mut i32,
+            *mut i32,
+            *mut i32,
+        ) -> i32,
+    >,
+    commit_batch_pair: Option<unsafe extern "C" fn(i64, *const i32, *const i32, i32) -> i32>,
+    dstreamer_draft_multi: Option<
+        unsafe extern "C" fn(i64, *const i32, *const i32, *const i32, i32, *mut i32) -> i32,
+    >,
     verify_tree: unsafe extern "C" fn(
         i64,
         i32,
@@ -166,6 +192,10 @@ fn load_qwen4_ops() -> Option<&'static NativeQwen4Ops> {
                     reset_seq: std::mem::transmute(sym(b"rad_tt_qwen4_reset_seq\0")?),
                     prefill: std::mem::transmute(sym(b"rad_tt_qwen4_prefill\0")?),
                     step_decode: std::mem::transmute(sym(b"rad_tt_qwen4_step_decode\0")?),
+                    step_decode_batch: sym(b"rad_tt_qwen4_step_decode_batch\0").map(|p| std::mem::transmute(p)),
+                    step_decode_batch_pair: sym(b"rad_tt_qwen4_step_decode_batch_pair\0").map(|p| std::mem::transmute(p)),
+                    commit_batch_pair: sym(b"rad_tt_qwen4_commit_batch_pair\0").map(|p| std::mem::transmute(p)),
+                    dstreamer_draft_multi: sym(b"rad_tt_qwen4_dstreamer_draft_multi\0").map(|p| std::mem::transmute(p)),
                     verify_tree: std::mem::transmute(sym(b"rad_tt_qwen4_verify_tree\0")?),
                     commit_tree: std::mem::transmute(sym(b"rad_tt_qwen4_commit_tree\0")?),
                     dstreamer_draft: std::mem::transmute(sym(b"rad_tt_qwen4_dstreamer_draft\0")?),
@@ -706,6 +736,214 @@ impl TtQwen4Engine {
         {
             let _ = (seq_id, tok_id, pos, ple_emb_bf16);
             Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn step_decode_batch(
+        &self,
+        seq_ids: &[i32],
+        tok_ids: &[i32],
+        poss: &[i32],
+        ple_emb_bf16: &[u16],
+    ) -> Result<Vec<i32>, String> {
+        #[cfg(unix)]
+        {
+            self.ensure_finalized()?;
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let b = seq_ids.len();
+            if b == 0 || b != tok_ids.len() || b != poss.len() {
+                return Err(format!("invalid step_decode_batch len b={b}"));
+            }
+            let Some(f) = ops.step_decode_batch else {
+                let mut out = Vec::with_capacity(b);
+                let emb_stride = if ple_emb_bf16.is_empty() { 0 } else { ple_emb_bf16.len() / b };
+                for i in 0..b {
+                    let ple_ptr = if emb_stride == 0 {
+                        std::ptr::null()
+                    } else {
+                        unsafe { ple_emb_bf16.as_ptr().add(i * emb_stride) }
+                    };
+                    let mut next = 0i32;
+                    let rc = unsafe { (ops.step_decode)(self.handle, seq_ids[i], tok_ids[i], poss[i], ple_ptr, &mut next) };
+                    if rc != 0 {
+                        return Err(format!("rad_tt_qwen4_step_decode fallback failed rc={rc} seq={}", seq_ids[i]));
+                    }
+                    out.push(next);
+                }
+                return Ok(out);
+            };
+            let ple_ptr = if ple_emb_bf16.is_empty() { std::ptr::null() } else { ple_emb_bf16.as_ptr() };
+            let mut out = vec![0i32; b];
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    seq_ids.as_ptr(),
+                    tok_ids.as_ptr(),
+                    poss.as_ptr(),
+                    ple_ptr,
+                    b as i32,
+                    out.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_step_decode_batch failed rc={rc} b={b}"));
+            }
+            Ok(out)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_ids, tok_ids, poss, ple_emb_bf16);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn supports_batch_pair(&self) -> bool {
+        #[cfg(unix)]
+        {
+            load_qwen4_ops()
+                .map(|ops| ops.step_decode_batch_pair.is_some())
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    pub fn supports_dstreamer_draft_multi(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.has_dstreamer()
+                && load_qwen4_ops()
+                    .map(|ops| ops.dstreamer_draft_multi.is_some())
+                    .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_decode_batch_pair(
+        &self,
+        seq_ids: &[i32],
+        anchor_toks: &[i32],
+        draft_toks: &[i32],
+        pos0s: &[i32],
+        ple_emb_bf16: &[u16],
+        auto_commit: bool,
+    ) -> Result<(Vec<i32>, Vec<i32>, Vec<bool>), String> {
+        let n = seq_ids.len();
+        if n == 0 || n > 8 || anchor_toks.len() != n || draft_toks.len() != n || pos0s.len() != n {
+            return Err(format!("invalid step_decode_batch_pair args n={n}"));
+        }
+        #[cfg(unix)]
+        {
+            self.ensure_finalized()?;
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.step_decode_batch_pair else {
+                return Err("rad_tt_qwen4_step_decode_batch_pair unavailable".to_string());
+            };
+            let ple_ptr = if ple_emb_bf16.is_empty() { std::ptr::null() } else { ple_emb_bf16.as_ptr() };
+            let mut a_preds = vec![0i32; n];
+            let mut d_preds = vec![0i32; n];
+            let mut acc_i32 = vec![0i32; n];
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    seq_ids.as_ptr(),
+                    anchor_toks.as_ptr(),
+                    draft_toks.as_ptr(),
+                    pos0s.as_ptr(),
+                    ple_ptr,
+                    n as i32,
+                    if auto_commit { 1 } else { 0 },
+                    a_preds.as_mut_ptr(),
+                    d_preds.as_mut_ptr(),
+                    acc_i32.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_step_decode_batch_pair failed rc={rc} n={n}"));
+            }
+            let accepted = acc_i32.into_iter().map(|v| v != 0).collect();
+            Ok((a_preds, d_preds, accepted))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_ids, anchor_toks, draft_toks, pos0s, ple_emb_bf16, auto_commit);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn commit_batch_pair(&self, seq_ids: &[i32], acc_lens: &[i32]) -> Result<(), String> {
+        let n = seq_ids.len();
+        if n == 0 || n > 8 || acc_lens.len() != n {
+            return Err(format!("invalid commit_batch_pair args n={n}"));
+        }
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.commit_batch_pair else {
+                return Ok(());
+            };
+            let rc = unsafe { f(self.handle, seq_ids.as_ptr(), acc_lens.as_ptr(), n as i32) };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_commit_batch_pair failed rc={rc} n={n}"));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_ids, acc_lens);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn dstreamer_draft_multi_1step(
+        &self,
+        seq_ids: &[i32],
+        anchor_toks: &[i32],
+        pos0s: &[i32],
+    ) -> Result<Option<Vec<i32>>, String> {
+        let n = seq_ids.len();
+        if n == 0 || n > 8 || anchor_toks.len() != n || pos0s.len() != n {
+            return Err(format!("invalid dstreamer_draft_multi_1step args n={n}"));
+        }
+        #[cfg(unix)]
+        {
+            if !self.has_dstreamer() {
+                return Ok(None);
+            }
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.dstreamer_draft_multi else {
+                return Ok(None);
+            };
+            let mut out = vec![0i32; n];
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    seq_ids.as_ptr(),
+                    anchor_toks.as_ptr(),
+                    pos0s.as_ptr(),
+                    n as i32,
+                    out.as_mut_ptr(),
+                )
+            };
+            if rc < 0 {
+                return Err(format!("rad_tt_qwen4_dstreamer_draft_multi failed rc={rc} n={n}"));
+            }
+            Ok(Some(out))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_ids, anchor_toks, pos0s);
+            Ok(None)
         }
     }
 

@@ -166,7 +166,45 @@ impl StandardLlm {
     }
 
     pub fn enable_multi(&mut self, want_seqs: usize) -> Result<usize> {
-        if self.tt_qwen4.is_some() || (!self.has_lm_head && self.tp_world <= 1) || want_seqs <= 1 || self.looped.is_some() || self.dsv41_mhc.is_some() || self.host_embd.is_some() {
+        if self.tt_qwen4.is_some() {
+            if want_seqs <= 1 {
+                return Ok(1);
+            }
+            if let Some(ref m) = self.multi {
+                return Ok(m.max_seqs);
+            }
+            let cap = want_seqs.min(8);
+            let mut extra = Vec::with_capacity(cap - 1);
+            for _ in 1..cap {
+                extra.push(StdSeqSlot {
+                    pos: 0,
+                    max_ctx: self.max_ctx,
+                    kv: Vec::new(),
+                    qsa_kv: Vec::new(),
+                    conv_states: Vec::new(),
+                    gdn_ssm_states: Vec::new(),
+                    ple_prev_tokens: Vec::new(),
+                    ple_conv_states: Vec::new(),
+                    clean: true,
+                    d_anchor_h: dev_alloc(16)?,
+                    d_anchor_taps: None,
+                });
+            }
+            self.multi = Some(StdMultiState {
+                max_seqs: cap,
+                extra,
+                logits_multi: dev_alloc(16)?,
+                d_args_multi: dev_alloc(16)?,
+                last_b: 0,
+                logits_screened: false,
+                logits_from_proj_out: false,
+                multi_graphs: Vec::new(),
+                multi_graph_warmed: Vec::new(),
+                multi_graph_failed: Vec::new(),
+            });
+            return Ok(cap);
+        }
+        if (!self.has_lm_head && self.tp_world <= 1) || want_seqs <= 1 || self.looped.is_some() || self.dsv41_mhc.is_some() || self.host_embd.is_some() {
             return Ok(1);
         }
         if let Some(ref m) = self.multi {
@@ -733,6 +771,9 @@ impl StandardLlm {
     }
 
     pub fn restore_prefix_seq(&mut self, seq: usize, snap: &crate::StdPrefixSnap) -> Result<()> {
+        if self.tt_qwen4.is_some() {
+            anyhow::bail!("prefix snapshot unsupported on tt_qwen4");
+        }
         if seq == 0 {
             return self.restore_prefix_snapshot(snap);
         }
@@ -745,6 +786,24 @@ impl StandardLlm {
     pub fn prefill_seq_chunk(&mut self, seq: usize, chunk_toks: &[i32], start_pos: usize, is_last: bool) -> Result<Option<i32>> {
         if chunk_toks.is_empty() {
             anyhow::bail!("empty prefill chunk");
+        }
+        if let Some(tt) = self.tt_qwen4.clone() {
+            if start_pos == 0 {
+                let _ = tt.reset_seq(seq);
+                self.tt_reset_ple_prev(seq);
+            }
+            let ple_emb = self.tt_gather_ple_seq(seq, chunk_toks);
+            let tok = tt.prefill(seq, chunk_toks, &ple_emb, start_pos).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let new_pos = start_pos + chunk_toks.len();
+            if seq == 0 {
+                self.pos = new_pos;
+            } else if let Some(ref mut m) = self.multi {
+                if let Some(slot) = m.extra.get_mut(seq - 1) {
+                    slot.pos = new_pos;
+                }
+            }
+            self.tt_advance_ple_prev(seq, chunk_toks);
+            return Ok(if is_last { Some(tok) } else { None });
         }
         let saved = self.take_gdn_pending_clearing_seq(seq);
         if seq != 0 {
@@ -845,6 +904,9 @@ impl StandardLlm {
         &mut self,
         items: &[(usize, f32, i32, f32, f32, u64)],
     ) -> Result<Vec<i32>> {
+        if self.tt_qwen4.is_some() {
+            anyhow::bail!("sample_multi_logits_gpu_batch unsupported on tt_qwen4");
+        }
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -964,6 +1026,9 @@ impl StandardLlm {
     }
 
     pub fn copy_logits_multi(&mut self, idx: usize) -> Result<Vec<f32>> {
+        if self.tt_qwen4.is_some() {
+            anyhow::bail!("copy_logits_multi unsupported on tt_qwen4");
+        }
         self.materialize_logits_multi_if_screened()?;
         let m = self.multi.as_ref().ok_or_else(|| anyhow::anyhow!("multi not enabled"))?;
         if idx >= m.last_b {
@@ -1029,6 +1094,40 @@ impl StandardLlm {
         let b = seqs.len();
         if b == 0 || b != toks.len() {
             anyhow::bail!("invalid step_multi batch {b}");
+        }
+        if let Some(tt) = self.tt_qwen4.clone() {
+            if b == 1 {
+                return Ok(vec![self.step_seq(seqs[0], toks[0])?]);
+            }
+            let max_s = self.multi.as_ref().map(|m| m.max_seqs).unwrap_or(1);
+            for &sq in seqs {
+                if sq >= max_s {
+                    anyhow::bail!("seq {sq} >= max_seqs {max_s}");
+                }
+            }
+            let mut seq_ids_i32 = Vec::with_capacity(b);
+            let mut poss_i32 = Vec::with_capacity(b);
+            let mut ple_batch = Vec::new();
+            for (&sq, &tk) in seqs.iter().zip(toks.iter()) {
+                seq_ids_i32.push(sq as i32);
+                poss_i32.push(self.seq_pos(sq) as i32);
+                let row_ple = self.tt_gather_ple_seq(sq, &[tk]);
+                if !row_ple.is_empty() {
+                    ple_batch.extend_from_slice(&row_ple);
+                }
+            }
+            let out_toks = tt
+                .step_decode_batch(&seq_ids_i32, toks, &poss_i32, &ple_batch)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            for (&sq, &tk) in seqs.iter().zip(toks.iter()) {
+                if sq == 0 {
+                    self.pos += 1;
+                } else if let Some(ref mut m) = self.multi {
+                    m.extra[sq - 1].pos += 1;
+                }
+                self.tt_advance_ple_prev(sq, &[tk]);
+            }
+            return Ok(out_toks);
         }
         let want_fused_sample = sample_cfgs.len() == b && sample_cfgs.iter().any(|c| c.is_some());
         if b == 1 && seqs[0] == 0 && !want_fused_sample {

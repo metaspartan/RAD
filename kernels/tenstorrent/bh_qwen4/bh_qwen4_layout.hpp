@@ -24,9 +24,18 @@ constexpr uint32_t BH_ROUTER_TOP8_PAGE = 32u * 8u * 4u;
 constexpr uint32_t BH_KV_SLAB_TOKENS = 4096u;
 constexpr uint32_t BH_KV_SLAB_BLKS = 128u;
 constexpr uint32_t BH_MAX_KV_SLABS = 256u;
-constexpr uint32_t BH_KV_PAGE_TABLE_BYTES = 2048u;
+constexpr uint32_t BH_KV_PAGE_TABLE_BYTES = 4096u;
 constexpr uint32_t BH_TQ3_BLK_BYTES = 3200u;
 constexpr uint32_t BH_GQA_SPLITK_S = 5u;
+constexpr uint32_t BH_CTRL_FLAG_MULTI_SEQ = 1u;
+
+struct BhMultiSeqTable {
+    uint32_t gdn_conv_addr[16];
+    uint32_t gdn_ssm_addr[16];
+    uint32_t ple_conv_addr[16];
+    uint32_t pad[976];
+};
+static_assert(sizeof(BhMultiSeqTable) == 4096u, "multi seq table size");
 
 struct BhCtrlHeader {
     uint32_t m_tokens;

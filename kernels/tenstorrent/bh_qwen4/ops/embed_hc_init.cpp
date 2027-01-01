@@ -96,6 +96,7 @@ void kernel_main() {
                 noc_async_read_page(tok_id, s_embd, l1_row + bi * row_bytes);
             }
             noc_async_read_barrier();
+            invalidate_l1_cache();
             for (uint32_t bi = 0; bi < cur; ++bi) {
                 uint32_t r = r0 + bi;
                 uint32_t row_ptr = l1_row + bi * row_bytes;

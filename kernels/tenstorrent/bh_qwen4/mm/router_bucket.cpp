@@ -42,7 +42,77 @@ static inline float expf_nonpos(float x) {
 }
 
 static inline uint32_t bf16_ukey(uint32_t u) {
-    return (u & 0x8000u) ? ((~u) & 0xFFFFu) : (u | 0x8000u);
+    uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(u >> 15));
+    return (u ^ (mask | 0x8000u)) & 0xFFFFu;
+}
+
+static inline int32_t bf16_to_q8(uint16_t u) {
+    uint32_t sign = u >> 15;
+    uint32_t exp = (u >> 7) & 0xFFu;
+    uint32_t frac = u & 0x7Fu;
+    if (exp == 0u) {
+        return 0;
+    }
+    if (exp == 255u) {
+        return sign ? -32768 : 32767;
+    }
+    int32_t sh = static_cast<int32_t>(exp) - 126;
+    uint32_t mant = 0x80u | frac;
+    uint32_t mag = 0u;
+    if (sh >= 0) {
+        if (sh >= 16) {
+            mag = 32767u;
+        } else {
+            mag = mant << sh;
+            if (mag > 32767u) mag = 32767u;
+        }
+    } else {
+        int32_t rsh = -sh;
+        if (rsh < 8) {
+            mag = mant >> rsh;
+        }
+    }
+    return sign ? -static_cast<int32_t>(mag) : static_cast<int32_t>(mag);
+}
+
+static inline uint32_t exp_neg_q8_to_q15(int32_t d_q8) {
+    if (d_q8 >= 0) {
+        return 32768u;
+    }
+    uint32_t neg = static_cast<uint32_t>(-d_q8);
+    if (neg >= 4096u) {
+        return 0u;
+    }
+    uint32_t x2 = (neg * 94548u) >> 16;
+    uint32_t k = x2 >> 8;
+    if (k >= 15u) {
+        return 0u;
+    }
+    static const uint16_t exp2_neg_lut[17] = {
+        32768u, 31379u, 30048u, 28775u, 27555u, 26387u, 25268u, 24197u,
+        23170u, 22188u, 21247u, 20347u, 19484u, 18658u, 17867u, 17109u, 16384u
+    };
+    uint32_t frac = x2 & 0xFFu;
+    uint32_t idx = frac >> 4;
+    uint32_t sub = frac & 0xFu;
+    uint32_t y0 = exp2_neg_lut[idx];
+    uint32_t y1 = exp2_neg_lut[idx + 1u];
+    uint32_t val = y0 - (((y0 - y1) * sub) >> 4);
+    return val >> k;
+}
+
+static inline uint16_t q16_prob_to_bf16(uint32_t v) {
+    if (v == 0u) {
+        return 0u;
+    }
+    if (v >= 65536u) {
+        return 0x3F80u;
+    }
+    uint32_t lz = static_cast<uint32_t>(__builtin_clz(v));
+    uint32_t bit = 31u - lz;
+    uint32_t exp = 127u - (16u - bit);
+    uint32_t mant = (bit >= 7u) ? ((v >> (bit - 7u)) & 0x7Fu) : ((v << (7u - bit)) & 0x7Fu);
+    return static_cast<uint16_t>((exp << 7) | mant);
 }
 
 static inline void find_row_top8(
@@ -96,22 +166,22 @@ static inline void find_row_top8(
             push_cand(w1 >> 16, e_base1 + (p << 1) + 3u);
         }
     }
-    float fv[8];
+    int32_t qv[8];
     for (uint32_t i = 0u; i < 8u; ++i) {
-        fv[i] = bf16_to_f32(top_u[i]);
+        qv[i] = bf16_to_q8(top_u[i]);
     }
-    float max_v = fv[0];
-    float w[8];
-    float sum = 0.0f;
+    int32_t max_q = qv[0];
+    uint32_t wq[8];
+    uint32_t sum = 0u;
     for (uint32_t i = 0u; i < 8u; ++i) {
-        float ew = expf_nonpos(fv[i] - max_v);
-        w[i] = ew;
+        uint32_t ew = exp_neg_q8_to_q15(qv[i] - max_q);
+        wq[i] = ew;
         sum += ew;
     }
-    float inv = (sum > 0.0f) ? (1.0f / sum) : 0.125f;
     for (uint32_t i = 0u; i < 8u; ++i) {
         out_ids[i] = static_cast<uint16_t>(top_id[i]);
-        out_wts[i] = f32_to_bf16(w[i] * inv);
+        uint32_t prob_q16 = (sum > 0u) ? ((wq[i] << 16) / sum) : 8192u;
+        out_wts[i] = q16_prob_to_bf16(prob_q16);
     }
 }
 
@@ -940,6 +1010,7 @@ static inline void run_router_bucket() {
             if (ti < 8u) {
                 uint32_t dst_addr = l1_logits + (ti << 11);
                 if (worker_id == 0u) {
+                    invalidate_l1_cache();
                     const uint32_t* s32 = reinterpret_cast<const uint32_t*>(l1_src);
                     uint32_t* d32 = reinterpret_cast<uint32_t*>(dst_addr);
                     for (uint32_t i = 0u; i < 512u; ++i) {
@@ -974,6 +1045,7 @@ static inline void run_router_bucket() {
                 noc_semaphore_wait(sem_in_ptr, n_in_senders);
                 noc_semaphore_set(sem_in_ptr, 0u);
                 { const uint32_t _sf = *(sem_in_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
+                invalidate_l1_cache();
             }
             if (n_dests > 0u) {
                 noc_async_write_multicast(l1_ctrl, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_ctrl), 64u, n_dests);
@@ -1010,6 +1082,10 @@ static inline void run_router_bucket() {
                 const uint32_t f_t8 = *reinterpret_cast<const volatile uint32_t*>(l1_top8 + off + 28u);
                 asm volatile("addi zero, %0, 0" :: "r"(f_t8) : "memory");
                 noc_async_write(l1_top8 + off, get_noc_addr(c0_x, c0_y, l1_top8 + off), 32u);
+            } else {
+                uint32_t off = r << 5;
+                const uint32_t f_t8 = *reinterpret_cast<const volatile uint32_t*>(l1_top8 + off + 28u);
+                asm volatile("addi zero, %0, 0" :: "r"(f_t8) : "memory");
             }
         }
 

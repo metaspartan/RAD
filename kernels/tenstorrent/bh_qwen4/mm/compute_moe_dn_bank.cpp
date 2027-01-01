@@ -4,6 +4,7 @@
 #include "api/compute/matmul.h"
 #include "api/compute/bcast.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "../bh_replay_mm.hpp"
 
 void kernel_main() {
     uint32_t kt = get_arg_val<uint32_t>(0);
@@ -49,6 +50,32 @@ void kernel_main() {
 
     const uint32_t full_b_tiles = kt * 8u;
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0, cb_in1, cb_mm);
+    if constexpr (preweight == 0u) {
+        bh_replay_mm_init<false>(cb_in0, cb_in1, 8u, kt);
+        UNPACK((bh_rflow::init(cb_in0, cb_in1, 8u, kt)));
+        for (uint32_t g = 0u; g < lim; ++g) {
+            uint32_t bc = grp_cnts[g];
+            cb_wait_front(cb_in1, full_b_tiles);
+            for (uint32_t m = 0u; m < bc; ++m) {
+                cb_wait_front(cb_in0, kt);
+                tile_regs_acquire();
+                UNPACK((bh_rflow::row(cb_in0, cb_in1, 0u, 0u)));
+                bh_replay_mm_math(0u, 8u, kt);
+                tile_regs_commit();
+                tile_regs_wait();
+                cb_reserve_back(cb_out, 8u);
+                for (uint32_t wi = 0u; wi < 8u; ++wi) {
+                    pack_tile(wi, cb_out);
+                }
+                cb_push_back(cb_out, 8u);
+                tile_regs_release();
+                cb_pop_front(cb_in0, kt);
+            }
+            cb_pop_front(cb_in1, full_b_tiles);
+        }
+        UNPACK((bh_rflow::reset()));
+        return;
+    }
     matmul_block_init(cb_in0, cb_in1, false, 8u, 1u, kt);
 
     for (uint32_t g = 0u; g < lim; ++g) {

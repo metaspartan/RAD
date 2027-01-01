@@ -3269,6 +3269,9 @@ impl DStreamerDrafter {
         acc_lens: &[usize],
         pos0s: &[usize],
     ) -> Result<()> {
+        if target.tt_qwen4.is_some() {
+            return Ok(());
+        }
         let w = self.cfg.tap_ring_window;
         if w == 0 || seqs.is_empty() {
             return Ok(());
@@ -3696,7 +3699,7 @@ impl DStreamerDrafter {
         if !self.copy_mode_active && self.cfg.window_size >= 16 && (mlen < 6 || suf.len() < 16) {
             return None;
         }
-        let min_m = if self.copy_mode_active { 2 } else { 4 };
+        let min_m = if self.copy_mode_active { 2 } else if tt_min_stage >= 1 { 3 } else { 4 };
         if mlen < min_m || suf.len() < min_suf.max(2) {
             return None;
         }
@@ -5172,7 +5175,7 @@ impl DStreamerDrafter {
         target: &mut StandardLlm,
         tree_nodes: usize,
     ) -> Result<Option<(*const i32, usize, bool)>> {
-        if cfg!(target_os = "macos") || seq != 0 || self.df2_selector.is_none() || tree_nodes < 2 {
+        if cfg!(target_os = "macos") || target.tt_qwen4.is_some() || seq != 0 || self.df2_selector.is_none() || tree_nodes < 2 {
             return Ok(None);
         }
         let no_graph = std::env::var("RAD_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
@@ -6316,8 +6319,13 @@ impl DStreamerDrafter {
             if tt.is_finalized() && tt.has_dstreamer() {
                 let avail = target.slot_max_ctx(seq).saturating_sub(target.seq_pos(seq) + 1).max(1);
                 if seq == 0 {
-                    let suf_cap = 32usize.min(avail).saturating_sub(1);
-                    let min_suf = if !self.copy_mode_active { 6 } else { 2 };
+                    let suf_max = std::env::var("RAD_TT_DS_SUF_CAP")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(8)
+                        .min(32);
+                    let suf_cap = suf_max.min(avail).saturating_sub(1);
+                    let min_suf = if !self.copy_mode_active { 3 } else { 2 };
                     if suf_cap >= min_suf {
                         if let Some(sp) = self.propose_suffix_with_stage(pending_tok, suf_cap, min_suf, 1) {
                             return Ok(sp);
@@ -6337,7 +6345,7 @@ impl DStreamerDrafter {
                     let ext_max = std::env::var("RAD_TT_DS_EXT_MAX")
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(15)
+                        .unwrap_or(8)
                         .clamp(tree_b, 32)
                         .min(avail)
                         .max(tree_b);
@@ -6348,7 +6356,7 @@ impl DStreamerDrafter {
                         return Ok(UBTreeProposal { tokens, parents, depths, anc });
                     }
                 }
-                let chain_en = std::env::var("RAD_TT_DS_CHAIN").map(|v| v != "0").unwrap_or(true);
+                let chain_en = std::env::var("RAD_TT_DS_CHAIN").map(|v| v == "1").unwrap_or(false);
                 let ds_k_env = std::env::var("RAD_TT_DS_K")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
@@ -6356,14 +6364,14 @@ impl DStreamerDrafter {
                 let base_k = if let Some(k) = ds_k_env {
                     k
                 } else {
-                    max_k.unwrap_or(self.cfg.window_size).min(tt.ds_k().max(1))
+                    max_k.unwrap_or(self.cfg.window_size).min(tt.ds_k().max(1)).min(8)
                 };
                 let eff_k = if ds_k_env.is_some() {
                     base_k.clamp(1, 32).min(avail).max(1)
                 } else if chain_en && base_k >= 8 && avail >= 15 {
                     15
                 } else {
-                    base_k.clamp(1, 32).min(avail).max(1)
+                    base_k.clamp(1, 8).min(avail).max(1)
                 };
                 let tokens = tt
                     .dstreamer_draft(seq, pending_tok, pos0, eff_k)
@@ -7066,6 +7074,9 @@ impl DStreamerDrafter {
         k_vec: &[usize],
         target: &mut StandardLlm,
     ) -> Result<Option<*const i32>> {
+        if target.tt_qwen4.is_some() {
+            return Ok(None);
+        }
         let n_users = seqs.len();
         let ring_w = self.cfg.tap_ring_window;
         if cfg!(target_os = "macos")
@@ -7230,6 +7241,9 @@ impl DStreamerDrafter {
         target: &mut StandardLlm,
         max_k: usize,
     ) -> Result<Option<(*const i32, usize)>> {
+        if target.tt_qwen4.is_some() {
+            return Ok(None);
+        }
         let n_u = seqs.len();
         if n_u == 0 || seqs.len() != anchor_toks.len() || self.df2_selector.is_none() || max_k < 2 {
             return Ok(None);
@@ -7662,6 +7676,14 @@ impl DStreamerDrafter {
         let n_u = seqs.len();
         if n_u == 0 {
             return Ok(Vec::new());
+        }
+        if target.tt_qwen4.is_some() {
+            let drafts = target.tt_draft_multi_1step(seqs, anchor_toks, None)?;
+            let mut chains = Vec::with_capacity(n_u);
+            for u in 0..n_u {
+                chains.push(vec![anchor_toks[u], drafts[u]]);
+            }
+            return Ok(chains);
         }
         let use_multi_gru_shortlist = n_u >= 2
             && self.gru.as_ref().map(|g| g.feedback == GruFeedbackMode::Token && g.shortlist_m > 0).unwrap_or(false)

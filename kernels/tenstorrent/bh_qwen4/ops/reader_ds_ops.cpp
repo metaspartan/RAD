@@ -484,11 +484,15 @@ static inline void run_ds_reader() {
             sp[0] = n_ring_blks + 1u;
             { const uint32_t f = sp[0]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
             do {
+                invalidate_l1_cache();
                 asm volatile("fence" ::: "memory");
             } while (sp[16] == 0u || sp[32] == 0u || sp[48] == 0u);
             asm volatile("fence rw, rw" ::: "memory");
             sp[0] = 0u;
-            { const uint32_t f = sp[0]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
+            sp[16] = 0u;
+            sp[32] = 0u;
+            sp[48] = 0u;
+            { const uint32_t f = sp[48]; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
         }
         if (k_len > 32u) {
             k_len = 32u;
@@ -828,7 +832,11 @@ static inline void run_ds_reader() {
         for (uint32_t td = start_td; td < end_td; ++td) {
             noc_async_read_page(tm * n_tiles + td, s_src, l1_src);
             noc_async_read_barrier();
+            invalidate_l1_cache();
             copy_tile_row(reinterpret_cast<const uint16_t*>(l1_src), lr, reinterpret_cast<uint16_t*>(l1_dst), 0u);
+            const uint32_t f_d0 = *reinterpret_cast<const volatile uint32_t*>(l1_dst + 540u);
+            const uint32_t f_d1 = *reinterpret_cast<const volatile uint32_t*>(l1_dst + 2044u);
+            asm volatile("addi zero, %0, 0" :: "r"(f_d0 ^ f_d1) : "memory");
             noc_async_write_page(td, s_dst, l1_dst);
             noc_async_write_barrier();
         }

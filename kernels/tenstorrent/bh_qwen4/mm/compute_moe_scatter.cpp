@@ -4,6 +4,7 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/bcast.h"
+#include "api/compute/pack.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 
 void kernel_main() {
@@ -51,12 +52,14 @@ void kernel_main() {
                 tile_regs_release();
                 cb_pop_front(cb_in0, 8u);
             } else {
+                pack_reconfig_data_format(cb_res);
                 cb_reserve_back(cb_res, 1u);
                 pack_tile(0u, cb_res);
                 cb_push_back(cb_res, 1u);
                 tile_regs_release();
 
                 cb_wait_front(cb_res, 1u);
+                reconfig_data_format<SrcOrder::Regular>(cb_res, cb_in0);
                 add_init(cb_res, cb_in0);
                 tile_regs_acquire();
                 add_tiles(cb_res, cb_in0, 0u, 8u, 0u);
@@ -64,10 +67,12 @@ void kernel_main() {
                 tile_regs_wait();
                 cb_pop_front(cb_res, 1u);
                 cb_pop_front(cb_in0, 9u);
+                pack_reconfig_data_format(cb_out);
                 cb_reserve_back(cb_out, 1u);
                 pack_tile(0u, cb_out);
                 cb_push_back(cb_out, 1u);
                 tile_regs_release();
+                reconfig_data_format<SrcOrder::Regular>(cb_in0, cb_in0);
             }
         }
         return;

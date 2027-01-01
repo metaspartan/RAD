@@ -2930,6 +2930,9 @@ impl StandardLlm {
         min_p: f32,
         seed: u64,
     ) -> Result<i32> {
+        if self.tt_qwen4.is_some() {
+            anyhow::bail!("sample_last_logits_gpu unsupported on tt_qwen4");
+        }
         let s = self.stream;
         let mut fast_ok = false;
         if self.logits_screened && !cfg!(target_os = "macos") && self.can_screen_lm_head(1) {

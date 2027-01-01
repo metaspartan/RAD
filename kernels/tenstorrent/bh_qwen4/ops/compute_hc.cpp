@@ -7,10 +7,12 @@
 #include "api/compute/bcast.h"
 #include "api/compute/reduce.h"
 #include "api/compute/eltwise_unary/sqrt.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/activations.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/pack.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 
 template <uint32_t COND, uint32_t IDX>
@@ -37,7 +39,7 @@ static inline void run_hc_compute() {
         constexpr tt::CBIndex cb_inv = tt::CBIndex::c_25;
         constexpr tt::CBIndex cb_tmp = tt::CBIndex::c_26;
 
-        compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_w, cb_out);
+        compute_kernel_hw_startup<SrcOrder::Regular>(cb_x, cb_w, cb_tmp);
         cb_wait_front(cb_scaler, 1);
 
         for (uint32_t w = 0; w < num_work; ++w) {
@@ -97,10 +99,8 @@ static inline void run_hc_compute() {
             reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_acc, cb_scaler, 0, 0, 0);
             binop_with_scalar_tile_init();
             add_unary_tile(0, rms_eps_bits);
-            sqrt_tile_init();
-            sqrt_tile(0);
-            recip_tile_init();
-            recip_tile(0);
+            rsqrt_tile_init();
+            rsqrt_tile(0);
             tile_regs_commit();
             tile_regs_wait();
             cb_pop_front(cb_acc, 1);
@@ -138,11 +138,13 @@ static inline void run_hc_compute() {
                 tile_regs_wait();
                 cb_pop_front(cb_tmp, cur);
                 cb_pop_front(cb_w, cur);
+                pack_reconfig_data_format(cb_out);
                 cb_reserve_back(cb_out, cur);
                 for (uint32_t j = 0u; j < cur; ++j) {
                     pack_tile(j, cb_out);
                 }
                 cb_push_back(cb_out, cur);
+                pack_reconfig_data_format(cb_tmp);
                 tile_regs_release();
             }
             cb_pop_front(cb_inv, 1);
@@ -272,10 +274,11 @@ static inline void run_hc_compute() {
         constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
         constexpr tt::CBIndex cb_tmp = tt::CBIndex::c_24;
 
-        compute_kernel_hw_startup<SrcOrder::Reverse>(cb_dt, cb_gc, cb_out);
+        compute_kernel_hw_startup<SrcOrder::Regular>(cb_dt, cb_gc, cb_out);
         for (uint32_t w = 0; w < num_work; ++w) {
             cb_wait_front(cb_dt, 1);
             cb_wait_front(cb_gc, n_streams);
+            reconfig_data_format<SrcOrder::Regular>(cb_dt, cb_gc);
             mul_bcast_cols_init(cb_dt, cb_gc);
             tile_regs_acquire();
             for (uint32_t r = 0u; r < n_streams; ++r) {
@@ -294,6 +297,7 @@ static inline void run_hc_compute() {
 
             cb_wait_front(cb_st, n_streams);
             cb_wait_front(cb_tmp, n_streams);
+            reconfig_data_format<SrcOrder::Regular>(cb_st, cb_tmp);
             add_init(cb_st, cb_tmp);
             tile_regs_acquire();
             for (uint32_t r = 0u; r < n_streams; ++r) {
@@ -682,7 +686,7 @@ static inline void run_hc_compute() {
         constexpr tt::CBIndex cb_gsig = tt::CBIndex::c_28;
         constexpr tt::CBIndex cb_part = tt::CBIndex::c_29;
 
-        compute_kernel_hw_startup<SrcOrder::Reverse>(cb_st, cb_in1, cb_st_out);
+        compute_kernel_hw_startup<SrcOrder::Regular>(cb_st, cb_gc, cb_st_out);
         cb_wait_front(cb_scaler, 1);
         cb_wait_front(cb_w, n_tiles);
 
@@ -691,6 +695,7 @@ static inline void run_hc_compute() {
 
         if constexpr (OP_MODE == 8u) {
             cb_wait_front(cb_gsig_in, 1);
+            reconfig_data_format<SrcOrder::Regular>(cb_gsig_in, cb_gsig_in);
             copy_init(cb_gsig_in);
             tile_regs_acquire();
             copy_tile(cb_gsig_in, 0u, 0u);
@@ -706,12 +711,14 @@ static inline void run_hc_compute() {
             cb_wait_front(cb_gsig, 1);
         }
 
+        cb_reserve_back(cb_acc, 1);
         for (uint32_t ti = 0u; ti < n_tiles; ti += 8u) {
             uint32_t cur = (ti + 8u <= n_tiles) ? 8u : (n_tiles - ti);
             cb_wait_front(cb_st, cur);
             cb_wait_front(cb_in1, cur);
             if constexpr (OP_MODE == 8u) {
                 cb_wait_front(cb_sh, cur);
+                reconfig_data_format<SrcOrder::Regular>(cb_sh, cb_gsig);
                 mul_bcast_cols_init(cb_sh, cb_gsig);
                 tile_regs_acquire();
                 for (uint32_t j = 0u; j < cur; ++j) {
@@ -728,6 +735,7 @@ static inline void run_hc_compute() {
                 tile_regs_release();
 
                 cb_wait_front(cb_tmp, cur);
+                reconfig_data_format<SrcOrder::Regular>(cb_in1, cb_tmp);
                 add_init(cb_in1, cb_tmp);
                 tile_regs_acquire();
                 for (uint32_t j = 0u; j < cur; ++j) {
@@ -745,6 +753,7 @@ static inline void run_hc_compute() {
                 tile_regs_release();
 
                 cb_wait_front(cb_tmp, cur);
+                reconfig_data_format<SrcOrder::Regular>(cb_tmp, cb_gc);
                 mul_bcast_cols_init(cb_tmp, cb_gc);
                 tile_regs_acquire();
                 for (uint32_t j = 0u; j < cur; ++j) {
@@ -760,6 +769,7 @@ static inline void run_hc_compute() {
                 cb_push_back(cb_tmp, cur);
                 tile_regs_release();
             } else {
+                reconfig_data_format<SrcOrder::Regular>(cb_in1, cb_gc);
                 mul_bcast_cols_init(cb_in1, cb_gc);
                 tile_regs_acquire();
                 for (uint32_t j = 0u; j < cur; ++j) {
@@ -777,6 +787,7 @@ static inline void run_hc_compute() {
             }
 
             cb_wait_front(cb_tmp, cur);
+            reconfig_data_format<SrcOrder::Regular>(cb_st, cb_tmp);
             add_init(cb_st, cb_tmp);
             tile_regs_acquire();
             for (uint32_t j = 0u; j < cur; ++j) {
@@ -818,33 +829,18 @@ static inline void run_hc_compute() {
                 }
                 tile_regs_commit();
                 tile_regs_wait();
-                if (ti == 0u && sub == 0u) {
-                    cb_reserve_back(cb_acc, 1);
-                    pack_tile(0u, cb_acc);
-                    cb_push_back(cb_acc, 1);
-                    tile_regs_release();
-                } else {
-                    cb_reserve_back(cb_part, 1);
-                    pack_tile(0u, cb_part);
-                    cb_push_back(cb_part, 1);
-                    tile_regs_release();
-
-                    cb_wait_front(cb_acc, 1);
-                    cb_wait_front(cb_part, 1);
-                    add_init(cb_acc, cb_part);
-                    tile_regs_acquire();
-                    add_tiles(cb_acc, cb_part, 0u, 0u, 0u);
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    cb_pop_front(cb_acc, 1);
-                    cb_pop_front(cb_part, 1);
-                    cb_reserve_back(cb_acc, 1);
-                    pack_tile(0u, cb_acc);
-                    cb_push_back(cb_acc, 1);
-                    tile_regs_release();
+                bool acc_en = !(ti == 0u && sub == 0u);
+                if (acc_en) {
+                    pack_reconfig_l1_acc(1);
                 }
+                pack_tile<true>(0u, cb_acc, 0u);
+                if (acc_en) {
+                    pack_reconfig_l1_acc(0);
+                }
+                tile_regs_release();
             }
         }
+        cb_push_back(cb_acc, 1);
         cb_pop_front(cb_gc, 1);
         if constexpr (OP_MODE == 8u) {
             cb_pop_front(cb_gsig, 1);
@@ -856,10 +852,8 @@ static inline void run_hc_compute() {
         reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_acc, cb_scaler, 0u, 0u, 0u);
         binop_with_scalar_tile_init();
         add_unary_tile(0u, rms_eps_bits);
-        sqrt_tile_init();
-        sqrt_tile(0u);
-        recip_tile_init();
-        recip_tile(0u);
+        rsqrt_tile_init();
+        rsqrt_tile(0u);
         tile_regs_commit();
         tile_regs_wait();
         cb_pop_front(cb_acc, 1);
@@ -895,11 +889,13 @@ static inline void run_hc_compute() {
             tile_regs_commit();
             tile_regs_wait();
             cb_pop_front(cb_tmp, cur);
+            pack_reconfig_data_format(cb_norm_out);
             cb_reserve_back(cb_norm_out, cur);
             for (uint32_t j = 0u; j < cur; ++j) {
                 pack_tile(j, cb_norm_out);
             }
             cb_push_back(cb_norm_out, cur);
+            pack_reconfig_data_format(cb_st_out);
             tile_regs_release();
         }
         cb_pop_front(cb_inv, 1);

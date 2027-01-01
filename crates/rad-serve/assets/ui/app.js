@@ -1651,6 +1651,16 @@
     }
   }
 
+  function isUncensoredEntry(m) {
+    if (!m) return false;
+    const aliases = Array.isArray(m.aliases) ? m.aliases.join(' ') : '';
+    const hay = [m.name, m.repo, m.description, m.path, aliases].filter(Boolean).join(' ').toLowerCase();
+    return hay.includes('uncensored')
+      || hay.includes('abliterat')
+      || hay.includes('heretic')
+      || hay.includes('dealignai');
+  }
+
   function renderLocalModelsTable(local) {
     const q = state.localModelQuery.trim().toLowerCase();
     const mod = state.localModFilter;
@@ -1660,6 +1670,8 @@
       if (mod !== 'all') {
         if (mod === 'llm') {
           if (m.modality !== 'llm') return false;
+        } else if (mod === 'uncensored') {
+          if (!isUncensoredEntry(m)) return false;
         } else if (mod === 'voice') {
           if (!isVoiceCapableModel(m)) return false;
         } else if (mod === 'music') {
@@ -2111,10 +2123,14 @@
     const cmod = state.catalogModFilter || 'all';
     const drNote = $('catalogDrafterNote');
     if (drNote) drNote.classList.toggle('hidden', cmod !== 'drafter');
+    const uncNote = $('catalogUncensoredNote');
+    if (uncNote) uncNote.classList.toggle('hidden', cmod !== 'uncensored');
     const local = (state.modelsData && state.modelsData.local) || [];
     const list = (catalog || []).filter((c) => {
       if (cmod !== 'all') {
-        if (cmod === 'voice') {
+        if (cmod === 'uncensored') {
+          if (!isUncensoredEntry(c)) return false;
+        } else if (cmod === 'voice') {
           if (c.modality !== 'audio' || (c.audio_role !== 'duplex' && c.audio_role !== 'tts')) return false;
         } else if (cmod === 'music') {
           if (c.modality !== 'audio' || c.audio_role === 'duplex' || c.audio_role === 'tts') return false;
@@ -2123,16 +2139,19 @@
         }
       }
       if (!q) return true;
+      const aliasStr = Array.isArray(c.aliases) ? c.aliases.join(' ').toLowerCase() : '';
       return c.name.toLowerCase().includes(q)
         || c.repo.toLowerCase().includes(q)
         || c.description.toLowerCase().includes(q)
+        || aliasStr.includes(q)
         || (c.audio_role || '').toLowerCase().includes(q);
     });
     $('catalogTbody').innerHTML = list.length ? list.map((c) => {
+      const unc = isUncensoredEntry(c);
       const roleLbl = c.modality === 'audio' && c.audio_role
         ? (c.audio_role === 'duplex' ? 'voice · duplex' : c.audio_role === 'tts' ? 'voice · tts' : c.audio_role)
-        : c.modality;
-      const typeCls = c.modality === 'image' ? 'c-slate' : c.modality === 'drafter' ? 'c-ochre' : c.audio_role === 'duplex' ? 'c-mint' : 'c-dim';
+        : (unc ? (c.modality + ' · uncensored') : c.modality);
+      const typeCls = unc ? 'c-ochre' : c.modality === 'image' ? 'c-slate' : c.modality === 'drafter' ? 'c-ochre' : c.audio_role === 'duplex' ? 'c-mint' : 'c-dim';
       const activeJob = findHfJobForRepo(c.repo, c.name, c.primary_file);
       const installed = isCatalogInstalled(c, local);
       let pullCell = '';

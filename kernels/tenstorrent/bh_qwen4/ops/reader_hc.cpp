@@ -100,6 +100,8 @@ static inline void fill_tile_bf16(uint32_t l1_addr, uint16_t val) {
     for (uint32_t i = 0; i < 512u; ++i) {
         p[i] = v32;
     }
+    const uint32_t f_ft = *reinterpret_cast<const volatile uint32_t*>(l1_addr + 2044u);
+    asm volatile("addi zero, %0, 0" :: "r"(f_ft) : "memory");
 }
 
 static inline void copy_tile_row(const uint16_t* src, uint32_t src_r, uint16_t* dst, uint32_t dst_r) {
@@ -129,9 +131,12 @@ static inline void zero_tile_row(uint16_t* dst, uint32_t dst_r) {
 }
 
 static inline void build_col_bcast_from_inject(const uint16_t* inj_tile, uint32_t stream, uint16_t* dst_tile) {
+    invalidate_l1_cache();
     for (uint32_t r = 0; r < 32u; ++r) {
         dst_tile[tile_elem_off(r, 0u)] = inj_tile[tile_elem_off(r, stream)];
     }
+    const uint32_t f_bc = *reinterpret_cast<const volatile uint32_t*>(reinterpret_cast<uint32_t>(dst_tile) + 1504u);
+    asm volatile("addi zero, %0, 0" :: "r"(f_bc) : "memory");
 }
 
 template <uint32_t MODE, uint32_t SUB>
@@ -600,6 +605,87 @@ static inline void run_hc_reader() {
             }
 
             uint32_t end_td = start_td + num_td;
+            const bool multi_seq = ((hdr->pad2 & 1u) != 0u);
+            uint32_t mst_addr = 0u;
+            uint32_t ple_idx = 0u;
+            uint32_t l1_mst = 0u;
+            if constexpr (SUB == 1u) {
+                if (multi_seq) {
+                    constexpr auto s_mst_args = TensorAccessorArgs<s_st_args.next_compile_time_args_offset()>();
+                    mst_addr = get_arg_val<uint32_t>(9);
+                    ple_idx = get_arg_val<uint32_t>(10);
+                    const auto s_mst = TensorAccessor(s_mst_args, mst_addr);
+                    constexpr tt::CBIndex cb_mst = tt::CBIndex::c_9;
+                    l1_mst = get_write_ptr(cb_mst);
+                    noc_async_read_page(ple_idx, s_mst, l1_mst);
+                    noc_async_read_barrier();
+                    invalidate_l1_cache();
+                }
+            }
+            if constexpr (SUB == 1u) {
+                if (multi_seq) {
+                    const uint32_t* mst_u32 = reinterpret_cast<const uint32_t*>(l1_mst);
+                    const uint32_t* ple_addrs = mst_u32 + 32u;
+                    uint32_t nb = (m_tokens > 8u) ? 8u : m_tokens;
+                    for (uint32_t td = start_td; td < end_td; ++td) {
+                        cb_reserve_back(cb_cw, 4);
+                        uint32_t l_cw = get_write_ptr(cb_cw);
+                        for (uint32_t tap = 0u; tap < 4u; ++tap) {
+                            noc_async_read_page(tap * hc_tiles + td, s_cw, l_cw + (tap << 11));
+                        }
+                        noc_async_read_page(td, s_gvn, l1_cur);
+                        cb_reserve_back(cb_gv, 1);
+                        cb_reserve_back(cb_st, 1);
+                        noc_async_read_page(td, s_gv, get_write_ptr(cb_gv));
+                        noc_async_read_page(td, s_st, get_write_ptr(cb_st));
+                        noc_async_read_barrier();
+                        cb_push_back(cb_cw, 4);
+
+                        cb_reserve_back(cb_tap, 4);
+                        uint32_t l_tap = get_write_ptr(cb_tap);
+                        for (uint32_t tap = 0u; tap < 4u; ++tap) {
+                            uint32_t* z = reinterpret_cast<uint32_t*>(l_tap + (tap << 11));
+                            for (uint32_t zi = 0u; zi < 512u; ++zi) z[zi] = 0u;
+                        }
+                        uint16_t* dp0 = reinterpret_cast<uint16_t*>(l_tap);
+                        uint16_t* dp1 = reinterpret_cast<uint16_t*>(l_tap + (1u << 11));
+                        uint16_t* dp2 = reinterpret_cast<uint16_t*>(l_tap + (2u << 11));
+                        uint16_t* dp3 = reinterpret_cast<uint16_t*>(l_tap + (3u << 11));
+                        const uint16_t* cur_p = reinterpret_cast<const uint16_t*>(l1_cur);
+                        uint16_t* so = reinterpret_cast<uint16_t*>(l1_state_out);
+                        uint32_t* so32 = reinterpret_cast<uint32_t*>(so);
+                        for (uint32_t zi = 0u; zi < 512u; ++zi) so32[zi] = 0u;
+
+                        for (uint32_t r = 0u; r < nb; ++r) {
+                            uint32_t seq_r = hdr->tail_pad[r] & 15u;
+                            uint32_t cs_r_addr = ple_addrs[seq_r];
+                            const auto s_cs_r = TensorAccessor(s_cs_args, cs_r_addr);
+                            if (hdr->pos_ids[r] != 0) {
+                                noc_async_read_page(td, s_cs_r, l1_state);
+                                noc_async_read_barrier();
+                                invalidate_l1_cache();
+                            } else {
+                                uint32_t* stz = reinterpret_cast<uint32_t*>(l1_state);
+                                for (uint32_t zi = 0u; zi < 512u; ++zi) stz[zi] = 0u;
+                            }
+                            const uint16_t* state_p = reinterpret_cast<const uint16_t*>(l1_state);
+                            copy_tile_row(state_p, 0u, dp0, r);
+                            copy_tile_row(state_p, 1u, dp1, r);
+                            copy_tile_row(state_p, 2u, dp2, r);
+                            copy_tile_row(cur_p, r, dp3, r);
+                            copy_tile_row(state_p, 1u, so, 0u);
+                            copy_tile_row(state_p, 2u, so, 1u);
+                            copy_tile_row(cur_p, r, so, 2u);
+                            noc_async_write_page(td, s_cs_r, l1_state_out);
+                            noc_async_write_barrier();
+                        }
+                        cb_push_back(cb_tap, 4);
+                        cb_push_back(cb_gv, 1);
+                        cb_push_back(cb_st, 1);
+                    }
+                    return;
+                }
+            }
             for (uint32_t td = start_td; td < end_td; ++td) {
                 if (pos0 != 0u) {
                     noc_async_read_page(td, s_cs, l1_state);
@@ -897,8 +983,9 @@ static inline void run_hc_reader() {
 
             uint32_t s_base = (tm * n_streams + st) * n_tiles;
             uint32_t d_base = tm * n_tiles;
-            for (uint32_t ti = 0u; ti < n_tiles; ti += 8u) {
-                uint32_t cur = (ti + 8u <= n_tiles) ? 8u : (n_tiles - ti);
+            const uint32_t dt_tb = get_tile_size(cb_dt);
+            for (uint32_t ti = 0u; ti < n_tiles; ti += 16u) {
+                uint32_t cur = (ti + 16u <= n_tiles) ? 16u : (n_tiles - ti);
                 cb_reserve_back(cb_st, cur);
                 cb_reserve_back(cb_dt, cur);
                 uint32_t ls = get_write_ptr(cb_st);
@@ -915,7 +1002,7 @@ static inline void run_hc_reader() {
                     noc_semaphore_wait(recv_sem_ptr, 1u);
                 } else {
                     for (uint32_t j = 0u; j < cur; ++j) {
-                        noc_async_read_page(d_base + ti + j, s_dt, ld + (j << 11));
+                        noc_async_read_page(d_base + ti + j, s_dt, ld + j * dt_tb);
                         noc_async_read_page(s_base + ti + j, s_st, ls + (j << 11));
                     }
                     noc_async_read_barrier();
@@ -924,7 +1011,7 @@ static inline void run_hc_reader() {
                             noc_semaphore_wait(sender_sem_ptr, n_dests);
                             noc_semaphore_set(sender_sem_ptr, 0u);
                             { const uint32_t _sf = *(sender_sem_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
-                            noc_async_write_multicast(ld, get_noc_multicast_addr(mx0, my0, mx1, my1, ld), cur << 11, n_dests);
+                            noc_async_write_multicast(ld, get_noc_multicast_addr(mx0, my0, mx1, my1, ld), cur * dt_tb, n_dests);
                             noc_async_write_barrier();
                             noc_semaphore_set_multicast(valid_sem_addr, recv_sem_mcast, n_dests);
                             noc_async_writes_flushed();
@@ -1051,8 +1138,10 @@ static inline void run_hc_reader() {
 
             uint32_t s_base = (tm * n_streams + st) * n_tiles;
             uint32_t d_base = tm * n_tiles;
-            for (uint32_t ti = 0u; ti < n_tiles; ti += 8u) {
-                uint32_t cur = (ti + 8u <= n_tiles) ? 8u : (n_tiles - ti);
+            const uint32_t moe_tb = get_tile_size(cb_moe);
+            const uint32_t sh_tb = get_tile_size(cb_sh);
+            for (uint32_t ti = 0u; ti < n_tiles; ti += 16u) {
+                uint32_t cur = (ti + 16u <= n_tiles) ? 16u : (n_tiles - ti);
                 cb_reserve_back(cb_st, cur);
                 cb_reserve_back(cb_moe, cur);
                 cb_reserve_back(cb_sh, cur);
@@ -1071,8 +1160,8 @@ static inline void run_hc_reader() {
                     noc_semaphore_wait(recv_sem_ptr, 1u);
                 } else {
                     for (uint32_t j = 0u; j < cur; ++j) {
-                        noc_async_read_page(d_base + ti + j, s_moe, lm + (j << 11));
-                        noc_async_read_page(d_base + ti + j, s_sh, lsh + (j << 11));
+                        noc_async_read_page(d_base + ti + j, s_moe, lm + j * moe_tb);
+                        noc_async_read_page(d_base + ti + j, s_sh, lsh + j * sh_tb);
                         noc_async_read_page(s_base + ti + j, s_st, ls + (j << 11));
                     }
                     noc_async_read_barrier();
@@ -1081,8 +1170,8 @@ static inline void run_hc_reader() {
                             noc_semaphore_wait(sender_sem_ptr, n_dests);
                             noc_semaphore_set(sender_sem_ptr, 0u);
                             { const uint32_t _sf = *(sender_sem_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
-                            noc_async_write_multicast(lm, get_noc_multicast_addr(mx0, my0, mx1, my1, lm), cur << 11, n_dests);
-                            noc_async_write_multicast(lsh, get_noc_multicast_addr(mx0, my0, mx1, my1, lsh), cur << 11, n_dests);
+                            noc_async_write_multicast(lm, get_noc_multicast_addr(mx0, my0, mx1, my1, lm), cur * moe_tb, n_dests);
+                            noc_async_write_multicast(lsh, get_noc_multicast_addr(mx0, my0, mx1, my1, lsh), cur * sh_tb, n_dests);
                             noc_async_write_barrier();
                             noc_semaphore_set_multicast(valid_sem_addr, recv_sem_mcast, n_dests);
                             noc_async_writes_flushed();
