@@ -39,14 +39,16 @@ void kernel_main() {
     constexpr tt::CBIndex cb_jobs = tt::CBIndex::c_2;
     constexpr tt::CBIndex cb_route = tt::CBIndex::c_3;
     constexpr tt::CBIndex cb_rm = tt::CBIndex::c_4;
+    constexpr tt::CBIndex cb_x_in = tt::CBIndex::c_10;
     constexpr tt::CBIndex cb_bmeta = tt::CBIndex::c_5;
     constexpr tt::CBIndex cb_st0_done = tt::CBIndex::c_6;
     constexpr tt::CBIndex cb_xh = tt::CBIndex::c_7;
     constexpr tt::CBIndex cb_w0 = tt::CBIndex::c_8;
     constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
 
+    const uint32_t x_tb = get_tile_size(cb_x_in);
     const uint32_t o_tb = get_tile_size(cb_out);
-    const auto x_acc = TensorAccessor(x_args, x_addr, 2048u);
+    const auto x_acc = TensorAccessor(x_args, x_addr, x_tb);
     const auto a_acc = TensorAccessor(a_args, act_addr, o_tb);
 
     uint8_t hx[104];
@@ -73,14 +75,14 @@ void kernel_main() {
         uint32_t tm = my_hid + s * 104u;
         uint32_t page_base = tm << 6;
         for (uint32_t kp = 0u; kp < 8u; ++kp) {
-            cb_reserve_back(cb_rm, 8u);
-            uint32_t dst = get_write_ptr(cb_rm);
+            cb_reserve_back(cb_x_in, 8u);
+            uint32_t dst = get_write_ptr(cb_x_in);
             uint32_t p0 = page_base + (kp << 3);
             for (uint32_t lk = 0u; lk < 8u; ++lk) {
-                noc_async_read_page(p0 + lk, x_acc, dst + (lk << 11));
+                noc_async_read_page(p0 + lk, x_acc, dst + lk * x_tb);
             }
             noc_async_read_barrier();
-            cb_push_back(cb_rm, 8u);
+            cb_push_back(cb_x_in, 8u);
         }
     }
 
@@ -221,7 +223,9 @@ void kernel_main() {
 
     uint32_t out_ji = 0u;
     uint32_t out_m = 0u;
+    uint32_t out_issued = 0u;
     uint32_t out_done = 0u;
+    bool out_in_flight = false;
 
     while (!(w_ji == lim_g && w_got == w_asked && p_stopped && out_done == p_total)) {
         bool rd_rdy = noc_cmd_buf_ready(noc_index, read_cmd_buf);
@@ -256,20 +260,24 @@ void kernel_main() {
             }
         }
 
-        if (out_done < p_total && cb_pages_available_at_front(cb_out, 2u)) {
+        if (out_in_flight && ncrisc_noc_nonposted_writes_flushed(noc_index)) {
+            cb_pop_front(cb_out, 2u);
+            out_in_flight = false;
+            ++out_done;
+        }
+        if (!out_in_flight && out_issued < p_total && cb_pages_available_at_front(cb_out, 2u)) {
             uint32_t bi = my_jobs[out_ji].b_start + out_m;
             uint32_t from = get_read_ptr(cb_out);
             uint32_t page_base = (bi << 4) + (bank_id << 1);
             noc_async_write_one_packet(from, a_acc.get_noc_addr(page_base), o_tb, noc_index, 3u);
             noc_async_write_one_packet(from + o_tb, a_acc.get_noc_addr(page_base + 1u), o_tb, noc_index, 3u);
-            noc_async_writes_flushed();
-            cb_pop_front(cb_out, 2u);
+            out_in_flight = true;
+            ++out_issued;
             ++out_m;
             if (out_m == my_jobs[out_ji].b_cnt) {
                 out_m = 0u;
                 ++out_ji;
             }
-            ++out_done;
         }
 
         if (!p_stopped) {

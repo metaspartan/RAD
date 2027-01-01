@@ -79,7 +79,8 @@ static inline void mnw_reduce_inv(
 void kernel_main() {
     constexpr uint32_t MODE = get_compile_time_arg_val(0);
     constexpr uint32_t N_PARTS = get_compile_time_arg_val(1);
-    constexpr auto s_xo_args = TensorAccessorArgs<2>();
+    constexpr uint32_t Y_TILE_BYTES = get_compile_time_arg_val(2);
+    constexpr auto s_xo_args = TensorAccessorArgs<3>();
     constexpr auto s_yo_args = TensorAccessorArgs<s_xo_args.next_compile_time_args_offset()>();
     constexpr auto s_tap_args = TensorAccessorArgs<s_yo_args.next_compile_time_args_offset()>();
 
@@ -107,7 +108,7 @@ void kernel_main() {
     }
 
     const auto s_xo = TensorAccessor(s_xo_args, xo_addr);
-    const auto s_yo = TensorAccessor(s_yo_args, yo_addr);
+    const auto s_yo = TensorAccessor(s_yo_args, yo_addr, Y_TILE_BYTES);
     const auto s_tap = TensorAccessor(s_tap_args, tap_addr);
 
     constexpr tt::CBIndex cb_xout = tt::CBIndex::c_16;
@@ -155,7 +156,7 @@ void kernel_main() {
             cb_wait_front(cb_yout, n_local);
             uint32_t l_yo = get_read_ptr(cb_yout);
             for (uint32_t j = 0u; j < n_local; ++j) {
-                noc_async_write_page(base + j, s_yo, l_yo + (j << 11));
+                noc_async_write_page(base + j, s_yo, l_yo + j * Y_TILE_BYTES);
             }
             noc_async_writes_flushed();
             cb_pop_front(cb_yout, n_local);
@@ -165,7 +166,7 @@ void kernel_main() {
                 cb_wait_front(cb_yout, cur);
                 uint32_t l_yo = get_read_ptr(cb_yout);
                 for (uint32_t j = 0u; j < cur; ++j) {
-                    noc_async_write_page(base + t0 + j, s_yo, l_yo + (j << 11));
+                    noc_async_write_page(base + t0 + j, s_yo, l_yo + j * Y_TILE_BYTES);
                 }
                 noc_async_writes_flushed();
                 cb_pop_front(cb_yout, cur);

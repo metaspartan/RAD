@@ -825,7 +825,7 @@ struct Qwen4Engine {
     std::array<std::vector<uint16_t>, 4> ple_stage_small_ring;
     uint32_t ple_stage_small_idx = 0u;
     std::array<int, 4> ple_stage_small_dirty_rows{};
-    std::array<std::vector<uint16_t>, 4> ple_stage_pf_ring;
+    std::array<std::vector<uint32_t>, 4> ple_stage_pf_ring;
     std::array<bool, 4> ple_stage_pf_in_flight{};
     uint32_t ple_stage_pf_idx = 0u;
     std::shared_ptr<distributed::MeshBuffer> zero_hc_buf;
@@ -2541,10 +2541,16 @@ struct Qwen4Engine {
         if (const char* v2e = std::getenv("RAD_TT_HC_GATED_V2"); v2e && v2e[0] == '1') {
             use_v2 = true;
         }
+        bool use_pf_fast = !use_v2;
+        if (use_pf_fast) {
+            if (const char* fe = std::getenv("RAD_TT_HC_PF_FAST"); fe && fe[0] == '0') {
+                use_pf_fast = false;
+            }
+        }
         auto calc_l1_bytes = [&](uint32_t early_val, uint32_t n_places) -> uint32_t {
             uint32_t total = 0u;
             if (adds) total += early_val * take_cnt * kPages * 16u;
-            if (reads) total += wide * 4096u;
+            if (reads) total += (use_pf_fast ? 2u : 1u) * wide * 4096u;
             if (reads) total += 2u * kPages * 16u;
             if (reads) total += 2u * kRank * Q4_TILE_BF16;
             if (stores && reads) total += kLate * 64u;
@@ -2570,7 +2576,7 @@ struct Qwen4Engine {
             if (reads) total += kStreams * kRank * n_places * up_tb;
             if (reads) total += kStreams * n_places * Q4_TILE_BF16;
             total += kLate * kStreams * n_places * Q4_TILE_BF16;
-            if (reads) total += kStreams * n_places * Q4_TILE_BF16;
+            if (reads) total += (use_pf_fast ? 2u : 1u) * kStreams * n_places * Q4_TILE_BF16;
             if (reads) total += 2u * n_places * x_tb;
             return total;
         };
@@ -2612,7 +2618,7 @@ struct Qwen4Engine {
         };
 
         if (adds) add_checked_cb(all_cores, tt::CBIndex::c_2, early * take_cnt * kPages, 16u, take_cnt * kPages, tt::DataFormat::Float32);
-        if (reads) add_checked_cb(all_cores, tt::CBIndex::c_7, wide, 4096u, wide, tt::DataFormat::Float32);
+        if (reads) add_checked_cb(all_cores, tt::CBIndex::c_7, (use_pf_fast ? 2u : 1u) * wide, 4096u, wide, tt::DataFormat::Float32);
         if (reads) add_checked_cb(all_cores, tt::CBIndex::c_8, 2u * kPages, 16u, kPages, tt::DataFormat::Float32);
         if (reads) add_checked_cb(all_cores, tt::CBIndex::c_9, 2u * kRank, Q4_TILE_BF16, kRank, tt::DataFormat::Float16_b);
         if (stores && reads) add_checked_cb(all_cores, tt::CBIndex::c_10, kLate, 64u, 1u, tt::DataFormat::UInt32);
@@ -2650,7 +2656,7 @@ struct Qwen4Engine {
             if (reads) add_checked_cb(gcrs, tt::CBIndex::c_6, kStreams * n, Q4_TILE_BF16, kStreams * n, tt::DataFormat::Float16_b);
             if (reads && use_v2) add_checked_cb(gcrs, tt::CBIndex::c_13, kStreams * n, Q4_TILE_BF16, kStreams * n, tt::DataFormat::Float16_b);
             add_checked_cb(gcrs, tt::CBIndex::c_16, kLate * kStreams * n, Q4_TILE_BF16, kStreams * n, tt::DataFormat::Float16_b);
-            if (reads) add_checked_cb(gcrs, tt::CBIndex::c_17, kStreams * n, Q4_TILE_BF16, kStreams * n, tt::DataFormat::Float16_b);
+            if (reads) add_checked_cb(gcrs, tt::CBIndex::c_17, (use_pf_fast ? 2u : 1u) * kStreams * n, Q4_TILE_BF16, kStreams * n, tt::DataFormat::Float16_b);
             if (reads) add_checked_cb(gcrs, tt::CBIndex::c_22, 2u * n, x_tb, n, x_df);
         }
 
@@ -2711,14 +2717,6 @@ struct Qwen4Engine {
         std::vector<UnpackToDestMode> utdm(64u, UnpackToDestMode::Default);
         if (reads && !use_v2) {
             utdm[26] = UnpackToDestMode::UnpackToDestFp32;
-        }
-        bool use_pf_fast = true;
-        if (!use_v2) {
-            if (const char* fe = std::getenv("RAD_TT_HC_PF_FAST"); fe && fe[0] == '0') {
-                use_pf_fast = false;
-            }
-        } else {
-            use_pf_fast = false;
         }
         const char* cp_path = use_v2
             ? "bh_qwen4/ops/compute_hc_gated_pf_v2.cpp"
@@ -5215,10 +5213,13 @@ struct Qwen4Engine {
         }
         CoreRangeSet all_cores = q4_crs_from_vec(cores);
         Program prog = CreateProgram(*dev);
+        bool a_bfp8 = (a->page_size() == Q4_TILE_BFP8);
+        uint32_t a_tb = a_bfp8 ? Q4_TILE_BFP8 : Q4_TILE_BF16;
+        tt::DataFormat a_df = a_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
         bool out_bfp8 = (act_out->page_size() == Q4_TILE_BFP8);
         uint32_t out_tb = out_bfp8 ? Q4_TILE_BFP8 : Q4_TILE_BF16;
         tt::DataFormat out_df = out_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
-        q4_add_cb(prog, all_cores, tt::CBIndex::c_0, 2u * block_k * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, all_cores, tt::CBIndex::c_0, 2u * block_k * a_tb, a_tb, a_df);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_1, kt * 4u * Q4_TILE_BFP4, Q4_TILE_BFP4, tt::DataFormat::Bfp4_b);
         q4_add_cb(prog, all_cores, tt::CBIndex::c_16, 4u * out_tb, out_tb, out_df);
         uint32_t sender_sem = CreateSemaphore(prog, all_cores, 0u);
@@ -8930,6 +8931,9 @@ struct Qwen4Engine {
                 if (hid + 104u < mt) h2_cores.push_back(c); else h1_cores.push_back(c);
             }
         }
+        bool x_bfp8 = (x->page_size() == Q4_TILE_BFP8);
+        uint32_t x_tb = x_bfp8 ? Q4_TILE_BFP8 : Q4_TILE_BF16;
+        tt::DataFormat x_df = x_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
         bool act_bfp8 = (act_out->page_size() == Q4_TILE_BFP8);
         uint32_t act_tb = act_bfp8 ? Q4_TILE_BFP8 : Q4_TILE_BF16;
         tt::DataFormat act_df = act_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
@@ -8942,6 +8946,7 @@ struct Qwen4Engine {
         uint32_t route_grp_aln = (BH_ROUTE_GRP_BYTES + 63u) & ~63u;
         q4_add_cb(prog, crs, tt::CBIndex::c_3, route_grp_aln, route_grp_aln, tt::DataFormat::UInt32);
         q4_add_cb(prog, crs, tt::CBIndex::c_4, 16u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, crs, tt::CBIndex::c_10, 16u * x_tb, x_tb, x_df);
         q4_add_cb(prog, crs, tt::CBIndex::c_5, 512u, 512u, tt::DataFormat::UInt32);
         q4_add_cb(prog, crs, tt::CBIndex::c_6, 64u, 64u, tt::DataFormat::UInt32);
         if (!h1_cores.empty()) {
@@ -9255,6 +9260,9 @@ struct Qwen4Engine {
                 if (hid + 104u < mt) h2_cores.push_back(c); else h1_cores.push_back(c);
             }
         }
+        bool x_bfp8 = (x->page_size() == Q4_TILE_BFP8);
+        uint32_t x_tb = x_bfp8 ? Q4_TILE_BFP8 : Q4_TILE_BF16;
+        tt::DataFormat x_df = x_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
         bool act_bfp8 = (act_out->page_size() == Q4_TILE_BFP8);
         uint32_t act_tb = act_bfp8 ? Q4_TILE_BFP8 : Q4_TILE_BF16;
         tt::DataFormat act_df = act_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
@@ -9267,6 +9275,7 @@ struct Qwen4Engine {
         uint32_t route_grp_aln = (BH_ROUTE_GRP_BYTES + 63u) & ~63u;
         q4_add_cb(prog, crs, tt::CBIndex::c_3, route_grp_aln, route_grp_aln, tt::DataFormat::UInt32);
         q4_add_cb(prog, crs, tt::CBIndex::c_4, 16u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, crs, tt::CBIndex::c_10, 16u * x_tb, x_tb, x_df);
         q4_add_cb(prog, crs, tt::CBIndex::c_5, 512u, 512u, tt::DataFormat::UInt32);
         q4_add_cb(prog, crs, tt::CBIndex::c_6, 64u, 64u, tt::DataFormat::UInt32);
         q4_add_cb(prog, crs, tt::CBIndex::c_7, ((mt > 104u) ? 128u : 64u) * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
@@ -9540,6 +9549,9 @@ struct Qwen4Engine {
                 if (b == 0u) s_cores.push_back(c); else r_cores.push_back(c);
             }
         }
+        bool x_bfp8 = (x->page_size() == Q4_TILE_BFP8);
+        uint32_t x_tb = x_bfp8 ? Q4_TILE_BFP8 : Q4_TILE_BF16;
+        tt::DataFormat x_df = x_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
         bool act_bfp8 = (act_out->page_size() == Q4_TILE_BFP8);
         uint32_t act_tb = act_bfp8 ? Q4_TILE_BFP8 : Q4_TILE_BF16;
         tt::DataFormat act_df = act_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
@@ -9552,6 +9564,7 @@ struct Qwen4Engine {
         uint32_t route_grp_aln = (BH_ROUTE_GRP_BYTES + 63u) & ~63u;
         q4_add_cb(prog, crs, tt::CBIndex::c_3, route_grp_aln, route_grp_aln, tt::DataFormat::UInt32);
         q4_add_cb(prog, crs, tt::CBIndex::c_4, 16u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
+        q4_add_cb(prog, crs, tt::CBIndex::c_10, 16u * x_tb, x_tb, x_df);
         q4_add_cb(prog, crs, tt::CBIndex::c_5, 512u, 512u, tt::DataFormat::UInt32);
         q4_add_cb(prog, crs, tt::CBIndex::c_6, 64u, 64u, tt::DataFormat::UInt32);
         q4_add_cb(prog, crs, tt::CBIndex::c_7, 128u * Q4_TILE_BF16, Q4_TILE_BF16, tt::DataFormat::Float16_b);
@@ -10880,9 +10893,9 @@ struct Qwen4Engine {
         TensorAccessorArgs(*attn_out).append_to(kp_wct);
 
         auto mk_rd = CreateKernel(prog, q4_kpath(use_gdn_pf_v2 ? "bh_qwen4/ops/reader_gdn_chunk_pf_make_v2.cpp" : "bh_qwen4/ops/reader_gdn_chunk_pf_make.cpp"), mk_crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = mk_rct, .opt_level = KernelBuildOptLevel::Os});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = mk_rct, .opt_level = use_gdn_pf_v2 ? KernelBuildOptLevel::O3 : KernelBuildOptLevel::Os});
         auto mk_wr = CreateKernel(prog, q4_kpath(use_gdn_pf_v2 ? "bh_qwen4/ops/writer_gdn_chunk_pf_make_v2.cpp" : "bh_qwen4/ops/writer_gdn_chunk_pf_make.cpp"), mk_crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = mk_wct, .opt_level = KernelBuildOptLevel::Os});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = mk_wct, .opt_level = use_gdn_pf_v2 ? KernelBuildOptLevel::O3 : KernelBuildOptLevel::Os});
         std::vector<UnpackToDestMode> mk_utdm(64u, UnpackToDestMode::Default);
         mk_utdm[18] = UnpackToDestMode::UnpackToDestFp32;
         auto mk_cp = CreateKernel(prog,
@@ -10896,9 +10909,9 @@ struct Qwen4Engine {
             });
 
         auto kp_rd = CreateKernel(prog, q4_kpath(use_gdn_pf_v2 ? "bh_qwen4/ops/reader_gdn_chunk_pf_keep_v2.cpp" : "bh_qwen4/ops/reader_gdn_chunk_pf_keep.cpp"), kp_crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = kp_rct, .opt_level = KernelBuildOptLevel::Os});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = kp_rct, .opt_level = use_gdn_pf_v2 ? KernelBuildOptLevel::O3 : KernelBuildOptLevel::Os});
         auto kp_wr = CreateKernel(prog, q4_kpath(use_gdn_pf_v2 ? "bh_qwen4/ops/writer_gdn_chunk_pf_keep_v2.cpp" : "bh_qwen4/ops/writer_gdn_chunk_pf_keep.cpp"), kp_crs,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = kp_wct, .opt_level = KernelBuildOptLevel::Os});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .compile_args = kp_wct, .opt_level = use_gdn_pf_v2 ? KernelBuildOptLevel::O3 : KernelBuildOptLevel::Os});
         auto kp_cp = CreateKernel(prog,
             q4_kpath(use_gdn_pf_v2 ? "bh_qwen4/ops/compute_gdn_chunk_pf_keep_v2.cpp" : (use_gdn_pf_fast ? "bh_qwen4/ops/compute_gdn_chunk_pf_keep_fast.cpp" : "bh_qwen4/ops/compute_gdn_chunk_pf_keep.cpp")),
             kp_crs,
@@ -15299,6 +15312,14 @@ struct Qwen4Engine {
                 out.push_back(wl_dense(attn_out_b, lw.gqa_wo, delta_b, mt, 0u, allow_tall32_dec ? m_tokens_rt : 33u, (use_hc_gated_dec_l1 || use_hc_gated_dec) ? 0u : 1u));
             }
 
+            const bool use_bfp8_moe_in = (use_hc_gated_pf && cur_pf_buf != nullptr && mt >= 2u && mt <= 128u && et == 64u && n_ff_exp_tiles() == 16u && grid_size.x >= 11u && grid_size.y >= 10u && (!lw.has_sh_gated || (lw.has_sh_gu && grid_size.y >= BH_N_BANKS)));
+            bool use_bfp8_moe_in_ok = use_bfp8_moe_in;
+            if (use_bfp8_moe_in_ok) {
+                if (const char* mv2 = std::getenv("RAD_TT_MOE_V2"); mv2 && mv2[0] == '1') use_bfp8_moe_in_ok = false;
+                if (const char* duenv = std::getenv("RAD_TT_MOE_DUAL"); duenv && duenv[0] == '0') use_bfp8_moe_in_ok = false;
+                if (const char* denv = std::getenv("RAD_TT_DIST_X"); denv && denv[0] == '0') use_bfp8_moe_in_ok = false;
+            }
+            const auto& cur_moe_b = use_bfp8_moe_in_ok ? cur_pf_buf : cur_b;
             if (use_hc_gated) {
                 if (lw.has_ple) {
                     if (use_hc_gated_dec_l1) {
@@ -15363,7 +15384,7 @@ struct Qwen4Engine {
                             nullptr, nullptr, nullptr,
                             nullptr, nullptr, nullptr, 0u,
                             &lw.hc_ffn_down, &lw.hc_ffn_up, lw.hc_ffn_norm.buf,
-                            take_ffn, cur_b,
+                            take_ffn, cur_moe_b,
                             mt, 0u, 0u, false, true, true, false));
                     }
                 } else {
@@ -15390,7 +15411,7 @@ struct Qwen4Engine {
                             delta_b, nullptr, nullptr,
                             take_attn, nullptr, nullptr, 0u,
                             &lw.hc_ffn_down, &lw.hc_ffn_up, lw.hc_ffn_norm.buf,
-                            take_ffn, cur_b,
+                            take_ffn, cur_moe_b,
                             mt, 1u, 1u, false, true, true, false));
                     }
                 }
@@ -15468,7 +15489,7 @@ struct Qwen4Engine {
                 bool sh_fused_in_moe = false;
                 bool sh_folded_into_moe = false;
                 if (mt > 1u) {
-                    out.push_back(wl_dense(cur_b, lw.router, rl_b, mt));
+                    out.push_back(wl_dense(cur_moe_b, lw.router, rl_b, mt));
                     out.push_back(wl_router_top8(mt, 0u, r_nt));
                     out.push_back(wl_router_pack(mt, moe_sh, 0u));
                     bool use_dist_x = (mt <= 182u && et == 64u && grid_size.x >= 11u && grid_size.y >= 10u);
@@ -15504,7 +15525,7 @@ struct Qwen4Engine {
                         sh_fused_in_moe = can_fuse_sh_v2;
                         sh_folded_into_moe = can_fuse_sh_v2;
                     } else if (use_moe_dual) {
-                        out.push_back(wl_moe_gu_dual(cur_b, lw, moe_act_b, mt));
+                        out.push_back(wl_moe_gu_dual(cur_moe_b, lw, moe_act_b, mt));
                         out.push_back(wl_moe_dn_dual(lw, moe_act_b, moe_out_b, mt));
                     } else if (use_moe_turbo) {
                         bool can_fuse_sh_pf = lw.has_sh_gated && lw.has_sh_gu && lw.sh_gu_buf != nullptr && lw.sh_gu_kt == 64u &&
@@ -15600,7 +15621,7 @@ struct Qwen4Engine {
                         out.push_back(wl_sh_gu_bank(cur_b, lw, sh_act_b));
                         out.push_back(wl_dense(sh_act_b, lw.sh_down, sh_out_b, mt));
                     } else if (mt > 1u && lw.has_sh_gu && grid_size.y >= BH_N_BANKS) {
-                        out.push_back(wl_sh_gu_pf(cur_b, lw, sh_act_b, mt));
+                        out.push_back(wl_sh_gu_pf(cur_moe_b, lw, sh_act_b, mt));
                         out.push_back(wl_dense(sh_act_b, lw.sh_down, sh_out_b, mt));
                     } else {
                         out.push_back(wl_dense(cur_b, lw.sh_gate, sh_gate_buf, mt));
@@ -15952,9 +15973,7 @@ struct Qwen4Engine {
         auto it = prefill_cache.find(key);
         if (it != prefill_cache.end()) {
             it->second.last_use = ++trace_clock;
-            const bool lazy_trace_ok = (seq_id == 0)
-                ? (mt <= Q4_PREFILL_CHUNK_MT)
-                : (mt < 32u);
+            const bool lazy_trace_ok = (mt < 32u);
             if (!it->second.has_trace && !it->second.trace_failed && lazy_trace_ok) {
                 const char* pte = std::getenv("RAD_TT_PREFILL_TRACE");
                 const bool disable_pf_trace = (pte && pte[0] == '0');
@@ -16020,7 +16039,7 @@ struct Qwen4Engine {
         const char* pf_tenv = std::getenv("RAD_TT_PREFILL_TRACE");
         const bool pf_trace_off = (pf_tenv && pf_tenv[0] == '0');
         const bool pf_trace_force = (pf_tenv && pf_tenv[0] == '1');
-        const bool allow_pf_trace = !pf_trace_off && (((seq_id == 0) && (mt == 1u)) || pf_trace_force);
+        const bool allow_pf_trace = !pf_trace_off && ((mt <= 8u) || pf_trace_force);
         if (allow_pf_trace) {
             evict_traces_if_full(prefill_cache);
             try {
@@ -16207,13 +16226,88 @@ struct Qwen4Engine {
             ple_stage_pf_in_flight.fill(false);
         }
         auto& stage = ple_stage_pf_ring[slot];
-        size_t total = static_cast<size_t>(Q4_PREFILL_CHUNK_MT) * static_cast<size_t>(et) * 1024u;
-        if (stage.size() != total) stage.assign(total, 0u);
+        const bool pf_bfp8 = (ple_emb_buf->page_size() == Q4_TILE_BFP8);
+        const size_t tile_bytes = pf_bfp8 ? static_cast<size_t>(Q4_TILE_BFP8) : static_cast<size_t>(Q4_TILE_BF16);
+        const size_t total_words = (static_cast<size_t>(Q4_PREFILL_CHUNK_MT) * static_cast<size_t>(et) * tile_bytes) / 4u;
+        if (stage.size() != total_words) stage.assign(total_words, 0u);
         int rows = std::min(n_tok, static_cast<int>(Q4_PREFILL_CHUNK_MT * 32u));
         uint32_t mt_rows = static_cast<uint32_t>((rows + 31) / 32);
-        auto tilize_tm_range = [&](uint32_t tm_beg, uint32_t tm_end) {
+        auto pack_bfp8_tm_range = [&](uint32_t tm_beg, uint32_t tm_end) {
+            uint8_t* raw = reinterpret_cast<uint8_t*>(stage.data());
             for (uint32_t tm = tm_beg; tm < tm_end; ++tm) {
-                uint16_t* dst_tm = stage.data() + static_cast<size_t>(tm) * et * 1024u;
+                uint8_t* dst_tm = raw + static_cast<size_t>(tm) * et * Q4_TILE_BFP8;
+                int gr0 = static_cast<int>(tm * 32u);
+                int r_lim = std::min(32, rows - gr0);
+                for (uint32_t tc = 0u; tc < et; ++tc) {
+                    uint8_t* tile = dst_tm + static_cast<size_t>(tc) * Q4_TILE_BFP8;
+                    uint8_t* exp_p = tile;
+                    uint8_t* man_p = tile + 64u;
+                    const int col0 = static_cast<int>(tc * 32u);
+                    for (uint32_t f = 0u; f < 4u; ++f) {
+                        const int r_base = static_cast<int>((f >> 1) * 16u);
+                        const int c_base = col0 + static_cast<int>((f & 1u) * 16u);
+                        const bool full_c = (c_base + 16 <= n_embd);
+                        for (uint32_t fr = 0u; fr < 16u; ++fr) {
+                            const int r = r_base + static_cast<int>(fr);
+                            uint8_t* mp = man_p + (f << 8) + (fr << 4);
+                            if (r >= r_lim) {
+                                exp_p[(f << 4) + fr] = 0u;
+                                std::memset(mp, 0, 16u);
+                                continue;
+                            }
+                            const uint16_t* row = ple_emb_bf16 + static_cast<size_t>(gr0 + r) * static_cast<size_t>(n_embd) + c_base;
+                            uint16_t vals[16];
+                            uint32_t max_e = 0u;
+                            if (full_c) {
+                                for (uint32_t c = 0u; c < 16u; ++c) {
+                                    uint16_t v = row[c];
+                                    vals[c] = v;
+                                    uint32_t e = (v >> 7) & 0xFFu;
+                                    if (e > max_e && e < 255u) max_e = e;
+                                }
+                            } else {
+                                for (uint32_t c = 0u; c < 16u; ++c) {
+                                    uint16_t v = (c_base + static_cast<int>(c) < n_embd) ? row[c] : 0u;
+                                    vals[c] = v;
+                                    uint32_t e = (v >> 7) & 0xFFu;
+                                    if (e > max_e && e < 255u) max_e = e;
+                                }
+                            }
+                            exp_p[(f << 4) + fr] = static_cast<uint8_t>(max_e);
+                            if (max_e == 0u) {
+                                std::memset(mp, 0, 16u);
+                            } else {
+                                for (uint32_t c = 0u; c < 16u; ++c) {
+                                    uint32_t v = vals[c];
+                                    uint32_t e = (v >> 7) & 0xFFu;
+                                    if (e == 0u || e == 255u) {
+                                        mp[c] = 0u;
+                                    } else {
+                                        uint32_t sh = max_e - e;
+                                        if (sh >= 7u) {
+                                            mp[c] = 0u;
+                                        } else {
+                                            uint32_t m8 = 0x80u | (v & 0x7Fu);
+                                            uint32_t mag = (m8 + (1u << sh)) >> (sh + 1u);
+                                            if (mag > 0x7Fu) mag = 0x7Fu;
+                                            mp[c] = static_cast<uint8_t>((mag == 0u) ? 0u : (((v >> 8) & 0x80u) | mag));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        auto tilize_tm_range = [&](uint32_t tm_beg, uint32_t tm_end) {
+            if (pf_bfp8) {
+                pack_bfp8_tm_range(tm_beg, tm_end);
+                return;
+            }
+            uint16_t* dst16 = reinterpret_cast<uint16_t*>(stage.data());
+            for (uint32_t tm = tm_beg; tm < tm_end; ++tm) {
+                uint16_t* dst_tm = dst16 + static_cast<size_t>(tm) * et * 1024u;
                 int gr0 = static_cast<int>(tm * 32u);
                 int r_lim = std::min(32, rows - gr0);
                 for (int r = 0; r < r_lim; ++r) {
@@ -17504,7 +17598,7 @@ int rad_tt_qwen4_finalize(
         eng->batch_tap_buf = mk(static_cast<uint64_t>(ntaps) * et * Q4_TILE_BF16, Q4_TILE_BF16);
         q4_zero_buf(cq, eng->batch_tap_buf, true);
     }
-    eng->ple_emb_buf = mk(static_cast<uint64_t>(cm) * et * Q4_TILE_BF16, Q4_TILE_BF16);
+    eng->ple_emb_buf = mk(static_cast<uint64_t>(cm) * et * Q4_TILE_BFP8, Q4_TILE_BFP8);
     eng->ple_emb_1t_buf = mk(static_cast<uint64_t>(et) * Q4_TILE_BF16, Q4_TILE_BF16);
     eng->ple_emb_small_buf = mk(4ULL * static_cast<uint64_t>(et) * Q4_TILE_BF16, Q4_TILE_BF16);
     eng->zero_hc_buf = mk(static_cast<uint64_t>(cm) * hct * Q4_TILE_BF16, Q4_TILE_BF16);
@@ -17693,8 +17787,8 @@ int rad_tt_qwen4_finalize(
         eng->ds_act_buf = mk_ds(d_ff_tiles);
         eng->ds_ffn_buf = mk_ds(et);
         eng->ds_out_norm_buf = mk_ds(et);
-        eng->ds_h_proj_buf = mk(rank_tiles * Q4_TILE_BF16, Q4_TILE_BF16);
-        eng->ds_tap_tile_buf = mk(et * Q4_TILE_BF16, Q4_TILE_BF16);
+        eng->ds_h_proj_buf = mk_ds(rank_tiles);
+        eng->ds_tap_tile_buf = mk_ds(et);
         if (ds_added_l1 > 0u) {
             rad_tt_shared_add_l1_bytes(ds_added_l1);
         }
@@ -17857,9 +17951,9 @@ int rad_tt_qwen4_finalize(
         }
     }
     if (has_any_ple && eng->ple_emb_buf) {
-        size_t pf_ple_elems = static_cast<size_t>(Q4_PREFILL_CHUNK_MT) * static_cast<size_t>(eng->embd_tiles()) * 1024u;
+        size_t pf_ple_words = (static_cast<size_t>(Q4_PREFILL_CHUNK_MT) * static_cast<size_t>(eng->embd_tiles()) * Q4_TILE_BFP8) / 4u;
         for (auto& st : eng->ple_stage_pf_ring) {
-            st.assign(pf_ple_elems, 0u);
+            st.assign(pf_ple_words, 0u);
         }
         eng->ple_stage_pf_in_flight.fill(false);
     }
@@ -18017,9 +18111,11 @@ int rad_tt_qwen4_prefill(
             }
             eng->write_ctrl(hdr, false);
         }
+        auto t_ple0 = std::chrono::steady_clock::now();
         if (ple_emb_bf16) {
             eng->write_ple(ple_emb_bf16 + static_cast<size_t>(done) * eng->n_embd, cur_n, mt);
         }
+        double ple_ms = prof_on ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ple0).count() : 0.0;
 
         bool already_ran = false;
         auto t_pf0 = std::chrono::steady_clock::now();
@@ -18039,8 +18135,8 @@ int rad_tt_qwen4_prefill(
         }
         if (prof_on) {
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
-            std::fprintf(stderr, "PROF prefill cur_n=%d mt=%u mb=%u pos0=%d trace=%d already=%d inline_lm=%d ms=%.2f\n",
-                cur_n, mt, m_bucket, cur_pos0, (int)pack.has_trace, (int)already_ran, (int)inline_lm, ms);
+            std::fprintf(stderr, "PROF prefill cur_n=%d mt=%u mb=%u pos0=%d trace=%d already=%d inline_lm=%d ple_ms=%.2f ms=%.2f\n",
+                cur_n, mt, m_bucket, cur_pos0, (int)pack.has_trace, (int)already_ran, (int)inline_lm, ple_ms, ms);
             static int pf_dumped = 0;
             if (!already_ran && mt >= 32u && pf_dumped == 0) {
                 pf_dumped = 1;
@@ -19777,7 +19873,7 @@ static int q4_dstreamer_draft_tree_locked(
             leaf_idx = i;
         }
     }
-    float ext_lp_thresh = -0.25f;
+    float ext_lp_thresh = -0.10f;
     if (const char* tenv = std::getenv("RAD_TT_DS_EXT_LP"); tenv && tenv[0] != '\0') {
         ext_lp_thresh = std::strtof(tenv, nullptr);
     }

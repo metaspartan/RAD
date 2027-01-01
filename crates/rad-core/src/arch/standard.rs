@@ -1664,11 +1664,7 @@ impl StandardLlm {
             } else if total_b >= 60 * 1024 * 1024 * 1024 {
                 default_batch = 4096;
             } else if total_b >= 28 * 1024 * 1024 * 1024 {
-                default_batch = if cfg.n_expert == 0 && cfg.n_embd >= 4096 && total_b <= (36usize << 30) {
-                    2048
-                } else {
-                    4096
-                };
+                default_batch = 4096;
             } else if total_b >= 20 * 1024 * 1024 * 1024 {
                 default_batch = 1024;
             } else if free_b < 2 * 1024 * 1024 * 1024 {
@@ -3729,7 +3725,7 @@ impl StandardLlm {
                     }
                 } else if !attn_rot_done {
                     let attn_norm_flags = if attn_direct_fp8 {
-                        let skip_f32 = if li + 1 < self.layers.len() && capture_layers.is_none() && self.prefill_cap.is_none() { 8 } else { 0 };
+                        let skip_f32 = if li + 1 < self.layers.len() { 8 } else { 0 };
                         4 | skip_f32
                     } else {
                         attn_fuse_q8

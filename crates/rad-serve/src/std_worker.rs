@@ -3392,7 +3392,15 @@ pub(crate) fn run_standard_worker(
                     if is_tt {
                         suf_cap = suf_cap.min(15);
                     }
-                    let g_def = if is_gdn { 6 } else if use_dense_adapt { 8 } else { 24 };
+                    let g_def = if is_tt {
+                        if slot.spec_acc_ema >= 4.0f32 { 16 } else { 8 }
+                    } else if is_gdn {
+                        6
+                    } else if use_dense_adapt {
+                        8
+                    } else {
+                        24
+                    };
                     let mut graft_max = std::env::var("RAD_SINGLE_GRAFT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(g_def);
                     if is_tt {
                         let tt_gcap = if slot.spec_acc_ema >= 4.0f32 { 16 } else { 8 };

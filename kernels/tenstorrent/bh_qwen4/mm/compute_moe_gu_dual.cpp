@@ -181,6 +181,7 @@ void kernel_main() {
     constexpr tt::CBIndex cb_own_x = tt::CBIndex::c_1;
     constexpr tt::CBIndex cb_jobs = tt::CBIndex::c_2;
     constexpr tt::CBIndex cb_rm = tt::CBIndex::c_4;
+    constexpr tt::CBIndex cb_x_in = tt::CBIndex::c_10;
     constexpr tt::CBIndex cb_st0_done = tt::CBIndex::c_6;
     constexpr tt::CBIndex cb_xh = tt::CBIndex::c_7;
     constexpr tt::CBIndex cb_w0 = tt::CBIndex::c_8;
@@ -191,16 +192,16 @@ void kernel_main() {
     PACK((gu_sfpu::init()));
 
     if (n_tm > 0u) {
-        reconfig_data_format_srca(cb_rm);
+        reconfig_data_format_srca(cb_x_in);
         pack_reconfig_data_format(cb_xh);
-        pack_untilize_init<8u>(cb_rm, cb_xh);
+        pack_untilize_init<8u>(cb_x_in, cb_xh);
         uint32_t n_slices = n_tm << 3;
         for (uint32_t s = 0u; s < n_slices; ++s) {
-            cb_wait_front(cb_rm, 8u);
+            cb_wait_front(cb_x_in, 8u);
             cb_reserve_back(cb_xh, 8u);
-            pack_untilize_block<8u>(cb_rm, 1u, cb_xh);
+            pack_untilize_block<8u>(cb_x_in, 1u, cb_xh);
             cb_push_back(cb_xh, 8u);
-            cb_pop_front(cb_rm, 8u);
+            cb_pop_front(cb_x_in, 8u);
         }
         pack_untilize_uninit(cb_own_x);
         MATH((llk_math_reconfig_remap(false)));

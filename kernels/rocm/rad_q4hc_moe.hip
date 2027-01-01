@@ -2405,8 +2405,8 @@ int rad_llm_moe_gu_act_grouped_q4_0(hipStream_t s, const uint8_t* w_gate_exps, c
             static int sb_wm = -1;
             if (sb_wm < 0) {
                 const char* ev = getenv("RAD_MOE_SB_WMMA_MIN");
-                sb_wm = (ev && ev[0]) ? atoi(ev) : 5;
-                if (sb_wm < 2 || sb_wm > 5) sb_wm = 5;
+                sb_wm = (ev && ev[0]) ? atoi(ev) : 3;
+                if (sb_wm < 2 || sb_wm > 5) sb_wm = 3;
             }
             rad_llm_moe_gu_act_grouped_smallb256_q4_0_k<<<dim3((n_ff + 31) / 32, gy), dim3(256), 0, s>>>(
                 w_gate_exps, w_up_exps, reinterpret_cast<const q8_1_blk_qm*>(xq),
@@ -2448,8 +2448,8 @@ extern "C" int rad_llm_moe_gu_act_grouped_sh_q4_0(
     static int sb_wm_sh = -1;
     if (sb_wm_sh < 0) {
         const char* ev = getenv("RAD_MOE_SB_WMMA_MIN");
-        sb_wm_sh = (ev && ev[0]) ? atoi(ev) : 5;
-        if (sb_wm_sh < 2 || sb_wm_sh > 5) sb_wm_sh = 5;
+        sb_wm_sh = (ev && ev[0]) ? atoi(ev) : 3;
+        if (sb_wm_sh < 2 || sb_wm_sh > 5) sb_wm_sh = 3;
     }
     int gy = (n_exp < total_pairs) ? n_exp : total_pairs;
     rad_llm_moe_gu_act_grouped_smallb256_q4_0_k<<<dim3((n_ff + 31) / 32, gy + 1), dim3(256), 0, s>>>(

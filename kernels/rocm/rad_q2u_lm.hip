@@ -3524,7 +3524,7 @@ __global__ __launch_bounds__(512, 4) void hip_gdn_recur_chain_multi_roll_128_k(
     float aeps = fabsf(eps), sa = ssm_a[hv], dt_b = ssm_dt[hv];
     int use_sig = (eps < 0.0f) ? 1 : 0;
     size_t h_off = (size_t)hv * 16384u;
-    __shared__ float4 sm_q[MAX_T][32], sm_k[MAX_T][32];
+    __shared__ float4 sm_q[MAX_T][32], sm_k[MAX_T][32], sm_v[MAX_T][32];
     __shared__ float sm_y[MAX_T][128], sm_sc[MAX_T][3];
     float4 sr[8];
     if (state_f16) {
@@ -3548,6 +3548,7 @@ __global__ __launch_bounds__(512, 4) void hip_gdn_recur_chain_multi_roll_128_k(
                 float4 kv = reinterpret_cast<const float4*>(qt + (size_t)q_dim + (size_t)hk * 128u)[lane];
                 float inv_k = rsqrtf(s_warp_sum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + aeps);
                 sm_k[sg][lane] = make_float4(kv.x * inv_k, kv.y * inv_k, kv.z * inv_k, kv.w * inv_k);
+                sm_v[sg][lane] = reinterpret_cast<const float4*>(qt + (size_t)(q_dim * 2) + (size_t)hv * 128u)[lane];
                 if (lane == 0) {
                     float a_in = pa_u[(size_t)t * n_v_heads + hv] + dt_b;
                     float sp = (a_in > 20.0f) ? a_in : __logf(1.0f + __expf(a_in));
@@ -3556,12 +3557,11 @@ __global__ __launch_bounds__(512, 4) void hip_gdn_recur_chain_multi_roll_128_k(
                 }
             }
             __syncthreads();
+#pragma unroll 1
             for (int j = 0; j < pblk; ++j) {
-                const float* qt = pqkv + (size_t)(p0 + j) * (size_t)conv_dim;
                 float4 kv = sm_k[j][lane]; float decay = sm_sc[j][0], bv = sm_sc[j][1];
-                const float4* vh4 = reinterpret_cast<const float4*>(qt + (size_t)(q_dim * 2) + (size_t)hv * 128u + row0);
                 {
-                    float4 vh0 = vh4[0];
+                    float4 vh0 = sm_v[j][sg * 2 + 0];
                     float d0, d1, d2, d3;
                     sr[0].x *= decay; sr[0].y *= decay; sr[0].z *= decay; sr[0].w *= decay;
                     d0 = fmaf(sr[0].x, kv.x, fmaf(sr[0].y, kv.y, fmaf(sr[0].z, kv.z, sr[0].w * kv.w)));
@@ -3583,7 +3583,7 @@ __global__ __launch_bounds__(512, 4) void hip_gdn_recur_chain_multi_roll_128_k(
                     sr[3].x = fmaf(kv.x, d3, sr[3].x); sr[3].y = fmaf(kv.y, d3, sr[3].y); sr[3].z = fmaf(kv.z, d3, sr[3].z); sr[3].w = fmaf(kv.w, d3, sr[3].w);
                 }
                 {
-                    float4 vh1 = vh4[1];
+                    float4 vh1 = sm_v[j][sg * 2 + 1];
                     float d0, d1, d2, d3;
                     sr[4].x *= decay; sr[4].y *= decay; sr[4].z *= decay; sr[4].w *= decay;
                     d0 = fmaf(sr[4].x, kv.x, fmaf(sr[4].y, kv.y, fmaf(sr[4].z, kv.z, sr[4].w * kv.w)));
@@ -3630,6 +3630,7 @@ __global__ __launch_bounds__(512, 4) void hip_gdn_recur_chain_multi_roll_128_k(
             float inv_k = rsqrtf(s_warp_sum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + aeps);
             float4 kn = make_float4(kv.x * inv_k, kv.y * inv_k, kv.z * inv_k, kv.w * inv_k);
             sm_k[sg][lane] = kn;
+            sm_v[sg][lane] = reinterpret_cast<const float4*>(qt + (size_t)(q_dim * 2) + (size_t)hv * 128u)[lane];
             float kq = s_warp_sum32(fmaf(qn.x, kn.x, fmaf(qn.y, kn.y, fmaf(qn.z, kn.z, qn.w * kn.w))));
             if (lane == 0) {
                 float a_in = alpha[(size_t)t * n_v_heads + hv] + dt_b;
@@ -3640,12 +3641,11 @@ __global__ __launch_bounds__(512, 4) void hip_gdn_recur_chain_multi_roll_128_k(
             }
         }
         __syncthreads();
+#pragma unroll 1
         for (int j = 0; j < tblk; ++j) {
-            const float* qt = qkv_conv + (size_t)(off + t0 + j) * (size_t)conv_dim;
             float4 qv = sm_q[j][lane], kv = sm_k[j][lane];
             float decay = sm_sc[j][0], bv = sm_sc[j][1], kq = sm_sc[j][2];
             bool need_up = (t0 + j + 1 < ku);
-            const float4* vh4 = reinterpret_cast<const float4*>(qt + (size_t)(q_dim * 2) + (size_t)hv * 128u + row0);
             auto step4 = [&](int r_i, float4 vy) {
                 sr[r_i].x *= decay; sr[r_i].y *= decay; sr[r_i].z *= decay; sr[r_i].w *= decay;
                 sr[r_i + 1].x *= decay; sr[r_i + 1].y *= decay; sr[r_i + 1].z *= decay; sr[r_i + 1].w *= decay;
@@ -3681,8 +3681,8 @@ __global__ __launch_bounds__(512, 4) void hip_gdn_recur_chain_multi_roll_128_k(
                     sr[r_i + 3].x = fmaf(kv.x, d3, sr[r_i + 3].x); sr[r_i + 3].y = fmaf(kv.y, d3, sr[r_i + 3].y); sr[r_i + 3].z = fmaf(kv.z, d3, sr[r_i + 3].z); sr[r_i + 3].w = fmaf(kv.w, d3, sr[r_i + 3].w);
                 }
             };
-            step4(0, vh4[0]);
-            step4(4, vh4[1]);
+            step4(0, sm_v[j][sg * 2 + 0]);
+            step4(4, sm_v[j][sg * 2 + 1]);
         }
         __syncthreads();
         if (sg < tblk) {

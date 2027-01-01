@@ -357,8 +357,13 @@ struct GatedComputeFast {
     uint32_t places;
     uint32_t tiles_of_row;
     uint32_t mine;
+    uint32_t gone;
 
-    __attribute__((noinline)) void write_step() {
+    inline uint32_t place_of(uint32_t t, uint32_t first) const {
+        return ((t & 1u) - (first & 1u)) * tiles_of_row;
+    }
+
+    __attribute__((noinline)) void write_step(uint32_t t) {
         if constexpr (ADDS) {
             cb_wait_front(CB_TAKE, TAKE_CNT * PAGES);
         }
@@ -401,9 +406,6 @@ struct GatedComputeFast {
         }
 
         cb_reserve_back(CB_NEW, tiles_of_row);
-        if constexpr (READS != 0u) {
-            cb_reserve_back(CB_SQUARES, 1u);
-        }
 
         if constexpr (BEGINS) {
             reconfig_data_format_srca(CB_Y);
@@ -421,7 +423,13 @@ struct GatedComputeFast {
                 }
                 tile_regs_release();
             }
+            cb_push_back(CB_NEW, tiles_of_row);
+            if constexpr (STORES != 0u && READS != 0u) {
+                cb_reserve_back(CB_FRESH, 1u);
+                cb_push_back(CB_FRESH, 1u);
+            }
             if constexpr (READS != 0u) {
+                cb_reserve_back(CB_SQUARES, 1u);
                 reconfig_data_format<SrcOrder::Regular>(CB_Y, CB_Y);
                 hc_mul_acc_init<BroadcastType::NONE>(CB_Y, CB_Y);
                 tile_regs_acquire();
@@ -434,8 +442,15 @@ struct GatedComputeFast {
                 pack_reconfig_data_format(CB_SQUARES);
                 pack_tile<true>(0u, CB_SQUARES, 0u);
                 tile_regs_release();
+                cb_push_back(CB_SQUARES, 1u);
             }
-        } else if constexpr (!ADDS) {
+            if constexpr (YS != 0u) {
+                cb_pop_front(CB_Y, YS * places);
+            }
+            return;
+        }
+
+        if constexpr (!ADDS) {
             reconfig_data_format_srca(CB_H);
             copy_init(CB_H);
             for (uint32_t c = 0u; c < places; ++c) {
@@ -453,22 +468,7 @@ struct GatedComputeFast {
                 }
                 tile_regs_release();
             }
-            if constexpr (READS != 0u) {
-                reconfig_data_format<SrcOrder::Regular>(CB_H, CB_H);
-                hc_mul_acc_init<BroadcastType::NONE>(CB_H, CB_H);
-                tile_regs_acquire();
-                for (uint32_t i = 0u; i < tiles_of_row; ++i) {
-                    hc_mul_acc<BroadcastType::NONE>(CB_H, CB_H, i, i, i & 3u);
-                }
-                MATH((hc_gather_squares_4()));
-                tile_regs_commit();
-                tile_regs_wait();
-                pack_reconfig_data_format(CB_SQUARES);
-                pack_tile<true>(0u, CB_SQUARES, 0u);
-                tile_regs_release();
-            }
         } else {
-            bool sq_acc = false;
             for (uint32_t c = 0u; c < places; ++c) {
                 cb_reserve_back(CB_ACC4, STREAMS);
                 reconfig_data_format<SrcOrder::Regular>(CB_Y, CB_TAKE);
@@ -500,63 +500,22 @@ struct GatedComputeFast {
                 const uint32_t base = c * STREAMS;
                 reconfig_data_format<SrcOrder::Regular>(CB_H, CB_ACC4);
                 add_init(CB_H, CB_ACC4);
-                if constexpr (READS != 0u) {
-                    tile_regs_acquire();
-                    add_tiles(CB_H, CB_ACC4, base + 0u, 0u, 0u);
-                    add_tiles(CB_H, CB_ACC4, base + 1u, 1u, 1u);
-                    MATH((hc_square_and_gather_2<false>()));
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_reconfig_data_format(CB_NEW);
-                    pack_tile<true>(0u, CB_NEW, base + 0u);
-                    pack_tile<true>(1u, CB_NEW, base + 1u);
-                    pack_reconfig_data_format(CB_SQUARES);
-                    if (sq_acc) {
-                        pack_reconfig_l1_acc(1);
-                    }
-                    pack_tile<true>(2u, CB_SQUARES, 0u);
-                    if (sq_acc) {
-                        pack_reconfig_l1_acc(0);
-                    }
-                    sq_acc = true;
-                    tile_regs_release();
-
-                    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWADD, BroadcastType::NONE, MATH_FIDELITY>(CB_H, CB_ACC4, 0)));
-                    tile_regs_acquire();
-                    add_tiles(CB_H, CB_ACC4, base + 2u, 2u, 0u);
-                    add_tiles(CB_H, CB_ACC4, base + 3u, 3u, 1u);
-                    MATH((hc_square_and_gather_2<true>()));
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_reconfig_data_format(CB_NEW);
-                    pack_tile<true>(0u, CB_NEW, base + 2u);
-                    pack_tile<true>(1u, CB_NEW, base + 3u);
-                    pack_reconfig_data_format(CB_SQUARES);
-                    pack_reconfig_l1_acc(1);
-                    pack_tile<true>(2u, CB_SQUARES, 0u);
-                    pack_reconfig_l1_acc(0);
-                    tile_regs_release();
-                } else {
-                    tile_regs_acquire();
-                    for (uint32_t s = 0u; s < STREAMS; ++s) {
-                        add_tiles(CB_H, CB_ACC4, base + s, s, s);
-                    }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_reconfig_data_format(CB_NEW);
-                    for (uint32_t s = 0u; s < STREAMS; ++s) {
-                        pack_tile<true>(s, CB_NEW, base + s);
-                    }
-                    tile_regs_release();
+                tile_regs_acquire();
+                for (uint32_t s = 0u; s < STREAMS; ++s) {
+                    add_tiles(CB_H, CB_ACC4, base + s, s, s);
                 }
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_reconfig_data_format(CB_NEW);
+                for (uint32_t s = 0u; s < STREAMS; ++s) {
+                    pack_tile<true>(s, CB_NEW, base + s);
+                }
+                tile_regs_release();
                 cb_pop_front(CB_ACC4, STREAMS);
             }
         }
 
         cb_push_back(CB_NEW, tiles_of_row);
-        if constexpr (READS != 0u) {
-            cb_push_back(CB_SQUARES, 1u);
-        }
         if constexpr (STORES != 0u && READS != 0u) {
             cb_reserve_back(CB_FRESH, 1u);
             cb_push_back(CB_FRESH, 1u);
@@ -570,8 +529,25 @@ struct GatedComputeFast {
         if constexpr (ADDS) {
             cb_pop_front(CB_TAKE, TAKE_CNT * PAGES);
         }
-        if constexpr (!BEGINS) {
-            cb_pop_front(CB_H, tiles_of_row);
+        cb_pop_front(CB_H, tiles_of_row);
+
+        if constexpr (READS != 0u) {
+            const uint32_t from = place_of(t, gone);
+            cb_wait_front(CB_NEW, (t + 1u - gone) * tiles_of_row);
+            cb_reserve_back(CB_SQUARES, 1u);
+            reconfig_data_format<SrcOrder::Regular>(CB_NEW, CB_NEW);
+            hc_mul_acc_init<BroadcastType::NONE>(CB_NEW, CB_NEW);
+            tile_regs_acquire();
+            for (uint32_t i = 0u; i < tiles_of_row; ++i) {
+                hc_mul_acc<BroadcastType::NONE>(CB_NEW, CB_NEW, from + i, from + i, i & 3u);
+            }
+            MATH((hc_gather_squares_4()));
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(CB_SQUARES);
+            pack_tile<true>(0u, CB_SQUARES, 0u);
+            tile_regs_release();
+            cb_push_back(CB_SQUARES, 1u);
         }
     }
 
@@ -625,16 +601,17 @@ struct GatedComputeFast {
         cb_pop_front(CB_SHARES, WIDE);
     }
 
-    __attribute__((noinline)) void norm_step() {
-        cb_wait_front(CB_NEW, tiles_of_row);
+    __attribute__((noinline)) void norm_step(uint32_t t_n) {
+        cb_wait_front(CB_NEW, (t_n + 1u - gone) * tiles_of_row);
         cb_wait_front(CB_FACTORS, PAGES);
         cb_reserve_back(CB_NORMED, tiles_of_row);
+        const uint32_t new_at = place_of(t_n, gone);
         reconfig_data_format<SrcOrder::Regular>(CB_NEW, CB_FACTORS);
         mul_bcast_cols_init(CB_NEW, CB_FACTORS);
         for (uint32_t c = 0u; c < places; ++c) {
             tile_regs_acquire();
             for (uint32_t s = 0u; s < STREAMS; ++s) {
-                mul_tiles_bcast_cols(CB_NEW, CB_FACTORS, c * STREAMS + s, s, s);
+                mul_tiles_bcast_cols(CB_NEW, CB_FACTORS, new_at + c * STREAMS + s, s, s);
             }
             tile_regs_commit();
             tile_regs_wait();
@@ -648,13 +625,17 @@ struct GatedComputeFast {
         }
         cb_push_back(CB_NORMED, tiles_of_row);
         cb_pop_front(CB_FACTORS, PAGES);
-        if constexpr (STORES != 0u) {
-            cb_wait_front(CB_SAVED, 1u);
-            cb_pop_front(CB_SAVED, 1u);
+        while (gone + 2u <= t_n + 2u && gone <= t_n) {
+            if constexpr (STORES != 0u) {
+                cb_wait_front(CB_SAVED, 1u);
+                cb_pop_front(CB_SAVED, 1u);
+            }
+            cb_pop_front(CB_NEW, tiles_of_row);
+            ++gone;
         }
-        cb_pop_front(CB_NEW, tiles_of_row);
 
-        cb_wait_front(CB_NORMED, tiles_of_row);
+        const uint32_t norm_at = (t_n > 0u) ? place_of(t_n, t_n - 1u) : 0u;
+        cb_wait_front(CB_NORMED, (1u + (t_n > 0u ? 1u : 0u)) * tiles_of_row);
         cb_wait_front(CB_DOWN, tiles_of_row * RANK);
         if constexpr (TAKES != 0u) {
             cb_wait_front(CB_INJECT, tiles_of_row);
@@ -668,7 +649,7 @@ struct GatedComputeFast {
             tile_regs_acquire();
             UNPACK(({
                 for (uint32_t k = 0u; k < tiles_of_row; ++k) {
-                    llk_unpack_AB_matmul(CB_NORMED, CB_DOWN, k, k * RANK + q, 4u, 1u, 1u);
+                    llk_unpack_AB_matmul(CB_NORMED, CB_DOWN, norm_at + k, k * RANK + q, 4u, 1u, 1u);
                 }
             }));
             MATH((llk_math_matmul<MATH_FIDELITY, 0>(0u, 4u, 1u, tiles_of_row)));
@@ -688,7 +669,7 @@ struct GatedComputeFast {
             bh_replay_mm_init<false>(CB_NORMED, CB_INJECT, 1u, tiles_of_row);
             UNPACK((bh_rflow::init(CB_NORMED, CB_INJECT, 1u, tiles_of_row)));
             tile_regs_acquire();
-            UNPACK((bh_rflow::row(CB_NORMED, CB_INJECT, 0u, 0u)));
+            UNPACK((bh_rflow::row(CB_NORMED, CB_INJECT, norm_at, 0u)));
             bh_replay_mm_math(0u, 1u, tiles_of_row);
             tile_regs_commit();
             tile_regs_wait();
@@ -773,6 +754,7 @@ struct GatedComputeFast {
         places = ((column + 1u) * PARTS) / WIDE - first;
         tiles_of_row = STREAMS * places;
         mine = column;
+        gone = 0u;
         const uint32_t start = (line * tall) / high;
         const uint32_t rows = ((line + 1u) * tall) / high - start;
 
@@ -786,20 +768,20 @@ struct GatedComputeFast {
 
         for (uint32_t t = 0u; t < rows + 2u * READS; ++t) {
             if (t < rows) {
-                write_step();
+                write_step(t);
             }
             if constexpr (READS == 0u) {
                 continue;
             }
-            if (t >= 2u) {
-                read_step();
-            }
             const bool middle = (t >= 1u && t <= rows);
             if (middle) {
-                norm_step();
+                norm_step(t - 1u);
             }
             if (t < rows && mine == 0u) {
                 add_squares();
+            }
+            if (t >= 2u) {
+                read_step();
             }
             if (middle && mine >= 1u && mine <= SUMS) {
                 add_parts();

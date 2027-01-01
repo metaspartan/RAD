@@ -280,6 +280,7 @@ void kernel_main() {
     uint32_t squares = 0u;
     uint32_t shares = 0u;
     uint32_t results = 0u;
+    uint32_t popped_res = 0u;
     uint32_t factors = 0u;
     uint32_t given = 0u;
     uint32_t mixes = 0u;
@@ -458,6 +459,7 @@ void kernel_main() {
                 ++shares;
             }
         } else if (shares < rows &&
+                   (is_inject_col || shares < 2u || results > popped_res) &&
                    all_told(first_sum ? sem_sq_addrs : sem_pt_addrs, 0u, wide - 1u, shares) &&
                    cb_pages_reservable_at_back(CB_SHARES, wide)) {
             const uint32_t from = first_sum
@@ -465,6 +467,7 @@ void kernel_main() {
                 : (parts_at + ((shares & 1u) * sums + (column - 1u)) * 4096u);
             if (!is_inject_col && shares >= 2u) {
                 cb_pop_front(first_sum ? CB_INVERSE : CB_MIXED, 1u);
+                ++popped_res;
             }
             cb_reserve_back(CB_SHARES, wide);
             ask_trid(TRID_SHARES);
@@ -475,8 +478,6 @@ void kernel_main() {
             some_shares = true;
         }
 
-        const uint32_t gone_res = shares + (some_shares ? 1u : 0u);
-        const uint32_t popped_res = (gone_res > 2u) ? (gone_res - 2u) : 0u;
         if (results < results_of_all && cb_has_more(first_sum ? CB_INVERSE : CB_MIXED, results - popped_res, 1u)) {
             for (uint32_t i = 0u; i < wide; ++i) {
                 tell_byte(line_xy[i], sem_sm_addrs, column);

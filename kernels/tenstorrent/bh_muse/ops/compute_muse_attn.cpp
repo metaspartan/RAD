@@ -160,7 +160,7 @@ static __attribute__((noinline)) void ma_rope_rot_32x32() {
     _llk_math_eltwise_sfpu_done_();
 }
 
-static __attribute__((noinline)) void ma_scale_add_mask_softmax_32x32() {
+static __attribute__((noinline)) void ma_fused_softmax_merge_32x32(bool first_blk) {
     ma_sfpu_begin();
     const uint32_t off[4] = {0u, 1u, 8u, 9u};
     for (uint32_t g = 0u; g < 8u; ++g) {
@@ -173,69 +173,57 @@ static __attribute__((noinline)) void ma_scale_add_mask_softmax_32x32() {
             rm = ma_v_max(rm, s);
         }
         rm = ma_v_max(ma_max_across8(rm), sfpi::vFloat(-1e9f));
-        ma_f32_store(2u, 0u, rm);
-        ma_f32_store(2u, 1u, rm);
-        ma_f32_store(2u, 8u, rm);
-        ma_f32_store(2u, 9u, rm);
 
-        sfpi::vFloat rs = 0.0f;
+        if (first_blk) {
+            ma_f32_store(1u, 0u, rm);
+            ma_f32_store(1u, 1u, rm);
+            ma_f32_store(1u, 8u, rm);
+            ma_f32_store(1u, 9u, rm);
+            sfpi::vFloat rs = 0.0f;
 #pragma GCC unroll 4
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            const uint32_t o = off[k];
-            sfpi::vFloat p = ma_fast_exp_neg(ma_f32_load(0u, o) - rm);
-            ma_f32_store(0u, o, p);
-            rs += p;
-        }
-        rs = ma_sum_across8(rs);
-        ma_f32_store(3u, 0u, rs);
-        ma_f32_store(3u, 1u, rs);
-        ma_f32_store(3u, 8u, rs);
-        ma_f32_store(3u, 9u, rs);
-
-        sfpi::dst_reg += 2;
-        if (g == 3u) {
-#pragma GCC unroll 4
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                sfpi::dst_reg += 2;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t o = off[k];
+                sfpi::vFloat p = ma_fast_exp_neg(ma_f32_load(0u, o) - rm);
+                ma_f32_store(0u, o, p);
+                rs += p;
             }
-        }
-    }
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
-    _llk_math_eltwise_sfpu_done_();
-}
+            rs = ma_sum_across8(rs);
+            ma_f32_store(2u, 0u, rs);
+            ma_f32_store(2u, 1u, rs);
+            ma_f32_store(2u, 8u, rs);
+            ma_f32_store(2u, 9u, rs);
+        } else {
+            sfpi::vFloat mp = ma_f32_load(2u, 0u);
+            sfpi::vFloat mn = ma_v_max(mp, rm);
+            ma_f32_store(1u, 0u, mn);
+            ma_f32_store(1u, 1u, mn);
+            ma_f32_store(1u, 8u, mn);
+            ma_f32_store(1u, 9u, mn);
+            sfpi::vFloat alpha = ma_fast_exp_neg(mp - mn);
+            sfpi::vFloat lo_a = ma_f32_load(3u, 0u) * alpha;
+            ma_f32_store(3u, 0u, alpha);
+            ma_f32_store(3u, 1u, alpha);
+            ma_f32_store(3u, 8u, alpha);
+            ma_f32_store(3u, 9u, alpha);
+            ma_f32_store(2u, 0u, lo_a);
 
-static __attribute__((noinline)) void ma_merge_ml_32x32() {
-    ma_sfpu_begin();
-    for (uint32_t g = 0u; g < 8u; ++g) {
-        sfpi::vFloat mp = ma_f32_load(0u, 0u);
-        sfpi::vFloat ml = ma_f32_load(2u, 0u);
-        sfpi::vFloat mn = ma_v_max(mp, ml);
-        sfpi::vFloat d0 = mp - mn;
-        sfpi::vFloat d1 = ml - mn;
-        ma_f32_store(0u, 0u, mn);
-        ma_f32_store(0u, 1u, mn);
-        ma_f32_store(0u, 8u, mn);
-        ma_f32_store(0u, 9u, mn);
-        ma_f32_store(2u, 0u, d0);
-        ma_f32_store(3u, 1u, d1);
-        sfpi::vFloat alpha = ma_fast_exp_neg(ma_f32_load(2u, 0u));
-        ma_f32_store(2u, 0u, alpha);
-        ma_f32_store(2u, 1u, alpha);
-        ma_f32_store(2u, 8u, alpha);
-        ma_f32_store(2u, 9u, alpha);
-        sfpi::vFloat beta = ma_fast_exp_neg(ma_f32_load(3u, 1u));
-        sfpi::vFloat ll = ma_f32_load(3u, 0u);
-        sfpi::vFloat lp = ma_f32_load(1u, 0u);
-        sfpi::vFloat a2 = ma_f32_load(2u, 0u);
-        sfpi::vFloat ln = lp * a2 + ll * beta;
-        ma_f32_store(1u, 0u, ln);
-        ma_f32_store(1u, 1u, ln);
-        ma_f32_store(1u, 8u, ln);
-        ma_f32_store(1u, 9u, ln);
-        ma_f32_store(3u, 0u, beta);
-        ma_f32_store(3u, 1u, beta);
-        ma_f32_store(3u, 8u, beta);
-        ma_f32_store(3u, 9u, beta);
+            sfpi::vFloat rs = 0.0f;
+#pragma GCC unroll 4
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t o = off[k];
+                sfpi::vFloat mn_r = ma_f32_load(1u, 0u);
+                sfpi::vFloat p = ma_fast_exp_neg(ma_f32_load(0u, o) - mn_r);
+                ma_f32_store(0u, o, p);
+                rs += p;
+            }
+            rs = ma_sum_across8(rs);
+            sfpi::vFloat ln = ma_f32_load(2u, 0u) + rs;
+            ma_f32_store(2u, 0u, ln);
+            ma_f32_store(2u, 1u, ln);
+            ma_f32_store(2u, 8u, ln);
+            ma_f32_store(2u, 9u, ln);
+        }
+
         sfpi::dst_reg += 2;
         if (g == 3u) {
 #pragma GCC unroll 4
@@ -496,6 +484,7 @@ static __attribute__((noinline)) void attend_one_kv_block(
     tt::CBIndex cb_tmp,
     bool first_blk
 ) {
+    (void)cb_ml_cur;
     cb_wait_front(cb_mask, 1u);
     UNPACK((ckernel::unpacker::wait_for_idle()));
     reconfig_full_operand(cb_k, cb_q);
@@ -512,29 +501,43 @@ static __attribute__((noinline)) void attend_one_kv_block(
     tile_regs_release();
 
     cb_wait_front(cb_p, 1u);
+    if (!first_blk) {
+        cb_wait_front(cb_ml, 2u);
+    }
     UNPACK((ckernel::unpacker::wait_for_idle()));
     reconfig_full_operand_srca(cb_p);
     copy_init(cb_p);
     tile_regs_acquire();
     copy_tile(cb_p, 0u, 0u);
     copy_tile(cb_mask, 0u, 1u);
-    MATH((ma_scale_add_mask_softmax_32x32()));
+    if (!first_blk) {
+        copy_tile(cb_ml, 0u, 2u);
+        copy_tile(cb_ml, 1u, 3u);
+    }
+    MATH((ma_fused_softmax_merge_32x32(first_blk)));
     tile_regs_commit();
     tile_regs_wait();
     UNPACK((ckernel::unpacker::wait_for_idle()));
     cb_pop_front(cb_p, 1u);
     cb_pop_front(cb_mask, 1u);
+    if (!first_blk) {
+        cb_pop_front(cb_ml, 2u);
+    }
     cb_reserve_back(cb_p, 1u);
+    cb_reserve_back(cb_ml, 2u);
     pack_tile(0u, cb_p);
+    pack_tile(1u, cb_ml);
+    pack_tile(2u, cb_ml);
     cb_push_back(cb_p, 1u);
+    cb_push_back(cb_ml, 2u);
+    if (!first_blk) {
+        cb_reserve_back(cb_ab, 1u);
+        pack_tile(3u, cb_ab);
+        cb_push_back(cb_ab, 1u);
+    }
+    tile_regs_release();
 
     if (first_blk) {
-        cb_reserve_back(cb_ml, 2u);
-        pack_tile(2u, cb_ml);
-        pack_tile(3u, cb_ml);
-        cb_push_back(cb_ml, 2u);
-        tile_regs_release();
-
         cb_wait_front(cb_p, 1u);
         UNPACK((ckernel::unpacker::wait_for_idle()));
         reconfig_full_operand(cb_v, cb_p);
@@ -554,54 +557,6 @@ static __attribute__((noinline)) void attend_one_kv_block(
         cb_push_back(cb_o_acc, 4u);
         tile_regs_release();
     } else {
-        cb_reserve_back(cb_ml_cur, 2u);
-        pack_tile(2u, cb_ml_cur);
-        pack_tile(3u, cb_ml_cur);
-        cb_push_back(cb_ml_cur, 2u);
-        tile_regs_release();
-
-        cb_wait_front(cb_ml, 2u);
-        cb_wait_front(cb_ml_cur, 2u);
-        UNPACK((ckernel::unpacker::wait_for_idle()));
-        reconfig_full_operand_srca(cb_ml);
-        copy_init(cb_ml);
-        tile_regs_acquire();
-        copy_tile(cb_ml, 0u, 0u);
-        copy_tile(cb_ml, 1u, 1u);
-        copy_tile(cb_ml_cur, 0u, 2u);
-        copy_tile(cb_ml_cur, 1u, 3u);
-        MATH((ma_merge_ml_32x32()));
-        tile_regs_commit();
-        tile_regs_wait();
-        UNPACK((ckernel::unpacker::wait_for_idle()));
-        cb_pop_front(cb_ml, 2u);
-        cb_pop_front(cb_ml_cur, 2u);
-        cb_reserve_back(cb_ml, 2u);
-        cb_reserve_back(cb_ab, 2u);
-        pack_tile(0u, cb_ml);
-        pack_tile(1u, cb_ml);
-        pack_tile(2u, cb_ab);
-        pack_tile(3u, cb_ab);
-        cb_push_back(cb_ml, 2u);
-        cb_push_back(cb_ab, 2u);
-        tile_regs_release();
-
-        cb_wait_front(cb_p, 1u);
-        cb_wait_front(cb_ab, 2u);
-        UNPACK((ckernel::unpacker::wait_for_idle()));
-        reconfig_full_operand(cb_p, cb_ab);
-        mul_init(cb_p, cb_ab);
-        tile_regs_acquire();
-        mul_tiles(cb_p, cb_ab, 0u, 1u, 0u);
-        tile_regs_commit();
-        tile_regs_wait();
-        UNPACK((ckernel::unpacker::wait_for_idle()));
-        cb_pop_front(cb_p, 1u);
-        cb_reserve_back(cb_p, 1u);
-        pack_tile(0u, cb_p);
-        cb_push_back(cb_p, 1u);
-        tile_regs_release();
-
         cb_wait_front(cb_p, 1u);
         UNPACK((ckernel::unpacker::wait_for_idle()));
         reconfig_full_operand(cb_v, cb_p);
@@ -622,6 +577,7 @@ static __attribute__((noinline)) void attend_one_kv_block(
         tile_regs_release();
 
         cb_wait_front(cb_o_acc, 4u);
+        cb_wait_front(cb_ab, 1u);
         UNPACK((ckernel::unpacker::wait_for_idle()));
         reconfig_full_operand(cb_o_acc, cb_ab);
         mul_init(cb_o_acc, cb_ab);
@@ -633,7 +589,7 @@ static __attribute__((noinline)) void attend_one_kv_block(
         tile_regs_wait();
         UNPACK((ckernel::unpacker::wait_for_idle()));
         cb_pop_front(cb_o_acc, 4u);
-        cb_pop_front(cb_ab, 2u);
+        cb_pop_front(cb_ab, 1u);
         cb_reserve_back(cb_o_acc, 4u);
         for (uint32_t d = 0u; d < 4u; ++d) {
             pack_tile(d, cb_o_acc);

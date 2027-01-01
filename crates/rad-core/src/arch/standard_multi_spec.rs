@@ -2144,14 +2144,27 @@ impl StandardLlm {
                         };
                         if let Some(base_dst) = dst_taps_opt {
                             if nid < cap_b {
-                                for ci in 0..n_taps {
-                                    rad_hip::hipMemcpyAsync(
-                                        base_dst.add(ci * n_embd) as *mut core::ffi::c_void,
-                                        base_src.add((ci * cap_b + nid) * n_embd) as *const core::ffi::c_void,
-                                        n_embd * 4,
-                                        rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
-                                        s,
-                                    );
+                                let nid_i32 = nid as i32;
+                                if ops_ext::rad_llm_cap_gather_f32(
+                                    s,
+                                    base_src,
+                                    base_dst,
+                                    &nid_i32,
+                                    cap_b as i32,
+                                    n_embd as i32,
+                                    n_taps as i32,
+                                    1,
+                                ) != 0
+                                {
+                                    for ci in 0..n_taps {
+                                        rad_hip::hipMemcpyAsync(
+                                            base_dst.add(ci * n_embd) as *mut core::ffi::c_void,
+                                            base_src.add((ci * cap_b + nid) * n_embd) as *const core::ffi::c_void,
+                                            n_embd * 4,
+                                            rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                            s,
+                                        );
+                                    }
                                 }
                             }
                         }

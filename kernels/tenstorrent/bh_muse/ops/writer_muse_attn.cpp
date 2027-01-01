@@ -267,6 +267,8 @@ void kernel_main() {
                     noc_async_write_barrier();
                 }
             } else {
+                const uint32_t l1_stage_k = l1_stage;
+                const uint32_t l1_stage_v = l1_stage + 4u * kv_tbytes;
                 for (uint32_t r = 0u; r < rows; ++r) {
                     uint32_t seq_r = hdr->row_seq[r];
                     uint32_t pos_r = hdr->row_kv_len[r];
@@ -277,45 +279,61 @@ void kernel_main() {
                     }
                     uint32_t dst_blk = pos_r >> 5;
                     uint32_t dst_r = pos_r & 31u;
-                    for (uint32_t is_v = 0u; is_v < 2u; ++is_v) {
-                        uint32_t src_l1 = (is_v == 0u) ? l_ko : l_vo;
-                        uint32_t swa_base = (IS_SWA != 0u) ? kvpt[(is_v == 0u) ? seq_r : (16u + seq_r)] : 0u;
-                        if (dst_r == 0u) {
-                            maw_zero_bytes(l1_stage, 4u * kv_tbytes);
-                        } else {
-                            for (uint32_t d = 0u; d < 4u; ++d) {
-                                uint64_t rn = (IS_SWA != 0u)
-                                    ? maw_swa_kv_noc(swa_base, kh, dst_blk, d, kv_tbytes)
-                                    : maw_global_kv_noc(kvpt, is_v, kh, dst_blk, d, kv_tbytes);
-                                noc_async_read(rn, l1_stage + d * kv_tbytes, kv_tbytes);
-                            }
-                            noc_async_read_barrier();
-                            invalidate_l1_cache();
-                        }
+                    uint32_t swa_k_base = (IS_SWA != 0u) ? kvpt[seq_r] : 0u;
+                    uint32_t swa_v_base = (IS_SWA != 0u) ? kvpt[16u + seq_r] : 0u;
+                    if (dst_r == 0u) {
+                        maw_zero_bytes(l1_stage_k, 8u * kv_tbytes);
+                    } else {
                         for (uint32_t d = 0u; d < 4u; ++d) {
-                            if constexpr (KV_MODE == 4u) {
-                                maw_copy_bfp4_row(
-                                    reinterpret_cast<const uint8_t*>(src_l1 + d * kv_tbytes),
-                                    r,
-                                    reinterpret_cast<uint8_t*>(l1_stage + d * kv_tbytes),
-                                    dst_r);
-                            } else {
-                                maw_copy_bf16_row(
-                                    reinterpret_cast<const uint16_t*>(src_l1 + d * kv_tbytes),
-                                    r,
-                                    reinterpret_cast<uint16_t*>(l1_stage + d * kv_tbytes),
-                                    dst_r);
-                            }
+                            uint64_t rnk = (IS_SWA != 0u)
+                                ? maw_swa_kv_noc(swa_k_base, kh, dst_blk, d, kv_tbytes)
+                                : maw_global_kv_noc(kvpt, 0u, kh, dst_blk, d, kv_tbytes);
+                            uint64_t rnv = (IS_SWA != 0u)
+                                ? maw_swa_kv_noc(swa_v_base, kh, dst_blk, d, kv_tbytes)
+                                : maw_global_kv_noc(kvpt, 1u, kh, dst_blk, d, kv_tbytes);
+                            noc_async_read(rnk, l1_stage_k + d * kv_tbytes, kv_tbytes);
+                            noc_async_read(rnv, l1_stage_v + d * kv_tbytes, kv_tbytes);
                         }
-                        maw_fence(l1_stage + 4u * kv_tbytes - 4u);
-                        for (uint32_t d = 0u; d < 4u; ++d) {
-                            uint64_t wn = (IS_SWA != 0u)
-                                ? maw_swa_kv_noc(swa_base, kh, dst_blk, d, kv_tbytes)
-                                : maw_global_kv_noc(kvpt, is_v, kh, dst_blk, d, kv_tbytes);
-                            noc_async_write(l1_stage + d * kv_tbytes, wn, kv_tbytes);
-                        }
-                        noc_async_write_barrier();
+                        noc_async_read_barrier();
+                        invalidate_l1_cache();
                     }
+                    for (uint32_t d = 0u; d < 4u; ++d) {
+                        if constexpr (KV_MODE == 4u) {
+                            maw_copy_bfp4_row(
+                                reinterpret_cast<const uint8_t*>(l_ko + d * kv_tbytes),
+                                r,
+                                reinterpret_cast<uint8_t*>(l1_stage_k + d * kv_tbytes),
+                                dst_r);
+                            maw_copy_bfp4_row(
+                                reinterpret_cast<const uint8_t*>(l_vo + d * kv_tbytes),
+                                r,
+                                reinterpret_cast<uint8_t*>(l1_stage_v + d * kv_tbytes),
+                                dst_r);
+                        } else {
+                            maw_copy_bf16_row(
+                                reinterpret_cast<const uint16_t*>(l_ko + d * kv_tbytes),
+                                r,
+                                reinterpret_cast<uint16_t*>(l1_stage_k + d * kv_tbytes),
+                                dst_r);
+                            maw_copy_bf16_row(
+                                reinterpret_cast<const uint16_t*>(l_vo + d * kv_tbytes),
+                                r,
+                                reinterpret_cast<uint16_t*>(l1_stage_v + d * kv_tbytes),
+                                dst_r);
+                        }
+                    }
+                    maw_fence(l1_stage_v + 4u * kv_tbytes - 4u);
+                    for (uint32_t d = 0u; d < 4u; ++d) {
+                        uint64_t wnk = (IS_SWA != 0u)
+                            ? maw_swa_kv_noc(swa_k_base, kh, dst_blk, d, kv_tbytes)
+                            : maw_global_kv_noc(kvpt, 0u, kh, dst_blk, d, kv_tbytes);
+                        uint64_t wnv = (IS_SWA != 0u)
+                            ? maw_swa_kv_noc(swa_v_base, kh, dst_blk, d, kv_tbytes)
+                            : maw_global_kv_noc(kvpt, 1u, kh, dst_blk, d, kv_tbytes);
+                        noc_async_write(l1_stage_k + d * kv_tbytes, wnk, kv_tbytes);
+                        noc_async_write(l1_stage_v + d * kv_tbytes, wnv, kv_tbytes);
+                    }
+                    noc_async_write_barrier();
                 }
             }
 

@@ -127,6 +127,16 @@ static __attribute__((noinline)) void mn_sum4_scalar_finalize_inv_rms_32x32(uint
 }
 #endif
 
+static inline void mn_cb_reset(tt::CBIndex cb, uint32_t used, uint32_t cap) {
+    if (used < cap) {
+        uint32_t pad = cap - used;
+        cb_reserve_back(cb, pad);
+        cb_push_back(cb, pad);
+        cb_wait_front(cb, pad);
+        cb_pop_front(cb, pad);
+    }
+}
+
 static inline void mn_cb_align4(tt::CBIndex cb, uint32_t used) {
     uint32_t rem = used & 3u;
     if (rem != 0u) {
@@ -300,12 +310,14 @@ static __attribute__((noinline)) void compute_inv_rms_row(
 void kernel_main() {
     constexpr uint32_t MODE = get_compile_time_arg_val(0);
     constexpr uint32_t N_PARTS = get_compile_time_arg_val(1);
+    constexpr uint32_t Y_IS_BFP8 = get_compile_time_arg_val(2);
     const uint32_t n_local = get_arg_val<uint32_t>(0);
     const uint32_t tm_cnt = get_arg_val<uint32_t>(1);
     const uint32_t inv_dim_bits = get_arg_val<uint32_t>(2);
     const uint32_t post_eps_bits = get_arg_val<uint32_t>(3);
     const uint32_t pre_eps_bits = get_arg_val<uint32_t>(4);
     const uint32_t part_id = get_arg_val<uint32_t>(5);
+    const uint32_t max_local = get_arg_val<uint32_t>(6);
 
     if (tm_cnt == 0u || n_local == 0u) {
         return;
@@ -337,117 +349,255 @@ void kernel_main() {
             UNPACK((ckernel::unpacker::wait_for_idle()));
             reconfig_full_operand(cb_d, cb_inv);
 
-            for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
-                uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
-                UNPACK((ckernel::unpacker::wait_for_idle()));
+            if constexpr (N_PARTS > 1u) {
                 mul_init(cb_d, cb_inv);
-                tile_regs_acquire();
-                for (uint32_t j = 0u; j < cur; ++j) {
-                    mul_tiles(cb_d, cb_inv, t0 + j, 0u, j);
+                for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
+                    uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
+                    tile_regs_acquire();
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        mul_tiles(cb_d, cb_inv, t0 + j, 0u, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    cb_reserve_back(cb_tmp, cur);
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        pack_tile(j, cb_tmp);
+                    }
+                    cb_push_back(cb_tmp, cur);
+                    tile_regs_release();
                 }
-                tile_regs_commit();
-                tile_regs_wait();
-                cb_reserve_back(cb_tmp, cur);
-                for (uint32_t j = 0u; j < cur; ++j) {
-                    pack_tile(j, cb_tmp);
-                }
-                cb_push_back(cb_tmp, cur);
-                tile_regs_release();
-
-                cb_wait_front(cb_tmp, cur);
-                cb_wait_front(cb_pw, cur);
                 UNPACK((ckernel::unpacker::wait_for_idle()));
+                cb_pop_front(cb_inv, 1u);
+                cb_pop_front(cb_d, n_local);
+
+                cb_wait_front(cb_tmp, n_local);
+                cb_wait_front(cb_pw, n_local);
+                UNPACK((ckernel::unpacker::wait_for_idle()));
+                reconfig_full_operand(cb_tmp, cb_pw);
                 mul_init(cb_tmp, cb_pw);
-                tile_regs_acquire();
-                for (uint32_t j = 0u; j < cur; ++j) {
-                    mul_tiles(cb_tmp, cb_pw, j, j, j);
+                for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
+                    uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
+                    tile_regs_acquire();
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        mul_tiles(cb_tmp, cb_pw, t0 + j, t0 + j, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    cb_reserve_back(cb_xnew, cur);
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        pack_tile(j, cb_xnew);
+                    }
+                    cb_push_back(cb_xnew, cur);
+                    tile_regs_release();
                 }
-                tile_regs_commit();
-                tile_regs_wait();
                 UNPACK((ckernel::unpacker::wait_for_idle()));
-                cb_pop_front(cb_tmp, cur);
-                mn_cb_align4(cb_tmp, cur);
-                cb_pop_front(cb_pw, cur);
-                cb_reserve_back(cb_tmp2, cur);
-                for (uint32_t j = 0u; j < cur; ++j) {
-                    pack_tile(j, cb_tmp2);
-                }
-                cb_push_back(cb_tmp2, cur);
-                tile_regs_release();
+                cb_pop_front(cb_tmp, n_local);
+                mn_cb_reset(cb_tmp, n_local, max_local);
+                cb_pop_front(cb_pw, n_local);
 
-                cb_wait_front(cb_x, cur);
-                cb_wait_front(cb_tmp2, cur);
+                cb_wait_front(cb_x, n_local);
+                cb_wait_front(cb_xnew, n_local);
                 UNPACK((ckernel::unpacker::wait_for_idle()));
-                add_init(cb_x, cb_tmp2);
-                tile_regs_acquire();
-                for (uint32_t j = 0u; j < cur; ++j) {
-                    add_tiles(cb_x, cb_tmp2, j, j, j);
+                reconfig_full_operand(cb_x, cb_xnew);
+                add_init(cb_x, cb_xnew);
+                for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
+                    uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
+                    tile_regs_acquire();
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        add_tiles(cb_x, cb_xnew, t0 + j, t0 + j, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    cb_reserve_back(cb_tmp, cur);
+                    cb_reserve_back(cb_xout, cur);
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        pack_tile(j, cb_tmp);
+                        pack_tile(j, cb_xout);
+                    }
+                    cb_push_back(cb_tmp, cur);
+                    cb_push_back(cb_xout, cur);
+                    tile_regs_release();
                 }
-                tile_regs_commit();
-                tile_regs_wait();
                 UNPACK((ckernel::unpacker::wait_for_idle()));
-                cb_pop_front(cb_x, cur);
-                cb_pop_front(cb_tmp2, cur);
-                mn_cb_align4(cb_tmp2, cur);
-                cb_reserve_back(cb_xnew, cur);
-                cb_reserve_back(cb_xout, cur);
-                for (uint32_t j = 0u; j < cur; ++j) {
-                    pack_tile(j, cb_xnew);
-                    pack_tile(j, cb_xout);
+                cb_pop_front(cb_x, n_local);
+                cb_pop_front(cb_xnew, n_local);
+                mn_cb_reset(cb_xnew, n_local, max_local);
+
+                cb_wait_front(cb_tmp, n_local);
+                compute_inv_rms_row<N_PARTS>(cb_tmp, cb_part, cb_acc, cb_gather, cb_inv, cb_inv_bcast, n_local, part_id, inv_dim_bits, pre_eps_bits);
+                cb_wait_front(cb_inv, 1u);
+                UNPACK((ckernel::unpacker::wait_for_idle()));
+                reconfig_full_operand(cb_tmp, cb_inv);
+                mul_init(cb_tmp, cb_inv);
+                for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
+                    uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
+                    tile_regs_acquire();
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        mul_tiles(cb_tmp, cb_inv, t0 + j, 0u, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    cb_reserve_back(cb_xnew, cur);
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        pack_tile(j, cb_xnew);
+                    }
+                    cb_push_back(cb_xnew, cur);
+                    tile_regs_release();
                 }
-                cb_push_back(cb_xnew, cur);
-                cb_push_back(cb_xout, cur);
-                tile_regs_release();
+                UNPACK((ckernel::unpacker::wait_for_idle()));
+                cb_pop_front(cb_inv, 1u);
+                cb_pop_front(cb_tmp, n_local);
+                mn_cb_reset(cb_tmp, n_local, max_local);
+
+                cb_wait_front(cb_xnew, n_local);
+                cb_wait_front(cb_nw, n_local);
+                UNPACK((ckernel::unpacker::wait_for_idle()));
+                if constexpr (Y_IS_BFP8 != 0u) {
+                    pack_reconfig_data_format(cb_yout);
+                    pack_init(cb_yout);
+                }
+                reconfig_full_operand(cb_xnew, cb_nw);
+                mul_init(cb_xnew, cb_nw);
+                for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
+                    uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
+                    tile_regs_acquire();
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        mul_tiles(cb_xnew, cb_nw, t0 + j, t0 + j, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    cb_reserve_back(cb_yout, cur);
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        pack_tile(j, cb_yout);
+                    }
+                    cb_push_back(cb_yout, cur);
+                    tile_regs_release();
+                }
+                UNPACK((ckernel::unpacker::wait_for_idle()));
+                cb_pop_front(cb_xnew, n_local);
+                mn_cb_reset(cb_xnew, n_local, max_local);
+                cb_pop_front(cb_nw, n_local);
+            } else {
+                for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
+                    uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
+                    UNPACK((ckernel::unpacker::wait_for_idle()));
+                    mul_init(cb_d, cb_inv);
+                    tile_regs_acquire();
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        mul_tiles(cb_d, cb_inv, t0 + j, 0u, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    cb_reserve_back(cb_tmp, cur);
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        pack_tile(j, cb_tmp);
+                    }
+                    cb_push_back(cb_tmp, cur);
+                    tile_regs_release();
+
+                    cb_wait_front(cb_tmp, cur);
+                    cb_wait_front(cb_pw, cur);
+                    UNPACK((ckernel::unpacker::wait_for_idle()));
+                    mul_init(cb_tmp, cb_pw);
+                    tile_regs_acquire();
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        mul_tiles(cb_tmp, cb_pw, j, j, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    UNPACK((ckernel::unpacker::wait_for_idle()));
+                    cb_pop_front(cb_tmp, cur);
+                    mn_cb_align4(cb_tmp, cur);
+                    cb_pop_front(cb_pw, cur);
+                    cb_reserve_back(cb_tmp2, cur);
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        pack_tile(j, cb_tmp2);
+                    }
+                    cb_push_back(cb_tmp2, cur);
+                    tile_regs_release();
+
+                    cb_wait_front(cb_x, cur);
+                    cb_wait_front(cb_tmp2, cur);
+                    UNPACK((ckernel::unpacker::wait_for_idle()));
+                    add_init(cb_x, cb_tmp2);
+                    tile_regs_acquire();
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        add_tiles(cb_x, cb_tmp2, j, j, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    UNPACK((ckernel::unpacker::wait_for_idle()));
+                    cb_pop_front(cb_x, cur);
+                    cb_pop_front(cb_tmp2, cur);
+                    mn_cb_align4(cb_tmp2, cur);
+                    cb_reserve_back(cb_xnew, cur);
+                    cb_reserve_back(cb_xout, cur);
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        pack_tile(j, cb_xnew);
+                        pack_tile(j, cb_xout);
+                    }
+                    cb_push_back(cb_xnew, cur);
+                    cb_push_back(cb_xout, cur);
+                    tile_regs_release();
+                }
+                UNPACK((ckernel::unpacker::wait_for_idle()));
+                cb_pop_front(cb_inv, 1u);
+                cb_pop_front(cb_d, n_local);
+
+                cb_wait_front(cb_xnew, n_local);
+                compute_inv_rms_row<N_PARTS>(cb_xnew, cb_part, cb_acc, cb_gather, cb_inv, cb_inv_bcast, n_local, part_id, inv_dim_bits, pre_eps_bits);
+                cb_wait_front(cb_inv, 1u);
+                UNPACK((ckernel::unpacker::wait_for_idle()));
+                reconfig_full_operand(cb_xnew, cb_inv);
+                mul_init(cb_xnew, cb_inv);
+
+                for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
+                    uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
+                    if constexpr (Y_IS_BFP8 != 0u) {
+                        pack_reconfig_data_format(cb_tmp);
+                        pack_init(cb_tmp);
+                    }
+                    tile_regs_acquire();
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        mul_tiles(cb_xnew, cb_inv, t0 + j, 0u, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    cb_reserve_back(cb_tmp, cur);
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        pack_tile(j, cb_tmp);
+                    }
+                    cb_push_back(cb_tmp, cur);
+                    tile_regs_release();
+
+                    cb_wait_front(cb_tmp, cur);
+                    cb_wait_front(cb_nw, cur);
+                    UNPACK((ckernel::unpacker::wait_for_idle()));
+                    if constexpr (Y_IS_BFP8 != 0u) {
+                        pack_reconfig_data_format(cb_yout);
+                        pack_init(cb_yout);
+                    }
+                    tile_regs_acquire();
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        mul_tiles(cb_tmp, cb_nw, j, j, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    UNPACK((ckernel::unpacker::wait_for_idle()));
+                    cb_pop_front(cb_tmp, cur);
+                    mn_cb_align4(cb_tmp, cur);
+                    cb_pop_front(cb_nw, cur);
+                    cb_reserve_back(cb_yout, cur);
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        pack_tile(j, cb_yout);
+                    }
+                    cb_push_back(cb_yout, cur);
+                    tile_regs_release();
+                }
+                UNPACK((ckernel::unpacker::wait_for_idle()));
+                cb_pop_front(cb_inv, 1u);
+                cb_pop_front(cb_xnew, n_local);
             }
-            UNPACK((ckernel::unpacker::wait_for_idle()));
-            cb_pop_front(cb_inv, 1u);
-            cb_pop_front(cb_d, n_local);
-
-            cb_wait_front(cb_xnew, n_local);
-            compute_inv_rms_row<N_PARTS>(cb_xnew, cb_part, cb_acc, cb_gather, cb_inv, cb_inv_bcast, n_local, part_id, inv_dim_bits, pre_eps_bits);
-            cb_wait_front(cb_inv, 1u);
-            UNPACK((ckernel::unpacker::wait_for_idle()));
-            reconfig_full_operand(cb_xnew, cb_inv);
-            mul_init(cb_xnew, cb_inv);
-
-            for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
-                uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
-                tile_regs_acquire();
-                for (uint32_t j = 0u; j < cur; ++j) {
-                    mul_tiles(cb_xnew, cb_inv, t0 + j, 0u, j);
-                }
-                tile_regs_commit();
-                tile_regs_wait();
-                cb_reserve_back(cb_tmp, cur);
-                for (uint32_t j = 0u; j < cur; ++j) {
-                    pack_tile(j, cb_tmp);
-                }
-                cb_push_back(cb_tmp, cur);
-                tile_regs_release();
-
-                cb_wait_front(cb_tmp, cur);
-                cb_wait_front(cb_nw, cur);
-                UNPACK((ckernel::unpacker::wait_for_idle()));
-                tile_regs_acquire();
-                for (uint32_t j = 0u; j < cur; ++j) {
-                    mul_tiles(cb_tmp, cb_nw, j, j, j);
-                }
-                tile_regs_commit();
-                tile_regs_wait();
-                UNPACK((ckernel::unpacker::wait_for_idle()));
-                cb_pop_front(cb_tmp, cur);
-                mn_cb_align4(cb_tmp, cur);
-                cb_pop_front(cb_nw, cur);
-                cb_reserve_back(cb_yout, cur);
-                for (uint32_t j = 0u; j < cur; ++j) {
-                    pack_tile(j, cb_yout);
-                }
-                cb_push_back(cb_yout, cur);
-                tile_regs_release();
-            }
-            UNPACK((ckernel::unpacker::wait_for_idle()));
-            cb_pop_front(cb_inv, 1u);
-            cb_pop_front(cb_xnew, n_local);
         } else {
             cb_wait_front(cb_x, n_local);
             compute_inv_rms_row<N_PARTS>(cb_x, cb_part, cb_acc, cb_gather, cb_inv, cb_inv_bcast, n_local, part_id, inv_dim_bits, pre_eps_bits);
@@ -456,44 +606,102 @@ void kernel_main() {
             reconfig_full_operand(cb_x, cb_inv);
             mul_init(cb_x, cb_inv);
 
-            for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
-                uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
-                tile_regs_acquire();
-                for (uint32_t j = 0u; j < cur; ++j) {
-                    mul_tiles(cb_x, cb_inv, t0 + j, 0u, j);
+            if constexpr (N_PARTS > 1u) {
+                for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
+                    uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
+                    tile_regs_acquire();
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        mul_tiles(cb_x, cb_inv, t0 + j, 0u, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    cb_reserve_back(cb_tmp, cur);
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        pack_tile(j, cb_tmp);
+                    }
+                    cb_push_back(cb_tmp, cur);
+                    tile_regs_release();
                 }
-                tile_regs_commit();
-                tile_regs_wait();
-                cb_reserve_back(cb_tmp, cur);
-                for (uint32_t j = 0u; j < cur; ++j) {
-                    pack_tile(j, cb_tmp);
-                }
-                cb_push_back(cb_tmp, cur);
-                tile_regs_release();
+                UNPACK((ckernel::unpacker::wait_for_idle()));
+                cb_pop_front(cb_inv, 1u);
+                cb_pop_front(cb_x, n_local);
 
-                cb_wait_front(cb_tmp, cur);
-                cb_wait_front(cb_nw, cur);
+                cb_wait_front(cb_tmp, n_local);
+                cb_wait_front(cb_nw, n_local);
                 UNPACK((ckernel::unpacker::wait_for_idle()));
-                tile_regs_acquire();
-                for (uint32_t j = 0u; j < cur; ++j) {
-                    mul_tiles(cb_tmp, cb_nw, j, j, j);
+                if constexpr (Y_IS_BFP8 != 0u) {
+                    pack_reconfig_data_format(cb_yout);
+                    pack_init(cb_yout);
                 }
-                tile_regs_commit();
-                tile_regs_wait();
+                reconfig_full_operand(cb_tmp, cb_nw);
+                mul_init(cb_tmp, cb_nw);
+                for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
+                    uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
+                    tile_regs_acquire();
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        mul_tiles(cb_tmp, cb_nw, t0 + j, t0 + j, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    cb_reserve_back(cb_yout, cur);
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        pack_tile(j, cb_yout);
+                    }
+                    cb_push_back(cb_yout, cur);
+                    tile_regs_release();
+                }
                 UNPACK((ckernel::unpacker::wait_for_idle()));
-                cb_pop_front(cb_tmp, cur);
-                mn_cb_align4(cb_tmp, cur);
-                cb_pop_front(cb_nw, cur);
-                cb_reserve_back(cb_yout, cur);
-                for (uint32_t j = 0u; j < cur; ++j) {
-                    pack_tile(j, cb_yout);
+                cb_pop_front(cb_tmp, n_local);
+                mn_cb_reset(cb_tmp, n_local, max_local);
+                cb_pop_front(cb_nw, n_local);
+            } else {
+                for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
+                    uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
+                    if constexpr (Y_IS_BFP8 != 0u) {
+                        pack_reconfig_data_format(cb_tmp);
+                        pack_init(cb_tmp);
+                    }
+                    tile_regs_acquire();
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        mul_tiles(cb_x, cb_inv, t0 + j, 0u, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    cb_reserve_back(cb_tmp, cur);
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        pack_tile(j, cb_tmp);
+                    }
+                    cb_push_back(cb_tmp, cur);
+                    tile_regs_release();
+
+                    cb_wait_front(cb_tmp, cur);
+                    cb_wait_front(cb_nw, cur);
+                    UNPACK((ckernel::unpacker::wait_for_idle()));
+                    if constexpr (Y_IS_BFP8 != 0u) {
+                        pack_reconfig_data_format(cb_yout);
+                        pack_init(cb_yout);
+                    }
+                    tile_regs_acquire();
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        mul_tiles(cb_tmp, cb_nw, j, j, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    UNPACK((ckernel::unpacker::wait_for_idle()));
+                    cb_pop_front(cb_tmp, cur);
+                    mn_cb_align4(cb_tmp, cur);
+                    cb_pop_front(cb_nw, cur);
+                    cb_reserve_back(cb_yout, cur);
+                    for (uint32_t j = 0u; j < cur; ++j) {
+                        pack_tile(j, cb_yout);
+                    }
+                    cb_push_back(cb_yout, cur);
+                    tile_regs_release();
                 }
-                cb_push_back(cb_yout, cur);
-                tile_regs_release();
+                UNPACK((ckernel::unpacker::wait_for_idle()));
+                cb_pop_front(cb_inv, 1u);
+                cb_pop_front(cb_x, n_local);
             }
-            UNPACK((ckernel::unpacker::wait_for_idle()));
-            cb_pop_front(cb_inv, 1u);
-            cb_pop_front(cb_x, n_local);
         }
     }
 }

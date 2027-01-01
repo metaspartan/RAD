@@ -9,6 +9,13 @@ constexpr uint32_t CB_NEW = tt::CBIndex::c_16;
 constexpr uint32_t CB_X = tt::CBIndex::c_22;
 constexpr uint32_t CB_TAKEN = tt::CBIndex::c_23;
 constexpr uint32_t CB_FRESH = tt::CBIndex::c_24;
+constexpr uint32_t WR_VC = 3u;
+constexpr uint32_t WR_MAX_INFLIGHT = 8u;
+
+FORCE_INLINE void wait_wr_slot() {
+    while (noc_nonposted_writes_acked[noc_index] - NOC_STATUS_READ_REG(noc_index, NIU_MST_WR_ACK_RECEIVED) >= WR_MAX_INFLIGHT) {
+    }
+}
 
 }
 
@@ -46,14 +53,11 @@ void kernel_main() {
 
     const auto save_row = [&](uint32_t from, uint32_t row_idx) {
         const uint32_t row = start + row_idx;
-        uint32_t issued = 0u;
         for (uint32_t s = 0u; s < STREAMS; ++s) {
             const uint32_t row_base = (row * STREAMS + s) * parts + first;
             for (uint32_t c = 0u; c < places; ++c) {
-                noc_async_write(from + 2048u * (STREAMS * c + s), s_st.get_noc_addr(row_base + c), 2048u);
-                if ((++issued & 7u) == 0u) {
-                    noc_async_writes_flushed();
-                }
+                wait_wr_slot();
+                noc_async_write(from + 2048u * (STREAMS * c + s), s_st.get_noc_addr(row_base + c), 2048u, noc_index, WR_VC);
             }
         }
     };
@@ -104,13 +108,15 @@ void kernel_main() {
             const uint32_t l_x = get_read_ptr(CB_X);
             const uint32_t base_x = (start + read_done) * parts + first;
             for (uint32_t c = 0u; c < places; ++c) {
-                noc_async_write(l_x + x_tb * c, s_x.get_noc_addr(base_x + c), x_tb);
+                wait_wr_slot();
+                noc_async_write(l_x + x_tb * c, s_x.get_noc_addr(base_x + c), x_tb, noc_index, WR_VC);
             }
             leaving |= F_X;
             ++read_done;
         }
         if ((leaving & F_TAKE) == 0u && taken < rows && cb_pages_available_at_front(CB_TAKEN, 1u)) {
-            noc_async_write(get_read_ptr(CB_TAKEN), s_take.get_noc_addr(start + taken), 4096u);
+            wait_wr_slot();
+            noc_async_write(get_read_ptr(CB_TAKEN), s_take.get_noc_addr(start + taken), 4096u, noc_index, WR_VC);
             leaving |= F_TAKE;
             ++taken;
         }

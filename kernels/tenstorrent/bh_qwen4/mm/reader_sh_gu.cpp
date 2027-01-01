@@ -23,8 +23,6 @@ void kernel_main() {
     constexpr uint32_t a_mcast = get_compile_time_arg_val(0);
     constexpr uint32_t pf_mode = get_compile_time_arg_val(1);
     constexpr auto a_args = TensorAccessorArgs<2>();
-    const auto a_acc = TensorAccessor(a_args, a_addr, 2048u);
-
     constexpr tt::CBIndex cb_in0 = tt::CBIndex::c_0;
     constexpr tt::CBIndex cb_in1 = tt::CBIndex::c_1;
 
@@ -32,6 +30,8 @@ void kernel_main() {
         return;
     }
 
+    const uint32_t a_tile_bytes = get_tile_size(cb_in0);
+    const auto a_acc = TensorAccessor(a_args, a_addr, a_tile_bytes);
     const uint32_t b_tile_bytes = get_tile_size(cb_in1);
     const uint32_t sender_sem_addr = get_semaphore(sender_sem_id);
     const uint32_t recv_sem_addr = get_semaphore(recv_sem_id);
@@ -67,7 +67,7 @@ void kernel_main() {
                     noc_semaphore_wait(recv_sem_ptr, 1u);
                 } else {
                     for (uint32_t ki = 0u; ki < cur_k; ++ki) {
-                        noc_async_read_page(a_row + k0 + ki, a_acc, l1_a + (ki << 11));
+                        noc_async_read_page(a_row + k0 + ki, a_acc, l1_a + ki * a_tile_bytes);
                     }
                     noc_async_read_barrier();
                     if constexpr (a_mcast == 1u) {
@@ -75,7 +75,7 @@ void kernel_main() {
                             noc_semaphore_wait(sender_sem_ptr, n_dests);
                             noc_semaphore_set(sender_sem_ptr, 0u);
                             { const uint32_t _sf = *(sender_sem_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
-                            noc_async_write_multicast(l1_a, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_a), cur_k << 11, n_dests);
+                            noc_async_write_multicast(l1_a, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_a), cur_k * a_tile_bytes, n_dests);
                             noc_semaphore_set_multicast(valid_sem_addr, recv_sem_mcast, n_dests);
                             noc_async_writes_flushed();
                         }
@@ -96,7 +96,7 @@ void kernel_main() {
         noc_semaphore_wait(recv_sem_ptr, 1u);
     } else {
         for (uint32_t ki = 0u; ki < kt; ++ki) {
-            noc_async_read_page(ki, a_acc, l1_a + (ki << 11));
+            noc_async_read_page(ki, a_acc, l1_a + ki * a_tile_bytes);
         }
         noc_async_read_barrier();
         if constexpr (a_mcast == 1u) {
@@ -104,7 +104,7 @@ void kernel_main() {
                 noc_semaphore_wait(sender_sem_ptr, n_dests);
                 noc_semaphore_set(sender_sem_ptr, 0u);
                 { const uint32_t _sf = *(sender_sem_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
-                noc_async_write_multicast(l1_a, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_a), kt << 11, n_dests);
+                noc_async_write_multicast(l1_a, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_a), kt * a_tile_bytes, n_dests);
                 noc_semaphore_set_multicast(valid_sem_addr, recv_sem_mcast, n_dests);
                 noc_async_writes_flushed();
             }

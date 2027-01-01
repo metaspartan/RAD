@@ -169,6 +169,13 @@ static void m_compute_bank_layout(
     uint32_t cur_n = 0u;
     for (uint32_t b = 0u; b < MUSE_N_BANKS; ++b) {
         uint32_t nb = base_blk + ((b < rem_blk) ? 1u : 0u);
+        if (n_blocks_total == 104u) {
+            static constexpr uint32_t k104[8] = {14u, 13u, 13u, 13u, 13u, 13u, 13u, 12u};
+            nb = k104[b];
+        } else if (n_blocks_total == 312u) {
+            static constexpr uint32_t k312[8] = {40u, 40u, 40u, 39u, 39u, 39u, 39u, 36u};
+            nb = k312[b];
+        }
         b_blks[b] = nb;
         b_start_n[b] = cur_n;
         uint32_t span = nb * sub_w;
@@ -651,6 +658,7 @@ struct MuseEngine {
     std::shared_ptr<distributed::MeshBuffer> ctrl_buf;
     std::shared_ptr<distributed::MeshBuffer> x_buf;
     std::shared_ptr<distributed::MeshBuffer> y_buf;
+    std::shared_ptr<distributed::MeshBuffer> y_pf_buf;
     std::shared_ptr<distributed::MeshBuffer> delta_buf;
     std::shared_ptr<distributed::MeshBuffer> q_buf;
     std::shared_ptr<distributed::MeshBuffer> gate_buf;
@@ -658,6 +666,7 @@ struct MuseEngine {
     std::shared_ptr<distributed::MeshBuffer> v_buf;
     std::shared_ptr<distributed::MeshBuffer> attn_out_buf;
     std::shared_ptr<distributed::MeshBuffer> ffn_act_buf;
+    std::shared_ptr<distributed::MeshBuffer> ffn_act_pf_buf;
     std::shared_ptr<distributed::MeshBuffer> tap_buf;
     std::vector<std::shared_ptr<distributed::MeshBuffer>> tap_bufs;
     std::shared_ptr<distributed::MeshBuffer> tree_k_buf;
@@ -1156,7 +1165,8 @@ struct MuseEngine {
         uint32_t mt,
         uint32_t tap_tile_off,
         const std::shared_ptr<distributed::MeshBuffer>& tap_dst = nullptr,
-        const std::shared_ptr<distributed::MeshBuffer>& y_dst = nullptr
+        const std::shared_ptr<distributed::MeshBuffer>& y_dst = nullptr,
+        bool y_is_bfp8 = false
     ) {
         uint32_t et = embd_tiles();
         uint32_t n_parts = 1u;
@@ -1226,10 +1236,12 @@ struct MuseEngine {
         m_add_cb(prog, all_cores, tt::CBIndex::c_1, d_cb_tiles * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
         m_add_cb(prog, all_cores, tt::CBIndex::c_2, io_cb_tiles * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
         m_add_cb(prog, all_cores, tt::CBIndex::c_3, io_cb_tiles * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
+        const uint32_t y_tb = y_is_bfp8 ? MUSE_TILE_BFP8 : MUSE_TILE_BF16;
+        const tt::DataFormat y_df = y_is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
         m_add_cb(prog, all_cores, tt::CBIndex::c_16, io_cb_tiles * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
-        m_add_cb(prog, all_cores, tt::CBIndex::c_17, io_cb_tiles * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
+        m_add_cb(prog, all_cores, tt::CBIndex::c_17, io_cb_tiles * y_tb, y_tb, y_df);
         m_add_cb(prog, all_cores, tt::CBIndex::c_24, 4u * 4096u, 4096u, tt::DataFormat::Float32);
-        m_add_cb(prog, all_cores, tt::CBIndex::c_25, 8u * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
+        m_add_cb(prog, all_cores, tt::CBIndex::c_25, (use_part ? max_local : 8u) * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
         m_add_cb(prog, all_cores, tt::CBIndex::c_26, xn_cb_tiles * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
         m_add_cb(prog, all_cores, tt::CBIndex::c_27, 8u * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
         m_add_cb(prog, all_cores, tt::CBIndex::c_28, 2u * 4096u, 4096u, tt::DataFormat::Float32);
@@ -1253,7 +1265,7 @@ struct MuseEngine {
         TensorAccessorArgs(pw_ref).append_to(rct);
         TensorAccessorArgs(*next_w).append_to(rct);
 
-        std::vector<uint32_t> wct = {mode, n_parts};
+        std::vector<uint32_t> wct = {mode, n_parts, y_tb};
         TensorAccessorArgs(*x_use).append_to(wct);
         TensorAccessorArgs(y_ref).append_to(wct);
         TensorAccessorArgs(tap_ref).append_to(wct);
@@ -1263,7 +1275,7 @@ struct MuseEngine {
         auto wr = CreateKernel(prog, m_kpath("bh_muse/ops/writer_muse_norm.cpp"), all_cores,
             DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct});
         auto cp = CreateKernel(prog, m_kpath("bh_muse/ops/compute_muse_norm.cpp"), all_cores,
-            ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .fp32_dest_acc_en = true, .compile_args = {mode, n_parts}});
+            ComputeConfig{.math_fidelity = MathFidelity::HiFi2, .fp32_dest_acc_en = true, .compile_args = {mode, n_parts, y_is_bfp8 ? 1u : 0u}});
 
         uint32_t inv_dim_bits = m_f32_bits(1.0f / static_cast<float>(n_embd));
         uint32_t post_eps_bits = m_f32_bits(post_norm_eps);
@@ -1293,7 +1305,7 @@ struct MuseEngine {
                         static_cast<uint32_t>(next_w->address()),
                         et, tm, 1u, part_t0[p], part_nl[p]
                     });
-                    SetRuntimeArgs(prog, cp, c, {part_nl[p], 1u, inv_dim_bits, post_eps_bits, pre_eps_bits, p});
+                    SetRuntimeArgs(prog, cp, c, {part_nl[p], 1u, inv_dim_bits, post_eps_bits, pre_eps_bits, p, max_local});
                     std::vector<uint32_t> wargs = {
                         static_cast<uint32_t>(x_use->address()),
                         static_cast<uint32_t>(y_ref.address()),
@@ -1318,7 +1330,7 @@ struct MuseEngine {
                             static_cast<uint32_t>(next_w->address()),
                             et, off, wpc, 0u, et
                         });
-                        SetRuntimeArgs(prog, cp, c, {et, wpc, inv_dim_bits, post_eps_bits, pre_eps_bits, 0u});
+                        SetRuntimeArgs(prog, cp, c, {et, wpc, inv_dim_bits, post_eps_bits, pre_eps_bits, 0u, et});
                         SetRuntimeArgs(prog, wr, c, {
                             static_cast<uint32_t>(x_use->address()),
                             static_cast<uint32_t>(y_ref.address()),
@@ -1363,14 +1375,39 @@ struct MuseEngine {
             }
         }
         const tt::DataFormat b_df = w.is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Bfp4_b;
-        const uint32_t max_s = std::max<uint32_t>(1u, std::min<uint32_t>(13u, (grid_size.x * grid_size.y) / MUSE_N_BANKS));
+        const uint32_t max_cores = grid_size.x * grid_size.y;
+        uint32_t s_use_b[8] = {};
+        uint32_t total_s_dec = 0u;
+        for (uint32_t b = 0u; b < MUSE_N_BANKS; ++b) {
+            if (w.b_blks[b] > 0u && w.b_nt[b] > 0u) {
+                s_use_b[b] = 1u;
+                ++total_s_dec;
+            }
+        }
+        while (total_s_dec < max_cores) {
+            uint32_t best_b = MUSE_N_BANKS;
+            uint32_t best_max = 0u;
+            uint32_t best_blks = 0u;
+            for (uint32_t b = 0u; b < MUSE_N_BANKS; ++b) {
+                if (s_use_b[b] == 0u || s_use_b[b] >= w.b_blks[b]) continue;
+                uint32_t cur_max = (w.b_blks[b] + s_use_b[b] - 1u) / s_use_b[b];
+                if (cur_max > best_max || (cur_max == best_max && w.b_blks[b] > best_blks)) {
+                    best_max = cur_max;
+                    best_blks = w.b_blks[b];
+                    best_b = b;
+                }
+            }
+            if (best_b >= MUSE_N_BANKS) break;
+            ++s_use_b[best_b];
+            ++total_s_dec;
+        }
 
         struct SliceMeta { uint32_t bank_id; uint32_t n_tiles; uint32_t local_t; };
         std::vector<SliceMeta> slices;
         for (uint32_t b = 0u; b < MUSE_N_BANKS; ++b) {
             uint32_t n_blk = w.b_blks[b];
-            if (n_blk == 0u || w.b_nt[b] == 0u) continue;
-            uint32_t s_use = std::min<uint32_t>(n_blk, max_s);
+            uint32_t s_use = s_use_b[b];
+            if (n_blk == 0u || w.b_nt[b] == 0u || s_use == 0u) continue;
             uint32_t base_s = n_blk / s_use;
             uint32_t rem_s = n_blk % s_use;
             uint32_t cur_lt = 0u;
@@ -1530,20 +1567,54 @@ struct MuseEngine {
         uint32_t cut3 = 0u,
         uint32_t nt1 = 0u,
         uint32_t nt2 = 0u,
-        uint32_t nt3 = 0u
+        uint32_t nt3 = 0u,
+        bool a_is_bfp8 = false,
+        bool c_is_bfp8 = false
     ) {
         const uint32_t kt = w.kt;
         const uint32_t sub_w = w.sub_w;
-        const uint32_t m_step = (act_mode == 2u) ? 1u : ((sub_w <= 2u) ? 4u : 2u);
+        const uint32_t m_step = (act_mode == 2u) ? 2u : ((sub_w <= 2u) ? 4u : 2u);
         const tt::DataFormat b_df = w.is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Bfp4_b;
-        const uint32_t max_s = std::max<uint32_t>(1u, std::min<uint32_t>(13u, (grid_size.x * grid_size.y) / MUSE_N_BANKS));
+        const uint32_t a_tb = a_is_bfp8 ? MUSE_TILE_BFP8 : MUSE_TILE_BF16;
+        const tt::DataFormat a_df = a_is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
+        const uint32_t c_tb = c_is_bfp8 ? MUSE_TILE_BFP8 : MUSE_TILE_BF16;
+        const tt::DataFormat c_df = c_is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
+        const uint32_t n_groups = 1u;
+        const uint32_t max_grp_h = grid_size.y / n_groups;
+        const uint32_t grp_cap = grid_size.x * max_grp_h;
+
+        uint32_t s_use_b[8] = {};
+        uint32_t total_s_pf = 0u;
+        for (uint32_t b = 0u; b < MUSE_N_BANKS; ++b) {
+            if (w.b_blks[b] > 0u && w.b_nt[b] > 0u) {
+                s_use_b[b] = 1u;
+                ++total_s_pf;
+            }
+        }
+        while (total_s_pf < grp_cap) {
+            uint32_t best_b = MUSE_N_BANKS;
+            uint32_t best_max = 0u;
+            uint32_t best_blks = 0u;
+            for (uint32_t b = 0u; b < MUSE_N_BANKS; ++b) {
+                if (s_use_b[b] == 0u || s_use_b[b] >= w.b_blks[b]) continue;
+                uint32_t cur_max = (w.b_blks[b] + s_use_b[b] - 1u) / s_use_b[b];
+                if (cur_max > best_max || (cur_max == best_max && w.b_blks[b] > best_blks)) {
+                    best_max = cur_max;
+                    best_blks = w.b_blks[b];
+                    best_b = b;
+                }
+            }
+            if (best_b >= MUSE_N_BANKS) break;
+            ++s_use_b[best_b];
+            ++total_s_pf;
+        }
 
         struct SliceMeta { uint32_t bank_id; uint32_t n_tiles; uint32_t local_t; };
         std::vector<SliceMeta> slices;
         for (uint32_t b = 0u; b < MUSE_N_BANKS; ++b) {
             uint32_t n_blk = w.b_blks[b];
-            if (n_blk == 0u || w.b_nt[b] == 0u) continue;
-            uint32_t s_use = std::min<uint32_t>(n_blk, max_s);
+            uint32_t s_use = s_use_b[b];
+            if (n_blk == 0u || w.b_nt[b] == 0u || s_use == 0u) continue;
             uint32_t base_s = n_blk / s_use;
             uint32_t rem_s = n_blk % s_use;
             uint32_t cur_lt = 0u;
@@ -1560,8 +1631,9 @@ struct MuseEngine {
         }
         const uint32_t n_active = static_cast<uint32_t>(slices.size());
         uint32_t rect_w = std::min<uint32_t>(grid_size.x, n_active);
-        uint32_t rect_h = (n_active + rect_w - 1u) / rect_w;
-        const uint32_t rect_total = rect_w * rect_h;
+        uint32_t rect_h_grp = (n_active + rect_w - 1u) / rect_w;
+        const uint32_t rect_total = rect_w * rect_h_grp;
+        const uint32_t rect_h_all = rect_h_grp * n_groups;
         std::vector<uint8_t> taken(rect_total, 0u);
         std::vector<uint32_t> slot_pk(rect_total, 0u);
         uint32_t bank_turn[8] = {};
@@ -1573,7 +1645,7 @@ struct MuseEngine {
             for (uint32_t idx = 0u; idx < rect_total; ++idx) {
                 if (taken[idx]) continue;
                 int d = std::abs(static_cast<int>(idx % rect_w) - static_cast<int>(ref.x)) +
-                        std::abs(static_cast<int>(idx / rect_w) - static_cast<int>(ref.y));
+                        std::abs(static_cast<int>(idx / rect_w) - static_cast<int>(ref.y % std::max<uint32_t>(1u, rect_h_grp)));
                 if (d < best_d) {
                     best_d = d;
                     best_idx = idx;
@@ -1594,31 +1666,32 @@ struct MuseEngine {
             }
         }
         const bool use_mcast = (rect_total > 1u);
-        const uint32_t eff_senders = (use_mcast && rect_w >= 3u) ? 2u : 1u;
-        const uint32_t a_slots = (eff_senders >= 2u) ? 4u : 2u;
-        for (uint32_t s = 0u; s < eff_senders && s < rect_total; ++s) {
-            uint32_t best_i = s;
-            uint32_t best_b = slot_blks(slot_pk[s]);
-            for (uint32_t i = s + 1u; i < rect_total; ++i) {
+        const uint32_t a_slots = 4u;
+        {
+            uint32_t best_i = 0u;
+            uint32_t best_b = slot_blks(slot_pk[0]);
+            for (uint32_t i = 1u; i < rect_total; ++i) {
                 uint32_t nb = slot_blks(slot_pk[i]);
                 if (nb > best_b) {
                     best_b = nb;
                     best_i = i;
                 }
             }
-            if (best_i != s) {
-                std::swap(slot_pk[s], slot_pk[best_i]);
+            if (best_i != 0u) {
+                std::swap(slot_pk[0], slot_pk[best_i]);
             }
         }
 
         uint32_t w_l1 = kt * sub_w * w.tile_bytes;
-        uint32_t out_l1 = 2u * m_step * sub_w * MUSE_TILE_BF16;
-        uint32_t min_a_l1 = a_slots * m_step * 8u * MUSE_TILE_BF16;
-        uint32_t w_bufs = (global_max_blks >= 2u && (2u * w_l1 + min_a_l1 + out_l1 + 160000u <= 1464000u)) ? 2u : 1u;
+        uint32_t out_slot_tiles = (act_mode == 2u) ? (m_step * 2u) : (m_step * sub_w);
+        uint32_t out_l1 = 2u * out_slot_tiles * c_tb;
+        uint32_t min_a_l1 = a_slots * m_step * 8u * a_tb;
+        uint32_t w_bufs = (global_max_blks >= 2u && (2u * w_l1 + min_a_l1 + out_l1 + 180000u <= 1464000u)) ? 2u : 1u;
         uint32_t w_total_l1 = w_bufs * w_l1;
-        uint32_t avail_a = (w_total_l1 + out_l1 + 160000u < 1464000u) ? (1464000u - 160000u - w_total_l1 - out_l1) : min_a_l1;
-        uint32_t max_bk_l1 = std::max<uint32_t>(8u, avail_a / (a_slots * m_step * MUSE_TILE_BF16));
-        uint32_t max_bk = std::min<uint32_t>(kt, std::min<uint32_t>(64u, max_bk_l1));
+        uint32_t avail_a = (w_total_l1 + out_l1 + 180000u < 1464000u) ? (1464000u - 180000u - w_total_l1 - out_l1) : min_a_l1;
+        uint32_t max_bk_l1 = std::max<uint32_t>(8u, avail_a / (a_slots * m_step * a_tb));
+        uint32_t max_bk_trid = std::max<uint32_t>(8u, 128u / m_step);
+        uint32_t max_bk = std::min<uint32_t>(kt, std::min<uint32_t>(max_bk_trid, max_bk_l1));
         uint32_t block_k = max_bk;
         for (uint32_t cand = max_bk; cand >= 8u; --cand) {
             if ((kt % cand) == 0u) {
@@ -1628,21 +1701,23 @@ struct MuseEngine {
         }
 
         Program prog = CreateProgram(*dev);
-        CoreRangeSet crs(CoreRange(CoreCoord{0u, 0u}, CoreCoord{rect_w - 1u, rect_h - 1u}));
-        m_add_cb(prog, crs, tt::CBIndex::c_0, a_slots * m_step * block_k * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
+        CoreRangeSet crs(CoreRange(CoreCoord{0u, 0u}, CoreCoord{rect_w - 1u, rect_h_all - 1u}));
+        m_add_cb(prog, crs, tt::CBIndex::c_0, a_slots * m_step * block_k * a_tb, a_tb, a_df);
         m_add_cb(prog, crs, tt::CBIndex::c_1, w_bufs * kt * sub_w * w.tile_bytes, w.tile_bytes, b_df);
-        m_add_cb(prog, crs, tt::CBIndex::c_16, 2u * m_step * sub_w * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
+        m_add_cb(prog, crs, tt::CBIndex::c_16, out_l1, c_tb, c_df);
 
-        uint32_t sender_sem = 0u, recv_sem = 0u, valid_sem = 0u;
+        uint32_t recv_sem = 0u, there_sem = 0u;
+        uint32_t free_sem[4] = {};
         if (use_mcast) {
-            sender_sem = CreateSemaphore(prog, crs, 0u);
             recv_sem = CreateSemaphore(prog, crs, 0u);
-            valid_sem = CreateSemaphore(prog, crs, 1u);
+            there_sem = CreateSemaphore(prog, crs, 0u);
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                free_sem[s] = CreateSemaphore(prog, crs, 0u);
+            }
         }
 
-        std::vector<uint32_t> rct = {act_mode, m_step, use_mcast ? 1u : 0u, a_slots};
-        TensorAccessorArgs(*a).append_to(rct);
-        std::vector<uint32_t> wct = {act_mode, m_step, w_bufs};
+        std::vector<uint32_t> rct = {act_mode, m_step, use_mcast ? 1u : 0u, a_slots, a_tb, n_groups};
+        std::vector<uint32_t> wct = {act_mode, m_step, w_bufs, c_tb, n_groups};
         TensorAccessorArgs(*c0).append_to(wct);
         if (act_mode == 1u) {
             TensorAccessorArgs(*c1).append_to(wct);
@@ -1654,7 +1729,7 @@ struct MuseEngine {
         auto wr = CreateKernel(prog, m_kpath("bh_muse/mm/writer_muse_mm_pf.cpp"), crs,
             DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1, .compile_args = wct, .opt_level = KernelBuildOptLevel::O3});
         auto cp = CreateKernel(prog, m_kpath("bh_muse/mm/compute_muse_mm_pf.cpp"), crs,
-            ComputeConfig{.math_fidelity = w.is_bfp8 ? MathFidelity::HiFi2 : MathFidelity::LoFi, .compile_args = {act_mode, m_step}, .opt_level = KernelBuildOptLevel::O3});
+            ComputeConfig{.math_fidelity = w.is_bfp8 ? MathFidelity::HiFi2 : MathFidelity::LoFi, .compile_args = {act_mode, m_step, n_groups}, .opt_level = KernelBuildOptLevel::O3});
 
         auto pack_rect_xy = [&](CoreCoord lc0, CoreCoord lc1) -> uint32_t {
             CoreCoord p0 = dev->worker_core_from_logical_core(lc0);
@@ -1666,41 +1741,26 @@ struct MuseEngine {
             return (x0 & 0xFFu) | ((y0 & 0xFFu) << 8) | ((x1 & 0xFFu) << 16) | ((y1 & 0xFFu) << 24);
         };
 
-        uint32_t geom_pk = (rect_w << 16) | (rect_h << 24);
+        uint32_t m_split = mt;
+        uint32_t mt_pk = (mt & 0xFFFFu) | (m_split << 16);
+        uint32_t geom_pk = (rect_w << 16) | (rect_h_grp << 24);
         std::vector<uint32_t> r_common = {
             static_cast<uint32_t>(a->address()),
-            mt, kt, sub_w, block_k, geom_pk, global_max_blks
+            mt_pk, kt, sub_w, block_k, geom_pk, global_max_blks
         };
         if (use_mcast) {
-            uint32_t sem_pk = (sender_sem & 0xFFu) | ((recv_sem & 0xFFu) << 8) | ((valid_sem & 0xFFu) << 16);
-            uint32_t meta_pk = ((rect_total - 1u) & 0xFFFFu) | (eff_senders << 16);
-            uint32_t r_bot_nd = (rect_h > 1u) ? (rect_w * (rect_h - 1u)) : 0u;
-            uint32_t r_bot_xy = (r_bot_nd > 0u) ? pack_rect_xy(CoreCoord{0u, 1u}, CoreCoord{rect_w - 1u, rect_h - 1u}) : 0u;
-            uint32_t s_xy[4] = {};
-            uint32_t rl_xy[4] = {};
-            uint32_t rr_xy[4] = {};
-            uint32_t rl_nd[4] = {};
-            uint32_t rr_nd[4] = {};
-            for (uint32_t s = 0u; s < 4u; ++s) {
-                uint32_t sx_l = (s < eff_senders) ? s : 0u;
-                CoreCoord ps = dev->worker_core_from_logical_core(CoreCoord{sx_l, 0u});
-                s_xy[s] = (static_cast<uint32_t>(ps.x) & 0xFFu) | ((static_cast<uint32_t>(ps.y) & 0xFFu) << 8);
-                if (s < eff_senders) {
-                    rl_nd[s] = s;
-                    rr_nd[s] = (rect_w > s + 1u) ? (rect_w - 1u - s) : 0u;
-                    rl_xy[s] = (rl_nd[s] > 0u) ? pack_rect_xy(CoreCoord{0u, 0u}, CoreCoord{s - 1u, 0u}) : 0u;
-                    rr_xy[s] = (rr_nd[s] > 0u) ? pack_rect_xy(CoreCoord{s + 1u, 0u}, CoreCoord{rect_w - 1u, 0u}) : 0u;
-                }
-            }
-            uint32_t nd_l_pk = (rl_nd[0] & 0xFFu) | ((rl_nd[1] & 0xFFu) << 8) | ((rl_nd[2] & 0xFFu) << 16) | ((rl_nd[3] & 0xFFu) << 24);
-            uint32_t nd_r_pk = (rr_nd[0] & 0xFFu) | ((rr_nd[1] & 0xFFu) << 8) | ((rr_nd[2] & 0xFFu) << 16) | ((rr_nd[3] & 0xFFu) << 24);
+            uint32_t sem_pk0 = (recv_sem & 0xFFu) | ((there_sem & 0xFFu) << 8);
+            uint32_t sem_pk1 = (free_sem[0] & 0xFFu) | ((free_sem[1] & 0xFFu) << 8) |
+                               ((free_sem[2] & 0xFFu) << 16) | ((free_sem[3] & 0xFFu) << 24);
+            uint32_t r_right_nd = (rect_w > 1u) ? (rect_w - 1u) : 0u;
+            uint32_t r_bot_nd = (rect_h_grp > 1u) ? (rect_w * (rect_h_grp - 1u)) : 0u;
+            uint32_t nd_pk = (r_right_nd & 0xFFFFu) | (r_bot_nd << 16);
+            CoreCoord ps = dev->worker_core_from_logical_core(CoreCoord{0u, 0u});
+            uint32_t s_xy = (static_cast<uint32_t>(ps.x) & 0xFFu) | ((static_cast<uint32_t>(ps.y) & 0xFFu) << 8);
+            uint32_t r_right_xy = (r_right_nd > 0u) ? pack_rect_xy(CoreCoord{1u, 0u}, CoreCoord{rect_w - 1u, 0u}) : 0u;
+            uint32_t r_bot_xy = (r_bot_nd > 0u) ? pack_rect_xy(CoreCoord{0u, 1u}, CoreCoord{rect_w - 1u, rect_h_grp - 1u}) : 0u;
             r_common.insert(r_common.end(), {
-                sem_pk, meta_pk, r_bot_xy, r_bot_nd,
-                (s_xy[0] & 0xFFFFu) | (s_xy[1] << 16),
-                (s_xy[2] & 0xFFFFu) | (s_xy[3] << 16),
-                rl_xy[0], rl_xy[1], rl_xy[2], rl_xy[3],
-                rr_xy[0], rr_xy[1], rr_xy[2], rr_xy[3],
-                nd_l_pk, nd_r_pk, 0u
+                sem_pk0, sem_pk1, rect_total - 1u, nd_pk, s_xy, r_right_xy, r_bot_xy
             });
         }
         r_common.insert(r_common.end(), slot_pk.begin(), slot_pk.end());
@@ -1708,7 +1768,7 @@ struct MuseEngine {
 
         std::vector<uint32_t> w_common = {
             static_cast<uint32_t>(w.buf->address()),
-            mt, kt, sub_w, nt_out, geom_pk, static_cast<uint32_t>(c0->address())
+            mt_pk, kt, sub_w, nt_out, geom_pk, static_cast<uint32_t>(c0->address())
         };
         if (act_mode == 1u) {
             w_common.insert(w_common.end(), {
@@ -1725,7 +1785,7 @@ struct MuseEngine {
         w_common.insert(w_common.end(), slot_pk.begin(), slot_pk.end());
         SetCommonRuntimeArgs(prog, wr, w_common);
 
-        std::vector<uint32_t> c_common = {mt, kt, sub_w, block_k, geom_pk};
+        std::vector<uint32_t> c_common = {mt_pk, kt, sub_w, block_k, geom_pk};
         std::vector<uint32_t> nt_pk((rect_total + 1u) / 2u, 0u);
         for (uint32_t i = 0u; i < rect_total; ++i) {
             uint32_t nt_i = (slot_pk[i] >> 3) & 0x3FFu;
@@ -1859,7 +1919,7 @@ struct MuseEngine {
         m_add_cb(prog, crs, tt::CBIndex::c_27, 2u * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
         m_add_cb(prog, crs, tt::CBIndex::c_28, sizeof(MuseCtrlHeader), MUSE_CTRL_PAGE_BYTES, tt::DataFormat::UInt32);
         m_add_cb(prog, crs, tt::CBIndex::c_29, MUSE_KV_PAGE_TABLE_BYTES, MUSE_KV_PAGE_TABLE_BYTES, tt::DataFormat::UInt32);
-        m_add_cb(prog, crs, tt::CBIndex::c_30, 4u * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
+        m_add_cb(prog, crs, tt::CBIndex::c_30, 8u * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
         m_add_cb(prog, crs, tt::CBIndex::c_31, 8u * MUSE_TILE_BF16, MUSE_TILE_BF16, tt::DataFormat::Float16_b);
 
         uint32_t sem_kv_ready = CreateSemaphore(prog, crs, 0u);
@@ -2139,7 +2199,7 @@ struct MuseEngine {
 
             const auto& next_w = (li + 1 < n_layers) ? layers[li + 1].attn_norm.buf : out_norm.buf;
             auto tit = layer_to_tap.find(li);
-            const bool write_tap = (has_dstreamer && tit != layer_to_tap.end() && static_cast<size_t>(tit->second) < tap_bufs.size() && tap_bufs[tit->second]);
+            const bool write_tap = (!is_multi && has_dstreamer && tit != layer_to_tap.end() && static_cast<size_t>(tit->second) < tap_bufs.size() && tap_bufs[tit->second]);
             uint32_t norm_mode = write_tap ? 2u : 1u;
             pack.workloads.push_back(wl_fused_norm(embd_in_1t_buf, norm_mode, l.post_ffn_norm.buf, next_w, 1u, 0u, write_tap ? tap_bufs[tit->second] : nullptr));
         }
@@ -2505,25 +2565,31 @@ struct MuseEngine {
         const uint32_t pf_splits = use_pf_split ? 3u : 0u;
 
         const auto& x_use = (mt <= 1u) ? embd_in_1t_buf : x_buf;
-        pack.workloads.push_back(wl_fused_norm(x_use, 0u, nullptr, layers[0].attn_norm.buf, mt, 0u));
+        const bool pf_bfp8 = (mt >= 2u && y_pf_buf && ffn_act_pf_buf);
+        const auto& y_pf_use = pf_bfp8 ? y_pf_buf : y_buf;
+        const auto& act_pf_use = pf_bfp8 ? ffn_act_pf_buf : ffn_act_buf;
+        pack.workloads.push_back(wl_fused_norm(x_use, 0u, nullptr, layers[0].attn_norm.buf, mt, 0u, nullptr, y_pf_use, pf_bfp8));
 
         for (int li = 0; li < n_layers; ++li) {
             const auto& l = layers[li];
-            pack.workloads.push_back(wl_mm_pf(l.qkvg, y_buf, q_buf, gate_buf, k_buf, v_buf, mt, 1u, q_nt, q_nt, q_nt * 2u, q_nt * 2u + kv_nt, q_nt, kv_nt, kv_nt));
+            pack.workloads.push_back(wl_mm_pf(l.qkvg, y_pf_use, q_buf, gate_buf, k_buf, v_buf, mt, 1u, q_nt, q_nt, q_nt * 2u, q_nt * 2u + kv_nt, q_nt, kv_nt, kv_nt, pf_bfp8, false));
             if (use_pf_split) {
                 pack.workloads.push_back(wl_muse_kv_prep(seq_id, li, mt));
             }
             pack.workloads.push_back(wl_muse_attn(seq_id, li, mt, false, pf_splits));
             pack.workloads.push_back(wl_mm_pf(l.o, attn_out_buf, delta_buf, nullptr, nullptr, nullptr, mt, 0u, et));
-            pack.workloads.push_back(wl_fused_norm(x_use, 1u, l.post_attn_norm.buf, l.ffn_norm.buf, mt, 0u));
-            pack.workloads.push_back(wl_mm_pf(l.ffn_gu, y_buf, ffn_act_buf, nullptr, nullptr, nullptr, mt, 2u, ft));
-            pack.workloads.push_back(wl_mm_pf(l.ffn_down, ffn_act_buf, delta_buf, nullptr, nullptr, nullptr, mt, 0u, et));
+            pack.workloads.push_back(wl_fused_norm(x_use, 1u, l.post_attn_norm.buf, l.ffn_norm.buf, mt, 0u, nullptr, y_pf_use, pf_bfp8));
+            pack.workloads.push_back(wl_mm_pf(l.ffn_gu, y_pf_use, act_pf_use, nullptr, nullptr, nullptr, mt, 2u, ft, 0u, 0u, 0u, 0u, 0u, 0u, pf_bfp8, pf_bfp8));
+            pack.workloads.push_back(wl_mm_pf(l.ffn_down, act_pf_use, delta_buf, nullptr, nullptr, nullptr, mt, 0u, et, 0u, 0u, 0u, 0u, 0u, 0u, pf_bfp8, false));
 
-            const auto& next_w = (li + 1 < n_layers) ? layers[li + 1].attn_norm.buf : out_norm.buf;
+            const bool is_final_out = (li + 1 == n_layers);
+            const bool next_y_bfp8 = pf_bfp8 && !(is_final_out && run_lm_head);
+            const auto& next_y_dst = next_y_bfp8 ? y_pf_buf : y_buf;
+            const auto& next_w = !is_final_out ? layers[li + 1].attn_norm.buf : out_norm.buf;
             auto tit = layer_to_tap.find(li);
             const bool write_tap = (has_dstreamer && tit != layer_to_tap.end() && static_cast<size_t>(tit->second) < tap_bufs.size() && tap_bufs[tit->second]);
             uint32_t norm_mode = write_tap ? 2u : 1u;
-            pack.workloads.push_back(wl_fused_norm(x_use, norm_mode, l.post_ffn_norm.buf, next_w, mt, 0u, write_tap ? tap_bufs[tit->second] : nullptr));
+            pack.workloads.push_back(wl_fused_norm(x_use, norm_mode, l.post_ffn_norm.buf, next_w, mt, 0u, write_tap ? tap_bufs[tit->second] : nullptr, next_y_dst, next_y_bfp8));
         }
         if (run_lm_head) {
             pack.workloads.push_back(wl_extract_rows(y_buf, lm_in_1t_buf, 0xFFFFFFFFu, 0u, 1u));
@@ -3808,6 +3874,7 @@ int rad_tt_muse_finalize(
             s.assign(static_cast<size_t>(max_mt) * et * (MUSE_TILE_BF16 / 4u), 0u);
         }
         eng->y_buf = m_make_dram(eng->dev, static_cast<uint64_t>(max_mt) * et * MUSE_TILE_BF16, MUSE_TILE_BF16);
+        eng->y_pf_buf = m_make_dram(eng->dev, static_cast<uint64_t>(max_mt) * et * MUSE_TILE_BFP8, MUSE_TILE_BFP8);
         eng->delta_buf = m_make_dram(eng->dev, static_cast<uint64_t>(max_mt) * et * MUSE_TILE_BF16, MUSE_TILE_BF16);
         eng->q_buf = m_make_dram(eng->dev, static_cast<uint64_t>(max_mt) * q_nt * MUSE_TILE_BF16, MUSE_TILE_BF16);
         eng->gate_buf = m_make_dram(eng->dev, static_cast<uint64_t>(max_mt) * q_nt * MUSE_TILE_BF16, MUSE_TILE_BF16);
@@ -3815,7 +3882,9 @@ int rad_tt_muse_finalize(
         eng->v_buf = m_make_dram(eng->dev, static_cast<uint64_t>(max_mt) * kv_nt * MUSE_TILE_BF16, MUSE_TILE_BF16);
         eng->attn_out_buf = m_make_dram(eng->dev, static_cast<uint64_t>(max_mt) * q_nt * MUSE_TILE_BF16, MUSE_TILE_BF16);
         eng->ffn_act_buf = m_make_dram(eng->dev, static_cast<uint64_t>(max_mt) * ft * MUSE_TILE_BF16, MUSE_TILE_BF16);
+        eng->ffn_act_pf_buf = m_make_dram(eng->dev, static_cast<uint64_t>(max_mt) * ft * MUSE_TILE_BFP8, MUSE_TILE_BFP8);
         m_zero_buf(cq, eng->y_buf);
+        m_zero_buf(cq, eng->y_pf_buf);
         m_zero_buf(cq, eng->delta_buf);
         m_zero_buf(cq, eng->q_buf);
         m_zero_buf(cq, eng->gate_buf);
@@ -3823,6 +3892,7 @@ int rad_tt_muse_finalize(
         m_zero_buf(cq, eng->v_buf);
         m_zero_buf(cq, eng->attn_out_buf);
         m_zero_buf(cq, eng->ffn_act_buf);
+        m_zero_buf(cq, eng->ffn_act_pf_buf);
 
         eng->tree_k_buf = m_make_dram(eng->dev, static_cast<uint64_t>(eng->n_layers) * 8u * MUSE_TILE_BF16, MUSE_TILE_BF16);
         eng->tree_v_buf = m_make_dram(eng->dev, static_cast<uint64_t>(eng->n_layers) * 8u * MUSE_TILE_BF16, MUSE_TILE_BF16);

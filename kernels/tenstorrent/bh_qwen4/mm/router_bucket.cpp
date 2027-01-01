@@ -115,6 +115,11 @@ static inline uint16_t q16_prob_to_bf16(uint32_t v) {
     return static_cast<uint16_t>((exp << 7) | mant);
 }
 
+static inline uint16_t bf16_from_ukey(uint32_t k) {
+    uint32_t mask = (k & 0x8000u) ? 0x8000u : 0xFFFFu;
+    return static_cast<uint16_t>(k ^ mask);
+}
+
 static inline void find_row_top8(
     uint32_t l1_logits,
     uint32_t r,
@@ -123,7 +128,6 @@ static inline void find_row_top8(
 ) {
     uint32_t top_id[8] = {0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu};
     uint32_t top_key[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    uint16_t top_u[8] = {0xFF80u, 0xFF80u, 0xFF80u, 0xFF80u, 0xFF80u, 0xFF80u, 0xFF80u, 0xFF80u};
     uint32_t thresh = 0u;
     uint32_t f0_off = ((r >> 4) << 9) + ((r & 15u) << 4);
     uint32_t f1_off = f0_off + 256u;
@@ -134,12 +138,10 @@ static inline void find_row_top8(
             while (pos > 0u && k > top_key[pos - 1u]) {
                 top_id[pos] = top_id[pos - 1u];
                 top_key[pos] = top_key[pos - 1u];
-                top_u[pos] = top_u[pos - 1u];
                 --pos;
             }
             top_id[pos] = id;
             top_key[pos] = k;
-            top_u[pos] = static_cast<uint16_t>(u);
             thresh = top_key[7];
         }
     };
@@ -168,7 +170,7 @@ static inline void find_row_top8(
     }
     int32_t qv[8];
     for (uint32_t i = 0u; i < 8u; ++i) {
-        qv[i] = bf16_to_q8(top_u[i]);
+        qv[i] = bf16_to_q8(bf16_from_ukey(top_key[i]));
     }
     int32_t max_q = qv[0];
     uint32_t wq[8];
