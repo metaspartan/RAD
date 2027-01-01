@@ -2,7 +2,8 @@ use crate::config::AudioConfig;
 use anyhow::{anyhow, Result};
 use rad_core::arch::ops_ext;
 use rad_core::arch::standard::StandardLlm;
-use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
+use rad_core::ops;
+use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32, GpuLinear, LinearFormat, WeightSource};
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
 use std::sync::Mutex;
@@ -42,28 +43,6 @@ impl SplitMix {
         let u2 = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
         (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
     }
-}
-
-fn rms_norm_vec(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
-    let n = x.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut sq = 0.0f64;
-    for &v in x {
-        sq += (v as f64) * (v as f64);
-    }
-    let inv = (1.0 / (sq / n as f64 + eps as f64).sqrt()) as f32;
-    let mut out = vec![0.0f32; n];
-    for i in 0..n {
-        let scale = w.get(i).copied().unwrap_or(1.0);
-        out[i] = x[i] * inv * scale;
-    }
-    out
-}
-
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
 }
 
 fn gelu(x: f32) -> f32 {
@@ -362,11 +341,34 @@ impl ConvNeXtBlock1d {
                     dst[ch] = x[ch * len + t] * inv * self.ffn_norm_w[ch];
                 }
             }
-            let mut h1 = gpu_matmul_batched(s, g1, &x_tc, len, d_xq)?;
-            for v in &mut h1 {
-                *v = gelu(*v);
+            let tile_b = 1024usize;
+            let max_cur = tile_b.min(len);
+            let max_k = c.max(self.hidden);
+            let need_xq = max_cur * ((max_k + 31) / 32) * 40;
+            if d_xq.len < need_xq {
+                *d_xq = dev_alloc(need_xq.max(4096))?;
             }
-            let h2 = gpu_matmul_batched(s, g2, &h1, len, d_xq)?;
+            let mut d_in = dev_alloc(max_cur * c * 4)?;
+            let d_mid = dev_alloc(max_cur * self.hidden * 4)?;
+            let d_out = dev_alloc(max_cur * c * 4)?;
+            let mut h2 = vec![0.0f32; len * c];
+            let mut off = 0usize;
+            while off < len {
+                let cur = (len - off).min(tile_b);
+                let in_sl = &x_tc[off * c..(off + cur) * c];
+                let raw_in = unsafe { std::slice::from_raw_parts(in_sl.as_ptr() as *const u8, in_sl.len() * 4) };
+                dev_copy_from(&mut d_in, raw_in, Some(s))?;
+                g1.matmul(s, d_in.ptr as *const f32, d_xq.ptr, d_mid.ptr as *mut f32, cur)?;
+                unsafe {
+                    ops::rad_gelu_f32(s, d_mid.ptr as *mut f32, cur * self.hidden);
+                }
+                g2.matmul(s, d_mid.ptr as *const f32, d_xq.ptr, d_out.ptr as *mut f32, cur)?;
+                unsafe { rad_hip::hipStreamSynchronize(s); }
+                let out_sl = &mut h2[off * c..(off + cur) * c];
+                let raw_out = unsafe { std::slice::from_raw_parts_mut(out_sl.as_mut_ptr() as *mut u8, out_sl.len() * 4) };
+                dev_copy_to_host(&d_out, raw_out)?;
+                off += cur;
+            }
             for ch in 0..c {
                 let fg = self.ffn_gamma[ch];
                 let row = &mut x[ch * len..(ch + 1) * len];
@@ -824,33 +826,37 @@ impl TimestepMlp {
         Self { fc1, fc2 }
     }
 
-    fn forward(&self, s: HipStream, val: f32, hidden_dim: usize, d_xq: &DevBuf) -> Result<Vec<f32>> {
-        let Some(ref f1) = self.fc1 else { return Ok(vec![0.0; hidden_dim]); };
-        let Some(ref f2) = self.fc2 else { return Ok(vec![0.0; hidden_dim]); };
+    fn forward_add_dev(
+        &self,
+        s: HipStream,
+        val: f32,
+        d_xq: &DevBuf,
+        d_sin: &mut DevBuf,
+        d_mid: &DevBuf,
+        d_out: &DevBuf,
+        d_accum: &DevBuf,
+        hidden_dim: usize,
+    ) -> Result<()> {
+        let (Some(ref f1), Some(ref f2)) = (&self.fc1, &self.fc2) else {
+            return Ok(());
+        };
         let sin_v = sinusoidal_embed(val, f1.n_in);
-        let d_in = rad_core::weights::upload_f32(&sin_v)?;
-        let d_mid = dev_alloc(f1.n_out * 4)?;
-        f1.matmul(s, d_in.ptr as *const f32, d_xq.ptr, d_mid.ptr as *mut f32, 1)?;
-        unsafe { rad_hip::hipStreamSynchronize(s); }
-        let mut mid = vec![0.0f32; f1.n_out];
-        let raw_m = unsafe { std::slice::from_raw_parts_mut(mid.as_mut_ptr() as *mut u8, f1.n_out * 4) };
-        dev_copy_to_host(&d_mid, raw_m)?;
-        for v in &mut mid {
-            *v = silu(*v);
+        let raw_s = unsafe { std::slice::from_raw_parts(sin_v.as_ptr() as *const u8, sin_v.len() * 4) };
+        dev_copy_from(d_sin, raw_s, Some(s))?;
+        f1.matmul(s, d_sin.ptr as *const f32, d_xq.ptr, d_mid.ptr as *mut f32, 1)?;
+        unsafe {
+            ops_ext::rad_flux_silu(s, d_mid.ptr as *const f32, d_mid.ptr as *mut f32, f1.n_out as i32);
         }
-        let d_mid2 = rad_core::weights::upload_f32(&mid)?;
-        let d_out = dev_alloc(f2.n_out * 4)?;
-        f2.matmul(s, d_mid2.ptr as *const f32, d_xq.ptr, d_out.ptr as *mut f32, 1)?;
-        unsafe { rad_hip::hipStreamSynchronize(s); }
-        let mut out = vec![0.0f32; f2.n_out];
-        let raw_o = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, f2.n_out * 4) };
-        dev_copy_to_host(&d_out, raw_o)?;
-        Ok(out)
+        f2.matmul(s, d_mid.ptr as *const f32, d_xq.ptr, d_out.ptr as *mut f32, 1)?;
+        unsafe {
+            ops::rad_vec_add(s, d_accum.ptr as *const f32, d_out.ptr as *const f32, d_accum.ptr as *mut f32, hidden_dim.min(f2.n_out) as i32);
+        }
+        Ok(())
     }
 }
 
 struct MeanFlowLayer {
-    norm_w: Vec<f32>,
+    norm_w: DevBuf,
     ada: Option<GpuLinear>,
     w_gate: GpuLinear,
     w_up: GpuLinear,
@@ -867,6 +873,7 @@ struct MeanFlowHead {
     layers: Vec<MeanFlowLayer>,
     final_ada: Option<GpuLinear>,
     final_proj: Option<GpuLinear>,
+    ones_norm: DevBuf,
     latent_dim: usize,
     hidden_dim: usize,
     interval_embed: f32,
@@ -898,9 +905,11 @@ impl MeanFlowHead {
                 src.load_linear_gpu(&format!("{p}.ffn.up_proj.weight"), None, LinearFormat::Q8_0),
                 src.load_linear_gpu(&format!("{p}.ffn.down_proj.weight"), None, LinearFormat::Q8_0),
             ) {
-                let norm_w = src.load_f32(&format!("{p}.norm.weight")).unwrap_or_else(|_| vec![1.0; hidden_dim]);
-                let ada = src.load_linear_gpu(&format!("{p}.ada.weight"), None, LinearFormat::Q8_0).ok();
-                layers.push(MeanFlowLayer { norm_w, ada, w_gate, w_up, w_down });
+                let norm_v = src.load_f32(&format!("{p}.norm.weight")).unwrap_or_else(|_| vec![1.0; hidden_dim]);
+                if let Ok(norm_w) = upload_f32(&norm_v) {
+                    let ada = src.load_linear_gpu(&format!("{p}.ada.weight"), None, LinearFormat::Q8_0).ok();
+                    layers.push(MeanFlowLayer { norm_w, ada, w_gate, w_up, w_down });
+                }
             }
         }
         let final_ada = src
@@ -909,6 +918,7 @@ impl MeanFlowHead {
         let final_proj = src
             .first_existing(&["head.final.proj.weight", "head.out_proj.weight"])
             .and_then(|n| src.load_linear_gpu(n, None, LinearFormat::F32).ok());
+        let ones_norm = upload_f32(&vec![1.0f32; hidden_dim]).unwrap_or_else(|_| dev_alloc(hidden_dim * 4).unwrap());
         Self {
             latent_proj,
             cond_proj,
@@ -919,6 +929,7 @@ impl MeanFlowHead {
             layers,
             final_ada,
             final_proj,
+            ones_norm,
             latent_dim,
             hidden_dim,
             interval_embed,
@@ -927,138 +938,119 @@ impl MeanFlowHead {
         }
     }
 
-    fn velocity(
-        &self,
-        s: HipStream,
-        z: &[f32],
-        cond_proj_vec: &[f32],
-        t: f32,
-        h: f32,
-        guidance: f32,
-        d_xq: &DevBuf,
-    ) -> Result<Vec<f32>> {
-        let dim = self.hidden_dim;
-        let mut x = vec![0.0f32; dim];
-        if let Some(ref lp) = self.latent_proj {
-            let d_z = rad_core::weights::upload_f32(z)?;
-            let d_o = dev_alloc(dim * 4)?;
-            lp.matmul(s, d_z.ptr as *const f32, d_xq.ptr, d_o.ptr as *mut f32, 1)?;
-            unsafe { rad_hip::hipStreamSynchronize(s); }
-            let raw = unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr() as *mut u8, dim * 4) };
-            dev_copy_to_host(&d_o, raw)?;
-        }
-
-        let omega = 1.0 - 1.0 / guidance.max(1.0);
-        let te = self.t_embed.forward(s, t, dim, d_xq)?;
-        let dte = self.dt_embed.forward(s, self.interval_embed, dim, d_xq)?;
-        let he = self.h_embed.forward(s, h, dim, d_xq)?;
-        let oe = self.omega_embed.forward(s, omega, dim, d_xq)?;
-        let mut c_vec = vec![0.0f32; dim];
-        for i in 0..dim {
-            c_vec[i] = silu(cond_proj_vec[i] + te[i] + dte[i] + he[i] + oe[i]);
-        }
-        let d_c_silu = rad_core::weights::upload_f32(&c_vec)?;
-        let d_ada_out = dev_alloc(dim * 3 * 4)?;
-        let d_gate = dev_alloc(dim * 4 * 4)?;
-        let d_up = dev_alloc(dim * 4 * 4)?;
-        let d_act = dev_alloc(dim * 4 * 4)?;
-        let d_down = dev_alloc(dim * 4)?;
-
-        for layer in &self.layers {
-            let mut shift = vec![0.0f32; dim];
-            let mut scale = vec![0.0f32; dim];
-            let mut gate = vec![1.0f32; dim];
-            if let Some(ref ada) = layer.ada {
-                ada.matmul(s, d_c_silu.ptr as *const f32, d_xq.ptr, d_ada_out.ptr as *mut f32, 1)?;
-                unsafe { rad_hip::hipStreamSynchronize(s); }
-                let mut tmp = vec![0.0f32; dim * 3];
-                let raw = unsafe { std::slice::from_raw_parts_mut(tmp.as_mut_ptr() as *mut u8, dim * 3 * 4) };
-                dev_copy_to_host(&d_ada_out, raw)?;
-                shift.copy_from_slice(&tmp[0..dim]);
-                scale.copy_from_slice(&tmp[dim..2 * dim]);
-                gate.copy_from_slice(&tmp[2 * dim..3 * dim]);
-            }
-            let xn = rms_norm_vec(&x, &layer.norm_w, self.norm_eps);
-            let mut xm = vec![0.0f32; dim];
-            for i in 0..dim {
-                xm[i] = xn[i] * (1.0 + scale[i]) + shift[i];
-            }
-            let d_xm = rad_core::weights::upload_f32(&xm)?;
-            layer.w_gate.matmul(s, d_xm.ptr as *const f32, d_xq.ptr, d_gate.ptr as *mut f32, 1)?;
-            layer.w_up.matmul(s, d_xm.ptr as *const f32, d_xq.ptr, d_up.ptr as *mut f32, 1)?;
-            let n_ff = layer.w_gate.n_out as i32;
-            unsafe {
-                ops_ext::rad_llm_act_mul_q8(s, d_gate.ptr as *const f32, d_up.ptr as *const f32, d_act.ptr as *mut f32, d_xq.ptr, n_ff, 1, 0, 0);
-            }
-            layer.w_down.matmul(s, d_act.ptr as *const f32, d_xq.ptr, d_down.ptr as *mut f32, 1)?;
-            unsafe { rad_hip::hipStreamSynchronize(s); }
-            let mut down = vec![0.0f32; dim];
-            let raw = unsafe { std::slice::from_raw_parts_mut(down.as_mut_ptr() as *mut u8, dim * 4) };
-            dev_copy_to_host(&d_down, raw)?;
-            for i in 0..dim {
-                x[i] += gate[i] * down[i];
-            }
-        }
-
-        let mut f_shift = vec![0.0f32; dim];
-        let mut f_scale = vec![0.0f32; dim];
-        if let Some(ref fa) = self.final_ada {
-            let d_fa = dev_alloc(dim * 2 * 4)?;
-            fa.matmul(s, d_c_silu.ptr as *const f32, d_xq.ptr, d_fa.ptr as *mut f32, 1)?;
-            unsafe { rad_hip::hipStreamSynchronize(s); }
-            let mut tmp = vec![0.0f32; dim * 2];
-            let raw = unsafe { std::slice::from_raw_parts_mut(tmp.as_mut_ptr() as *mut u8, dim * 2 * 4) };
-            dev_copy_to_host(&d_fa, raw)?;
-            f_shift.copy_from_slice(&tmp[0..dim]);
-            f_scale.copy_from_slice(&tmp[dim..2 * dim]);
-        }
-        let ones = vec![1.0f32; dim];
-        let xn = rms_norm_vec(&x, &ones, self.norm_eps);
-        let mut xf = vec![0.0f32; dim];
-        for i in 0..dim {
-            xf[i] = xn[i] * (1.0 + f_scale[i]) + f_shift[i];
-        }
-        let mut vel = vec![0.0f32; self.latent_dim];
-        if let Some(ref fp) = self.final_proj {
-            let d_xf = rad_core::weights::upload_f32(&xf)?;
-            let d_v = dev_alloc(self.latent_dim * 4)?;
-            fp.matmul(s, d_xf.ptr as *const f32, d_xq.ptr, d_v.ptr as *mut f32, 1)?;
-            unsafe { rad_hip::hipStreamSynchronize(s); }
-            let raw = unsafe { std::slice::from_raw_parts_mut(vel.as_mut_ptr() as *mut u8, self.latent_dim * 4) };
-            dev_copy_to_host(&d_v, raw)?;
-        }
-        Ok(vel)
-    }
-
     fn sample(&self, s: HipStream, cond: &[f32], guidance: f32, rng: &mut SplitMix) -> Result<Vec<f32>> {
         let dim = self.hidden_dim;
         let mut z = vec![0.0f32; self.latent_dim];
         for v in &mut z {
             *v = rng.next_gaussian();
         }
-        let d_xq = dev_alloc(((dim * 4 + 31) / 32) * 40)?;
-        let mut cond_proj_vec = vec![0.0f32; dim];
-        if let Some(ref cp) = self.cond_proj {
-            let d_c = rad_core::weights::upload_f32(cond)?;
+        let max_ff = self.layers.iter().map(|l| l.w_gate.n_out).max().unwrap_or(dim * 4);
+        let max_sin = self.t_embed.fc1.as_ref().map(|f| f.n_in).unwrap_or(dim).max(dim);
+        let max_tmid = self.t_embed.fc1.as_ref().map(|f| f.n_out).unwrap_or(dim).max(dim);
+        let d_xq = dev_alloc(((max_ff.max(dim) + 31) / 32) * 40)?;
+        let d_z = upload_f32(&z)?;
+        let d_cond_proj = if let Some(ref cp) = self.cond_proj {
+            let d_c_in = upload_f32(cond)?;
             let d_co = dev_alloc(dim * 4)?;
-            cp.matmul(s, d_c.ptr as *const f32, d_xq.ptr, d_co.ptr as *mut f32, 1)?;
-            unsafe { rad_hip::hipStreamSynchronize(s); }
-            let raw = unsafe { std::slice::from_raw_parts_mut(cond_proj_vec.as_mut_ptr() as *mut u8, dim * 4) };
-            dev_copy_to_host(&d_co, raw)?;
+            cp.matmul(s, d_c_in.ptr as *const f32, d_xq.ptr, d_co.ptr as *mut f32, 1)?;
+            d_co
         } else {
+            let mut cv = vec![0.0f32; dim];
             for i in 0..dim.min(cond.len()) {
-                cond_proj_vec[i] = cond[i];
+                cv[i] = cond[i];
             }
-        }
+            upload_f32(&cv)?
+        };
+        let d_x = dev_alloc(dim * 4)?;
+        let d_c = dev_alloc(dim * 4)?;
+        let mut d_sin = dev_alloc(max_sin * 4)?;
+        let d_tmid = dev_alloc(max_tmid * 4)?;
+        let d_tout = dev_alloc(dim * 4)?;
+        let d_ada_out = dev_alloc(dim * 3 * 4)?;
+        let d_xn = dev_alloc(dim * 4)?;
+        let d_xm = dev_alloc(dim * 4)?;
+        let d_gate = dev_alloc(max_ff * 4)?;
+        let d_up = dev_alloc(max_ff * 4)?;
+        let d_act = dev_alloc(max_ff * 4)?;
+        let d_down = dev_alloc(dim * 4)?;
+        let d_fa = dev_alloc(dim * 2 * 4)?;
+        let d_vel = dev_alloc(self.latent_dim * 4)?;
+
         let steps = self.num_steps.max(1);
         let h = 1.0 / (steps as f32);
+        let omega = 1.0 - 1.0 / guidance.max(1.0);
         for i in 0..steps {
             let t = (i as f32) * h;
-            let vel = self.velocity(s, &z, &cond_proj_vec, t, h, guidance, &d_xq)?;
-            for j in 0..self.latent_dim {
-                z[j] += h * vel[j];
+            if let Some(ref lp) = self.latent_proj {
+                lp.matmul(s, d_z.ptr as *const f32, d_xq.ptr, d_x.ptr as *mut f32, 1)?;
+            } else {
+                unsafe { ops::rad_zero_f32(s, d_x.ptr as *mut f32, dim as i32); }
+            }
+            unsafe {
+                ops::rad_copy_f32(s, d_cond_proj.ptr as *const f32, d_c.ptr as *mut f32, dim as i32);
+            }
+            self.t_embed.forward_add_dev(s, t, &d_xq, &mut d_sin, &d_tmid, &d_tout, &d_c, dim)?;
+            self.dt_embed.forward_add_dev(s, self.interval_embed, &d_xq, &mut d_sin, &d_tmid, &d_tout, &d_c, dim)?;
+            self.h_embed.forward_add_dev(s, h, &d_xq, &mut d_sin, &d_tmid, &d_tout, &d_c, dim)?;
+            self.omega_embed.forward_add_dev(s, omega, &d_xq, &mut d_sin, &d_tmid, &d_tout, &d_c, dim)?;
+            unsafe {
+                ops_ext::rad_flux_silu(s, d_c.ptr as *const f32, d_c.ptr as *mut f32, dim as i32);
+            }
+            for layer in &self.layers {
+                unsafe {
+                    ops_ext::rad_llm_rmsnorm(s, d_x.ptr as *const f32, layer.norm_w.ptr as *const f32, d_xn.ptr as *mut f32, dim as i32, 1, self.norm_eps, 0.0);
+                }
+                if let Some(ref ada) = layer.ada {
+                    ada.matmul(s, d_c.ptr as *const f32, d_xq.ptr, d_ada_out.ptr as *mut f32, 1)?;
+                    unsafe {
+                        ops_ext::rad_flux_adaln_mod(s, d_xn.ptr as *const f32, d_ada_out.ptr as *const f32, d_xm.ptr as *mut f32, dim as i32, 1, self.norm_eps, 3);
+                    }
+                } else {
+                    unsafe {
+                        ops::rad_copy_f32(s, d_xn.ptr as *const f32, d_xm.ptr as *mut f32, dim as i32);
+                    }
+                }
+                layer.w_gate.matmul(s, d_xm.ptr as *const f32, d_xq.ptr, d_gate.ptr as *mut f32, 1)?;
+                layer.w_up.matmul(s, d_xm.ptr as *const f32, d_xq.ptr, d_up.ptr as *mut f32, 1)?;
+                let n_ff = layer.w_gate.n_out as i32;
+                unsafe {
+                    ops_ext::rad_llm_act_mul_q8(s, d_gate.ptr as *const f32, d_up.ptr as *const f32, d_act.ptr as *mut f32, d_xq.ptr, n_ff, 1, 0, 0);
+                }
+                layer.w_down.matmul(s, d_act.ptr as *const f32, d_xq.ptr, d_down.ptr as *mut f32, 1)?;
+                if layer.ada.is_some() {
+                    unsafe {
+                        let gate_ptr = (d_ada_out.ptr as *const f32).add(2 * dim);
+                        ops_ext::rad_flux_gated_res_add(s, d_x.ptr as *mut f32, d_down.ptr as *const f32, std::ptr::null(), gate_ptr, dim as i32, 1);
+                    }
+                } else {
+                    unsafe {
+                        ops_ext::rad_llm_res_add_batch(s, d_x.ptr as *mut f32, d_down.ptr as *const f32, dim as i32, 1);
+                    }
+                }
+            }
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(s, d_x.ptr as *const f32, self.ones_norm.ptr as *const f32, d_xn.ptr as *mut f32, dim as i32, 1, self.norm_eps, 0.0);
+            }
+            if let Some(ref fa) = self.final_ada {
+                fa.matmul(s, d_c.ptr as *const f32, d_xq.ptr, d_fa.ptr as *mut f32, 1)?;
+                unsafe {
+                    ops_ext::rad_flux_adaln_mod(s, d_xn.ptr as *const f32, d_fa.ptr as *const f32, d_xm.ptr as *mut f32, dim as i32, 1, self.norm_eps, 3);
+                }
+            } else {
+                unsafe {
+                    ops::rad_copy_f32(s, d_xn.ptr as *const f32, d_xm.ptr as *mut f32, dim as i32);
+                }
+            }
+            if let Some(ref fp) = self.final_proj {
+                fp.matmul(s, d_xm.ptr as *const f32, d_xq.ptr, d_vel.ptr as *mut f32, 1)?;
+                unsafe {
+                    ops_ext::rad_flux_euler_step(s, d_z.ptr as *mut f32, d_vel.ptr as *const f32, h, self.latent_dim as i32);
+                }
             }
         }
+        unsafe { rad_hip::hipStreamSynchronize(s); }
+        let raw_z = unsafe { std::slice::from_raw_parts_mut(z.as_mut_ptr() as *mut u8, self.latent_dim * 4) };
+        dev_copy_to_host(&d_z, raw_z)?;
         Ok(z)
     }
 }
@@ -1066,29 +1058,28 @@ impl MeanFlowHead {
 struct AudioProj {
     fc1: GpuLinear,
     fc2: GpuLinear,
-    norm_w: Vec<f32>,
+    norm_w: DevBuf,
 }
 
 impl AudioProj {
     fn try_load(src: &WeightSource, prefix: &str, dim: usize) -> Option<Self> {
         let fc1 = src.load_linear_gpu(&format!("{prefix}.fc1.weight"), Some(&format!("{prefix}.fc1.bias")), LinearFormat::F32).ok()?;
         let fc2 = src.load_linear_gpu(&format!("{prefix}.fc2.weight"), Some(&format!("{prefix}.fc2.bias")), LinearFormat::F32).ok()?;
-        let norm_w = src.load_f32(&format!("{prefix}.norm.weight")).unwrap_or_else(|_| vec![1.0; dim]);
+        let nw_v = src.load_f32(&format!("{prefix}.norm.weight")).unwrap_or_else(|_| vec![1.0; dim]);
+        let norm_w = upload_f32(&nw_v).ok()?;
         Some(Self { fc1, fc2, norm_w })
     }
 
     fn forward(&self, s: HipStream, lat_norm: &[f32], d_xq: &DevBuf) -> Result<Vec<f32>> {
         let dim = self.fc2.n_out;
-        let d_in = rad_core::weights::upload_f32(lat_norm)?;
+        let d_in = upload_f32(lat_norm)?;
         let d_m = dev_alloc(self.fc1.n_out * 4)?;
-        self.fc1.matmul(s, d_in.ptr as *const f32, d_xq.ptr, d_m.ptr as *mut f32, 1)?;
-        unsafe { rad_hip::hipStreamSynchronize(s); }
-        let mut mid = vec![0.0f32; self.fc1.n_out];
-        let raw_m = unsafe { std::slice::from_raw_parts_mut(mid.as_mut_ptr() as *mut u8, self.fc1.n_out * 4) };
-        dev_copy_to_host(&d_m, raw_m)?;
-        let mid_norm = rms_norm_vec(&mid, &self.norm_w, 1e-6);
-        let d_m2 = rad_core::weights::upload_f32(&mid_norm)?;
+        let d_m2 = dev_alloc(self.fc1.n_out * 4)?;
         let d_o = dev_alloc(dim * 4)?;
+        self.fc1.matmul(s, d_in.ptr as *const f32, d_xq.ptr, d_m.ptr as *mut f32, 1)?;
+        unsafe {
+            ops_ext::rad_llm_rmsnorm(s, d_m.ptr as *const f32, self.norm_w.ptr as *const f32, d_m2.ptr as *mut f32, self.fc1.n_out as i32, 1, 1e-6, 0.0);
+        }
         self.fc2.matmul(s, d_m2.ptr as *const f32, d_xq.ptr, d_o.ptr as *mut f32, 1)?;
         unsafe { rad_hip::hipStreamSynchronize(s); }
         let mut out = vec![0.0f32; dim];

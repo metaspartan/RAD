@@ -28,6 +28,7 @@ constexpr uint32_t BH_KV_PAGE_TABLE_BYTES = 4096u;
 constexpr uint32_t BH_TQ3_BLK_BYTES = 3200u;
 constexpr uint32_t BH_GQA_SPLITK_S = 5u;
 constexpr uint32_t BH_CTRL_FLAG_MULTI_SEQ = 1u;
+constexpr uint32_t BH_CTRL_FLAG_DS_END_VALID = 8u;
 
 struct BhMultiSeqTable {
     uint32_t gdn_conv_addr[16];

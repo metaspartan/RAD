@@ -2,6 +2,8 @@ use crate::codec::fold_weight_norm;
 use crate::config::{AudioArch, AudioConfig, AudioModality};
 use crate::music::pingpong_step;
 use anyhow::{anyhow, Result};
+use rad_core::arch::ops_ext;
+use rad_core::ops;
 use rad_core::weights::dequant::quantize_f32_rows_to_q;
 use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_bytes, upload_f32, GpuLinear, LinearFormat, WeightSource};
 use rad_hip::{DevBuf, HipStream};
@@ -47,13 +49,47 @@ struct GpuScratch {
     d_x: Option<DevBuf>,
     d_xq: Option<DevBuf>,
     d_y: Option<DevBuf>,
+    d_h: Option<DevBuf>,
+    d_norm: Option<DevBuf>,
+    d_qkv: Option<DevBuf>,
+    d_q1: Option<DevBuf>,
+    d_k1: Option<DevBuf>,
+    d_q2: Option<DevBuf>,
+    d_k2: Option<DevBuf>,
+    d_v: Option<DevBuf>,
+    d_attn: Option<DevBuf>,
+    d_attn2: Option<DevBuf>,
+    d_proj: Option<DevBuf>,
+    d_ff: Option<DevBuf>,
+    d_act: Option<DevBuf>,
+    d_vec0: Option<DevBuf>,
+    d_vec1: Option<DevBuf>,
 }
 
 unsafe impl Send for GpuScratch {}
 
 impl GpuScratch {
     fn new() -> Self {
-        Self { d_x: None, d_xq: None, d_y: None }
+        Self {
+            d_x: None,
+            d_xq: None,
+            d_y: None,
+            d_h: None,
+            d_norm: None,
+            d_qkv: None,
+            d_q1: None,
+            d_k1: None,
+            d_q2: None,
+            d_k2: None,
+            d_v: None,
+            d_attn: None,
+            d_attn2: None,
+            d_proj: None,
+            d_ff: None,
+            d_act: None,
+            d_vec0: None,
+            d_vec1: None,
+        }
     }
 
     fn ensure(slot: &mut Option<DevBuf>, bytes: usize) -> Result<&mut DevBuf> {
@@ -62,6 +98,16 @@ impl GpuScratch {
             *slot = Some(dev_alloc(need)?);
         }
         Ok(slot.as_mut().unwrap())
+    }
+
+    fn upload_into(slot: &mut Option<DevBuf>, s: HipStream, data: &[f32]) -> Result<*mut core::ffi::c_void> {
+        let bytes = data.len() * 4;
+        let buf = Self::ensure(slot, bytes)?;
+        if bytes > 0 {
+            let raw = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, bytes) };
+            dev_copy_from(buf, raw, Some(s))?;
+        }
+        Ok(buf.ptr)
     }
 
     fn linear(&mut self, s: HipStream, lin: &GpuLinear, x: &[f32], b: usize) -> Result<Vec<f32>> {
@@ -86,6 +132,28 @@ impl GpuScratch {
         dev_copy_to_host(self.d_y.as_ref().unwrap(), raw_y)?;
         Ok(y)
     }
+}
+
+fn load_lin_swapped_halves(src: &WeightSource, w_name: &str, b_name: Option<&str>, fmt: LinearFormat) -> Result<GpuLinear> {
+    let sh = src.tensor_shape(w_name)?;
+    let n_out = sh[0];
+    let n_in = sh[1];
+    let half = n_out / 2;
+    let w_orig = src.load_f32(w_name)?;
+    let mut w = vec![0.0f32; w_orig.len()];
+    w[..half * n_in].copy_from_slice(&w_orig[half * n_in..n_out * n_in]);
+    w[half * n_in..n_out * n_in].copy_from_slice(&w_orig[..half * n_in]);
+    let bias = match b_name {
+        Some(bn) if src.has_tensor(bn) => {
+            let b_orig = src.load_f32(bn)?;
+            let mut b = vec![0.0f32; b_orig.len()];
+            b[..half].copy_from_slice(&b_orig[half..n_out]);
+            b[half..n_out].copy_from_slice(&b_orig[..half]);
+            Some(b)
+        }
+        _ => None,
+    };
+    gpu_linear_from_f32(&w, bias.as_deref(), n_out, n_in, fmt)
 }
 
 fn gpu_linear_from_f32(vals: &[f32], bias: Option<&[f32]>, n_out: usize, n_in: usize, fmt: LinearFormat) -> Result<GpuLinear> {
@@ -387,65 +455,8 @@ impl SpieceTokenizer {
     }
 }
 
-fn gelu_pytorch_tanh(x: f32) -> f32 {
-    let c = (2.0f32 / std::f32::consts::PI).sqrt();
-    0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).tanh())
-}
-
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
-}
-
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
-}
-
-fn rms_norm_gemma(x: &[f32], w: &[f32], s: usize, d: usize, eps: f32) -> Vec<f32> {
-    let mut out = vec![0.0f32; s * d];
-    out.par_chunks_mut(d).enumerate().for_each(|(ti, dst)| {
-        let row = &x[ti * d..(ti + 1) * d];
-        let mut sq = 0.0f64;
-        for &v in row {
-            sq += (v as f64) * (v as f64);
-        }
-        let inv = (1.0 / (sq / d as f64 + eps as f64).sqrt()) as f32;
-        for i in 0..d {
-            dst[i] = row[i] * inv * (1.0 + w[i]);
-        }
-    });
-    out
-}
-
-fn rms_norm_sa3(x: &[f32], gamma: &[f32], s: usize, d: usize, eps: f32) -> Vec<f32> {
-    let mut out = vec![0.0f32; s * d];
-    out.par_chunks_mut(d).enumerate().for_each(|(ti, dst)| {
-        let row = &x[ti * d..(ti + 1) * d];
-        let mut sq = 0.0f64;
-        for &v in row {
-            sq += (v as f64) * (v as f64);
-        }
-        let inv = (1.0 / (sq / d as f64 + eps as f64).sqrt()) as f32;
-        for i in 0..d {
-            dst[i] = row[i] * inv * gamma[i];
-        }
-    });
-    out
-}
-
-fn rms_norm_adaln(x: &[f32], gamma: &[f32], scale: &[f32], shift: &[f32], s: usize, d: usize, eps: f32) -> Vec<f32> {
-    let mut out = vec![0.0f32; s * d];
-    out.par_chunks_mut(d).enumerate().for_each(|(ti, dst)| {
-        let row = &x[ti * d..(ti + 1) * d];
-        let mut sq = 0.0f64;
-        for &v in row {
-            sq += (v as f64) * (v as f64);
-        }
-        let inv = (1.0 / (sq / d as f64 + eps as f64).sqrt()) as f32;
-        for i in 0..d {
-            dst[i] = row[i] * inv * gamma[i] * (1.0 + scale[i]) + shift[i];
-        }
-    });
-    out
 }
 
 fn apply_qk_rms_norm(x: &mut [f32], gamma: &[f32], _s: usize, n_heads: usize, hd: usize, eps: f32) {
@@ -462,29 +473,6 @@ fn apply_qk_rms_norm(x: &mut [f32], gamma: &[f32], _s: usize, n_heads: usize, hd
             let g_off = if per_head_full { h * hd } else { 0 };
             for i in 0..hd {
                 sl[i] = sl[i] * inv * gamma[g_off + i];
-            }
-        }
-    });
-}
-
-fn apply_full_rope(x: &mut [f32], _s: usize, n_heads: usize, hd: usize, theta: f64) {
-    let half = hd / 2;
-    let mut inv_freq = vec![0.0f64; half];
-    for i in 0..half {
-        inv_freq[i] = 1.0 / theta.powf((2 * i) as f64 / hd as f64);
-    }
-    let d = n_heads * hd;
-    x.par_chunks_mut(d).enumerate().for_each(|(ti, row)| {
-        for h in 0..n_heads {
-            let sl = &mut row[h * hd..(h + 1) * hd];
-            for i in 0..half {
-                let ang = (ti as f64) * inv_freq[i];
-                let c = ang.cos() as f32;
-                let sn = ang.sin() as f32;
-                let a = sl[i];
-                let b = sl[half + i];
-                sl[i] = a * c - b * sn;
-                sl[half + i] = b * c + a * sn;
             }
         }
     });
@@ -727,10 +715,10 @@ impl DynamicTanh {
 }
 
 struct T5GemmaLayer {
-    pre_attn_norm: Vec<f32>,
-    post_attn_norm: Vec<f32>,
-    pre_ff_norm: Vec<f32>,
-    post_ff_norm: Vec<f32>,
+    pre_attn_norm: DevBuf,
+    post_attn_norm: DevBuf,
+    pre_ff_norm: DevBuf,
+    post_ff_norm: DevBuf,
     q_proj: GpuLinear,
     k_proj: GpuLinear,
     v_proj: GpuLinear,
@@ -751,7 +739,7 @@ struct T5GemmaEncoder {
     num_heads: usize,
     head_dim: usize,
     layers: Vec<T5GemmaLayer>,
-    final_norm: Vec<f32>,
+    final_norm: DevBuf,
 }
 
 impl T5GemmaEncoder {
@@ -787,10 +775,10 @@ impl T5GemmaEncoder {
         for i in 0..num_layers {
             let p = format!("model.encoder.layers.{i}");
             layers.push(T5GemmaLayer {
-                pre_attn_norm: src.load_f32(&format!("{p}.pre_self_attn_layernorm.weight"))?,
-                post_attn_norm: src.load_f32(&format!("{p}.post_self_attn_layernorm.weight"))?,
-                pre_ff_norm: src.load_f32(&format!("{p}.pre_feedforward_layernorm.weight"))?,
-                post_ff_norm: src.load_f32(&format!("{p}.post_feedforward_layernorm.weight"))?,
+                pre_attn_norm: upload_f32(&src.load_f32(&format!("{p}.pre_self_attn_layernorm.weight"))?)?,
+                post_attn_norm: upload_f32(&src.load_f32(&format!("{p}.post_self_attn_layernorm.weight"))?)?,
+                pre_ff_norm: upload_f32(&src.load_f32(&format!("{p}.pre_feedforward_layernorm.weight"))?)?,
+                post_ff_norm: upload_f32(&src.load_f32(&format!("{p}.post_feedforward_layernorm.weight"))?)?,
                 q_proj: load_lin(&src, &format!("{p}.self_attn.q_proj.weight"), None, fmt)?,
                 k_proj: load_lin(&src, &format!("{p}.self_attn.k_proj.weight"), None, fmt)?,
                 v_proj: load_lin(&src, &format!("{p}.self_attn.v_proj.weight"), None, fmt)?,
@@ -800,7 +788,7 @@ impl T5GemmaEncoder {
                 down_proj: load_lin(&src, &format!("{p}.mlp.down_proj.weight"), None, fmt)?,
             });
         }
-        let final_norm = src.load_f32("model.encoder.norm.weight")?;
+        let final_norm = upload_f32(&src.load_f32("model.encoder.norm.weight")?)?;
         Ok(Self {
             tokenizer,
             embed_path: path.to_path_buf(),
@@ -854,35 +842,95 @@ impl T5GemmaEncoder {
             return Ok(padded);
         }
         let n = ids.len();
-        let mut x = self.lookup_embeds(&ids)?;
-        for l in &self.layers {
-            let h = rms_norm_gemma(&x, &l.pre_attn_norm, n, d, 1e-6);
-            let mut q = sc.linear(s, &l.q_proj, &h, n)?;
-            let mut k = sc.linear(s, &l.k_proj, &h, n)?;
-            let v = sc.linear(s, &l.v_proj, &h, n)?;
-            apply_full_rope(&mut q, n, self.num_heads, self.head_dim, 10000.0);
-            apply_full_rope(&mut k, n, self.num_heads, self.head_dim, 10000.0);
-            let attn = sdpa_heads(&q, &k, &v, n, n, self.num_heads, self.head_dim, 50.0, None);
-            let a = sc.linear(s, &l.o_proj, &attn, n)?;
-            let a_norm = rms_norm_gemma(&a, &l.post_attn_norm, n, d, 1e-6);
-            for i in 0..x.len() {
-                x[i] += a_norm[i];
-            }
-            let h2 = rms_norm_gemma(&x, &l.pre_ff_norm, n, d, 1e-6);
-            let g = sc.linear(s, &l.gate_proj, &h2, n)?;
-            let u = sc.linear(s, &l.up_proj, &h2, n)?;
-            let mut m = vec![0.0f32; g.len()];
-            for i in 0..g.len() {
-                m[i] = gelu_pytorch_tanh(g[i]) * u[i];
-            }
-            let d_out = sc.linear(s, &l.down_proj, &m, n)?;
-            let d_norm = rms_norm_gemma(&d_out, &l.post_ff_norm, n, d, 1e-6);
-            for i in 0..x.len() {
-                x[i] += d_norm[i];
+        let x_init = self.lookup_embeds(&ids)?;
+        let n_ff = self.layers.first().map(|l| l.gate_proj.n_out).unwrap_or(d * 4);
+        let max_k = d.max(n_ff);
+        let d_h_ptr = GpuScratch::upload_into(&mut sc.d_h, s, &x_init)? as *mut f32;
+        let d_xq_ptr = GpuScratch::ensure(&mut sc.d_xq, n * ((max_k + 31) / 32).max(1) * 40)?.ptr;
+        let d_norm_ptr = GpuScratch::ensure(&mut sc.d_norm, n * d * 4)?.ptr as *mut f32;
+        let d_q_ptr = GpuScratch::ensure(&mut sc.d_q1, n * d * 4)?.ptr as *mut f32;
+        let d_k_ptr = GpuScratch::ensure(&mut sc.d_k1, n * d * 4)?.ptr as *mut f32;
+        let d_v_ptr = GpuScratch::ensure(&mut sc.d_v, n * d * 4)?.ptr as *mut f32;
+        let d_attn_ptr = GpuScratch::ensure(&mut sc.d_attn, n * d * 4)?.ptr as *mut f32;
+        let d_proj_ptr = GpuScratch::ensure(&mut sc.d_proj, n * d * 4)?.ptr as *mut f32;
+        let d_g_ptr = GpuScratch::ensure(&mut sc.d_ff, n * n_ff * 4)?.ptr as *mut f32;
+        let d_u_ptr = GpuScratch::ensure(&mut sc.d_qkv, n * n_ff * 4)?.ptr as *mut f32;
+        let d_m_ptr = GpuScratch::ensure(&mut sc.d_act, n * n_ff * 4)?.ptr as *mut f32;
+
+        let half = self.head_dim / 2;
+        let mut cos_tbl = vec![0.0f32; n * self.num_heads * half];
+        let mut sin_tbl = vec![0.0f32; n * self.num_heads * half];
+        for i in 0..half {
+            let inv_f = 1.0 / (10000.0f64).powf((2 * i) as f64 / self.head_dim as f64);
+            for ti in 0..n {
+                let ang = (ti as f64) * inv_f;
+                let cv = ang.cos() as f32;
+                let sv = ang.sin() as f32;
+                for h in 0..self.num_heads {
+                    let idx = (ti * self.num_heads + h) * half + i;
+                    cos_tbl[idx] = cv;
+                    sin_tbl[idx] = sv;
+                }
             }
         }
-        let enc = rms_norm_gemma(&x, &self.final_norm, n, d, 1e-6);
-        padded[..n * d].copy_from_slice(&enc);
+        let d_cos = upload_f32(&cos_tbl)?;
+        let d_sin = upload_f32(&sin_tbl)?;
+
+        let mut q_h = vec![0.0f32; n * d];
+        let mut k_h = vec![0.0f32; n * d];
+        let mut v_h = vec![0.0f32; n * d];
+        for l in &self.layers {
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(s, d_h_ptr, l.pre_attn_norm.ptr as *const f32, d_norm_ptr, d as i32, n as i32, 1e-6, 1.0);
+            }
+            l.q_proj.matmul(s, d_norm_ptr, d_xq_ptr, d_q_ptr, n)?;
+            l.k_proj.matmul(s, d_norm_ptr, d_xq_ptr, d_k_ptr, n)?;
+            l.v_proj.matmul(s, d_norm_ptr, d_xq_ptr, d_v_ptr, n)?;
+            unsafe {
+                ops_ext::rad_flux_qk_norm_rope(
+                    s,
+                    d_q_ptr,
+                    d_k_ptr,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    d_cos.ptr as *const f32,
+                    d_sin.ptr as *const f32,
+                    n as i32,
+                    self.num_heads as i32,
+                    self.head_dim as i32,
+                    -2.0,
+                );
+                rad_hip::hipStreamSynchronize(s);
+                dev_copy_to_host(sc.d_q1.as_ref().unwrap(), std::slice::from_raw_parts_mut(q_h.as_mut_ptr() as *mut u8, n * d * 4))?;
+                dev_copy_to_host(sc.d_k1.as_ref().unwrap(), std::slice::from_raw_parts_mut(k_h.as_mut_ptr() as *mut u8, n * d * 4))?;
+                dev_copy_to_host(sc.d_v.as_ref().unwrap(), std::slice::from_raw_parts_mut(v_h.as_mut_ptr() as *mut u8, n * d * 4))?;
+            }
+            let attn = sdpa_heads(&q_h, &k_h, &v_h, n, n, self.num_heads, self.head_dim, 50.0, None);
+            let raw_a = unsafe { std::slice::from_raw_parts(attn.as_ptr() as *const u8, n * d * 4) };
+            dev_copy_from(sc.d_attn.as_mut().unwrap(), raw_a, Some(s))?;
+            l.o_proj.matmul(s, d_attn_ptr, d_xq_ptr, d_proj_ptr, n)?;
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(s, d_proj_ptr, l.post_attn_norm.ptr as *const f32, d_norm_ptr, d as i32, n as i32, 1e-6, 1.0);
+                ops_ext::rad_llm_res_add_batch(s, d_h_ptr, d_norm_ptr, d as i32, n as i32);
+                ops_ext::rad_llm_rmsnorm(s, d_h_ptr, l.pre_ff_norm.ptr as *const f32, d_norm_ptr, d as i32, n as i32, 1e-6, 1.0);
+            }
+            l.gate_proj.matmul(s, d_norm_ptr, d_xq_ptr, d_g_ptr, n)?;
+            l.up_proj.matmul(s, d_norm_ptr, d_xq_ptr, d_u_ptr, n)?;
+            unsafe {
+                ops_ext::rad_llm_act_mul_q8(s, d_g_ptr, d_u_ptr, d_m_ptr, d_xq_ptr, l.gate_proj.n_out as i32, n as i32, 1, 0);
+            }
+            l.down_proj.matmul(s, d_m_ptr, d_xq_ptr, d_proj_ptr, n)?;
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(s, d_proj_ptr, l.post_ff_norm.ptr as *const f32, d_norm_ptr, d as i32, n as i32, 1e-6, 1.0);
+                ops_ext::rad_llm_res_add_batch(s, d_h_ptr, d_norm_ptr, d as i32, n as i32);
+            }
+        }
+        unsafe {
+            ops_ext::rad_llm_rmsnorm(s, d_h_ptr, self.final_norm.ptr as *const f32, d_norm_ptr, d as i32, n as i32, 1e-6, 1.0);
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let raw_enc = unsafe { std::slice::from_raw_parts_mut(padded[..n * d].as_mut_ptr() as *mut u8, n * d * 4) };
+        dev_copy_to_host(sc.d_norm.as_ref().unwrap(), raw_enc)?;
         Ok(padded)
     }
 }
@@ -900,17 +948,30 @@ impl Mlp2 {
     }
 
     fn forward(&self, s: HipStream, sc: &mut GpuScratch, x: &[f32], b: usize) -> Result<Vec<f32>> {
-        let mut h = sc.linear(s, &self.l0, x, b)?;
-        for v in &mut h {
-            *v = silu(*v);
+        if b == 0 {
+            return Ok(Vec::new());
         }
-        sc.linear(s, &self.l2, &h, b)
+        let max_k = self.l0.n_in.max(self.l2.n_in);
+        let dx_ptr = GpuScratch::upload_into(&mut sc.d_x, s, x)? as *const f32;
+        let xq_ptr = GpuScratch::ensure(&mut sc.d_xq, b * ((max_k + 31) / 32).max(1) * 40)?.ptr;
+        let mid_ptr = GpuScratch::ensure(&mut sc.d_act, b * self.l0.n_out * 4)?.ptr as *mut f32;
+        let out_ptr = GpuScratch::ensure(&mut sc.d_y, b * self.l2.n_out * 4)?.ptr as *mut f32;
+        self.l0.matmul(s, dx_ptr, xq_ptr, mid_ptr, b)?;
+        unsafe {
+            ops_ext::rad_flux_silu(s, mid_ptr, mid_ptr, (b * self.l0.n_out) as i32);
+        }
+        self.l2.matmul(s, mid_ptr, xq_ptr, out_ptr, b)?;
+        unsafe { rad_hip::hipStreamSynchronize(s); }
+        let mut y = vec![0.0f32; b * self.l2.n_out];
+        let raw_y = unsafe { std::slice::from_raw_parts_mut(y.as_mut_ptr() as *mut u8, y.len() * 4) };
+        dev_copy_to_host(sc.d_y.as_ref().unwrap(), raw_y)?;
+        Ok(y)
     }
 }
 
 struct DitBlock {
     pre_norm: Vec<f32>,
-    cross_norm: Vec<f32>,
+    d_cross_norm: DevBuf,
     ff_norm: Vec<f32>,
     to_scale_shift_gate: Vec<f32>,
     self_qkv: GpuLinear,
@@ -920,6 +981,7 @@ struct DitBlock {
     cross_q: GpuLinear,
     cross_kv: GpuLinear,
     cross_q_norm: Vec<f32>,
+    d_cross_q_norm: Option<DevBuf>,
     cross_k_norm: Vec<f32>,
     cross_out: GpuLinear,
     ff_in: GpuLinear,
@@ -944,8 +1006,7 @@ struct SameDecoder {
     in_proj: GpuLinear,
     new_tokens: Vec<f32>,
     layers: Vec<SameLayer>,
-    mapping_w: Vec<f32>,
-    mapping_b: Vec<f32>,
+    mapping_lin: GpuLinear,
     mapping_k: usize,
     tdim: usize,
     num_heads: usize,
@@ -997,6 +1058,12 @@ impl SameDecoder {
                 .load_f32(&format!("{lp}.self_attn.rope.inv_freq"))
                 .or_else(|_| src.load_f32(&format!("{lp}.rope.inv_freq")))
                 .unwrap_or_else(|_| default_inv_freq.clone());
+            let is_sinusoidal = (depth - i) < sinusoidal_blocks;
+            let ff_in = if is_sinusoidal {
+                load_lin(src, &format!("{lp}.ff.ff.0.proj.weight"), Some(&format!("{lp}.ff.ff.0.proj.bias")), fmt)?
+            } else {
+                load_lin_swapped_halves(src, &format!("{lp}.ff.ff.0.proj.weight"), Some(&format!("{lp}.ff.ff.0.proj.bias")), fmt)?
+            };
             layers.push(SameLayer {
                 pre_norm: DynamicTanh::load(src, &format!("{lp}.pre_norm"))?,
                 ff_norm: DynamicTanh::load(src, &format!("{lp}.ff_norm"))?,
@@ -1005,9 +1072,9 @@ impl SameDecoder {
                 to_qkv: load_lin(src, &format!("{lp}.self_attn.to_qkv.weight"), None, fmt)?,
                 to_out: load_lin(src, &format!("{lp}.self_attn.to_out.weight"), None, fmt)?,
                 rope_inv_freq,
-                ff_in: load_lin(src, &format!("{lp}.ff.ff.0.proj.weight"), Some(&format!("{lp}.ff.ff.0.proj.bias")), fmt)?,
+                ff_in,
                 ff_out: load_lin(src, &format!("{lp}.ff.ff.2.weight"), Some(&format!("{lp}.ff.ff.2.bias")), fmt)?,
-                is_sinusoidal: (depth - i) < sinusoidal_blocks,
+                is_sinusoidal,
             });
         }
         let mp = format!("{trb_pref}.mapping");
@@ -1032,13 +1099,27 @@ impl SameDecoder {
             (w, k)
         };
         let mapping_b = src.load_f32(&format!("{mp}.bias")).unwrap_or_else(|_| vec![0.0f32; 512]);
+        let out_ch = 512usize;
+        let mapping_lin = if mapping_k == 1 {
+            gpu_linear_from_f32(&mapping_w, Some(&mapping_b), out_ch, tdim, LinearFormat::F32)?
+        } else {
+            let kcin = mapping_k * tdim;
+            let mut w_t = vec![0.0f32; out_ch * kcin];
+            for o in 0..out_ch {
+                for c in 0..tdim {
+                    for kk in 0..mapping_k {
+                        w_t[o * kcin + kk * tdim + c] = mapping_w[(o * tdim + c) * mapping_k + kk];
+                    }
+                }
+            }
+            gpu_linear_from_f32(&w_t, Some(&mapping_b), out_ch, kcin, LinearFormat::F32)?
+        };
         Ok(Self {
             running_std,
             in_proj,
             new_tokens,
             layers,
-            mapping_w,
-            mapping_b,
+            mapping_lin,
             mapping_k,
             tdim,
             num_heads,
@@ -1052,57 +1133,123 @@ impl SameDecoder {
         let d = self.tdim;
         let u = l.pre_norm.apply_rows(h, seq, d);
         let qkv = sc.linear(s, &l.to_qkv, &u, seq)?;
-        let attn = if self.is_diff {
-            let mut parts = split_chunks_last(&qkv, seq, 5, d);
-            let mut k2 = parts.pop().unwrap();
-            let mut q2 = parts.pop().unwrap();
-            let v = parts.pop().unwrap();
-            let mut k1 = parts.pop().unwrap();
-            let mut q1 = parts.pop().unwrap();
-            l.q_norm.apply_heads_inplace(&mut q1, self.num_heads, self.head_dim);
-            l.q_norm.apply_heads_inplace(&mut q2, self.num_heads, self.head_dim);
-            l.k_norm.apply_heads_inplace(&mut k1, self.num_heads, self.head_dim);
-            l.k_norm.apply_heads_inplace(&mut k2, self.num_heads, self.head_dim);
-            apply_partial_rope(&mut q1, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
-            apply_partial_rope(&mut q2, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
-            apply_partial_rope(&mut k1, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
-            apply_partial_rope(&mut k2, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
-            diff_sdpa_heads(&q1, &k1, &q2, &k2, &v, seq, seq, self.num_heads, self.head_dim, band)
+        let a_out = if band.is_none() {
+            let xq_ptr = GpuScratch::ensure(&mut sc.d_xq, seq * ((d + 31) / 32).max(1) * 40)?.ptr;
+            let d_attn_ptr = GpuScratch::ensure(&mut sc.d_attn, seq * d * 4)?.ptr as *mut f32;
+            let d_proj_ptr = GpuScratch::ensure(&mut sc.d_proj, seq * d * 4)?.ptr as *mut f32;
+            if self.is_diff {
+                let mut parts = split_chunks_last(&qkv, seq, 5, d);
+                let mut k2 = parts.pop().unwrap();
+                let mut q2 = parts.pop().unwrap();
+                let v = parts.pop().unwrap();
+                let mut k1 = parts.pop().unwrap();
+                let mut q1 = parts.pop().unwrap();
+                l.q_norm.apply_heads_inplace(&mut q1, self.num_heads, self.head_dim);
+                l.q_norm.apply_heads_inplace(&mut q2, self.num_heads, self.head_dim);
+                l.k_norm.apply_heads_inplace(&mut k1, self.num_heads, self.head_dim);
+                l.k_norm.apply_heads_inplace(&mut k2, self.num_heads, self.head_dim);
+                apply_partial_rope(&mut q1, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
+                apply_partial_rope(&mut q2, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
+                apply_partial_rope(&mut k1, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
+                apply_partial_rope(&mut k2, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
+                let dq1 = GpuScratch::upload_into(&mut sc.d_q1, s, &q1)? as *const f32;
+                let dk1 = GpuScratch::upload_into(&mut sc.d_k1, s, &k1)? as *const f32;
+                let dq2 = GpuScratch::upload_into(&mut sc.d_q2, s, &q2)? as *const f32;
+                let dk2 = GpuScratch::upload_into(&mut sc.d_k2, s, &k2)? as *const f32;
+                let dv = GpuScratch::upload_into(&mut sc.d_v, s, &v)? as *const f32;
+                let d_attn2_ptr = GpuScratch::ensure(&mut sc.d_attn2, seq * d * 4)?.ptr as *mut f32;
+                unsafe {
+                    ops_ext::rad_flux_bidir_attn(s, dq1, dk1, dv, d_attn_ptr, seq as i32, self.num_heads as i32, self.head_dim as i32);
+                    ops_ext::rad_flux_bidir_attn(s, dq2, dk2, dv, d_attn2_ptr, seq as i32, self.num_heads as i32, self.head_dim as i32);
+                    ops_ext::rad_llm_scale_add(s, d_attn_ptr, d_attn2_ptr, -1.0, (seq * d) as i32, 1);
+                }
+            } else {
+                let mut parts = split_chunks_last(&qkv, seq, 3, d);
+                let v = parts.pop().unwrap();
+                let mut k = parts.pop().unwrap();
+                let mut q = parts.pop().unwrap();
+                l.q_norm.apply_heads_inplace(&mut q, self.num_heads, self.head_dim);
+                l.k_norm.apply_heads_inplace(&mut k, self.num_heads, self.head_dim);
+                apply_partial_rope(&mut q, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
+                apply_partial_rope(&mut k, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
+                let dq = GpuScratch::upload_into(&mut sc.d_q1, s, &q)? as *const f32;
+                let dk = GpuScratch::upload_into(&mut sc.d_k1, s, &k)? as *const f32;
+                let dv = GpuScratch::upload_into(&mut sc.d_v, s, &v)? as *const f32;
+                unsafe {
+                    ops_ext::rad_flux_bidir_attn(s, dq, dk, dv, d_attn_ptr, seq as i32, self.num_heads as i32, self.head_dim as i32);
+                }
+            }
+            l.to_out.matmul(s, d_attn_ptr, xq_ptr, d_proj_ptr, seq)?;
+            unsafe { rad_hip::hipStreamSynchronize(s); }
+            let mut out = vec![0.0f32; seq * d];
+            let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
+            dev_copy_to_host(sc.d_proj.as_ref().unwrap(), raw)?;
+            out
         } else {
-            let mut parts = split_chunks_last(&qkv, seq, 3, d);
-            let v = parts.pop().unwrap();
-            let mut k = parts.pop().unwrap();
-            let mut q = parts.pop().unwrap();
-            l.q_norm.apply_heads_inplace(&mut q, self.num_heads, self.head_dim);
-            l.k_norm.apply_heads_inplace(&mut k, self.num_heads, self.head_dim);
-            apply_partial_rope(&mut q, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
-            apply_partial_rope(&mut k, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
-            sdpa_heads(&q, &k, &v, seq, seq, self.num_heads, self.head_dim, 0.0, band)
+            let attn = if self.is_diff {
+                let mut parts = split_chunks_last(&qkv, seq, 5, d);
+                let mut k2 = parts.pop().unwrap();
+                let mut q2 = parts.pop().unwrap();
+                let v = parts.pop().unwrap();
+                let mut k1 = parts.pop().unwrap();
+                let mut q1 = parts.pop().unwrap();
+                l.q_norm.apply_heads_inplace(&mut q1, self.num_heads, self.head_dim);
+                l.q_norm.apply_heads_inplace(&mut q2, self.num_heads, self.head_dim);
+                l.k_norm.apply_heads_inplace(&mut k1, self.num_heads, self.head_dim);
+                l.k_norm.apply_heads_inplace(&mut k2, self.num_heads, self.head_dim);
+                apply_partial_rope(&mut q1, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
+                apply_partial_rope(&mut q2, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
+                apply_partial_rope(&mut k1, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
+                apply_partial_rope(&mut k2, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
+                diff_sdpa_heads(&q1, &k1, &q2, &k2, &v, seq, seq, self.num_heads, self.head_dim, band)
+            } else {
+                let mut parts = split_chunks_last(&qkv, seq, 3, d);
+                let v = parts.pop().unwrap();
+                let mut k = parts.pop().unwrap();
+                let mut q = parts.pop().unwrap();
+                l.q_norm.apply_heads_inplace(&mut q, self.num_heads, self.head_dim);
+                l.k_norm.apply_heads_inplace(&mut k, self.num_heads, self.head_dim);
+                apply_partial_rope(&mut q, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
+                apply_partial_rope(&mut k, seq, self.num_heads, self.head_dim, &l.rope_inv_freq);
+                sdpa_heads(&q, &k, &v, seq, seq, self.num_heads, self.head_dim, 0.0, band)
+            };
+            sc.linear(s, &l.to_out, &attn, seq)?
         };
-        let a_out = sc.linear(s, &l.to_out, &attn, seq)?;
         for i in 0..h.len() {
             h[i] += a_out[i];
         }
         let u2 = l.ff_norm.apply_rows(h, seq, d);
-        let ag = sc.linear(s, &l.ff_in, &u2, seq)?;
         let inner = l.ff_out.n_in;
-        let mut act = vec![0.0f32; seq * inner];
-        let is_sin = l.is_sinusoidal;
-        act.par_chunks_mut(inner).enumerate().for_each(|(ti, dst)| {
-            let row = &ag[ti * 2 * inner..(ti + 1) * 2 * inner];
-            let a = &row[..inner];
-            let g = &row[inner..];
-            if is_sin {
+        let f_out = if l.is_sinusoidal {
+            let ag = sc.linear(s, &l.ff_in, &u2, seq)?;
+            let mut act = vec![0.0f32; seq * inner];
+            act.par_chunks_mut(inner).enumerate().for_each(|(ti, dst)| {
+                let row = &ag[ti * 2 * inner..(ti + 1) * 2 * inner];
+                let a = &row[..inner];
+                let g = &row[inner..];
                 for i in 0..inner {
                     dst[i] = a[i] * (std::f32::consts::PI * g[i]).sin();
                 }
-            } else {
-                for i in 0..inner {
-                    dst[i] = a[i] * silu(g[i]);
-                }
+            });
+            sc.linear(s, &l.ff_out, &act, seq)?
+        } else {
+            let max_k = d.max(inner);
+            let du2_ptr = GpuScratch::upload_into(&mut sc.d_norm, s, &u2)? as *const f32;
+            let xq_ptr = GpuScratch::ensure(&mut sc.d_xq, seq * ((max_k + 31) / 32).max(1) * 40)?.ptr;
+            let d_ff_ptr = GpuScratch::ensure(&mut sc.d_ff, seq * 2 * inner * 4)?.ptr as *mut f32;
+            let d_act_ptr = GpuScratch::ensure(&mut sc.d_act, seq * inner * 4)?.ptr as *mut f32;
+            let d_proj_ptr = GpuScratch::ensure(&mut sc.d_proj, seq * d * 4)?.ptr as *mut f32;
+            l.ff_in.matmul(s, du2_ptr, xq_ptr, d_ff_ptr, seq)?;
+            unsafe {
+                ops_ext::rad_flux_swiglu_split(s, d_ff_ptr, d_act_ptr, xq_ptr, inner as i32, seq as i32, 0);
             }
-        });
-        let f_out = sc.linear(s, &l.ff_out, &act, seq)?;
+            l.ff_out.matmul(s, d_act_ptr, xq_ptr, d_proj_ptr, seq)?;
+            unsafe { rad_hip::hipStreamSynchronize(s); }
+            let mut out = vec![0.0f32; seq * d];
+            let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
+            dev_copy_to_host(sc.d_proj.as_ref().unwrap(), raw)?;
+            out
+        };
         for i in 0..h.len() {
             h[i] += f_out[i];
         }
@@ -1185,22 +1332,11 @@ impl SameDecoder {
             }
         }
 
-        let out_ch = 512usize;
-        let mut mapped = vec![0.0f32; n_out_toks * out_ch];
-        if self.mapping_k == 1 {
-            let map_lin = gpu_linear_from_f32(&self.mapping_w, Some(&self.mapping_b), out_ch, d, LinearFormat::F32)?;
-            mapped = sc.linear(s, &map_lin, &feat, n_out_toks)?;
+        let mapped = if self.mapping_k == 1 {
+            sc.linear(s, &self.mapping_lin, &feat, n_out_toks)?
         } else {
             let pad = self.mapping_k / 2;
             let kcin = self.mapping_k * d;
-            let mut w_t = vec![0.0f32; out_ch * kcin];
-            for o in 0..out_ch {
-                for c in 0..d {
-                    for kk in 0..self.mapping_k {
-                        w_t[o * kcin + kk * d + c] = self.mapping_w[(o * d + c) * self.mapping_k + kk];
-                    }
-                }
-            }
             let mut col = vec![0.0f32; n_out_toks * kcin];
             for t in 0..n_out_toks {
                 for kk in 0..self.mapping_k {
@@ -1211,9 +1347,8 @@ impl SameDecoder {
                     }
                 }
             }
-            let map_lin = gpu_linear_from_f32(&w_t, Some(&self.mapping_b), out_ch, kcin, LinearFormat::F32)?;
-            mapped = sc.linear(s, &map_lin, &col, n_out_toks)?;
-        }
+            sc.linear(s, &self.mapping_lin, &col, n_out_toks)?
+        };
 
         let total_frames = n_out_toks * 256;
         let keep_frames = target_samples.min(total_frames);
@@ -1352,9 +1487,16 @@ impl StableAudio3Engine {
         let mut blocks = Vec::with_capacity(depth);
         for i in 0..depth {
             let lp = format!("model.model.transformer.layers.{i}");
+            let cross_norm_v = src.load_f32(&format!("{lp}.cross_attend_norm.gamma"))?;
+            let cross_q_norm = src.load_f32(&format!("{lp}.cross_attn.q_norm.gamma"))?;
+            let d_cross_q_norm = if cross_q_norm.len() == head_dim {
+                Some(upload_f32(&cross_q_norm)?)
+            } else {
+                None
+            };
             blocks.push(DitBlock {
                 pre_norm: src.load_f32(&format!("{lp}.pre_norm.gamma"))?,
-                cross_norm: src.load_f32(&format!("{lp}.cross_attend_norm.gamma"))?,
+                d_cross_norm: upload_f32(&cross_norm_v)?,
                 ff_norm: src.load_f32(&format!("{lp}.ff_norm.gamma"))?,
                 to_scale_shift_gate: src.load_f32(&format!("{lp}.to_scale_shift_gate"))?,
                 self_qkv: load_lin(&src, &format!("{lp}.self_attn.to_qkv.weight"), None, fmt)?,
@@ -1363,10 +1505,11 @@ impl StableAudio3Engine {
                 self_out: load_lin(&src, &format!("{lp}.self_attn.to_out.weight"), None, fmt)?,
                 cross_q: load_lin(&src, &format!("{lp}.cross_attn.to_q.weight"), None, fmt)?,
                 cross_kv: load_lin(&src, &format!("{lp}.cross_attn.to_kv.weight"), None, fmt)?,
-                cross_q_norm: src.load_f32(&format!("{lp}.cross_attn.q_norm.gamma"))?,
+                cross_q_norm,
+                d_cross_q_norm,
                 cross_k_norm: src.load_f32(&format!("{lp}.cross_attn.k_norm.gamma"))?,
                 cross_out: load_lin(&src, &format!("{lp}.cross_attn.to_out.weight"), None, fmt)?,
-                ff_in: load_lin(&src, &format!("{lp}.ff.ff.0.proj.weight"), Some(&format!("{lp}.ff.ff.0.proj.bias")), fmt)?,
+                ff_in: load_lin_swapped_halves(&src, &format!("{lp}.ff.ff.0.proj.weight"), Some(&format!("{lp}.ff.ff.0.proj.bias")), fmt)?,
                 ff_out: load_lin(&src, &format!("{lp}.ff.ff.2.weight"), Some(&format!("{lp}.ff.ff.2.bias")), fmt)?,
             });
         }
@@ -1434,7 +1577,7 @@ impl StableAudio3Engine {
         })
     }
 
-    fn precompute_cross_kv(&self, sc: &mut GpuScratch, enc_hs: &[f32]) -> Result<Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>> {
+    fn precompute_cross_kv(&self, sc: &mut GpuScratch, enc_hs: &[f32]) -> Result<Vec<(DevBuf, Option<DevBuf>, DevBuf)>> {
         let ctx = self.to_cond_embed.forward(self.stream, sc, enc_hs, 257)?;
         let d = self.embed_dim;
         let mut cache = Vec::with_capacity(self.blocks.len());
@@ -1447,13 +1590,13 @@ impl StableAudio3Engine {
                 let mut k1 = parts.pop().unwrap();
                 apply_qk_rms_norm(&mut k1, &blk.cross_k_norm, 257, self.num_heads, self.head_dim, 1e-6);
                 apply_qk_rms_norm(&mut k2, &blk.cross_k_norm, 257, self.num_heads, self.head_dim, 1e-6);
-                cache.push((k1, k2, v));
+                cache.push((upload_f32(&k1)?, Some(upload_f32(&k2)?), upload_f32(&v)?));
             } else {
                 let mut parts = split_chunks_last(&kv, 257, 2, d);
                 let v = parts.pop().unwrap();
                 let mut k1 = parts.pop().unwrap();
                 apply_qk_rms_norm(&mut k1, &blk.cross_k_norm, 257, self.num_heads, self.head_dim, 1e-6);
-                cache.push((k1, Vec::new(), v));
+                cache.push((upload_f32(&k1)?, None, upload_f32(&v)?));
             }
         }
         Ok(cache)
@@ -1466,32 +1609,55 @@ impl StableAudio3Engine {
         t_frames: usize,
         sigma: f32,
         global_proj: &[f32],
-        cross_kv: &[(Vec<f32>, Vec<f32>, Vec<f32>)],
+        cross_kv: &[(DevBuf, Option<DevBuf>, DevBuf)],
     ) -> Result<Vec<f32>> {
+        let s = self.stream;
         let d = self.embed_dim;
         let ts_ff = expo_fourier_features(sigma, 256);
-        let ts_emb = self.to_timestep_embed.forward(self.stream, sc, &ts_ff, 1)?;
+        let ts_emb = self.to_timestep_embed.forward(s, sc, &ts_ff, 1)?;
         let mut g_emb = vec![0.0f32; d];
         for i in 0..d {
             g_emb[i] = global_proj[i] + ts_emb[i];
         }
-        let global_mod = self.global_cond_embedder.forward(self.stream, sc, &g_emb, 1)?;
+        let global_mod = self.global_cond_embedder.forward(s, sc, &g_emb, 1)?;
 
-        let mut x_pre = sc.linear(self.stream, &self.preprocess_conv, x_tc, t_frames)?;
-        for i in 0..x_pre.len() {
-            x_pre[i] += x_tc[i];
-        }
-        let proj = sc.linear(self.stream, &self.project_in, &x_pre, t_frames)?;
         let n_mem = self.memory_tokens.len() / d;
         let seq = n_mem + t_frames;
-        let mut h = vec![0.0f32; seq * d];
-        h[..n_mem * d].copy_from_slice(&self.memory_tokens);
-        h[n_mem * d..].copy_from_slice(&proj);
+        let max_inner = self.blocks.first().map(|b| b.ff_out.n_in).unwrap_or(d * 4);
+        let max_k = d.max(max_inner);
+        let qkv_mult = if self.is_diff { 5 } else { 3 };
+        let xq_ptr = GpuScratch::ensure(&mut sc.d_xq, seq * ((max_k + 31) / 32).max(1) * 40)?.ptr;
+        let d_xtc_ptr = GpuScratch::upload_into(&mut sc.d_x, s, x_tc)? as *const f32;
+        let d_xpre_ptr = GpuScratch::ensure(&mut sc.d_y, t_frames * 256 * 4)?.ptr as *mut f32;
+        self.preprocess_conv.matmul(s, d_xtc_ptr, xq_ptr, d_xpre_ptr, t_frames)?;
+        unsafe {
+            ops::rad_vec_add(s, d_xpre_ptr, d_xtc_ptr, d_xpre_ptr, (t_frames * 256) as i32);
+        }
+        let d_h_buf = GpuScratch::ensure(&mut sc.d_h, seq * d * 4)?;
+        if n_mem > 0 {
+            let raw_mem = unsafe { std::slice::from_raw_parts(self.memory_tokens.as_ptr() as *const u8, n_mem * d * 4) };
+            dev_copy_from(d_h_buf, raw_mem, Some(s))?;
+        }
+        let d_h_ptr = d_h_buf.ptr as *mut f32;
+        let d_h_body = unsafe { d_h_ptr.add(n_mem * d) };
+        self.project_in.matmul(s, d_xpre_ptr, xq_ptr, d_h_body, t_frames)?;
+
+        let d_norm_ptr = GpuScratch::ensure(&mut sc.d_norm, seq * d * 4)?.ptr as *mut f32;
+        let d_qkv_ptr = GpuScratch::ensure(&mut sc.d_qkv, seq * qkv_mult * d * 4)?.ptr as *mut f32;
+        let d_attn_ptr = GpuScratch::ensure(&mut sc.d_attn, seq * d * 4)?.ptr as *mut f32;
+        let d_attn2_ptr = GpuScratch::ensure(&mut sc.d_attn2, seq * d * 4)?.ptr as *mut f32;
+        let d_proj_ptr = GpuScratch::ensure(&mut sc.d_proj, seq * d * 4)?.ptr as *mut f32;
+        let d_ff_ptr = GpuScratch::ensure(&mut sc.d_ff, seq * 2 * max_inner * 4)?.ptr as *mut f32;
+        let d_act_ptr = GpuScratch::ensure(&mut sc.d_act, seq * max_inner * 4)?.ptr as *mut f32;
+        let d_q1_ptr = GpuScratch::ensure(&mut sc.d_q1, seq * d * 4)?.ptr as *mut f32;
+        let d_q2_ptr = GpuScratch::ensure(&mut sc.d_q2, seq * d * 4)?.ptr as *mut f32;
+
+        let mut mod_v = vec![0.0f32; 6 * d];
+        let mut eff_g = vec![0.0f32; d];
+        let mut gate_s = vec![0.0f32; d];
+        let mut qkv_host = vec![0.0f32; seq * qkv_mult * d];
 
         for (bi, blk) in self.blocks.iter().enumerate() {
-            let mut m = [0.0f32; 6];
-            let _ = &mut m;
-            let mut mod_v = vec![0.0f32; 6 * d];
             for i in 0..6 * d {
                 mod_v[i] = blk.to_scale_shift_gate[i] + global_mod[i];
             }
@@ -1502,10 +1668,21 @@ impl StableAudio3Engine {
             let shift_f = &mod_v[4 * d..5 * d];
             let gate_f = &mod_v[5 * d..6 * d];
 
-            let u = rms_norm_adaln(&h, &blk.pre_norm, scale_a, shift_a, seq, d, 1e-6);
-            let qkv = sc.linear(self.stream, &blk.self_qkv, &u, seq)?;
-            let sa_out = if self.is_diff {
-                let mut parts = split_chunks_last(&qkv, seq, 5, d);
+            for i in 0..d {
+                eff_g[i] = blk.pre_norm[i] * (1.0 + scale_a[i]);
+            }
+            let d_eg = GpuScratch::upload_into(&mut sc.d_vec0, s, &eff_g)? as *const f32;
+            let d_sh = GpuScratch::upload_into(&mut sc.d_vec1, s, shift_a)? as *const f32;
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(s, d_h_ptr, d_eg, d_norm_ptr, d as i32, seq as i32, 1e-6, 0.0);
+                ops_ext::rad_llm_add_bias(s, d_norm_ptr, d_sh, d as i32, seq as i32);
+            }
+            blk.self_qkv.matmul(s, d_norm_ptr, xq_ptr, d_qkv_ptr, seq)?;
+            unsafe { rad_hip::hipStreamSynchronize(s); }
+            let raw_qkv = unsafe { std::slice::from_raw_parts_mut(qkv_host.as_mut_ptr() as *mut u8, qkv_host.len() * 4) };
+            dev_copy_to_host(sc.d_qkv.as_ref().unwrap(), raw_qkv)?;
+            if self.is_diff {
+                let mut parts = split_chunks_last(&qkv_host, seq, 5, d);
                 let mut k2 = parts.pop().unwrap();
                 let mut q2 = parts.pop().unwrap();
                 let v = parts.pop().unwrap();
@@ -1519,9 +1696,18 @@ impl StableAudio3Engine {
                 apply_partial_rope(&mut q2, seq, self.num_heads, self.head_dim, &self.rope_inv_freq);
                 apply_partial_rope(&mut k1, seq, self.num_heads, self.head_dim, &self.rope_inv_freq);
                 apply_partial_rope(&mut k2, seq, self.num_heads, self.head_dim, &self.rope_inv_freq);
-                diff_sdpa_heads(&q1, &k1, &q2, &k2, &v, seq, seq, self.num_heads, self.head_dim, None)
+                let dq1 = GpuScratch::upload_into(&mut sc.d_q1, s, &q1)? as *const f32;
+                let dk1 = GpuScratch::upload_into(&mut sc.d_k1, s, &k1)? as *const f32;
+                let dq2 = GpuScratch::upload_into(&mut sc.d_q2, s, &q2)? as *const f32;
+                let dk2 = GpuScratch::upload_into(&mut sc.d_k2, s, &k2)? as *const f32;
+                let dv = GpuScratch::upload_into(&mut sc.d_v, s, &v)? as *const f32;
+                unsafe {
+                    ops_ext::rad_flux_bidir_attn(s, dq1, dk1, dv, d_attn_ptr, seq as i32, self.num_heads as i32, self.head_dim as i32);
+                    ops_ext::rad_flux_bidir_attn(s, dq2, dk2, dv, d_attn2_ptr, seq as i32, self.num_heads as i32, self.head_dim as i32);
+                    ops_ext::rad_llm_scale_add(s, d_attn_ptr, d_attn2_ptr, -1.0, (seq * d) as i32, 1);
+                }
             } else {
-                let mut parts = split_chunks_last(&qkv, seq, 3, d);
+                let mut parts = split_chunks_last(&qkv_host, seq, 3, d);
                 let v = parts.pop().unwrap();
                 let mut k = parts.pop().unwrap();
                 let mut q = parts.pop().unwrap();
@@ -1529,65 +1715,108 @@ impl StableAudio3Engine {
                 apply_qk_rms_norm(&mut k, &blk.self_k_norm, seq, self.num_heads, self.head_dim, 1e-6);
                 apply_partial_rope(&mut q, seq, self.num_heads, self.head_dim, &self.rope_inv_freq);
                 apply_partial_rope(&mut k, seq, self.num_heads, self.head_dim, &self.rope_inv_freq);
-                sdpa_heads(&q, &k, &v, seq, seq, self.num_heads, self.head_dim, 0.0, None)
-            };
-            let sa_proj = sc.linear(self.stream, &blk.self_out, &sa_out, seq)?;
-            let ga: Vec<f32> = gate_a.iter().map(|&g| sigmoid(1.0 - g)).collect();
-            h.par_chunks_mut(d).enumerate().for_each(|(ti, row)| {
-                let pr = &sa_proj[ti * d..(ti + 1) * d];
-                for i in 0..d {
-                    row[i] += pr[i] * ga[i];
+                let dq = GpuScratch::upload_into(&mut sc.d_q1, s, &q)? as *const f32;
+                let dk = GpuScratch::upload_into(&mut sc.d_k1, s, &k)? as *const f32;
+                let dv = GpuScratch::upload_into(&mut sc.d_v, s, &v)? as *const f32;
+                unsafe {
+                    ops_ext::rad_flux_bidir_attn(s, dq, dk, dv, d_attn_ptr, seq as i32, self.num_heads as i32, self.head_dim as i32);
                 }
-            });
-
-            let uc = rms_norm_sa3(&h, &blk.cross_norm, seq, d, 1e-6);
-            let cq = sc.linear(self.stream, &blk.cross_q, &uc, seq)?;
-            let (ref ck1, ref ck2, ref cv) = cross_kv[bi];
-            let ca_out = if self.is_diff {
-                let mut parts = split_chunks_last(&cq, seq, 2, d);
-                let mut q2 = parts.pop().unwrap();
-                let mut q1 = parts.pop().unwrap();
-                apply_qk_rms_norm(&mut q1, &blk.cross_q_norm, seq, self.num_heads, self.head_dim, 1e-6);
-                apply_qk_rms_norm(&mut q2, &blk.cross_q_norm, seq, self.num_heads, self.head_dim, 1e-6);
-                diff_sdpa_heads(&q1, ck1, &q2, ck2, cv, seq, 257, self.num_heads, self.head_dim, None)
+            }
+            blk.self_out.matmul(s, d_attn_ptr, xq_ptr, d_proj_ptr, seq)?;
+            for i in 0..d {
+                gate_s[i] = sigmoid(1.0 - gate_a[i]);
+            }
+            let d_ga = GpuScratch::upload_into(&mut sc.d_vec0, s, &gate_s)? as *const f32;
+            unsafe {
+                ops_ext::rad_flux_gated_res_add(s, d_h_ptr, d_proj_ptr, std::ptr::null(), d_ga, d as i32, seq as i32);
+                ops_ext::rad_llm_rmsnorm(s, d_h_ptr, blk.d_cross_norm.ptr as *const f32, d_norm_ptr, d as i32, seq as i32, 1e-6, 0.0);
+            }
+            blk.cross_q.matmul(s, d_norm_ptr, xq_ptr, d_qkv_ptr, seq)?;
+            let (ref d_ck1, ref d_ck2, ref d_cv) = cross_kv[bi];
+            if self.is_diff {
+                if let Some(ref d_qn) = blk.d_cross_q_norm {
+                    unsafe {
+                        ops_ext::rad_llm_q_gate_split(s, d_qkv_ptr, d_q1_ptr, d_q2_ptr, 1, d as i32, seq as i32);
+                        ops_ext::rad_llm_rmsnorm(s, d_q1_ptr, d_qn.ptr as *const f32, d_q1_ptr, self.head_dim as i32, (seq * self.num_heads) as i32, 1e-6, 0.0);
+                        ops_ext::rad_llm_rmsnorm(s, d_q2_ptr, d_qn.ptr as *const f32, d_q2_ptr, self.head_dim as i32, (seq * self.num_heads) as i32, 1e-6, 0.0);
+                        ops_ext::rad_flux_cross_attn(s, d_q1_ptr, d_ck1.ptr as *const f32, d_cv.ptr as *const f32, d_attn_ptr, seq as i32, 257, self.num_heads as i32, self.head_dim as i32, 0);
+                        ops_ext::rad_flux_cross_attn(s, d_q2_ptr, d_ck2.as_ref().unwrap().ptr as *const f32, d_cv.ptr as *const f32, d_attn2_ptr, seq as i32, 257, self.num_heads as i32, self.head_dim as i32, 0);
+                        ops_ext::rad_llm_scale_add(s, d_attn_ptr, d_attn2_ptr, -1.0, (seq * d) as i32, 1);
+                    }
+                } else {
+                    unsafe { rad_hip::hipStreamSynchronize(s); }
+                    let mut cq_h = vec![0.0f32; seq * 2 * d];
+                    let raw_cq = unsafe { std::slice::from_raw_parts_mut(cq_h.as_mut_ptr() as *mut u8, cq_h.len() * 4) };
+                    dev_copy_to_host(sc.d_qkv.as_ref().unwrap(), raw_cq)?;
+                    let mut parts = split_chunks_last(&cq_h, seq, 2, d);
+                    let mut q2 = parts.pop().unwrap();
+                    let mut q1 = parts.pop().unwrap();
+                    apply_qk_rms_norm(&mut q1, &blk.cross_q_norm, seq, self.num_heads, self.head_dim, 1e-6);
+                    apply_qk_rms_norm(&mut q2, &blk.cross_q_norm, seq, self.num_heads, self.head_dim, 1e-6);
+                    let dq1 = GpuScratch::upload_into(&mut sc.d_q1, s, &q1)? as *const f32;
+                    let dq2 = GpuScratch::upload_into(&mut sc.d_q2, s, &q2)? as *const f32;
+                    unsafe {
+                        ops_ext::rad_flux_cross_attn(s, dq1, d_ck1.ptr as *const f32, d_cv.ptr as *const f32, d_attn_ptr, seq as i32, 257, self.num_heads as i32, self.head_dim as i32, 0);
+                        ops_ext::rad_flux_cross_attn(s, dq2, d_ck2.as_ref().unwrap().ptr as *const f32, d_cv.ptr as *const f32, d_attn2_ptr, seq as i32, 257, self.num_heads as i32, self.head_dim as i32, 0);
+                        ops_ext::rad_llm_scale_add(s, d_attn_ptr, d_attn2_ptr, -1.0, (seq * d) as i32, 1);
+                    }
+                }
+            } else if let Some(ref d_qn) = blk.d_cross_q_norm {
+                unsafe {
+                    ops_ext::rad_llm_rmsnorm(s, d_qkv_ptr, d_qn.ptr as *const f32, d_qkv_ptr, self.head_dim as i32, (seq * self.num_heads) as i32, 1e-6, 0.0);
+                    ops_ext::rad_flux_cross_attn(s, d_qkv_ptr, d_ck1.ptr as *const f32, d_cv.ptr as *const f32, d_attn_ptr, seq as i32, 257, self.num_heads as i32, self.head_dim as i32, 0);
+                }
             } else {
-                let mut q = cq;
+                unsafe { rad_hip::hipStreamSynchronize(s); }
+                let mut q = vec![0.0f32; seq * d];
+                let raw_q = unsafe { std::slice::from_raw_parts_mut(q.as_mut_ptr() as *mut u8, q.len() * 4) };
+                dev_copy_to_host(sc.d_qkv.as_ref().unwrap(), raw_q)?;
                 apply_qk_rms_norm(&mut q, &blk.cross_q_norm, seq, self.num_heads, self.head_dim, 1e-6);
-                sdpa_heads(&q, ck1, cv, seq, 257, self.num_heads, self.head_dim, 0.0, None)
-            };
-            let ca_proj = sc.linear(self.stream, &blk.cross_out, &ca_out, seq)?;
-            for i in 0..h.len() {
-                h[i] += ca_proj[i];
+                let dq = GpuScratch::upload_into(&mut sc.d_q1, s, &q)? as *const f32;
+                unsafe {
+                    ops_ext::rad_flux_cross_attn(s, dq, d_ck1.ptr as *const f32, d_cv.ptr as *const f32, d_attn_ptr, seq as i32, 257, self.num_heads as i32, self.head_dim as i32, 0);
+                }
+            }
+            blk.cross_out.matmul(s, d_attn_ptr, xq_ptr, d_proj_ptr, seq)?;
+            unsafe {
+                ops_ext::rad_llm_res_add_batch(s, d_h_ptr, d_proj_ptr, d as i32, seq as i32);
             }
 
-            let uf = rms_norm_adaln(&h, &blk.ff_norm, scale_f, shift_f, seq, d, 1e-6);
-            let ag = sc.linear(self.stream, &blk.ff_in, &uf, seq)?;
+            for i in 0..d {
+                eff_g[i] = blk.ff_norm[i] * (1.0 + scale_f[i]);
+            }
+            let d_egf = GpuScratch::upload_into(&mut sc.d_vec0, s, &eff_g)? as *const f32;
+            let d_shf = GpuScratch::upload_into(&mut sc.d_vec1, s, shift_f)? as *const f32;
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(s, d_h_ptr, d_egf, d_norm_ptr, d as i32, seq as i32, 1e-6, 0.0);
+                ops_ext::rad_llm_add_bias(s, d_norm_ptr, d_shf, d as i32, seq as i32);
+            }
+            blk.ff_in.matmul(s, d_norm_ptr, xq_ptr, d_ff_ptr, seq)?;
             let inner = blk.ff_out.n_in;
-            let mut act = vec![0.0f32; seq * inner];
-            act.par_chunks_mut(inner).enumerate().for_each(|(ti, dst)| {
-                let row = &ag[ti * 2 * inner..(ti + 1) * 2 * inner];
-                let a = &row[..inner];
-                let g = &row[inner..];
-                for i in 0..inner {
-                    dst[i] = a[i] * silu(g[i]);
-                }
-            });
-            let ff_proj = sc.linear(self.stream, &blk.ff_out, &act, seq)?;
-            let gf: Vec<f32> = gate_f.iter().map(|&g| sigmoid(1.0 - g)).collect();
-            h.par_chunks_mut(d).enumerate().for_each(|(ti, row)| {
-                let pr = &ff_proj[ti * d..(ti + 1) * d];
-                for i in 0..d {
-                    row[i] += pr[i] * gf[i];
-                }
-            });
+            unsafe {
+                ops_ext::rad_flux_swiglu_split(s, d_ff_ptr, d_act_ptr, xq_ptr, inner as i32, seq as i32, 0);
+            }
+            blk.ff_out.matmul(s, d_act_ptr, xq_ptr, d_proj_ptr, seq)?;
+            for i in 0..d {
+                gate_s[i] = sigmoid(1.0 - gate_f[i]);
+            }
+            let d_gf = GpuScratch::upload_into(&mut sc.d_vec0, s, &gate_s)? as *const f32;
+            unsafe {
+                ops_ext::rad_flux_gated_res_add(s, d_h_ptr, d_proj_ptr, std::ptr::null(), d_gf, d as i32, seq as i32);
+            }
         }
 
-        let body = &h[n_mem * d..];
-        let out_p = sc.linear(self.stream, &self.project_out, body, t_frames)?;
-        let mut out_post = sc.linear(self.stream, &self.postprocess_conv, &out_p, t_frames)?;
-        for i in 0..out_post.len() {
-            out_post[i] += out_p[i];
+        let d_outp_ptr = GpuScratch::ensure(&mut sc.d_x, t_frames * 256 * 4)?.ptr as *mut f32;
+        let d_post_ptr = GpuScratch::ensure(&mut sc.d_y, t_frames * 256 * 4)?.ptr as *mut f32;
+        self.project_out.matmul(s, d_h_body, xq_ptr, d_outp_ptr, t_frames)?;
+        self.postprocess_conv.matmul(s, d_outp_ptr, xq_ptr, d_post_ptr, t_frames)?;
+        unsafe {
+            ops::rad_vec_add(s, d_post_ptr, d_outp_ptr, d_post_ptr, (t_frames * 256) as i32);
+            rad_hip::hipStreamSynchronize(s);
         }
+        let mut out_post = vec![0.0f32; t_frames * 256];
+        let raw_out = unsafe { std::slice::from_raw_parts_mut(out_post.as_mut_ptr() as *mut u8, out_post.len() * 4) };
+        dev_copy_to_host(sc.d_y.as_ref().unwrap(), raw_out)?;
         Ok(out_post)
     }
 

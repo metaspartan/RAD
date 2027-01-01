@@ -24,7 +24,9 @@ FORCE_INLINE void bh_lm_mcast_flag(uint32_t src, uint64_t dst, uint32_t dests) {
 
 template <uint32_t TALL>
 FORCE_INLINE void read_bf16_32_to_tall_lm(uint64_t src_noc, uint32_t dst) {
-    if constexpr (TALL == 16u) {
+    if constexpr (TALL == 32u) {
+        noc_async_read_one_packet(src_noc, dst, 2048u);
+    } else if constexpr (TALL == 16u) {
         noc_async_read_one_packet(src_noc, dst, 1024u);
     } else {
         noc_async_read_one_packet(src_noc, dst, 256u);
@@ -34,8 +36,8 @@ FORCE_INLINE void read_bf16_32_to_tall_lm(uint64_t src_noc, uint32_t dst) {
 
 template <uint32_t A_MCAST, uint32_t TALL>
 static inline void run_reader_lm_head8() {
-    static_assert(TALL == 8u || TALL == 16u);
-    constexpr uint32_t X_SHIFT = (TALL == 16u) ? 10u : 9u;
+    static_assert(TALL == 8u || TALL == 16u || TALL == 32u);
+    constexpr uint32_t X_SHIFT = (TALL == 32u) ? 11u : ((TALL == 16u) ? 10u : 9u);
     constexpr uint32_t R_TABLE_OFF = (A_MCAST != 0u) ? 11u : 6u;
 
     const uint32_t a_addr = get_common_arg_val<uint32_t>(0);

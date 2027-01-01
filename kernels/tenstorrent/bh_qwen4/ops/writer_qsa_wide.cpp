@@ -96,6 +96,8 @@ static inline void run_qsa_wide_writer() {
         const uint32_t gx = get_common_arg_val<uint32_t>(1);
         const uint32_t c0_xy = get_common_arg_val<uint32_t>(2);
         const uint32_t sem_gather_addr = get_semaphore(get_common_arg_val<uint32_t>(3));
+        const uint32_t mt_rt = get_common_arg_val<uint32_t>(4);
+        const uint32_t sem_tm_done_addr = get_semaphore(get_common_arg_val<uint32_t>(5));
         const uint32_t cid = get_absolute_logical_y() * gx + get_absolute_logical_x();
 
         const auto s_sel = TensorAccessor(s_sel_args, sel_addr, 256u);
@@ -105,128 +107,134 @@ static inline void run_qsa_wide_writer() {
         constexpr tt::CBIndex cb_gather = tt::CBIndex::c_7;
         constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
 
-        cb_wait_front(cb_meta_w, 1u);
-        invalidate_l1_cache();
-        const volatile uint32_t* mp = reinterpret_cast<const volatile uint32_t*>(get_read_ptr(cb_meta_w));
-        const uint32_t n_avail = mp[0];
-        const uint32_t n_idx_blks = mp[1];
-        const uint32_t ib_start = mp[2];
-        const uint32_t ib_cnt = mp[3];
-        cb_pop_front(cb_meta_w, 1u);
-
         const uint32_t l1_cand = get_write_ptr(cb_cand_out);
         uint16_t* cand_p = reinterpret_cast<uint16_t*>(l1_cand);
+        volatile tt_l1_ptr uint32_t* sg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_gather_addr);
+        volatile tt_l1_ptr uint32_t* std_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_tm_done_addr);
 
-        if (n_idx_blks == 0u) {
-            if (cid == 0u) {
-                cand_p[0] = 0u;
-                qw_w_fence(l1_cand);
-                noc_async_write_page(0u, s_sel, l1_cand);
-                noc_async_write_barrier();
-            }
-            return;
-        }
-
-        const uint32_t n_active = (n_idx_blks < n_workers) ? n_idx_blks : n_workers;
-        if (ib_cnt == 0u) {
-            return;
-        }
-
-        const uint32_t local_start = n_avail - 5u;
-        uint16_t h_sc[K_HEAP];
-        uint16_t h_blk[K_HEAP];
-        uint32_t h_sz = 0u;
-
-        for (uint32_t it = 0u; it < ib_cnt; ++it) {
-            const uint32_t ib = ib_start + it;
-            cb_wait_front(cb_out, 1u);
+        for (uint32_t tm = 0u; tm < mt_rt; ++tm) {
+            cb_wait_front(cb_meta_w, 1u);
             invalidate_l1_cache();
-            const uint16_t* tp = reinterpret_cast<const uint16_t*>(get_read_ptr(cb_out));
-            uint16_t row0[32];
-            for (uint32_t c = 0u; c < 16u; ++c) {
-                row0[c] = tp[c];
-                row0[16u + c] = tp[256u + c];
-            }
-            cb_pop_front(cb_out, 1u);
+            const volatile uint32_t* mp = reinterpret_cast<const volatile uint32_t*>(get_read_ptr(cb_meta_w));
+            const uint32_t n_avail = mp[0];
+            const uint32_t n_idx_blks = mp[1];
+            const uint32_t ib_start = mp[2];
+            const uint32_t ib_cnt = mp[3];
+            cb_pop_front(cb_meta_w, 1u);
 
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                const uint32_t blk = (ib << 2) + j;
-                if (blk == 0u || blk >= local_start) {
-                    continue;
+            if (n_idx_blks == 0u) {
+                if (cid == 0u) {
+                    cand_p[0] = 0u;
+                    qw_w_fence(l1_cand);
+                    noc_async_write_page(tm, s_sel, l1_cand);
+                    noc_async_write_barrier();
                 }
-                const uint32_t gbase = j << 3;
-                uint16_t mx = 0u;
-                for (uint32_t g = 0u; g < 8u; ++g) {
-                    uint16_t v = row0[gbase + g];
-                    if ((v & 0x8000u) == 0u && v > mx) {
-                        mx = v;
+                continue;
+            }
+
+            const uint32_t n_active = (n_idx_blks < n_workers) ? n_idx_blks : n_workers;
+            const uint32_t local_start = n_avail - 5u;
+            uint16_t h_sc[K_HEAP];
+            uint16_t h_blk[K_HEAP];
+            uint32_t h_sz = 0u;
+
+            for (uint32_t it = 0u; it < ib_cnt; ++it) {
+                const uint32_t ib = ib_start + it;
+                cb_wait_front(cb_out, 1u);
+                invalidate_l1_cache();
+                const uint16_t* tp = reinterpret_cast<const uint16_t*>(get_read_ptr(cb_out));
+                uint16_t row0[32];
+                for (uint32_t c = 0u; c < 16u; ++c) {
+                    row0[c] = tp[c];
+                    row0[16u + c] = tp[256u + c];
+                }
+                cb_pop_front(cb_out, 1u);
+
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const uint32_t blk = (ib << 2) + j;
+                    if (blk == 0u || blk >= local_start) {
+                        continue;
+                    }
+                    const uint32_t gbase = j << 3;
+                    uint16_t mx = 0u;
+                    for (uint32_t g = 0u; g < 8u; ++g) {
+                        uint16_t v = row0[gbase + g];
+                        if ((v & 0x8000u) == 0u && v > mx) {
+                            mx = v;
+                        }
+                    }
+                    heap_push_top58(h_sc, h_blk, h_sz, mx, static_cast<uint16_t>(blk));
+                }
+            }
+
+            if (cid != 0u) {
+                if (ib_cnt > 0u) {
+                    cand_p[0] = static_cast<uint16_t>(h_sz);
+                    cand_p[1] = 0u;
+                    for (uint32_t i = 0u; i < h_sz; ++i) {
+                        cand_p[2u + (i << 1)] = h_sc[i];
+                        cand_p[3u + (i << 1)] = h_blk[i];
+                    }
+                    qw_w_fence(l1_cand + 252u);
+                    const uint32_t gather_dst = get_write_ptr(cb_gather) + (cid << 8);
+                    noc_async_write(l1_cand, qw_core_noc_addr(c0_xy, gather_dst), 256u);
+                    noc_async_write_barrier();
+                }
+                noc_semaphore_inc(qw_core_noc_addr(c0_xy, sem_gather_addr), 1u);
+                noc_async_atomic_barrier();
+                continue;
+            }
+
+            if constexpr (n_workers > 1u) {
+                noc_semaphore_wait(sg, n_workers - 1u);
+                *sg = 0u;
+                qw_w_fence(sem_gather_addr);
+                invalidate_l1_cache();
+
+                const uint32_t gather_base = get_write_ptr(cb_gather);
+                for (uint32_t w = 1u; w < n_active; ++w) {
+                    const uint16_t* pkt = reinterpret_cast<const uint16_t*>(gather_base + (w << 8));
+                    uint32_t cnt = pkt[0];
+                    if (cnt > K_HEAP) {
+                        cnt = K_HEAP;
+                    }
+                    for (uint32_t i = 0u; i < cnt; ++i) {
+                        heap_push_top58(h_sc, h_blk, h_sz, pkt[2u + (i << 1)], pkt[3u + (i << 1)]);
                     }
                 }
-                heap_push_top58(h_sc, h_blk, h_sz, mx, static_cast<uint16_t>(blk));
             }
-        }
 
-        if (cid != 0u) {
-            cand_p[0] = static_cast<uint16_t>(h_sz);
-            cand_p[1] = 0u;
+            uint16_t pick[64];
+            uint32_t n_pick = 0u;
+            pick[n_pick++] = 0u;
             for (uint32_t i = 0u; i < h_sz; ++i) {
-                cand_p[2u + (i << 1)] = h_sc[i];
-                cand_p[3u + (i << 1)] = h_blk[i];
+                pick[n_pick++] = h_blk[i];
             }
-            qw_w_fence(l1_cand + 252u);
-            const uint32_t gather_dst = get_write_ptr(cb_gather) + (cid << 8);
-            noc_async_write(l1_cand, qw_core_noc_addr(c0_xy, gather_dst), 256u);
+            for (uint32_t b = local_start; b < n_avail; ++b) {
+                pick[n_pick++] = static_cast<uint16_t>(b);
+            }
+            for (uint32_t i = 1u; i < n_pick; ++i) {
+                uint16_t key = pick[i];
+                uint32_t j = i;
+                while (j > 0u && pick[j - 1u] > key) {
+                    pick[j] = pick[j - 1u];
+                    --j;
+                }
+                pick[j] = key;
+            }
+            cand_p[0] = static_cast<uint16_t>(n_pick);
+            for (uint32_t i = 0u; i < n_pick; ++i) {
+                cand_p[1u + i] = pick[i];
+            }
+            qw_w_fence(l1_cand + 128u);
+            noc_async_write_page(tm, s_sel, l1_cand);
             noc_async_write_barrier();
-            noc_semaphore_inc(qw_core_noc_addr(c0_xy, sem_gather_addr), 1u);
-            noc_async_atomic_barrier();
-            return;
-        }
 
-        if (n_active > 1u) {
-            volatile tt_l1_ptr uint32_t* sg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_gather_addr);
-            noc_semaphore_wait(sg, n_active - 1u);
-            *sg = 0u;
-            qw_w_fence(sem_gather_addr);
-            invalidate_l1_cache();
-
-            const uint32_t gather_base = get_write_ptr(cb_gather);
-            for (uint32_t w = 1u; w < n_active; ++w) {
-                const uint16_t* pkt = reinterpret_cast<const uint16_t*>(gather_base + (w << 8));
-                uint32_t cnt = pkt[0];
-                if (cnt > K_HEAP) {
-                    cnt = K_HEAP;
-                }
-                for (uint32_t i = 0u; i < cnt; ++i) {
-                    heap_push_top58(h_sc, h_blk, h_sz, pkt[2u + (i << 1)], pkt[3u + (i << 1)]);
-                }
+            if (tm + 1u < mt_rt) {
+                *std_p = 1u;
+                qw_w_fence(sem_tm_done_addr);
             }
         }
-
-        uint16_t pick[64];
-        uint32_t n_pick = 0u;
-        pick[n_pick++] = 0u;
-        for (uint32_t i = 0u; i < h_sz; ++i) {
-            pick[n_pick++] = h_blk[i];
-        }
-        for (uint32_t b = local_start; b < n_avail; ++b) {
-            pick[n_pick++] = static_cast<uint16_t>(b);
-        }
-        for (uint32_t i = 1u; i < n_pick; ++i) {
-            uint16_t key = pick[i];
-            uint32_t j = i;
-            while (j > 0u && pick[j - 1u] > key) {
-                pick[j] = pick[j - 1u];
-                --j;
-            }
-            pick[j] = key;
-        }
-        cand_p[0] = static_cast<uint16_t>(n_pick);
-        for (uint32_t i = 0u; i < n_pick; ++i) {
-            cand_p[1u + i] = pick[i];
-        }
-        qw_w_fence(l1_cand + 128u);
-        noc_async_write_page(0u, s_sel, l1_cand);
-        noc_async_write_barrier();
     }
 }
 

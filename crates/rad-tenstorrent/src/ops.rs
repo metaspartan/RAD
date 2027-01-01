@@ -106,6 +106,19 @@ fn janght_dot_row(w_row: &[u8], x: &[f32]) -> f32 {
     acc
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RadTtEthLinkInfo {
+    pub port_id: i32,
+    pub channel_id: i32,
+    pub link_up: i32,
+    pub peer_dev_id: i32,
+    pub peer_channel_id: i32,
+    pub speed_gbps: i32,
+    pub retrain_count: u32,
+    pub reserved: u32,
+}
+
 #[cfg(unix)]
 struct NativeTtOps {
     has_metalium: unsafe extern "C" fn() -> i32,
@@ -145,7 +158,13 @@ struct NativeTtOps {
     matmul_resident_dev: Option<unsafe extern "C" fn(i32, *const f32, i64, *mut f32, i32, i32, i32, i32) -> i32>,
     matmul_pair_resident_dev: Option<unsafe extern "C" fn(i32, *const f32, i64, i64, *mut f32, *mut f32, i32, i32, i32, i32) -> i32>,
     dram_bytes_allocated: Option<unsafe extern "C" fn() -> u64>,
+    dram_bytes_allocated_dev: Option<unsafe extern "C" fn(i32) -> u64>,
     l1_bytes_allocated: Option<unsafe extern "C" fn() -> u64>,
+    l1_bytes_allocated_dev: Option<unsafe extern "C" fn(i32) -> u64>,
+    eth_link_status: Option<unsafe extern "C" fn(i32, *mut RadTtEthLinkInfo, i32) -> i32>,
+    mesh_init_tp2: Option<unsafe extern "C" fn(i32, i32) -> i32>,
+    mesh_is_tp2_active: Option<unsafe extern "C" fn() -> i32>,
+    mesh_bench_allreduce_us: Option<unsafe extern "C" fn(i32, i32, *mut f64) -> i32>,
     is_idle_dev: Option<unsafe extern "C" fn(i32) -> i32>,
     moe_begin_dev: Option<unsafe extern "C" fn(i32, i32, i32, i32, i32) -> i64>,
     moe_push_experts_q8_dev: Option<unsafe extern "C" fn(i64, i32, i32, *const u8, *const u8, *const u8) -> i32>,
@@ -265,7 +284,13 @@ fn load_native_ops() -> Option<&'static NativeTtOps> {
                         matmul_resident_dev: sym(b"rad_tt_matmul_resident_dev\0").map(|p| std::mem::transmute(p)),
                         matmul_pair_resident_dev: sym(b"rad_tt_matmul_pair_resident_dev\0").map(|p| std::mem::transmute(p)),
                         dram_bytes_allocated: sym(b"rad_tt_dram_bytes_allocated\0").map(|p| std::mem::transmute(p)),
+                        dram_bytes_allocated_dev: sym(b"rad_tt_dram_bytes_allocated_dev\0").map(|p| std::mem::transmute(p)),
                         l1_bytes_allocated: sym(b"rad_tt_l1_bytes_allocated\0").map(|p| std::mem::transmute(p)),
+                        l1_bytes_allocated_dev: sym(b"rad_tt_l1_bytes_allocated_dev\0").map(|p| std::mem::transmute(p)),
+                        eth_link_status: sym(b"rad_tt_eth_link_status\0").map(|p| std::mem::transmute(p)),
+                        mesh_init_tp2: sym(b"rad_tt_mesh_init_tp2\0").map(|p| std::mem::transmute(p)),
+                        mesh_is_tp2_active: sym(b"rad_tt_mesh_is_tp2_active\0").map(|p| std::mem::transmute(p)),
+                        mesh_bench_allreduce_us: sym(b"rad_tt_mesh_bench_allreduce_us\0").map(|p| std::mem::transmute(p)),
                         is_idle_dev: sym(b"rad_tt_is_idle\0").map(|p| std::mem::transmute(p)),
                         moe_begin_dev: sym(b"rad_tt_moe_begin_dev\0").map(|p| std::mem::transmute(p)),
                         moe_push_experts_q8_dev: sym(b"rad_tt_moe_push_experts_q8_dev\0").map(|p| std::mem::transmute(p)),
@@ -282,6 +307,7 @@ fn load_native_ops() -> Option<&'static NativeTtOps> {
 }
 
 pub mod resident {
+    use super::RadTtEthLinkInfo;
     #[cfg(unix)]
     use super::load_native_ops;
     #[cfg(unix)]
@@ -345,11 +371,11 @@ pub mod resident {
         }
     }
 
-    pub fn upload_linear_q8_0(q8: &[u8], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
+    pub fn upload_linear_q8_0_on(dev_id: i32, q8: &[u8], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
         #[cfg(unix)]
         if let Some(ops) = load_native_ops() {
             if let Some(f) = ops.upload_linear_q8_0_dev {
-                let h = unsafe { f(0, q8.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
+                let h = unsafe { f(dev_id, q8.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
                 if h > 0 {
                     return Some(h);
                 }
@@ -357,16 +383,41 @@ pub mod resident {
         }
         #[cfg(not(unix))]
         {
-            let _ = (q8, n_out, n_in, is_bfp4);
+            let _ = (dev_id, q8, n_out, n_in, is_bfp4);
+        }
+        None
+    }
+
+    pub fn upload_linear_q8_0(q8: &[u8], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
+        upload_linear_q8_0_on(0, q8, n_out, n_in, is_bfp4)
+    }
+
+    pub fn upload_linear_f32_on(dev_id: i32, f32_rows: &[f32], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.upload_linear_f32_dev {
+                let h = unsafe { f(dev_id, f32_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
+                if h > 0 {
+                    return Some(h);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dev_id, f32_rows, n_out, n_in, is_bfp4);
         }
         None
     }
 
     pub fn upload_linear_f32(f32_rows: &[f32], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
+        upload_linear_f32_on(0, f32_rows, n_out, n_in, is_bfp4)
+    }
+
+    pub fn upload_linear_bf16_on(dev_id: i32, bf16_rows: &[u16], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
         #[cfg(unix)]
         if let Some(ops) = load_native_ops() {
-            if let Some(f) = ops.upload_linear_f32_dev {
-                let h = unsafe { f(0, f32_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
+            if let Some(f) = ops.upload_linear_bf16_dev {
+                let h = unsafe { f(dev_id, bf16_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
                 if h > 0 {
                     return Some(h);
                 }
@@ -374,26 +425,13 @@ pub mod resident {
         }
         #[cfg(not(unix))]
         {
-            let _ = (f32_rows, n_out, n_in, is_bfp4);
+            let _ = (dev_id, bf16_rows, n_out, n_in, is_bfp4);
         }
         None
     }
 
     pub fn upload_linear_bf16(bf16_rows: &[u16], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
-        #[cfg(unix)]
-        if let Some(ops) = load_native_ops() {
-            if let Some(f) = ops.upload_linear_bf16_dev {
-                let h = unsafe { f(0, bf16_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
-                if h > 0 {
-                    return Some(h);
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (bf16_rows, n_out, n_in, is_bfp4);
-        }
-        None
+        upload_linear_bf16_on(0, bf16_rows, n_out, n_in, is_bfp4)
     }
 
     pub fn free_linear(handle: i64) {
@@ -411,7 +449,8 @@ pub mod resident {
         }
     }
 
-    pub fn matmul_resident(
+    pub fn matmul_resident_on(
+        dev_id: i32,
         x_f32: *const f32,
         handle: i64,
         y_f32: *mut f32,
@@ -422,22 +461,33 @@ pub mod resident {
         #[cfg(unix)]
         if let Some(ops) = load_native_ops() {
             if let Some(f) = ops.matmul_resident_dev {
-                let rc = unsafe { f(0, x_f32, handle, y_f32, batch as i32, n_in as i32, n_out as i32, 0) };
+                let rc = unsafe { f(dev_id, x_f32, handle, y_f32, batch as i32, n_in as i32, n_out as i32, 0) };
                 return rc == 0;
             }
         }
         #[cfg(not(unix))]
         {
-            let _ = (x_f32, handle, y_f32, batch, n_in, n_out);
+            let _ = (dev_id, x_f32, handle, y_f32, batch, n_in, n_out);
         }
         false
     }
 
-    pub fn moe_begin(n_exp: usize, n_ff: usize, n_embd: usize, is_bfp4: bool) -> Option<i64> {
+    pub fn matmul_resident(
+        x_f32: *const f32,
+        handle: i64,
+        y_f32: *mut f32,
+        batch: usize,
+        n_in: usize,
+        n_out: usize,
+    ) -> bool {
+        matmul_resident_on(0, x_f32, handle, y_f32, batch, n_in, n_out)
+    }
+
+    pub fn moe_begin_on(dev_id: i32, n_exp: usize, n_ff: usize, n_embd: usize, is_bfp4: bool) -> Option<i64> {
         #[cfg(unix)]
         if let Some(ops) = load_native_ops() {
             if let Some(f) = ops.moe_begin_dev {
-                let h = unsafe { f(0, n_exp as i32, n_ff as i32, n_embd as i32, if is_bfp4 { 1 } else { 0 }) };
+                let h = unsafe { f(dev_id, n_exp as i32, n_ff as i32, n_embd as i32, if is_bfp4 { 1 } else { 0 }) };
                 if h > 0 {
                     return Some(h);
                 }
@@ -445,9 +495,13 @@ pub mod resident {
         }
         #[cfg(not(unix))]
         {
-            let _ = (n_exp, n_ff, n_embd, is_bfp4);
+            let _ = (dev_id, n_exp, n_ff, n_embd, is_bfp4);
         }
         None
+    }
+
+    pub fn moe_begin(n_exp: usize, n_ff: usize, n_embd: usize, is_bfp4: bool) -> Option<i64> {
+        moe_begin_on(0, n_exp, n_ff, n_embd, is_bfp4)
     }
 
     pub fn moe_push_experts_q8(
@@ -513,7 +567,8 @@ pub mod resident {
         }
     }
 
-    pub fn moe_resident(
+    pub fn moe_resident_on(
+        dev_id: i32,
         handle: i64,
         x_f32: *const f32,
         itop: *const i32,
@@ -527,16 +582,48 @@ pub mod resident {
         if let Some(ops) = load_native_ops() {
             if let Some(f) = ops.moe_resident_dev {
                 let rc = unsafe {
-                    f(0, handle, x_f32, itop, wtop, out_f32, batch as i32, topk as i32, act_kind)
+                    f(dev_id, handle, x_f32, itop, wtop, out_f32, batch as i32, topk as i32, act_kind)
                 };
                 return rc == 0;
             }
         }
         #[cfg(not(unix))]
         {
-            let _ = (handle, x_f32, itop, wtop, out_f32, batch, topk, act_kind);
+            let _ = (dev_id, handle, x_f32, itop, wtop, out_f32, batch, topk, act_kind);
         }
         false
+    }
+
+    pub fn moe_resident(
+        handle: i64,
+        x_f32: *const f32,
+        itop: *const i32,
+        wtop: *const f32,
+        out_f32: *mut f32,
+        batch: usize,
+        topk: usize,
+        act_kind: i32,
+    ) -> bool {
+        moe_resident_on(0, handle, x_f32, itop, wtop, out_f32, batch, topk, act_kind)
+    }
+
+    pub fn dram_bytes_allocated_dev(dev_id: i32) -> u64 {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.dram_bytes_allocated_dev {
+                return unsafe { f(dev_id) };
+            }
+            if dev_id == 0 {
+                if let Some(f) = ops.dram_bytes_allocated {
+                    return unsafe { f() };
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dev_id;
+        }
+        0
     }
 
     pub fn dram_bytes_allocated() -> u64 {
@@ -549,6 +636,25 @@ pub mod resident {
         0
     }
 
+    pub fn l1_bytes_allocated_dev(dev_id: i32) -> u64 {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.l1_bytes_allocated_dev {
+                return unsafe { f(dev_id) };
+            }
+            if dev_id == 0 {
+                if let Some(f) = ops.l1_bytes_allocated {
+                    return unsafe { f() };
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dev_id;
+        }
+        0
+    }
+
     pub fn l1_bytes_allocated() -> u64 {
         #[cfg(unix)]
         if let Some(ops) = load_native_ops() {
@@ -557,6 +663,66 @@ pub mod resident {
             }
         }
         0
+    }
+
+    pub fn eth_link_status(dev_id: i32) -> Vec<RadTtEthLinkInfo> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.eth_link_status {
+                let mut buf = [RadTtEthLinkInfo::default(); 8];
+                let n = unsafe { f(dev_id, buf.as_mut_ptr(), buf.len() as i32) };
+                if n > 0 {
+                    return buf[..(n as usize).min(buf.len())].to_vec();
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dev_id;
+        }
+        Vec::new()
+    }
+
+    pub fn mesh_init_tp2(dev0: i32, dev1: i32) -> bool {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.mesh_init_tp2 {
+                return unsafe { f(dev0, dev1) == 0 };
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dev0, dev1);
+        }
+        false
+    }
+
+    pub fn mesh_is_tp2_active() -> bool {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.mesh_is_tp2_active {
+                return unsafe { f() != 0 };
+            }
+        }
+        false
+    }
+
+    pub fn mesh_bench_allreduce_us(n_elems: usize, iters: usize) -> Option<f64> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.mesh_bench_allreduce_us {
+                let mut us = 0.0f64;
+                let rc = unsafe { f(n_elems as i32, iters as i32, &mut us) };
+                if rc == 0 {
+                    return Some(us);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (n_elems, iters);
+        }
+        None
     }
 
     pub fn is_device_idle(dev_id: i32) -> bool {
@@ -595,11 +761,11 @@ pub mod resident {
         SUPPRESS_LEGACY_UPLOAD.with(|c| c.get())
     }
 
-    pub fn upload_linear_l1_q8_0(q8_rows: &[u8], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
+    pub fn upload_linear_l1_q8_0_on(dev_id: i32, q8_rows: &[u8], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
         #[cfg(unix)]
         if let Some(ops) = load_native_ops() {
             if let Some(f) = ops.upload_linear_l1_q8_0_dev {
-                let h = unsafe { f(0, q8_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
+                let h = unsafe { f(dev_id, q8_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
                 if h > 0 {
                     return Some(h);
                 }
@@ -607,16 +773,41 @@ pub mod resident {
         }
         #[cfg(not(unix))]
         {
-            let _ = (q8_rows, n_out, n_in, is_bfp4);
+            let _ = (dev_id, q8_rows, n_out, n_in, is_bfp4);
+        }
+        None
+    }
+
+    pub fn upload_linear_l1_q8_0(q8_rows: &[u8], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
+        upload_linear_l1_q8_0_on(0, q8_rows, n_out, n_in, is_bfp4)
+    }
+
+    pub fn upload_linear_l1_f32_on(dev_id: i32, f32_rows: &[f32], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
+        #[cfg(unix)]
+        if let Some(ops) = load_native_ops() {
+            if let Some(f) = ops.upload_linear_l1_f32_dev {
+                let h = unsafe { f(dev_id, f32_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
+                if h > 0 {
+                    return Some(h);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dev_id, f32_rows, n_out, n_in, is_bfp4);
         }
         None
     }
 
     pub fn upload_linear_l1_f32(f32_rows: &[f32], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
+        upload_linear_l1_f32_on(0, f32_rows, n_out, n_in, is_bfp4)
+    }
+
+    pub fn upload_linear_l1_bf16_on(dev_id: i32, bf16_rows: &[u16], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
         #[cfg(unix)]
         if let Some(ops) = load_native_ops() {
-            if let Some(f) = ops.upload_linear_l1_f32_dev {
-                let h = unsafe { f(0, f32_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
+            if let Some(f) = ops.upload_linear_l1_bf16_dev {
+                let h = unsafe { f(dev_id, bf16_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
                 if h > 0 {
                     return Some(h);
                 }
@@ -624,29 +815,17 @@ pub mod resident {
         }
         #[cfg(not(unix))]
         {
-            let _ = (f32_rows, n_out, n_in, is_bfp4);
+            let _ = (dev_id, bf16_rows, n_out, n_in, is_bfp4);
         }
         None
     }
 
     pub fn upload_linear_l1_bf16(bf16_rows: &[u16], n_out: usize, n_in: usize, is_bfp4: bool) -> Option<i64> {
-        #[cfg(unix)]
-        if let Some(ops) = load_native_ops() {
-            if let Some(f) = ops.upload_linear_l1_bf16_dev {
-                let h = unsafe { f(0, bf16_rows.as_ptr(), n_out as i32, n_in as i32, if is_bfp4 { 1 } else { 0 }) };
-                if h > 0 {
-                    return Some(h);
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (bf16_rows, n_out, n_in, is_bfp4);
-        }
-        None
+        upload_linear_l1_bf16_on(0, bf16_rows, n_out, n_in, is_bfp4)
     }
 
-    pub fn matmul_pair_resident(
+    pub fn matmul_pair_resident_on(
+        dev_id: i32,
         x_f32: *const f32,
         h0: i64,
         h1: i64,
@@ -661,16 +840,30 @@ pub mod resident {
         if let Some(ops) = load_native_ops() {
             if let Some(f) = ops.matmul_pair_resident_dev {
                 let rc = unsafe {
-                    f(0, x_f32, h0, h1, y0_f32, y1_f32, batch as i32, n_in as i32, n0_out as i32, n1_out as i32)
+                    f(dev_id, x_f32, h0, h1, y0_f32, y1_f32, batch as i32, n_in as i32, n0_out as i32, n1_out as i32)
                 };
                 return rc == 0;
             }
         }
         #[cfg(not(unix))]
         {
-            let _ = (x_f32, h0, h1, y0_f32, y1_f32, batch, n_in, n0_out, n1_out);
+            let _ = (dev_id, x_f32, h0, h1, y0_f32, y1_f32, batch, n_in, n0_out, n1_out);
         }
         false
+    }
+
+    pub fn matmul_pair_resident(
+        x_f32: *const f32,
+        h0: i64,
+        h1: i64,
+        y0_f32: *mut f32,
+        y1_f32: *mut f32,
+        batch: usize,
+        n_in: usize,
+        n0_out: usize,
+        n1_out: usize,
+    ) -> bool {
+        matmul_pair_resident_on(0, x_f32, h0, h1, y0_f32, y1_f32, batch, n_in, n0_out, n1_out)
     }
 
     pub fn close_all() {

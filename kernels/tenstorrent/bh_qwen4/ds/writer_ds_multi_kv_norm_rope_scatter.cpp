@@ -22,10 +22,18 @@ FORCE_INLINE void zero_tiles32_4_dkrs(uint32_t l1_addr) {
     }
 }
 
-FORCE_INLINE void copy_tile16_row_to_tile32_dkrs(uint32_t src_1024, uint32_t src_r, uint32_t dst_2048, uint32_t dst_r) {
+template <uint32_t TALL>
+FORCE_INLINE void copy_tile_row_to_tile32_dkrs(uint32_t src_tile, uint32_t src_r, uint32_t dst_2048, uint32_t dst_r) {
     uint32_t df = (dst_r >> 4) << 1;
     uint32_t dr = dst_r & 15u;
-    const uint32_t* s0 = reinterpret_cast<const uint32_t*>(src_1024) + (src_r << 3);
+    const uint32_t* s0;
+    if constexpr (TALL == 32u) {
+        uint32_t sf = (src_r >> 4) << 1;
+        uint32_t sr = src_r & 15u;
+        s0 = reinterpret_cast<const uint32_t*>(src_tile) + (sf << 7) + (sr << 3);
+    } else {
+        s0 = reinterpret_cast<const uint32_t*>(src_tile) + (src_r << 3);
+    }
     const uint32_t* s1 = s0 + 128u;
     uint32_t* d0 = reinterpret_cast<uint32_t*>(dst_2048) + (df << 7) + (dr << 3);
     uint32_t* d1 = reinterpret_cast<uint32_t*>(dst_2048) + ((df + 1u) << 7) + (dr << 3);
@@ -38,7 +46,11 @@ FORCE_INLINE void copy_tile16_row_to_tile32_dkrs(uint32_t src_1024, uint32_t src
 }
 
 void kernel_main() {
-    constexpr auto s_ctrl_args = TensorAccessorArgs<0u>();
+    constexpr uint32_t tall = get_compile_time_arg_val(0);
+    constexpr uint32_t spec_mode = get_compile_time_arg_val(1);
+    static_assert(tall == 16u || tall == 32u);
+    constexpr uint32_t tile_shift = (tall == 32u) ? 11u : 10u;
+    constexpr auto s_ctrl_args = TensorAccessorArgs<2u>();
     constexpr auto s_tbl_args = TensorAccessorArgs<s_ctrl_args.next_compile_time_args_offset()>();
     constexpr auto s_ring_args = TensorAccessorArgs<s_tbl_args.next_compile_time_args_offset()>();
 
@@ -81,11 +93,24 @@ void kernel_main() {
     const uint32_t td_base = kh << 2;
 
     for (uint32_t u = 0u; u < n_seqs; ++u) {
-        int32_t acc_i = prev_path[u];
-        if (acc_i <= 0) {
+        uint32_t acc = 0u;
+        uint32_t row_off = u << 1;
+        if constexpr (spec_mode != 0u) {
+            uint32_t packed = static_cast<uint32_t>(prev_path[u]);
+            acc = packed & 0xFFu;
+            row_off = (packed >> 8) & 0xFFu;
+            if (acc > 4u) {
+                acc = 4u;
+            }
+        } else {
+            int32_t acc_i = prev_path[u];
+            if (acc_i > 0) {
+                acc = (acc_i > 2) ? 2u : static_cast<uint32_t>(acc_i);
+            }
+        }
+        if (acc == 0u) {
             continue;
         }
-        uint32_t acc = (acc_i > 2) ? 2u : static_cast<uint32_t>(acc_i);
         uint32_t sid = tail_pad[u] & 15u;
         uint32_t ring_addr = ring_tbl[sid];
         if (ring_addr == 0u) {
@@ -97,7 +122,7 @@ void kernel_main() {
 
         uint32_t open_dblk = 0xFFFFFFFFu;
         for (uint32_t step = 0u; step < acc; ++step) {
-            uint32_t src_r = (u << 1) + step;
+            uint32_t src_r = row_off + step;
             uint32_t abs_s = p0 + step;
             uint32_t slot = ds_ring_slot_dkrs(abs_s, ring_cap);
             uint32_t d_blk = slot >> 5;
@@ -125,7 +150,7 @@ void kernel_main() {
                 }
             }
             for (uint32_t d = 0u; d < 4u; ++d) {
-                copy_tile16_row_to_tile32_dkrs(l1_src + (d << 10), src_r, l1_dst + (d << 11), d_r);
+                copy_tile_row_to_tile32_dkrs<tall>(l1_src + (d << tile_shift), src_r, l1_dst + (d << 11), d_r);
             }
         }
         if (open_dblk != 0xFFFFFFFFu) {

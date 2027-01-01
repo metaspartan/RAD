@@ -10,6 +10,9 @@ FORCE_INLINE void l1_fence_dw_w(uint32_t addr) {
 
 template <uint32_t TALL>
 FORCE_INLINE void zero_scratch_slots_dw(uint32_t scr_base, uint32_t n_slots) {
+    if constexpr (TALL == 32u) {
+        return;
+    }
     for (uint32_t s = 0u; s < n_slots; ++s) {
         uint32_t* p = reinterpret_cast<uint32_t*>(scr_base + (s << 11));
         if constexpr (TALL == 16u) {
@@ -32,7 +35,12 @@ template <uint32_t TALL>
 FORCE_INLINE void expand_bf16_tall_to_32_prezero_dw(uint32_t src, uint32_t dst_2048) {
     const uint32_t* s = reinterpret_cast<const uint32_t*>(src);
     uint32_t* d = reinterpret_cast<uint32_t*>(dst_2048);
-    if constexpr (TALL == 16u) {
+    if constexpr (TALL == 32u) {
+        for (uint32_t i = 0u; i < 512u; ++i) {
+            d[i] = s[i];
+        }
+        l1_fence_dw_w(dst_2048 + 2044u);
+    } else if constexpr (TALL == 16u) {
         for (uint32_t i = 0u; i < 256u; ++i) {
             d[i] = s[i];
         }
@@ -48,7 +56,9 @@ FORCE_INLINE void expand_bf16_tall_to_32_prezero_dw(uint32_t src, uint32_t dst_2
 
 template <uint32_t TALL>
 FORCE_INLINE void write_bf16_tall_to_32_direct_dw(uint32_t src, uint64_t dst_noc) {
-    if constexpr (TALL == 16u) {
+    if constexpr (TALL == 32u) {
+        noc_async_write_one_packet(src, dst_noc, 2048u);
+    } else if constexpr (TALL == 16u) {
         noc_async_write_one_packet(src, dst_noc, 1024u);
     } else {
         noc_async_write_one_packet(src, dst_noc, 256u);
@@ -136,9 +146,9 @@ static inline void run_writer_core_dw(
     uint32_t cut2,
     uint32_t wba_a_tile_off) {
     static_assert(CB_W_SLOTS >= 2u && CB_W_SLOTS <= 8u && ((CB_W_SLOTS & (CB_W_SLOTS - 1u)) == 0u));
-    static_assert(TALL == 8u || TALL == 16u);
+    static_assert(TALL == 8u || TALL == 16u || TALL == 32u);
     constexpr uint32_t SLOT_MASK = CB_W_SLOTS - 1u;
-    constexpr uint32_t X_TB = (TALL == 16u) ? 1024u : 512u;
+    constexpr uint32_t X_TB = (TALL == 32u) ? 2048u : ((TALL == 16u) ? 1024u : 512u);
 
     if (n_tiles == 0u || kt == 0u) {
         return;

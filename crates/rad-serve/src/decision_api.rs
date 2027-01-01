@@ -6,7 +6,11 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
+use rad_core::arch::ops_ext;
+use rad_core::arch::standard::StandardLlm;
+use rad_core::ops;
+use rad_core::pt_loader::PtArchive;
+use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32, GpuLinear, LinearFormat, WeightSource};
 use rad_hip::{DevBuf, HipStream};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -142,27 +146,6 @@ fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-fn layer_norm_no_bias_into(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
-    let n = x.len();
-    if n == 0 {
-        return;
-    }
-    let mut sum = 0.0f64;
-    for &v in x {
-        sum += v as f64;
-    }
-    let mean = sum / n as f64;
-    let mut var = 0.0f64;
-    for &v in x {
-        let d = v as f64 - mean;
-        var += d * d;
-    }
-    let inv = (1.0 / (var / n as f64 + eps as f64).sqrt()) as f32;
-    for i in 0..n {
-        out[i] = ((x[i] as f64 - mean) as f32) * inv * w.get(i).copied().unwrap_or(1.0);
-    }
-}
-
 fn layer_norm_bias_into(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
     let n = x.len();
     if n == 0 {
@@ -238,90 +221,75 @@ fn softmax_temp(logits: &[f32], temp: f32) -> Vec<f32> {
     exps
 }
 
-fn precompute_rope_tables(max_len: usize, hd: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
+struct LayaScratch {
+    d_xq: DevBuf,
+    d_h: DevBuf,
+    d_x_in: DevBuf,
+    d_q: DevBuf,
+    d_k: DevBuf,
+    d_v: DevBuf,
+    d_aout: DevBuf,
+    d_proj: DevBuf,
+    d_gate: DevBuf,
+    d_up: DevBuf,
+    d_act: DevBuf,
+    d_wi: DevBuf,
+}
+
+fn gpu_linear_from_slice_bias(w: &[f32], bias: Option<&[f32]>, n_out: usize, n_in: usize) -> Result<GpuLinear, String> {
+    let mut lin = GpuLinear::from_f32_rows(w, n_out, n_in).map_err(|e| format!("{e}"))?;
+    if let Some(b) = bias {
+        lin.bias = Some(upload_f32(b).map_err(|e| format!("{e}"))?);
+    }
+    Ok(lin)
+}
+
+fn build_rope_neox_dev(max_len: usize, n_heads: usize, hd: usize, theta: f32) -> Result<(DevBuf, DevBuf), String> {
     let half = hd / 2;
     let mut freqs = vec![0.0f32; half];
     for i in 0..half {
         freqs[i] = 1.0 / theta.powf((2 * i) as f32 / hd as f32);
     }
-    let mut cos_tbl = vec![0.0f32; max_len * half];
-    let mut sin_tbl = vec![0.0f32; max_len * half];
+    let mut cos_tbl = vec![0.0f32; max_len * n_heads * half];
+    let mut sin_tbl = vec![0.0f32; max_len * n_heads * half];
     for pos in 0..max_len {
-        let base = pos * half;
         let pf = pos as f32;
-        for i in 0..half {
-            let (sn, cs) = (pf * freqs[i]).sin_cos();
-            cos_tbl[base + i] = cs;
-            sin_tbl[base + i] = sn;
+        for h in 0..n_heads {
+            let base = (pos * n_heads + h) * half;
+            for i in 0..half {
+                let (sn, cs) = (pf * freqs[i]).sin_cos();
+                cos_tbl[base + i] = cs;
+                sin_tbl[base + i] = sn;
+            }
         }
     }
-    (cos_tbl, sin_tbl)
-}
-
-fn apply_rope_head_tbl(vec: &mut [f32], cos_row: &[f32], sin_row: &[f32]) {
-    let half = cos_row.len();
-    for i in 0..half {
-        let cs = cos_row[i];
-        let sn = sin_row[i];
-        let a = vec[i];
-        let b = vec[i + half];
-        vec[i] = a * cs - b * sn;
-        vec[i + half] = b * cs + a * sn;
-    }
-}
-
-struct LayaScratch {
-    d_xq: DevBuf,
-    d_in: DevBuf,
-    d_out: DevBuf,
-}
-
-fn run_gpu_linear_batch(lin: &GpuLinear, s: HipStream, scratch: &mut LayaScratch, x_flat: &[f32], batch: usize, out: &mut Vec<f32>) -> Result<(), String> {
-    let k = lin.n_in;
-    let n = lin.n_out;
-    out.resize(batch * n, 0.0);
-    if batch == 0 {
-        return Ok(());
-    }
-    let need_xq = batch * ((k + 31) / 32) * 40;
-    if scratch.d_xq.len < need_xq {
-        scratch.d_xq = dev_alloc(need_xq.max(4096)).map_err(|e| format!("{e}"))?;
-    }
-    let in_bytes = batch * k * 4;
-    if scratch.d_in.len < in_bytes {
-        scratch.d_in = dev_alloc(in_bytes.max(4096)).map_err(|e| format!("{e}"))?;
-    }
-    let out_bytes = batch * n * 4;
-    if scratch.d_out.len < out_bytes {
-        scratch.d_out = dev_alloc(out_bytes.max(4096)).map_err(|e| format!("{e}"))?;
-    }
-    let raw_in = unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, in_bytes) };
-    dev_copy_from(&mut scratch.d_in, raw_in, Some(s)).map_err(|e| format!("{e}"))?;
-    lin.matmul(s, scratch.d_in.ptr as *const f32, scratch.d_xq.ptr, scratch.d_out.ptr as *mut f32, batch)
-        .map_err(|e| format!("{e}"))?;
-    unsafe { rad_hip::hipStreamSynchronize(s); }
-    let raw_out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out_bytes) };
-    dev_copy_to_host(&scratch.d_out, raw_out).map_err(|e| format!("{e}"))?;
-    Ok(())
+    let d_cos = upload_f32(&cos_tbl).map_err(|e| format!("{e}"))?;
+    let d_sin = upload_f32(&sin_tbl).map_err(|e| format!("{e}"))?;
+    Ok((d_cos, d_sin))
 }
 
 struct ModernBertLayer {
-    attn_norm: Option<Vec<f32>>,
-    wqkv: GpuLinear,
+    attn_norm: Option<DevBuf>,
+    wq: GpuLinear,
+    wk: GpuLinear,
+    wv: GpuLinear,
     wo: GpuLinear,
-    mlp_norm: Vec<f32>,
-    wi: GpuLinear,
+    mlp_norm: DevBuf,
+    wi_gate: GpuLinear,
+    wi_up: GpuLinear,
     wo_mlp: GpuLinear,
     is_global: bool,
 }
 
 struct LayaHeadLayer {
-    norm1_w: Vec<f32>,
-    norm1_b: Vec<f32>,
-    in_proj: GpuLinear,
+    norm1_w: DevBuf,
+    norm1_b: DevBuf,
+    hq: GpuLinear,
+    hk: GpuLinear,
+    hv: GpuLinear,
     out_proj: GpuLinear,
-    norm2_w: Vec<f32>,
-    norm2_b: Vec<f32>,
+    norm2_w: DevBuf,
+    norm2_b: DevBuf,
     linear1: GpuLinear,
     linear2: GpuLinear,
 }
@@ -329,10 +297,11 @@ struct LayaHeadLayer {
 struct LayaEngine {
     stream: HipStream,
     scratch: std::sync::Mutex<LayaScratch>,
-    rope_local_cos: Vec<f32>,
-    rope_local_sin: Vec<f32>,
-    rope_global_cos: Vec<f32>,
-    rope_global_sin: Vec<f32>,
+    d_zeros: DevBuf,
+    d_rope_local_cos: DevBuf,
+    d_rope_local_sin: DevBuf,
+    d_rope_global_cos: DevBuf,
+    d_rope_global_sin: DevBuf,
     tokenizer: Option<Tokenizer>,
     cls_id: usize,
     sep_id: usize,
@@ -343,11 +312,14 @@ struct LayaEngine {
     n_heads: usize,
     vocab: usize,
     tok_emb: Vec<f32>,
-    emb_norm: Vec<f32>,
+    d_emb_norm: DevBuf,
     layers: Vec<ModernBertLayer>,
-    final_norm: Vec<f32>,
-    type_emb: Vec<f32>,
+    d_final_norm: DevBuf,
+    d_type_emb: [DevBuf; 3],
     head_layers: Vec<LayaHeadLayer>,
+    d_scorer_ln_w: DevBuf,
+    d_scorer_ln_b: DevBuf,
+    scorer_fc1_gpu: Option<GpuLinear>,
     scorer_ln_w: Vec<f32>,
     scorer_ln_b: Vec<f32>,
     scorer_fc1_w: Vec<f32>,
@@ -458,57 +430,95 @@ impl LayaEngine {
         let vocab = emb_sh[0];
         let dim = emb_sh[1];
         let tok_emb = src.load_f32(emb_name).map_err(|e| format!("laya embed load: {e}"))?;
-        let emb_norm = src.load_f32("encoder.embeddings.norm.weight").unwrap_or_else(|_| vec![1.0; dim]);
-        let final_norm = src.load_f32("encoder.final_norm.weight").unwrap_or_else(|_| vec![1.0; dim]);
+        let emb_norm_v = src.load_f32("encoder.embeddings.norm.weight").unwrap_or_else(|_| vec![1.0; dim]);
+        let final_norm_v = src.load_f32("encoder.final_norm.weight").unwrap_or_else(|_| vec![1.0; dim]);
+        let d_emb_norm = upload_f32(&emb_norm_v).map_err(|e| format!("{e}"))?;
+        let d_final_norm = upload_f32(&final_norm_v).map_err(|e| format!("{e}"))?;
+        let d_zeros = upload_f32(&vec![0.0f32; dim]).map_err(|e| format!("{e}"))?;
         let mut layers = Vec::new();
+        let mut max_mlp_half = dim * 3;
         for li in 0..48 {
             let p = format!("encoder.layers.{li}");
             let qkv_n = format!("{p}.attn.Wqkv.weight");
             if !src.has_tensor(&qkv_n) {
                 break;
             }
-            let wqkv = src.load_linear_gpu(&qkv_n, None, LinearFormat::Bf16).map_err(|e| format!("laya layer {li} wqkv: {e}"))?;
+            let qkv_w = src.load_f32(&qkv_n).map_err(|e| format!("laya layer {li} wqkv: {e}"))?;
+            let wq = gpu_linear_from_slice_bias(&qkv_w[0..dim * dim], None, dim, dim)?;
+            let wk = gpu_linear_from_slice_bias(&qkv_w[dim * dim..2 * dim * dim], None, dim, dim)?;
+            let wv = gpu_linear_from_slice_bias(&qkv_w[2 * dim * dim..3 * dim * dim], None, dim, dim)?;
             let wo = src.load_linear_gpu(&format!("{p}.attn.Wo.weight"), None, LinearFormat::Bf16).map_err(|e| format!("laya layer {li} wo: {e}"))?;
-            let wi = src.load_linear_gpu(&format!("{p}.mlp.Wi.weight"), None, LinearFormat::Bf16).map_err(|e| format!("laya layer {li} wi: {e}"))?;
+            let wi_n = format!("{p}.mlp.Wi.weight");
+            let wi_sh = src.tensor_shape(&wi_n).map_err(|e| format!("laya layer {li} wi shape: {e}"))?;
+            let wi_half = wi_sh[0] / 2;
+            max_mlp_half = max_mlp_half.max(wi_half);
+            let wi_w = src.load_f32(&wi_n).map_err(|e| format!("laya layer {li} wi: {e}"))?;
+            let wi_gate = gpu_linear_from_slice_bias(&wi_w[0..wi_half * dim], None, wi_half, dim)?;
+            let wi_up = gpu_linear_from_slice_bias(&wi_w[wi_half * dim..2 * wi_half * dim], None, wi_half, dim)?;
             let wo_mlp = src.load_linear_gpu(&format!("{p}.mlp.Wo.weight"), None, LinearFormat::Bf16).map_err(|e| format!("laya layer {li} mlp wo: {e}"))?;
-            let attn_norm = src.load_f32(&format!("{p}.attn_norm.weight")).ok();
-            let mlp_norm = src.load_f32(&format!("{p}.mlp_norm.weight")).unwrap_or_else(|_| vec![1.0; dim]);
+            let attn_norm = match src.load_f32(&format!("{p}.attn_norm.weight")) {
+                Ok(v) => Some(upload_f32(&v).map_err(|e| format!("{e}"))?),
+                Err(_) => None,
+            };
+            let mlp_norm_v = src.load_f32(&format!("{p}.mlp_norm.weight")).unwrap_or_else(|_| vec![1.0; dim]);
+            let mlp_norm = upload_f32(&mlp_norm_v).map_err(|e| format!("{e}"))?;
             layers.push(ModernBertLayer {
                 attn_norm,
-                wqkv,
+                wq,
+                wk,
+                wv,
                 wo,
                 mlp_norm,
-                wi,
+                wi_gate,
+                wi_up,
                 wo_mlp,
                 is_global: li % 3 == 0,
             });
         }
-        let type_emb = src.load_f32("type_emb.weight").unwrap_or_else(|_| vec![0.0; 3 * dim]);
+        let type_emb_v = src.load_f32("type_emb.weight").unwrap_or_else(|_| vec![0.0; 3 * dim]);
+        let zeros_te = vec![0.0f32; dim];
+        let d_type_emb = [
+            upload_f32(if type_emb_v.len() >= dim { &type_emb_v[0..dim] } else { &zeros_te }).map_err(|e| format!("{e}"))?,
+            upload_f32(if type_emb_v.len() >= 2 * dim { &type_emb_v[dim..2 * dim] } else { &zeros_te }).map_err(|e| format!("{e}"))?,
+            upload_f32(if type_emb_v.len() >= 3 * dim { &type_emb_v[2 * dim..3 * dim] } else { &zeros_te }).map_err(|e| format!("{e}"))?,
+        ];
         let mut head_layers = Vec::new();
+        let mut max_head_ff = dim * 4;
         for hi in 0..8 {
             let p = format!("head.layers.{hi}");
             let ip_n = format!("{p}.self_attn.in_proj_weight");
             if !src.has_tensor(&ip_n) {
                 break;
             }
-            let in_proj = src.load_linear_gpu(&ip_n, Some(&format!("{p}.self_attn.in_proj_bias")), LinearFormat::Bf16)
-                .map_err(|e| format!("laya head {hi} in_proj: {e}"))?;
+            let ip_w = src.load_f32(&ip_n).map_err(|e| format!("laya head {hi} in_proj: {e}"))?;
+            let ip_b = src.load_f32(&format!("{p}.self_attn.in_proj_bias")).unwrap_or_else(|_| vec![0.0; 3 * dim]);
+            let hq = gpu_linear_from_slice_bias(&ip_w[0..dim * dim], Some(&ip_b[0..dim]), dim, dim)?;
+            let hk = gpu_linear_from_slice_bias(&ip_w[dim * dim..2 * dim * dim], Some(&ip_b[dim..2 * dim]), dim, dim)?;
+            let hv = gpu_linear_from_slice_bias(&ip_w[2 * dim * dim..3 * dim * dim], Some(&ip_b[2 * dim..3 * dim]), dim, dim)?;
             let out_proj = src.load_linear_gpu(&format!("{p}.self_attn.out_proj.weight"), Some(&format!("{p}.self_attn.out_proj.bias")), LinearFormat::Bf16)
                 .map_err(|e| format!("laya head {hi} out_proj: {e}"))?;
             let linear1 = src.load_linear_gpu(&format!("{p}.linear1.weight"), Some(&format!("{p}.linear1.bias")), LinearFormat::Bf16)
                 .map_err(|e| format!("laya head {hi} linear1: {e}"))?;
             let linear2 = src.load_linear_gpu(&format!("{p}.linear2.weight"), Some(&format!("{p}.linear2.bias")), LinearFormat::Bf16)
                 .map_err(|e| format!("laya head {hi} linear2: {e}"))?;
-            let norm1_w = src.load_f32(&format!("{p}.norm1.weight")).unwrap_or_else(|_| vec![1.0; dim]);
-            let norm1_b = src.load_f32(&format!("{p}.norm1.bias")).unwrap_or_else(|_| vec![0.0; dim]);
-            let norm2_w = src.load_f32(&format!("{p}.norm2.weight")).unwrap_or_else(|_| vec![1.0; dim]);
-            let norm2_b = src.load_f32(&format!("{p}.norm2.bias")).unwrap_or_else(|_| vec![0.0; dim]);
-            head_layers.push(LayaHeadLayer { norm1_w, norm1_b, in_proj, out_proj, norm2_w, norm2_b, linear1, linear2 });
+            max_head_ff = max_head_ff.max(linear1.n_out);
+            let norm1_w = upload_f32(&src.load_f32(&format!("{p}.norm1.weight")).unwrap_or_else(|_| vec![1.0; dim])).map_err(|e| format!("{e}"))?;
+            let norm1_b = upload_f32(&src.load_f32(&format!("{p}.norm1.bias")).unwrap_or_else(|_| vec![0.0; dim])).map_err(|e| format!("{e}"))?;
+            let norm2_w = upload_f32(&src.load_f32(&format!("{p}.norm2.weight")).unwrap_or_else(|_| vec![1.0; dim])).map_err(|e| format!("{e}"))?;
+            let norm2_b = upload_f32(&src.load_f32(&format!("{p}.norm2.bias")).unwrap_or_else(|_| vec![0.0; dim])).map_err(|e| format!("{e}"))?;
+            head_layers.push(LayaHeadLayer { norm1_w, norm1_b, hq, hk, hv, out_proj, norm2_w, norm2_b, linear1, linear2 });
         }
         let scorer_ln_w = src.load_f32("scorer.0.weight").unwrap_or_else(|_| vec![1.0; dim]);
         let scorer_ln_b = src.load_f32("scorer.0.bias").unwrap_or_else(|_| vec![0.0; dim]);
+        let d_scorer_ln_w = upload_f32(&scorer_ln_w).map_err(|e| format!("{e}"))?;
+        let d_scorer_ln_b = upload_f32(&scorer_ln_b).map_err(|e| format!("{e}"))?;
         let scorer_fc1_w = src.load_f32("scorer.1.weight").unwrap_or_default();
         let scorer_fc1_b = src.load_f32("scorer.1.bias").unwrap_or_else(|_| vec![0.0; dim]);
+        let scorer_fc1_gpu = if scorer_fc1_w.len() == dim * dim {
+            gpu_linear_from_slice_bias(&scorer_fc1_w, Some(&scorer_fc1_b), dim, dim).ok()
+        } else {
+            None
+        };
         let scorer_fc2_w = src.load_f32("scorer.3.weight").unwrap_or_default();
         let scorer_fc2_b = src.load_f32("scorer.3.bias").ok().and_then(|v| v.first().copied()).unwrap_or(0.0);
         let act_w0 = src.load_f32("act_head.0.weight").ok();
@@ -517,13 +527,35 @@ impl LayaEngine {
         let act_b2 = src.load_f32("act_head.2.bias").ok();
         let n_heads = (dim / 64).max(1);
         let hd = dim / n_heads;
-        let (rope_local_cos, rope_local_sin) = precompute_rope_tables(max_len, hd, 10000.0);
-        let (rope_global_cos, rope_global_sin) = precompute_rope_tables(max_len, hd, 160000.0);
-        let max_io = max_len * dim * 6 * 4;
-        let d_xq = dev_alloc(max_len * ((dim * 4 + 31) / 32) * 40).map_err(|e| format!("{e}"))?;
-        let d_in = dev_alloc(max_io.max(4096)).map_err(|e| format!("{e}"))?;
-        let d_out = dev_alloc(max_io.max(4096)).map_err(|e| format!("{e}"))?;
-        let scratch = std::sync::Mutex::new(LayaScratch { d_xq, d_in, d_out });
+        let (d_rope_local_cos, d_rope_local_sin) = build_rope_neox_dev(max_len, n_heads, hd, 10000.0)?;
+        let (d_rope_global_cos, d_rope_global_sin) = build_rope_neox_dev(max_len, n_heads, hd, 160000.0)?;
+        let max_k = dim.max(max_mlp_half).max(max_head_ff);
+        let d_xq = dev_alloc(max_len * ((max_k + 31) / 32).max(1) * 40).map_err(|e| format!("{e}"))?;
+        let d_h = dev_alloc((max_len * dim * 4).max(4096)).map_err(|e| format!("{e}"))?;
+        let d_x_in = dev_alloc((max_len * dim * 4).max(4096)).map_err(|e| format!("{e}"))?;
+        let d_q = dev_alloc((max_len * dim * 4).max(4096)).map_err(|e| format!("{e}"))?;
+        let d_k = dev_alloc((max_len * dim * 4).max(4096)).map_err(|e| format!("{e}"))?;
+        let d_v = dev_alloc((max_len * dim * 4).max(4096)).map_err(|e| format!("{e}"))?;
+        let d_aout = dev_alloc((max_len * dim * 4).max(4096)).map_err(|e| format!("{e}"))?;
+        let d_proj = dev_alloc((max_len * dim * 4).max(4096)).map_err(|e| format!("{e}"))?;
+        let d_gate = dev_alloc((max_len * max_mlp_half * 4).max(4096)).map_err(|e| format!("{e}"))?;
+        let d_up = dev_alloc((max_len * max_mlp_half * 4).max(4096)).map_err(|e| format!("{e}"))?;
+        let d_act = dev_alloc((max_len * max_mlp_half * 4).max(4096)).map_err(|e| format!("{e}"))?;
+        let d_wi = dev_alloc((max_len * max_head_ff * 4).max(4096)).map_err(|e| format!("{e}"))?;
+        let scratch = std::sync::Mutex::new(LayaScratch {
+            d_xq,
+            d_h,
+            d_x_in,
+            d_q,
+            d_k,
+            d_v,
+            d_aout,
+            d_proj,
+            d_gate,
+            d_up,
+            d_act,
+            d_wi,
+        });
         eprintln!(
             "rad-decision Laya loaded: {} ModernBERT layers, {} head layers, dim={}, vocab={}, max_len={}, scorer={}",
             layers.len(),
@@ -536,10 +568,11 @@ impl LayaEngine {
         Ok(Self {
             stream,
             scratch,
-            rope_local_cos,
-            rope_local_sin,
-            rope_global_cos,
-            rope_global_sin,
+            d_zeros,
+            d_rope_local_cos,
+            d_rope_local_sin,
+            d_rope_global_cos,
+            d_rope_global_sin,
             tokenizer,
             cls_id,
             sep_id,
@@ -550,11 +583,14 @@ impl LayaEngine {
             n_heads,
             vocab,
             tok_emb,
-            emb_norm,
+            d_emb_norm,
             layers,
-            final_norm,
-            type_emb,
+            d_final_norm,
+            d_type_emb,
             head_layers,
+            d_scorer_ln_w,
+            d_scorer_ln_b,
+            scorer_fc1_gpu,
             scorer_ln_w,
             scorer_ln_b,
             scorer_fc1_w,
@@ -677,7 +713,11 @@ impl LayaEngine {
         if n == 0 || markers.len() != q.options.len() {
             return Err("question options did not fit in Laya context".to_string());
         }
-        let mut h = vec![0.0f32; n * dim];
+        let s = self.stream;
+        let nh = self.n_heads;
+        let hd = dim / nh;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut h_init = vec![0.0f32; n * dim];
         for (t, &id) in ids.iter().enumerate() {
             let off = id * dim;
             let raw = if off + dim <= self.tok_emb.len() {
@@ -685,112 +725,118 @@ impl LayaEngine {
             } else {
                 &self.tok_emb[0..dim]
             };
-            layer_norm_no_bias_into(raw, &self.emb_norm, 1e-5, &mut h[t * dim..(t + 1) * dim]);
+            h_init[t * dim..(t + 1) * dim].copy_from_slice(raw);
         }
-
-        let nh = self.n_heads;
-        let hd = dim / nh;
-        let half_hd = hd / 2;
-        let scale = 1.0 / (hd as f32).sqrt();
-        let n_threads = if n >= 32 {
-            std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(8)
-        } else {
-            1
-        };
         let mut scratch = self.scratch.lock().map_err(|_| "laya scratch poisoned".to_string())?;
-        let mut x_in = vec![0.0f32; n * dim];
-        let mut qkv = Vec::with_capacity(n * 3 * dim);
-        let mut aout = vec![0.0f32; n * dim];
-        let mut proj = Vec::with_capacity(n * dim);
-        let mut wi_out = Vec::with_capacity(n * dim * 6);
-        let mut act = Vec::with_capacity(n * dim * 3);
-        let mut mlp_out = Vec::with_capacity(n * dim);
-        let mut scores_buf = vec![0.0f32; n];
+        let raw_init = unsafe { std::slice::from_raw_parts(h_init.as_ptr() as *const u8, n * dim * 4) };
+        dev_copy_from(&mut scratch.d_x_in, raw_init, Some(s)).map_err(|e| format!("{e}"))?;
+        unsafe {
+            ops::rad_layernorm_f32(
+                s,
+                scratch.d_x_in.ptr as *const f32,
+                self.d_emb_norm.ptr as *const f32,
+                self.d_zeros.ptr as *const f32,
+                scratch.d_h.ptr as *mut f32,
+                dim as i32,
+                n as i32,
+                1e-5,
+            );
+        }
+        let mut q_h = Vec::new();
+        let mut k_h = Vec::new();
+        let mut v_h = Vec::new();
+        let mut aout_h = Vec::new();
+        let mut wi_h = Vec::new();
 
         for layer in &self.layers {
-            if let Some(ref an) = layer.attn_norm {
-                for t in 0..n {
-                    layer_norm_no_bias_into(&h[t * dim..(t + 1) * dim], an, 1e-5, &mut x_in[t * dim..(t + 1) * dim]);
+            let x_in_ptr = if let Some(ref an) = layer.attn_norm {
+                unsafe {
+                    ops::rad_layernorm_f32(
+                        s,
+                        scratch.d_h.ptr as *const f32,
+                        an.ptr as *const f32,
+                        self.d_zeros.ptr as *const f32,
+                        scratch.d_x_in.ptr as *mut f32,
+                        dim as i32,
+                        n as i32,
+                        1e-5,
+                    );
                 }
+                scratch.d_x_in.ptr as *const f32
             } else {
-                x_in.copy_from_slice(&h);
-            }
-            run_gpu_linear_batch(&layer.wqkv, self.stream, &mut scratch, &x_in, n, &mut qkv)?;
-            let stride3 = 3 * dim;
-            let (cos_tbl, sin_tbl) = if layer.is_global {
-                (&self.rope_global_cos, &self.rope_global_sin)
-            } else {
-                (&self.rope_local_cos, &self.rope_local_sin)
+                scratch.d_h.ptr as *const f32
             };
-            for t in 0..n {
-                let row = &mut qkv[t * stride3..(t + 1) * stride3];
-                let cos_row = &cos_tbl[t * half_hd..(t + 1) * half_hd];
-                let sin_row = &sin_tbl[t * half_hd..(t + 1) * half_hd];
-                for head in 0..nh {
-                    apply_rope_head_tbl(&mut row[head * hd..(head + 1) * hd], cos_row, sin_row);
-                    apply_rope_head_tbl(&mut row[dim + head * hd..dim + (head + 1) * hd], cos_row, sin_row);
-                }
+            layer.wq.matmul(s, x_in_ptr, scratch.d_xq.ptr, scratch.d_q.ptr as *mut f32, n).map_err(|e| format!("{e}"))?;
+            layer.wk.matmul(s, x_in_ptr, scratch.d_xq.ptr, scratch.d_k.ptr as *mut f32, n).map_err(|e| format!("{e}"))?;
+            layer.wv.matmul(s, x_in_ptr, scratch.d_xq.ptr, scratch.d_v.ptr as *mut f32, n).map_err(|e| format!("{e}"))?;
+            let (d_cos, d_sin) = if layer.is_global {
+                (&self.d_rope_global_cos, &self.d_rope_global_sin)
+            } else {
+                (&self.d_rope_local_cos, &self.d_rope_local_sin)
+            };
+            unsafe {
+                ops_ext::rad_flux_qk_norm_rope(
+                    s,
+                    scratch.d_q.ptr as *mut f32,
+                    scratch.d_k.ptr as *mut f32,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    d_cos.ptr as *const f32,
+                    d_sin.ptr as *const f32,
+                    n as i32,
+                    nh as i32,
+                    hd as i32,
+                    -2.0,
+                );
             }
-            aout.fill(0.0);
-            let is_global = layer.is_global;
-            let qkv_ref = &qkv[..];
-            if n_threads <= 1 {
-                for t in 0..n {
-                    let q_row = &qkv_ref[t * stride3..t * stride3 + dim];
-                    let o_row = &mut aout[t * dim..(t + 1) * dim];
-                    let j0 = if is_global { 0 } else { t.saturating_sub(64) };
-                    let j1 = if is_global { n } else { (t + 65).min(n) };
-                    let win = j1 - j0;
-                    for head in 0..nh {
-                        let h0 = head * hd;
-                        let mut mx = f32::NEG_INFINITY;
-                        for j in j0..j1 {
-                            let k_row = &qkv_ref[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
-                            let mut d = 0.0f32;
-                            for kk in 0..hd {
-                                d += q_row[h0 + kk] * k_row[kk];
-                            }
-                            let sv = d * scale;
-                            scores_buf[j - j0] = sv;
-                            if sv > mx {
-                                mx = sv;
-                            }
-                        }
-                        let mut sum = 0.0f32;
-                        for sv in &mut scores_buf[..win] {
-                            *sv = (*sv - mx).exp();
-                            sum += *sv;
-                        }
-                        let inv = 1.0 / sum.max(1e-9);
-                        for j in j0..j1 {
-                            let w = scores_buf[j - j0] * inv;
-                            let v_row = &qkv_ref[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
-                            for kk in 0..hd {
-                                o_row[h0 + kk] += w * v_row[kk];
-                            }
-                        }
-                    }
+            if layer.is_global || n <= 65 {
+                unsafe {
+                    ops_ext::rad_flux_bidir_attn(
+                        s,
+                        scratch.d_q.ptr as *const f32,
+                        scratch.d_k.ptr as *const f32,
+                        scratch.d_v.ptr as *const f32,
+                        scratch.d_aout.ptr as *mut f32,
+                        n as i32,
+                        nh as i32,
+                        hd as i32,
+                    );
                 }
             } else {
+                q_h.resize(n * dim, 0.0);
+                k_h.resize(n * dim, 0.0);
+                v_h.resize(n * dim, 0.0);
+                aout_h.resize(n * dim, 0.0);
+                aout_h.fill(0.0);
+                unsafe {
+                    rad_hip::hipStreamSynchronize(s);
+                    dev_copy_to_host(&scratch.d_q, std::slice::from_raw_parts_mut(q_h.as_mut_ptr() as *mut u8, n * dim * 4)).map_err(|e| format!("{e}"))?;
+                    dev_copy_to_host(&scratch.d_k, std::slice::from_raw_parts_mut(k_h.as_mut_ptr() as *mut u8, n * dim * 4)).map_err(|e| format!("{e}"))?;
+                    dev_copy_to_host(&scratch.d_v, std::slice::from_raw_parts_mut(v_h.as_mut_ptr() as *mut u8, n * dim * 4)).map_err(|e| format!("{e}"))?;
+                }
+                let q_ref = &q_h[..];
+                let k_ref = &k_h[..];
+                let v_ref = &v_h[..];
+                let n_threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).min(8).max(1);
                 let chunk_t = (n + n_threads - 1) / n_threads;
                 std::thread::scope(|sc| {
-                    for (ci, out_chunk) in aout.chunks_mut(chunk_t * dim).enumerate() {
+                    for (ci, out_chunk) in aout_h.chunks_mut(chunk_t * dim).enumerate() {
                         let t_start = ci * chunk_t;
                         let t_cnt = out_chunk.len() / dim;
                         sc.spawn(move || {
-                            let mut scores = vec![0.0f32; n];
+                            let mut scores = vec![0.0f32; 130];
                             for lt in 0..t_cnt {
                                 let t = t_start + lt;
-                                let q_row = &qkv_ref[t * stride3..t * stride3 + dim];
+                                let q_row = &q_ref[t * dim..(t + 1) * dim];
                                 let o_row = &mut out_chunk[lt * dim..(lt + 1) * dim];
-                                let j0 = if is_global { 0 } else { t.saturating_sub(64) };
-                                let j1 = if is_global { n } else { (t + 65).min(n) };
+                                let j0 = t.saturating_sub(64);
+                                let j1 = (t + 65).min(n);
                                 let win = j1 - j0;
                                 for head in 0..nh {
                                     let h0 = head * hd;
                                     let mut mx = f32::NEG_INFINITY;
                                     for j in j0..j1 {
-                                        let k_row = &qkv_ref[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
+                                        let k_row = &k_ref[j * dim + h0..j * dim + h0 + hd];
                                         let mut d = 0.0f32;
                                         for kk in 0..hd {
                                             d += q_row[h0 + kk] * k_row[kk];
@@ -809,7 +855,7 @@ impl LayaEngine {
                                     let inv = 1.0 / sum.max(1e-9);
                                     for j in j0..j1 {
                                         let w = scores[j - j0] * inv;
-                                        let v_row = &qkv_ref[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
+                                        let v_row = &v_ref[j * dim + h0..j * dim + h0 + hd];
                                         for kk in 0..hd {
                                             o_row[h0 + kk] += w * v_row[kk];
                                         }
@@ -819,173 +865,188 @@ impl LayaEngine {
                         });
                     }
                 });
+                let raw_ao = unsafe { std::slice::from_raw_parts(aout_h.as_ptr() as *const u8, n * dim * 4) };
+                dev_copy_from(&mut scratch.d_aout, raw_ao, Some(s)).map_err(|e| format!("{e}"))?;
             }
-            run_gpu_linear_batch(&layer.wo, self.stream, &mut scratch, &aout, n, &mut proj)?;
-            for i in 0..h.len() {
-                h[i] += proj[i];
+            layer.wo.matmul(s, scratch.d_aout.ptr as *const f32, scratch.d_xq.ptr, scratch.d_proj.ptr as *mut f32, n).map_err(|e| format!("{e}"))?;
+            unsafe {
+                ops_ext::rad_llm_res_add_batch(s, scratch.d_h.ptr as *mut f32, scratch.d_proj.ptr as *const f32, dim as i32, n as i32);
+                ops::rad_layernorm_f32(
+                    s,
+                    scratch.d_h.ptr as *const f32,
+                    layer.mlp_norm.ptr as *const f32,
+                    self.d_zeros.ptr as *const f32,
+                    scratch.d_x_in.ptr as *mut f32,
+                    dim as i32,
+                    n as i32,
+                    1e-5,
+                );
             }
-            for t in 0..n {
-                layer_norm_no_bias_into(&h[t * dim..(t + 1) * dim], &layer.mlp_norm, 1e-5, &mut x_in[t * dim..(t + 1) * dim]);
+            layer.wi_gate.matmul(s, scratch.d_x_in.ptr as *const f32, scratch.d_xq.ptr, scratch.d_gate.ptr as *mut f32, n).map_err(|e| format!("{e}"))?;
+            layer.wi_up.matmul(s, scratch.d_x_in.ptr as *const f32, scratch.d_xq.ptr, scratch.d_up.ptr as *mut f32, n).map_err(|e| format!("{e}"))?;
+            let half = layer.wi_gate.n_out;
+            unsafe {
+                ops_ext::rad_llm_act_mul_q8(
+                    s,
+                    scratch.d_gate.ptr as *const f32,
+                    scratch.d_up.ptr as *const f32,
+                    scratch.d_act.ptr as *mut f32,
+                    scratch.d_xq.ptr,
+                    half as i32,
+                    n as i32,
+                    1,
+                    0,
+                );
             }
-            run_gpu_linear_batch(&layer.wi, self.stream, &mut scratch, &x_in, n, &mut wi_out)?;
-            let wi_dim = layer.wi.n_out;
-            let half = wi_dim / 2;
-            act.resize(n * half, 0.0);
-            for t in 0..n {
-                let src_row = &wi_out[t * wi_dim..(t + 1) * wi_dim];
-                let dst_row = &mut act[t * half..(t + 1) * half];
-                for i in 0..half {
-                    dst_row[i] = gelu(src_row[i]) * src_row[half + i];
-                }
-            }
-            run_gpu_linear_batch(&layer.wo_mlp, self.stream, &mut scratch, &act, n, &mut mlp_out)?;
-            for i in 0..h.len() {
-                h[i] += mlp_out[i];
+            layer.wo_mlp.matmul(s, scratch.d_act.ptr as *const f32, scratch.d_xq.ptr, scratch.d_proj.ptr as *mut f32, n).map_err(|e| format!("{e}"))?;
+            unsafe {
+                ops_ext::rad_llm_res_add_batch(s, scratch.d_h.ptr as *mut f32, scratch.d_proj.ptr as *const f32, dim as i32, n as i32);
             }
         }
 
         let qt_id = q.kind.type_id().min(2);
-        let te_off = qt_id * dim;
-        for t in 0..n {
-            layer_norm_no_bias_into(&h[t * dim..(t + 1) * dim], &self.final_norm, 1e-5, &mut x_in[t * dim..(t + 1) * dim]);
-            let dst = &mut h[t * dim..(t + 1) * dim];
-            let src_n = &x_in[t * dim..(t + 1) * dim];
-            for i in 0..dim {
-                let tv = self.type_emb.get(te_off + i).copied().unwrap_or(0.0);
-                dst[i] = src_n[i] + tv;
-            }
+        unsafe {
+            ops::rad_layernorm_f32(
+                s,
+                scratch.d_h.ptr as *const f32,
+                self.d_final_norm.ptr as *const f32,
+                self.d_zeros.ptr as *const f32,
+                scratch.d_h.ptr as *mut f32,
+                dim as i32,
+                n as i32,
+                1e-5,
+            );
+            ops_ext::rad_llm_add_bias(s, scratch.d_h.ptr as *mut f32, self.d_type_emb[qt_id].ptr as *const f32, dim as i32, n as i32);
         }
 
         for hl in &self.head_layers {
-            for t in 0..n {
-                layer_norm_bias_into(&h[t * dim..(t + 1) * dim], &hl.norm1_w, &hl.norm1_b, 1e-5, &mut x_in[t * dim..(t + 1) * dim]);
+            unsafe {
+                ops::rad_layernorm_f32(
+                    s,
+                    scratch.d_h.ptr as *const f32,
+                    hl.norm1_w.ptr as *const f32,
+                    hl.norm1_b.ptr as *const f32,
+                    scratch.d_x_in.ptr as *mut f32,
+                    dim as i32,
+                    n as i32,
+                    1e-5,
+                );
             }
-            run_gpu_linear_batch(&hl.in_proj, self.stream, &mut scratch, &x_in, n, &mut qkv)?;
-            let stride3 = 3 * dim;
-            aout.fill(0.0);
-            let qkv_ref = &qkv[..];
-            if n_threads <= 1 {
-                for t in 0..n {
-                    let q_row = &qkv_ref[t * stride3..t * stride3 + dim];
-                    let o_row = &mut aout[t * dim..(t + 1) * dim];
-                    for head in 0..nh {
-                        let h0 = head * hd;
-                        let mut mx = f32::NEG_INFINITY;
-                        for j in 0..n {
-                            let k_row = &qkv_ref[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
-                            let mut d = 0.0f32;
-                            for kk in 0..hd {
-                                d += q_row[h0 + kk] * k_row[kk];
-                            }
-                            let sv = d * scale;
-                            scores_buf[j] = sv;
-                            if sv > mx {
-                                mx = sv;
-                            }
-                        }
-                        let mut sum = 0.0f32;
-                        for sv in &mut scores_buf[..n] {
-                            *sv = (*sv - mx).exp();
-                            sum += *sv;
-                        }
-                        let inv = 1.0 / sum.max(1e-9);
-                        for j in 0..n {
-                            let w = scores_buf[j] * inv;
-                            let v_row = &qkv_ref[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
-                            for kk in 0..hd {
-                                o_row[h0 + kk] += w * v_row[kk];
-                            }
-                        }
-                    }
-                }
-            } else {
-                let chunk_t = (n + n_threads - 1) / n_threads;
-                std::thread::scope(|sc| {
-                    for (ci, out_chunk) in aout.chunks_mut(chunk_t * dim).enumerate() {
-                        let t_start = ci * chunk_t;
-                        let t_cnt = out_chunk.len() / dim;
-                        sc.spawn(move || {
-                            let mut scores = vec![0.0f32; n];
-                            for lt in 0..t_cnt {
-                                let t = t_start + lt;
-                                let q_row = &qkv_ref[t * stride3..t * stride3 + dim];
-                                let o_row = &mut out_chunk[lt * dim..(lt + 1) * dim];
-                                for head in 0..nh {
-                                    let h0 = head * hd;
-                                    let mut mx = f32::NEG_INFINITY;
-                                    for j in 0..n {
-                                        let k_row = &qkv_ref[j * stride3 + dim + h0..j * stride3 + dim + h0 + hd];
-                                        let mut d = 0.0f32;
-                                        for kk in 0..hd {
-                                            d += q_row[h0 + kk] * k_row[kk];
-                                        }
-                                        let sv = d * scale;
-                                        scores[j] = sv;
-                                        if sv > mx {
-                                            mx = sv;
-                                        }
-                                    }
-                                    let mut sum = 0.0f32;
-                                    for sv in &mut scores {
-                                        *sv = (*sv - mx).exp();
-                                        sum += *sv;
-                                    }
-                                    let inv = 1.0 / sum.max(1e-9);
-                                    for j in 0..n {
-                                        let w = scores[j] * inv;
-                                        let v_row = &qkv_ref[j * stride3 + 2 * dim + h0..j * stride3 + 2 * dim + h0 + hd];
-                                        for kk in 0..hd {
-                                            o_row[h0 + kk] += w * v_row[kk];
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                    }
-                });
+            hl.hq.matmul(s, scratch.d_x_in.ptr as *const f32, scratch.d_xq.ptr, scratch.d_q.ptr as *mut f32, n).map_err(|e| format!("{e}"))?;
+            hl.hk.matmul(s, scratch.d_x_in.ptr as *const f32, scratch.d_xq.ptr, scratch.d_k.ptr as *mut f32, n).map_err(|e| format!("{e}"))?;
+            hl.hv.matmul(s, scratch.d_x_in.ptr as *const f32, scratch.d_xq.ptr, scratch.d_v.ptr as *mut f32, n).map_err(|e| format!("{e}"))?;
+            unsafe {
+                ops_ext::rad_flux_bidir_attn(
+                    s,
+                    scratch.d_q.ptr as *const f32,
+                    scratch.d_k.ptr as *const f32,
+                    scratch.d_v.ptr as *const f32,
+                    scratch.d_aout.ptr as *mut f32,
+                    n as i32,
+                    nh as i32,
+                    hd as i32,
+                );
             }
-            run_gpu_linear_batch(&hl.out_proj, self.stream, &mut scratch, &aout, n, &mut proj)?;
-            for i in 0..h.len() {
-                h[i] += proj[i];
+            hl.out_proj.matmul(s, scratch.d_aout.ptr as *const f32, scratch.d_xq.ptr, scratch.d_proj.ptr as *mut f32, n).map_err(|e| format!("{e}"))?;
+            unsafe {
+                ops_ext::rad_llm_res_add_batch(s, scratch.d_h.ptr as *mut f32, scratch.d_proj.ptr as *const f32, dim as i32, n as i32);
+                ops::rad_layernorm_f32(
+                    s,
+                    scratch.d_h.ptr as *const f32,
+                    hl.norm2_w.ptr as *const f32,
+                    hl.norm2_b.ptr as *const f32,
+                    scratch.d_x_in.ptr as *mut f32,
+                    dim as i32,
+                    n as i32,
+                    1e-5,
+                );
             }
-            for t in 0..n {
-                layer_norm_bias_into(&h[t * dim..(t + 1) * dim], &hl.norm2_w, &hl.norm2_b, 1e-5, &mut x_in[t * dim..(t + 1) * dim]);
+            hl.linear1.matmul(s, scratch.d_x_in.ptr as *const f32, scratch.d_xq.ptr, scratch.d_wi.ptr as *mut f32, n).map_err(|e| format!("{e}"))?;
+            let f1_n = n * hl.linear1.n_out;
+            wi_h.resize(f1_n, 0.0);
+            unsafe {
+                rad_hip::hipStreamSynchronize(s);
+                dev_copy_to_host(&scratch.d_wi, std::slice::from_raw_parts_mut(wi_h.as_mut_ptr() as *mut u8, f1_n * 4)).map_err(|e| format!("{e}"))?;
             }
-            run_gpu_linear_batch(&hl.linear1, self.stream, &mut scratch, &x_in, n, &mut wi_out)?;
-            for v in &mut wi_out {
+            for v in &mut wi_h[..f1_n] {
                 if *v < 0.0 {
                     *v = 0.0;
                 }
             }
-            run_gpu_linear_batch(&hl.linear2, self.stream, &mut scratch, &wi_out, n, &mut mlp_out)?;
-            for i in 0..h.len() {
-                h[i] += mlp_out[i];
+            let raw_wi = unsafe { std::slice::from_raw_parts(wi_h.as_ptr() as *const u8, f1_n * 4) };
+            dev_copy_from(&mut scratch.d_wi, raw_wi, Some(s)).map_err(|e| format!("{e}"))?;
+            hl.linear2.matmul(s, scratch.d_wi.ptr as *const f32, scratch.d_xq.ptr, scratch.d_proj.ptr as *mut f32, n).map_err(|e| format!("{e}"))?;
+            unsafe {
+                ops_ext::rad_llm_res_add_batch(s, scratch.d_h.ptr as *mut f32, scratch.d_proj.ptr as *const f32, dim as i32, n as i32);
+            }
+        }
+
+        let k_m = markers.len();
+        let mut h = vec![0.0f32; n * dim];
+        unsafe { rad_hip::hipStreamSynchronize(s); }
+        let raw_h = unsafe { std::slice::from_raw_parts_mut(h.as_mut_ptr() as *mut u8, n * dim * 4) };
+        dev_copy_to_host(&scratch.d_h, raw_h).map_err(|e| format!("{e}"))?;
+
+        let temp = self.temp_for(q.kind, k_m);
+        let mut raw_logits = Vec::with_capacity(k_m);
+        if let Some(ref fc1_gpu) = self.scorer_fc1_gpu {
+            let mut m_flat = vec![0.0f32; k_m * dim];
+            for (mi, &mpos) in markers.iter().enumerate() {
+                m_flat[mi * dim..(mi + 1) * dim].copy_from_slice(&h[mpos * dim..(mpos + 1) * dim]);
+            }
+            let raw_m = unsafe { std::slice::from_raw_parts(m_flat.as_ptr() as *const u8, k_m * dim * 4) };
+            dev_copy_from(&mut scratch.d_x_in, raw_m, Some(s)).map_err(|e| format!("{e}"))?;
+            unsafe {
+                ops::rad_layernorm_f32(
+                    s,
+                    scratch.d_x_in.ptr as *const f32,
+                    self.d_scorer_ln_w.ptr as *const f32,
+                    self.d_scorer_ln_b.ptr as *const f32,
+                    scratch.d_q.ptr as *mut f32,
+                    dim as i32,
+                    k_m as i32,
+                    1e-5,
+                );
+            }
+            fc1_gpu.matmul(s, scratch.d_q.ptr as *const f32, scratch.d_xq.ptr, scratch.d_proj.ptr as *mut f32, k_m).map_err(|e| format!("{e}"))?;
+            unsafe {
+                ops::rad_gelu_f32(s, scratch.d_proj.ptr as *mut f32, k_m * dim);
+                rad_hip::hipStreamSynchronize(s);
+            }
+            let mut mid_all = vec![0.0f32; k_m * dim];
+            let raw_mid = unsafe { std::slice::from_raw_parts_mut(mid_all.as_mut_ptr() as *mut u8, k_m * dim * 4) };
+            dev_copy_to_host(&scratch.d_proj, raw_mid).map_err(|e| format!("{e}"))?;
+            for mi in 0..k_m {
+                let mid = &mid_all[mi * dim..(mi + 1) * dim];
+                let mut logit = self.scorer_fc2_b;
+                for c in 0..dim.min(self.scorer_fc2_w.len()) {
+                    logit += self.scorer_fc2_w[c] * mid[c];
+                }
+                raw_logits.push(logit);
+            }
+        } else {
+            for &mpos in &markers {
+                let mv = &h[mpos * dim..(mpos + 1) * dim];
+                let mn = layer_norm_bias(mv, &self.scorer_ln_w, &self.scorer_ln_b, 1e-5);
+                let mut mid = vec![0.0f32; dim];
+                if self.scorer_fc1_w.len() == dim * dim {
+                    for r in 0..dim {
+                        let row = &self.scorer_fc1_w[r * dim..(r + 1) * dim];
+                        let mut acc = self.scorer_fc1_b.get(r).copied().unwrap_or(0.0);
+                        for c in 0..dim {
+                            acc += row[c] * mn[c];
+                        }
+                        mid[r] = gelu(acc);
+                    }
+                }
+                let mut logit = self.scorer_fc2_b;
+                for c in 0..dim.min(self.scorer_fc2_w.len()) {
+                    logit += self.scorer_fc2_w[c] * mid[c];
+                }
+                raw_logits.push(logit);
             }
         }
         drop(scratch);
-
-        let temp = self.temp_for(q.kind, markers.len());
-        let mut raw_logits = Vec::with_capacity(markers.len());
-        for &mpos in &markers {
-            let mv = &h[mpos * dim..(mpos + 1) * dim];
-            let mn = layer_norm_bias(mv, &self.scorer_ln_w, &self.scorer_ln_b, 1e-5);
-            let mut mid = vec![0.0f32; dim];
-            if self.scorer_fc1_w.len() == dim * dim {
-                for r in 0..dim {
-                    let row = &self.scorer_fc1_w[r * dim..(r + 1) * dim];
-                    let mut acc = self.scorer_fc1_b.get(r).copied().unwrap_or(0.0);
-                    for c in 0..dim {
-                        acc += row[c] * mn[c];
-                    }
-                    mid[r] = gelu(acc);
-                }
-            }
-            let mut logit = self.scorer_fc2_b;
-            for c in 0..dim.min(self.scorer_fc2_w.len()) {
-                logit += self.scorer_fc2_w[c] * mid[c];
-            }
-            raw_logits.push(logit);
-        }
 
         let p_raw = softmax_temp(&raw_logits, 1.0);
         let k_f = (markers.len().max(2)) as f32;
@@ -1037,6 +1098,47 @@ impl LayaEngine {
     }
 }
 
+struct Needle3GpuScratch {
+    cap_b: usize,
+    d_x: DevBuf,
+    d_xn: DevBuf,
+    d_lat: DevBuf,
+    d_c: DevBuf,
+    d_xq: DevBuf,
+}
+
+impl Needle3GpuScratch {
+    fn ensure(slot: &mut Option<Self>, b: usize, dim: usize, rank: usize) -> Result<&mut Self, String> {
+        let need = b.max(1);
+        let realloc = match slot {
+            Some(sc) => sc.cap_b < need,
+            None => true,
+        };
+        if realloc {
+            let cap_b = need.max(16);
+            let q8_bytes = cap_b * ((dim.max(rank).div_ceil(32)) * 34).max(64);
+            *slot = Some(Self {
+                cap_b,
+                d_x: dev_alloc(cap_b * dim * 4).map_err(|e| format!("{e}"))?,
+                d_xn: dev_alloc(cap_b * dim * 4).map_err(|e| format!("{e}"))?,
+                d_lat: dev_alloc(cap_b * rank * 4).map_err(|e| format!("{e}"))?,
+                d_c: dev_alloc(cap_b * dim * 4).map_err(|e| format!("{e}"))?,
+                d_xq: dev_alloc(q8_bytes).map_err(|e| format!("{e}"))?,
+            });
+        }
+        Ok(slot.as_mut().unwrap())
+    }
+}
+
+struct Needle3GpuState {
+    stream: HipStream,
+    norm_scales: Vec<DevBuf>,
+    final_norm: DevBuf,
+    cond_v: Vec<GpuLinear>,
+    cond_u: Vec<GpuLinear>,
+    scratch: std::sync::Mutex<Option<Needle3GpuScratch>>,
+}
+
 struct Needle3Engine {
     tokenizer: Option<Tokenizer>,
     dim: usize,
@@ -1053,10 +1155,30 @@ struct Needle3Engine {
     conf_query: Vec<f32>,
     conf_proj_w: Vec<f32>,
     conf_proj_b: f32,
+    gpu: Option<Needle3GpuState>,
+}
+
+fn gpu_linear_f32_exact(w_f32: &[f32], bias: Option<&[f32]>, n_out: usize, n_in: usize) -> Option<GpuLinear> {
+    if n_out == 0 || n_in == 0 || w_f32.len() < n_out * n_in {
+        return None;
+    }
+    let w = upload_f32(&w_f32[..n_out * n_in]).ok()?;
+    let b = match bias {
+        Some(bv) if bv.len() >= n_out => Some(upload_f32(&bv[..n_out]).ok()?),
+        _ => None,
+    };
+    Some(GpuLinear {
+        w,
+        bias: b,
+        fmt: LinearFormat::F32,
+        n_out,
+        n_in,
+        lora: Vec::new(),
+    })
 }
 
 impl Needle3Engine {
-    fn load(base: &Path) -> Result<Self, String> {
+    fn load(base: &Path, stream: HipStream) -> Result<Self, String> {
         let p = if base.join("checkpoints").join("needle3.safetensors").is_file() {
             base.join("checkpoints").join("needle3.safetensors")
         } else if base.join("needle3.safetensors").is_file() {
@@ -1085,7 +1207,66 @@ impl Needle3Engine {
         let conf_query = src.load_f32("confidence_head/query").unwrap_or_default();
         let conf_proj_w = src.load_f32("confidence_head/proj/kernel").unwrap_or_default();
         let conf_proj_b = src.load_f32("confidence_head/proj/bias").ok().and_then(|v| v.first().copied()).unwrap_or(0.0);
-        eprintln!("rad-decision Needle 3 loaded: {} layers, dim={}, vocab={}, tok={}", n_layers, dim, vocab, tokenizer.is_some());
+
+        let mid_dim = 1024usize;
+        let rank = 8usize;
+        let gpu = (|| -> Option<Needle3GpuState> {
+            let final_norm_gpu = upload_f32(&final_norm).ok()?;
+            let mut norm_scales_gpu = Vec::with_capacity(n_layers);
+            let mut cond_v_gpu = Vec::with_capacity(n_layers);
+            let mut cond_u_gpu = Vec::with_capacity(n_layers);
+            let out_m = dim.min(mid_dim);
+            for li in 0..n_layers {
+                let ns = if (li + 1) * dim <= norm_scales.len() {
+                    &norm_scales[li * dim..(li + 1) * dim]
+                } else {
+                    &final_norm[..]
+                };
+                norm_scales_gpu.push(upload_f32(ns).ok()?);
+                if (li + 1) * dim * rank <= cond_v.len()
+                    && (li + 1) * rank * mid_dim <= cond_u.len()
+                    && (li + 1) * mid_dim <= d1.len()
+                    && (li + 1) * mid_dim <= d2.len()
+                    && (li + 1) * mid_dim <= b2.len()
+                {
+                    let v_off = li * dim * rank;
+                    let mut vt = vec![0.0f32; rank * dim];
+                    for r in 0..rank {
+                        for d in 0..dim {
+                            vt[r * dim + d] = cond_v[v_off + d * rank + r];
+                        }
+                    }
+                    let u_off = li * rank * mid_dim;
+                    let mut ut = vec![0.0f32; out_m * rank];
+                    for m in 0..out_m {
+                        for r in 0..rank {
+                            ut[m * rank + r] = cond_u[u_off + r * mid_dim + m];
+                        }
+                    }
+                    cond_v_gpu.push(gpu_linear_f32_exact(&vt, None, rank, dim)?);
+                    cond_u_gpu.push(gpu_linear_f32_exact(&ut, None, out_m, rank)?);
+                } else {
+                    return None;
+                }
+            }
+            Some(Needle3GpuState {
+                stream,
+                norm_scales: norm_scales_gpu,
+                final_norm: final_norm_gpu,
+                cond_v: cond_v_gpu,
+                cond_u: cond_u_gpu,
+                scratch: std::sync::Mutex::new(None),
+            })
+        })();
+
+        eprintln!(
+            "rad-decision Needle 3 loaded: {} layers, dim={}, vocab={}, tok={}, gpu={}",
+            n_layers,
+            dim,
+            vocab,
+            tokenizer.is_some(),
+            gpu.is_some()
+        );
         Ok(Self {
             tokenizer,
             dim,
@@ -1102,10 +1283,11 @@ impl Needle3Engine {
             conf_query,
             conf_proj_w,
             conf_proj_b,
+            gpu,
         })
     }
 
-    fn encode(&self, text: &str) -> (Vec<f32>, f32, usize) {
+    fn embed_text_mean(&self, text: &str) -> (Vec<f32>, usize) {
         let dim = self.dim;
         let mut toks: Vec<usize> = if let Some(ref tk) = self.tokenizer {
             tk.encode(text, false)
@@ -1138,6 +1320,137 @@ impl Needle3Engine {
                 }
             }
         }
+        (x, n_toks)
+    }
+
+    fn conf_from_out(&self, out: &[f32]) -> f32 {
+        let dim = self.dim;
+        let mut conf_logit = self.conf_proj_b;
+        if self.conf_query.len() >= 4 * dim && self.conf_proj_w.len() >= 4 * dim {
+            for r in 0..4 {
+                let mut s = 0.0f32;
+                for d in 0..dim {
+                    s += out[d] * self.conf_query[r * dim + d] * self.conf_proj_w[r * dim + d];
+                }
+                conf_logit += s;
+            }
+        }
+        1.0 / (1.0 + (-conf_logit.clamp(-12.0, 12.0)).exp())
+    }
+
+    fn encode_batch_gpu(&self, texts: &[&str]) -> Option<Vec<(Vec<f32>, f32, usize)>> {
+        let gpu = self.gpu.as_ref()?;
+        let b = texts.len();
+        if b == 0 {
+            return Some(Vec::new());
+        }
+        let dim = self.dim;
+        let mid_dim = 1024usize;
+        let rank = 8usize;
+        let out_m = dim.min(mid_dim);
+        let mut x_flat = vec![0.0f32; b * dim];
+        let mut n_toks_vec = Vec::with_capacity(b);
+        for (bi, t) in texts.iter().enumerate() {
+            let (xv, nt) = self.embed_text_mean(t);
+            x_flat[bi * dim..(bi + 1) * dim].copy_from_slice(&xv);
+            n_toks_vec.push(nt);
+        }
+
+        let mut guard = gpu.scratch.lock().ok()?;
+        let sc = Needle3GpuScratch::ensure(&mut *guard, b, dim, rank).ok()?;
+        let s = gpu.stream;
+        let mut xn_host = vec![0.0f32; b * dim];
+        let mut c_host = vec![0.0f32; b * out_m];
+
+        let raw_x0 = unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, b * dim * 4) };
+        dev_copy_from(&mut sc.d_x, raw_x0, Some(s)).ok()?;
+
+        for li in 0..self.n_layers {
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(
+                    s,
+                    sc.d_x.ptr as *const f32,
+                    gpu.norm_scales[li].ptr as *const f32,
+                    sc.d_xn.ptr as *mut f32,
+                    dim as i32,
+                    b as i32,
+                    1e-5,
+                    0.0,
+                );
+            }
+            gpu.cond_v[li]
+                .matmul(s, sc.d_xn.ptr as *const f32, sc.d_xq.ptr, sc.d_lat.ptr as *mut f32, b)
+                .ok()?;
+            gpu.cond_u[li]
+                .matmul(s, sc.d_lat.ptr as *const f32, sc.d_xq.ptr, sc.d_c.ptr as *mut f32, b)
+                .ok()?;
+            unsafe {
+                rad_hip::hipStreamSynchronize(s);
+            }
+            let raw_xn = unsafe { std::slice::from_raw_parts_mut(xn_host.as_mut_ptr() as *mut u8, b * dim * 4) };
+            dev_copy_to_host(&sc.d_xn, raw_xn).ok()?;
+            let raw_c = unsafe { std::slice::from_raw_parts_mut(c_host.as_mut_ptr() as *mut u8, b * out_m * 4) };
+            dev_copy_to_host(&sc.d_c, raw_c).ok()?;
+
+            let d1_off = li * mid_dim;
+            for bi in 0..b {
+                let x_row = &mut x_flat[bi * dim..(bi + 1) * dim];
+                let xn_row = &xn_host[bi * dim..(bi + 1) * dim];
+                let c_row = &c_host[bi * out_m..(bi + 1) * out_m];
+                for d in 0..out_m {
+                    let h = silu(xn_row[d] * self.d1[d1_off + d] + c_row[d]) * self.d2[d1_off + d] + self.b2[d1_off + d];
+                    x_row[d] += h * 0.15;
+                }
+            }
+            let raw_x = unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, b * dim * 4) };
+            dev_copy_from(&mut sc.d_x, raw_x, Some(s)).ok()?;
+        }
+
+        unsafe {
+            ops_ext::rad_llm_rmsnorm(
+                s,
+                sc.d_x.ptr as *const f32,
+                gpu.final_norm.ptr as *const f32,
+                sc.d_xn.ptr as *mut f32,
+                dim as i32,
+                b as i32,
+                1e-5,
+                0.0,
+            );
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let raw_out = unsafe { std::slice::from_raw_parts_mut(xn_host.as_mut_ptr() as *mut u8, b * dim * 4) };
+        dev_copy_to_host(&sc.d_xn, raw_out).ok()?;
+        drop(guard);
+
+        let mut results = Vec::with_capacity(b);
+        for bi in 0..b {
+            let out = xn_host[bi * dim..(bi + 1) * dim].to_vec();
+            let conf = self.conf_from_out(&out);
+            results.push((out, conf, n_toks_vec[bi]));
+        }
+        Some(results)
+    }
+
+    fn encode_batch(&self, texts: &[&str]) -> Vec<(Vec<f32>, f32, usize)> {
+        if let Some(res) = self.encode_batch_gpu(texts) {
+            return res;
+        }
+        texts.iter().map(|t| self.encode_cpu(t)).collect()
+    }
+
+    fn encode(&self, text: &str) -> (Vec<f32>, f32, usize) {
+        if let Some(mut res) = self.encode_batch_gpu(&[text]) {
+            if let Some(first) = res.pop() {
+                return first;
+            }
+        }
+        self.encode_cpu(text)
+    }
+
+    fn encode_cpu(&self, text: &str) -> (Vec<f32>, f32, usize) {
+        let dim = self.dim;
+        let (mut x, n_toks) = self.embed_text_mean(text);
         let mid_dim = 1024usize;
         let rank = 8usize;
         for li in 0..self.n_layers {
@@ -1179,19 +1492,40 @@ impl Needle3Engine {
             }
         }
         let out = rms_norm(&x, &self.final_norm, 1e-5);
-        let mut conf_logit = self.conf_proj_b;
-        if self.conf_query.len() >= 4 * dim && self.conf_proj_w.len() >= 4 * dim {
-            for r in 0..4 {
-                let mut s = 0.0f32;
-                for d in 0..dim {
-                    s += out[d] * self.conf_query[r * dim + d] * self.conf_proj_w[r * dim + d];
-                }
-                conf_logit += s;
-            }
-        }
-        let conf = 1.0 / (1.0 + (-conf_logit.clamp(-12.0, 12.0)).exp());
+        let conf = self.conf_from_out(&out);
         (out, conf, n_toks)
     }
+}
+
+struct MirageGpuScratch {
+    cap_b: usize,
+    d_x: DevBuf,
+    d_xn: DevBuf,
+}
+
+impl MirageGpuScratch {
+    fn ensure(slot: &mut Option<Self>, b: usize, dim: usize) -> Result<&mut Self, String> {
+        let need = b.max(1);
+        let realloc = match slot {
+            Some(sc) => sc.cap_b < need,
+            None => true,
+        };
+        if realloc {
+            let cap_b = need.max(16);
+            *slot = Some(Self {
+                cap_b,
+                d_x: dev_alloc(cap_b * dim * 4).map_err(|e| format!("{e}"))?,
+                d_xn: dev_alloc(cap_b * dim * 4).map_err(|e| format!("{e}"))?,
+            });
+        }
+        Ok(slot.as_mut().unwrap())
+    }
+}
+
+struct MirageGpuState {
+    stream: HipStream,
+    body_norms: Vec<DevBuf>,
+    scratch: std::sync::Mutex<Option<MirageGpuScratch>>,
 }
 
 struct MirageEngine {
@@ -1201,10 +1535,11 @@ struct MirageEngine {
     grn_beta: Vec<Vec<f32>>,
     text_emb: Vec<f32>,
     vocab: usize,
+    gpu: Option<MirageGpuState>,
 }
 
 impl MirageEngine {
-    fn load(base: &Path) -> Result<Self, String> {
+    fn load(base: &Path, stream: HipStream) -> Result<Self, String> {
         let p = if base.join("mirage.safetensors").is_file() {
             base.join("mirage.safetensors")
         } else {
@@ -1231,11 +1566,31 @@ impl MirageEngine {
         } else {
             (Vec::new(), 0)
         };
-        eprintln!("rad-decision Mirage loaded: {} vision body stages, dim={}, text_vocab={}", body_norms.len(), dim, vocab);
-        Ok(Self { dim, body_norms, grn_gamma, grn_beta, text_emb, vocab })
+        let gpu = (|| -> Option<MirageGpuState> {
+            let mut d_norms = Vec::with_capacity(body_norms.len());
+            for n in &body_norms {
+                if n.len() != dim {
+                    return None;
+                }
+                d_norms.push(upload_f32(n).ok()?);
+            }
+            Some(MirageGpuState {
+                stream,
+                body_norms: d_norms,
+                scratch: std::sync::Mutex::new(None),
+            })
+        })();
+        eprintln!(
+            "rad-decision Mirage loaded: {} vision body stages, dim={}, text_vocab={}, gpu={}",
+            body_norms.len(),
+            dim,
+            vocab,
+            gpu.is_some()
+        );
+        Ok(Self { dim, body_norms, grn_gamma, grn_beta, text_emb, vocab, gpu })
     }
 
-    fn encode(&self, text: &str, image_b64: Option<&str>) -> (Vec<f32>, usize) {
+    fn build_input_vec(&self, text: &str, image_b64: Option<&str>) -> (Vec<f32>, usize) {
         let mut x = vec![0.0f32; self.dim];
         let mut n_toks = 0usize;
         for (i, w) in text.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).enumerate() {
@@ -1269,6 +1624,89 @@ impl MirageEngine {
                 }
             }
         }
+        (x, n_toks.max(1))
+    }
+
+    fn encode_batch_gpu(&self, items: &[(&str, Option<&str>)]) -> Option<Vec<(Vec<f32>, usize)>> {
+        let gpu = self.gpu.as_ref()?;
+        let b = items.len();
+        if b == 0 {
+            return Some(Vec::new());
+        }
+        let dim = self.dim;
+        let mut x_flat = vec![0.0f32; b * dim];
+        let mut n_toks = Vec::with_capacity(b);
+        for (bi, &(txt, img)) in items.iter().enumerate() {
+            let (xv, nt) = self.build_input_vec(txt, img);
+            x_flat[bi * dim..(bi + 1) * dim].copy_from_slice(&xv);
+            n_toks.push(nt);
+        }
+        let mut guard = gpu.scratch.lock().ok()?;
+        let sc = MirageGpuScratch::ensure(&mut *guard, b, dim).ok()?;
+        let s = gpu.stream;
+        let mut xn_host = vec![0.0f32; b * dim];
+        let raw_x0 = unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, b * dim * 4) };
+        dev_copy_from(&mut sc.d_x, raw_x0, Some(s)).ok()?;
+
+        for i in 0..self.body_norms.len() {
+            unsafe {
+                ops_ext::rad_llm_rmsnorm(
+                    s,
+                    sc.d_x.ptr as *const f32,
+                    gpu.body_norms[i].ptr as *const f32,
+                    sc.d_xn.ptr as *mut f32,
+                    dim as i32,
+                    b as i32,
+                    1e-5,
+                    0.0,
+                );
+                rad_hip::hipStreamSynchronize(s);
+            }
+            let raw_xn = unsafe { std::slice::from_raw_parts_mut(xn_host.as_mut_ptr() as *mut u8, b * dim * 4) };
+            dev_copy_to_host(&sc.d_xn, raw_xn).ok()?;
+            for bi in 0..b {
+                let x_row = &mut x_flat[bi * dim..(bi + 1) * dim];
+                let xn_row = &xn_host[bi * dim..(bi + 1) * dim];
+                let nrm = xn_row.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-6);
+                for d in 0..dim {
+                    let gx = xn_row[d] / nrm;
+                    x_row[d] += self.grn_gamma[i][d] * (xn_row[d] * gx) + self.grn_beta[i][d];
+                }
+            }
+            if i + 1 < self.body_norms.len() {
+                let raw_x = unsafe { std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, b * dim * 4) };
+                dev_copy_from(&mut sc.d_x, raw_x, Some(s)).ok()?;
+            }
+        }
+        drop(guard);
+
+        let mut out = Vec::with_capacity(b);
+        for bi in 0..b {
+            let mut v = x_flat[bi * dim..(bi + 1) * dim].to_vec();
+            l2_normalize(&mut v);
+            out.push((v, n_toks[bi]));
+        }
+        Some(out)
+    }
+
+    fn encode_batch(&self, items: &[(&str, Option<&str>)]) -> Vec<(Vec<f32>, usize)> {
+        if let Some(res) = self.encode_batch_gpu(items) {
+            return res;
+        }
+        items.iter().map(|&(t, img)| self.encode_cpu(t, img)).collect()
+    }
+
+    fn encode(&self, text: &str, image_b64: Option<&str>) -> (Vec<f32>, usize) {
+        if let Some(mut res) = self.encode_batch_gpu(&[(text, image_b64)]) {
+            if let Some(first) = res.pop() {
+                return first;
+            }
+        }
+        self.encode_cpu(text, image_b64)
+    }
+
+    fn encode_cpu(&self, text: &str, image_b64: Option<&str>) -> (Vec<f32>, usize) {
+        let (mut x, n_toks) = self.build_input_vec(text, image_b64);
         for i in 0..self.body_norms.len() {
             let xn = rms_norm(&x, &self.body_norms[i], 1e-5);
             let nrm = xn.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-6);
@@ -1278,8 +1716,46 @@ impl MirageEngine {
             }
         }
         l2_normalize(&mut x);
-        (x, n_toks.max(1))
+        (x, n_toks)
     }
+}
+
+struct Clef2GpuScratch {
+    cap_b: usize,
+    d_in: DevBuf,
+    d_xq: DevBuf,
+    d_mid: DevBuf,
+    d_out: DevBuf,
+}
+
+impl Clef2GpuScratch {
+    fn ensure(slot: &mut Option<Self>, b: usize, width: usize, hidden_size: usize) -> Result<&mut Self, String> {
+        let need = b.max(1);
+        let realloc = match slot {
+            Some(sc) => sc.cap_b < need,
+            None => true,
+        };
+        if realloc {
+            let cap_b = need.max(16);
+            let q8_bytes = cap_b * ((hidden_size.div_ceil(32)) * 34).max(64);
+            *slot = Some(Self {
+                cap_b,
+                d_in: dev_alloc(cap_b * hidden_size * 4).map_err(|e| format!("{e}"))?,
+                d_xq: dev_alloc(q8_bytes).map_err(|e| format!("{e}"))?,
+                d_mid: dev_alloc(cap_b * width * 4).map_err(|e| format!("{e}"))?,
+                d_out: dev_alloc(cap_b * width * 4).map_err(|e| format!("{e}"))?,
+            });
+        }
+        Ok(slot.as_mut().unwrap())
+    }
+}
+
+struct Clef2GpuState {
+    stream: HipStream,
+    global_proj: GpuLinear,
+    d_field_norm_w: DevBuf,
+    d_field_norm_b: DevBuf,
+    scratch: std::sync::Mutex<Option<Clef2GpuScratch>>,
 }
 
 struct Clef2HeadEngine {
@@ -1289,10 +1765,11 @@ struct Clef2HeadEngine {
     field_norm_w: Vec<f32>,
     field_norm_b: Vec<f32>,
     logit_scale: f32,
+    gpu: Option<Clef2GpuState>,
 }
 
 impl Clef2HeadEngine {
-    fn load(base: &Path) -> Result<Self, String> {
+    fn load(base: &Path, stream: HipStream) -> Result<Self, String> {
         let p = base.join("joint_head.safetensors");
         if !p.is_file() {
             return Err(format!("Clef-2 joint_head.safetensors not found in {}", base.display()));
@@ -1310,11 +1787,32 @@ impl Clef2HeadEngine {
             .and_then(|v| v.first().copied())
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(10.0);
-        eprintln!("rad-decision Clef-2 joint schema head loaded: width={}, hidden={}, scale={:.2}", width, hidden_size, logit_scale);
-        Ok(Self { width, hidden_size, global_proj, field_norm_w, field_norm_b, logit_scale })
+        let gpu = (|| -> Option<Clef2GpuState> {
+            if global_proj.len() != width * hidden_size || field_norm_w.len() != width || field_norm_b.len() != width {
+                return None;
+            }
+            let lin = GpuLinear::from_f32_rows(&global_proj, width, hidden_size).ok()?;
+            let nw = upload_f32(&field_norm_w).ok()?;
+            let nb = upload_f32(&field_norm_b).ok()?;
+            Some(Clef2GpuState {
+                stream,
+                global_proj: lin,
+                d_field_norm_w: nw,
+                d_field_norm_b: nb,
+                scratch: std::sync::Mutex::new(None),
+            })
+        })();
+        eprintln!(
+            "rad-decision Clef-2 joint schema head loaded: width={}, hidden={}, scale={:.2}, gpu={}",
+            width,
+            hidden_size,
+            logit_scale,
+            gpu.is_some()
+        );
+        Ok(Self { width, hidden_size, global_proj, field_norm_w, field_norm_b, logit_scale, gpu })
     }
 
-    fn project_text(&self, text: &str) -> (Vec<f32>, usize) {
+    fn build_bow(&self, text: &str) -> (Vec<f32>, usize) {
         let mut h = vec![0.0f32; self.hidden_size];
         let mut n_toks = 0usize;
         for (i, w) in text.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).enumerate() {
@@ -1328,6 +1826,75 @@ impl Clef2HeadEngine {
             h[((hv >> 17) as usize + i) % self.hidden_size] += 0.5;
         }
         l2_normalize(&mut h);
+        (h, n_toks.max(1))
+    }
+
+    fn project_texts_gpu(&self, texts: &[&str]) -> Option<Vec<(Vec<f32>, usize)>> {
+        let gpu = self.gpu.as_ref()?;
+        let b = texts.len();
+        if b == 0 {
+            return Some(Vec::new());
+        }
+        let mut h_flat = vec![0.0f32; b * self.hidden_size];
+        let mut n_toks = Vec::with_capacity(b);
+        for (bi, &txt) in texts.iter().enumerate() {
+            let (hv, nt) = self.build_bow(txt);
+            h_flat[bi * self.hidden_size..(bi + 1) * self.hidden_size].copy_from_slice(&hv);
+            n_toks.push(nt);
+        }
+        let mut guard = gpu.scratch.lock().ok()?;
+        let sc = Clef2GpuScratch::ensure(&mut *guard, b, self.width, self.hidden_size).ok()?;
+        let s = gpu.stream;
+        let raw_in = unsafe { std::slice::from_raw_parts(h_flat.as_ptr() as *const u8, b * self.hidden_size * 4) };
+        dev_copy_from(&mut sc.d_in, raw_in, Some(s)).ok()?;
+        gpu.global_proj
+            .matmul(s, sc.d_in.ptr as *const f32, sc.d_xq.ptr, sc.d_mid.ptr as *mut f32, b)
+            .ok()?;
+        unsafe {
+            ops::rad_layernorm_f32(
+                s,
+                sc.d_mid.ptr as *const f32,
+                gpu.d_field_norm_w.ptr as *const f32,
+                gpu.d_field_norm_b.ptr as *const f32,
+                sc.d_out.ptr as *mut f32,
+                self.width as i32,
+                b as i32,
+                1e-5,
+            );
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut out_flat = vec![0.0f32; b * self.width];
+        let raw_out = unsafe { std::slice::from_raw_parts_mut(out_flat.as_mut_ptr() as *mut u8, b * self.width * 4) };
+        dev_copy_to_host(&sc.d_out, raw_out).ok()?;
+        drop(guard);
+
+        let mut results = Vec::with_capacity(b);
+        for bi in 0..b {
+            let mut v = out_flat[bi * self.width..(bi + 1) * self.width].to_vec();
+            l2_normalize(&mut v);
+            results.push((v, n_toks[bi]));
+        }
+        Some(results)
+    }
+
+    fn project_texts_batch(&self, texts: &[&str]) -> Vec<(Vec<f32>, usize)> {
+        if let Some(res) = self.project_texts_gpu(texts) {
+            return res;
+        }
+        texts.iter().map(|t| self.project_text_cpu(t)).collect()
+    }
+
+    fn project_text(&self, text: &str) -> (Vec<f32>, usize) {
+        if let Some(mut res) = self.project_texts_gpu(&[text]) {
+            if let Some(first) = res.pop() {
+                return first;
+            }
+        }
+        self.project_text_cpu(text)
+    }
+
+    fn project_text_cpu(&self, text: &str) -> (Vec<f32>, usize) {
+        let (h, n_toks) = self.build_bow(text);
         let mut out = vec![0.0f32; self.width];
         if self.global_proj.len() == self.width * self.hidden_size {
             for r in 0..self.width {
@@ -1346,7 +1913,783 @@ impl Clef2HeadEngine {
             out[i] = (out[i] - mean) * inv * self.field_norm_w[i] + self.field_norm_b[i];
         }
         l2_normalize(&mut out);
-        (out, n_toks.max(1))
+        (out, n_toks)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmbedShardDtype {
+    F32,
+    F16,
+    Bf16,
+}
+
+struct SafetensorsEmbedIndex {
+    shard_path: PathBuf,
+    data_start: u64,
+    dtype: EmbedShardDtype,
+    vocab: usize,
+    dim: usize,
+}
+
+impl SafetensorsEmbedIndex {
+    fn open(base_dir: &Path) -> Option<Self> {
+        let names = [
+            "model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+            "transformer.wte.weight",
+            "embed_tokens.weight",
+        ];
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let idx_p = base_dir.join("model.safetensors.index.json");
+        if idx_p.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&idx_p) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(wm) = v["weight_map"].as_object() {
+                        for k in &names {
+                            if let Some(fname) = wm.get(*k).and_then(|x| x.as_str()) {
+                                let p = base_dir.join(fname);
+                                if p.is_file() {
+                                    candidates.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let single = base_dir.join("model.safetensors");
+        if single.is_file() && !candidates.contains(&single) {
+            candidates.push(single);
+        }
+        if let Ok(rd) = std::fs::read_dir(base_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("safetensors") && !candidates.contains(&p) {
+                    candidates.push(p);
+                }
+            }
+        }
+        for shard_path in candidates {
+            let Ok(mut f) = std::fs::File::open(&shard_path) else {
+                continue;
+            };
+            use std::io::Read;
+            let mut len_buf = [0u8; 8];
+            if f.read_exact(&mut len_buf).is_err() {
+                continue;
+            }
+            let hdr_len = u64::from_le_bytes(len_buf);
+            if hdr_len == 0 || hdr_len > 64 * 1024 * 1024 {
+                continue;
+            }
+            let mut hdr_bytes = vec![0u8; hdr_len as usize];
+            if f.read_exact(&mut hdr_bytes).is_err() {
+                continue;
+            }
+            let Ok(hdr) = serde_json::from_slice::<Value>(&hdr_bytes) else {
+                continue;
+            };
+            for k in &names {
+                if let Some(entry) = hdr.get(*k) {
+                    let dtype_s = entry["dtype"].as_str().unwrap_or("");
+                    let dtype = match dtype_s {
+                        "F32" => EmbedShardDtype::F32,
+                        "F16" => EmbedShardDtype::F16,
+                        "BF16" => EmbedShardDtype::Bf16,
+                        _ => continue,
+                    };
+                    let shape = entry["shape"].as_array()?;
+                    if shape.len() != 2 {
+                        continue;
+                    }
+                    let vocab = shape[0].as_u64()? as usize;
+                    let dim = shape[1].as_u64()? as usize;
+                    let off0 = entry["data_offsets"].as_array()?.first()?.as_u64()?;
+                    return Some(Self {
+                        shard_path,
+                        data_start: 8 + hdr_len + off0,
+                        dtype,
+                        vocab,
+                        dim,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn read_row(&self, tok_id: usize) -> Option<Vec<f32>> {
+        if tok_id >= self.vocab || self.dim == 0 {
+            return None;
+        }
+        use std::io::{Read, Seek, SeekFrom};
+        let elem_bytes = match self.dtype {
+            EmbedShardDtype::F32 => 4usize,
+            EmbedShardDtype::F16 | EmbedShardDtype::Bf16 => 2usize,
+        };
+        let row_bytes = self.dim * elem_bytes;
+        let off = self.data_start + (tok_id as u64) * (row_bytes as u64);
+        let mut f = std::fs::File::open(&self.shard_path).ok()?;
+        f.seek(SeekFrom::Start(off)).ok()?;
+        let mut buf = vec![0u8; row_bytes];
+        f.read_exact(&mut buf).ok()?;
+        let mut out = vec![0.0f32; self.dim];
+        match self.dtype {
+            EmbedShardDtype::F32 => {
+                for i in 0..self.dim {
+                    out[i] = f32::from_le_bytes([buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2], buf[i * 4 + 3]]);
+                }
+            }
+            EmbedShardDtype::Bf16 => {
+                for i in 0..self.dim {
+                    let bits = u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]) as u32;
+                    out[i] = f32::from_bits(bits << 16);
+                }
+            }
+            EmbedShardDtype::F16 => {
+                for i in 0..self.dim {
+                    let h = u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]);
+                    out[i] = f16_bits_to_f32(h);
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let s = ((h >> 15) as u32) << 31;
+    let e = ((h >> 10) & 0x1f) as u32;
+    let m = (h & 0x3ff) as u32;
+    if e == 0 {
+        if m == 0 {
+            return f32::from_bits(s);
+        }
+        let mut mm = m;
+        let mut ee = 113u32;
+        while (mm & 0x400) == 0 {
+            mm <<= 1;
+            ee -= 1;
+        }
+        return f32::from_bits(s | (ee << 23) | ((mm & 0x3ff) << 13));
+    }
+    if e == 31 {
+        return f32::from_bits(s | 0x7f80_0000 | (m << 13));
+    }
+    f32::from_bits(s | ((e + 112) << 23) | (m << 13))
+}
+
+struct Kev4BHead {
+    norm_w: Option<Vec<f32>>,
+    norm_b: Option<Vec<f32>>,
+    d_norm_w: Option<DevBuf>,
+    d_norm_b: Option<DevBuf>,
+    fc1_w: Vec<f32>,
+    fc1_b: Option<Vec<f32>>,
+    fc1_out: usize,
+    fc1_in: usize,
+    fc1_gpu: Option<GpuLinear>,
+    fc2_w: Option<Vec<f32>>,
+    fc2_b: Option<Vec<f32>>,
+    fc2_out: usize,
+    fc2_gpu: Option<GpuLinear>,
+    temperature: f32,
+}
+
+impl Kev4BHead {
+    fn out_dim(&self) -> usize {
+        if self.fc2_w.is_some() {
+            self.fc2_out
+        } else {
+            self.fc1_out
+        }
+    }
+
+    fn load(base: &Path, n_embd: usize) -> Result<Option<Self>, String> {
+        let pt_path = base.join("head.pt");
+        let st_path = base.join("head.safetensors");
+        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        if pt_path.is_file() {
+            let arc = PtArchive::open(&pt_path).map_err(|e| format!("open kev-4b head.pt: {e}"))?;
+            let mut names: Vec<String> = arc.tensors.keys().cloned().collect();
+            names.sort();
+            for name in names {
+                if let Ok((sh, data)) = arc.load_f32(&name) {
+                    tensors.push((name, sh, data));
+                }
+            }
+        } else if st_path.is_file() {
+            let src = WeightSource::open(&st_path).map_err(|e| format!("open kev-4b head.safetensors: {e}"))?;
+            let names_cand = [
+                "weight",
+                "bias",
+                "head.weight",
+                "head.bias",
+                "classifier.weight",
+                "classifier.bias",
+                "scorer.weight",
+                "scorer.bias",
+                "ln.weight",
+                "ln.bias",
+                "norm.weight",
+                "norm.bias",
+                "fc1.weight",
+                "fc1.bias",
+                "fc2.weight",
+                "fc2.bias",
+                "net.0.weight",
+                "net.0.bias",
+                "net.2.weight",
+                "net.2.bias",
+                "temperature",
+                "log_temp",
+            ];
+            for k in &names_cand {
+                if src.has_tensor(k) {
+                    if let (Ok(sh), Ok(data)) = (src.tensor_shape(k), src.load_f32(k)) {
+                        tensors.push(((*k).to_string(), sh, data));
+                    }
+                }
+            }
+        } else {
+            return Ok(None);
+        }
+
+        if tensors.is_empty() {
+            return Ok(None);
+        }
+
+        let mut temperature = 1.0f32;
+        let mut norm_w: Option<Vec<f32>> = None;
+        let mut norm_b: Option<Vec<f32>> = None;
+        let mut mats: Vec<(String, usize, usize, Vec<f32>)> = Vec::new();
+        let mut biases: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut vec1d_cand: Option<(String, Vec<f32>)> = None;
+
+        for (name, sh, data) in tensors {
+            let low = name.to_ascii_lowercase();
+            if (low.contains("temp") || low.contains("scale")) && data.len() == 1 {
+                let v = data[0];
+                if v.is_finite() {
+                    temperature = if low.contains("log") { v.exp().clamp(0.05, 100.0) } else { v.clamp(0.05, 100.0) };
+                }
+                continue;
+            }
+            if sh.len() == 1 && (low.contains("norm") || low.contains("ln")) && sh[0] == n_embd {
+                if low.ends_with("bias") || low.ends_with(".b") {
+                    norm_b = Some(data);
+                } else {
+                    norm_w = Some(data);
+                }
+                continue;
+            }
+            if sh.len() == 2 {
+                mats.push((name, sh[0], sh[1], data));
+            } else if sh.len() == 1 {
+                if low.ends_with("bias") || low.ends_with(".b") {
+                    let prefix = name.rsplit_once('.').map(|(p, _)| p.to_string()).unwrap_or_default();
+                    biases.insert(prefix, data);
+                } else if sh[0] == n_embd {
+                    vec1d_cand = Some((name, data));
+                }
+            }
+        }
+
+        let lookup_bias = |w_name: &str, out_dim: usize| -> Option<Vec<f32>> {
+            let prefix = w_name.rsplit_once('.').map(|(p, _)| p.to_string()).unwrap_or_default();
+            biases.get(&prefix).filter(|b| b.len() == out_dim).cloned()
+        };
+
+        let (fc1_w, fc1_b, fc1_out, fc1_in, fc2_w, fc2_b, fc2_out) = if let Some(first_idx) = mats.iter().position(|m| m.2 == n_embd) {
+            let (ref n1, o1, i1, ref w1) = mats[first_idx];
+            let b1 = lookup_bias(n1, o1);
+            let second = mats
+                .iter()
+                .enumerate()
+                .find(|(idx, m)| *idx != first_idx && m.2 == o1)
+                .map(|(_, m)| m);
+            if let Some((n2, o2, _, w2)) = second {
+                let b2 = lookup_bias(n2, *o2);
+                (w1.clone(), b1, o1, i1, Some(w2.clone()), b2, *o2)
+            } else {
+                (w1.clone(), b1, o1, i1, None, None, 0)
+            }
+        } else if let Some(first_idx) = mats.iter().position(|m| m.1 == n_embd) {
+            let (ref n1, rows, cols, ref w1) = mats[first_idx];
+            let mut wt = vec![0.0f32; cols * rows];
+            for r in 0..rows {
+                for c in 0..cols {
+                    wt[c * rows + r] = w1[r * cols + c];
+                }
+            }
+            let b1 = lookup_bias(n1, cols);
+            (wt, b1, cols, rows, None, None, 0)
+        } else if let Some((n1, v)) = vec1d_cand {
+            let b1 = lookup_bias(&n1, 1);
+            (v, b1, 1, n_embd, None, None, 0)
+        } else {
+            return Ok(None);
+        };
+
+        let d_norm_w = norm_w.as_ref().and_then(|v| upload_f32(v).ok());
+        let d_norm_b = match (&norm_w, &norm_b) {
+            (Some(_), Some(b)) => upload_f32(b).ok(),
+            (Some(_), None) => upload_f32(&vec![0.0f32; n_embd]).ok(),
+            _ => None,
+        };
+        let fc1_gpu = gpu_linear_f32_exact(&fc1_w, fc1_b.as_deref(), fc1_out, fc1_in);
+        let fc2_gpu = fc2_w
+            .as_ref()
+            .and_then(|w2| gpu_linear_f32_exact(w2, fc2_b.as_deref(), fc2_out, fc1_out));
+
+        Ok(Some(Self {
+            norm_w,
+            norm_b,
+            d_norm_w,
+            d_norm_b,
+            fc1_w,
+            fc1_b,
+            fc1_out,
+            fc1_in,
+            fc1_gpu,
+            fc2_w,
+            fc2_b,
+            fc2_out,
+            fc2_gpu,
+            temperature,
+        }))
+    }
+
+    fn forward_batch(&self, stream: HipStream, hidden_flat: &[f32], b: usize) -> Vec<f32> {
+        let dim = self.fc1_in;
+        let out_d = self.out_dim();
+        if b == 0 || dim == 0 || out_d == 0 {
+            return Vec::new();
+        }
+        if let Some(ref fc1_gpu) = self.fc1_gpu {
+            let gpu_res = (|| -> Option<Vec<f32>> {
+                let mut d_in = dev_alloc(b * dim * 4).ok()?;
+                let raw_in = unsafe { std::slice::from_raw_parts(hidden_flat.as_ptr() as *const u8, b * dim * 4) };
+                dev_copy_from(&mut d_in, raw_in, Some(stream)).ok()?;
+                let d_norm = dev_alloc(b * dim * 4).ok()?;
+                let in_ptr = if let (Some(ref nw), Some(ref nb)) = (&self.d_norm_w, &self.d_norm_b) {
+                    unsafe {
+                        ops::rad_layernorm_f32(
+                            stream,
+                            d_in.ptr as *const f32,
+                            nw.ptr as *const f32,
+                            nb.ptr as *const f32,
+                            d_norm.ptr as *mut f32,
+                            dim as i32,
+                            b as i32,
+                            1e-5,
+                        );
+                    }
+                    d_norm.ptr as *const f32
+                } else {
+                    d_in.ptr as *const f32
+                };
+                let d_xq = dev_alloc(b * ((dim.max(self.fc1_out).div_ceil(32)) * 34).max(64)).ok()?;
+                let d_h1 = dev_alloc(b * self.fc1_out * 4).ok()?;
+                fc1_gpu.matmul(stream, in_ptr, d_xq.ptr, d_h1.ptr as *mut f32, b).ok()?;
+                if let Some(ref fc2_gpu) = self.fc2_gpu {
+                    unsafe {
+                        ops::rad_gelu_f32(stream, d_h1.ptr as *mut f32, b * self.fc1_out);
+                    }
+                    let d_h2 = dev_alloc(b * self.fc2_out * 4).ok()?;
+                    fc2_gpu
+                        .matmul(stream, d_h1.ptr as *const f32, d_xq.ptr, d_h2.ptr as *mut f32, b)
+                        .ok()?;
+                    unsafe {
+                        rad_hip::hipStreamSynchronize(stream);
+                    }
+                    let mut out = vec![0.0f32; b * self.fc2_out];
+                    let raw_out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
+                    dev_copy_to_host(&d_h2, raw_out).ok()?;
+                    return Some(out);
+                }
+                unsafe {
+                    rad_hip::hipStreamSynchronize(stream);
+                }
+                let mut out = vec![0.0f32; b * self.fc1_out];
+                let raw_out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
+                dev_copy_to_host(&d_h1, raw_out).ok()?;
+                Some(out)
+            })();
+            if let Some(v) = gpu_res {
+                return v;
+            }
+        }
+
+        let mut out = vec![0.0f32; b * out_d];
+        let zeros = vec![0.0f32; dim];
+        for bi in 0..b {
+            let x_raw = &hidden_flat[bi * dim..(bi + 1) * dim];
+            let x_norm;
+            let x: &[f32] = if let Some(ref nw) = self.norm_w {
+                let nb = self.norm_b.as_deref().unwrap_or(&zeros);
+                x_norm = layer_norm_bias(x_raw, nw, nb, 1e-5);
+                &x_norm
+            } else {
+                x_raw
+            };
+            let mut h1 = vec![0.0f32; self.fc1_out];
+            for r in 0..self.fc1_out {
+                let mut acc = self.fc1_b.as_ref().and_then(|v| v.get(r).copied()).unwrap_or(0.0);
+                let row = r * dim;
+                for c in 0..dim {
+                    acc += self.fc1_w[row + c] * x[c];
+                }
+                h1[r] = acc;
+            }
+            if let Some(ref w2) = self.fc2_w {
+                for v in &mut h1 {
+                    *v = gelu(*v);
+                }
+                for r in 0..self.fc2_out {
+                    let mut acc = self.fc2_b.as_ref().and_then(|v| v.get(r).copied()).unwrap_or(0.0);
+                    let row = r * self.fc1_out;
+                    for c in 0..self.fc1_out {
+                        acc += w2[row + c] * h1[c];
+                    }
+                    out[bi * out_d + r] = acc;
+                }
+            } else {
+                out[bi * out_d..(bi + 1) * out_d].copy_from_slice(&h1);
+            }
+        }
+        out
+    }
+}
+
+fn is_valid_llm_dir(p: &Path) -> bool {
+    if p.is_file() {
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        return ext == "gguf" || ext == "rad";
+    }
+    if !p.is_dir() {
+        return false;
+    }
+    if !p.join("config.json").is_file() {
+        return false;
+    }
+    if p.join("model.safetensors").is_file() || p.join("model.safetensors.index.json").is_file() {
+        return true;
+    }
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for ent in rd.flatten() {
+            let ext = ent.path().extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            if ext == "safetensors" || ext == "gguf" || ext == "rad" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_kev4b_base_model(adapter_dir: &Path) -> Result<PathBuf, String> {
+    for key in ["RAD_KEV4B_BASE_MODEL", "KEV4B_BASE_MODEL"] {
+        if let Ok(v) = std::env::var(key) {
+            let p = PathBuf::from(v.trim());
+            if is_valid_llm_dir(&p) {
+                return Ok(p);
+            }
+        }
+    }
+    let mut cfg_base_hint: Option<String> = None;
+    let acfg = adapter_dir.join("adapter_config.json");
+    if let Ok(raw) = std::fs::read_to_string(&acfg) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(s) = v["base_model_name_or_path"].as_str() {
+                let p = PathBuf::from(s);
+                if is_valid_llm_dir(&p) {
+                    return Ok(p);
+                }
+                cfg_base_hint = Some(s.to_string());
+            }
+        }
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = adapter_dir.parent() {
+        roots.push(parent.to_path_buf());
+    }
+    roots.push(crate::models_hub::models_cache_root());
+    if let Ok(d) = std::env::var("RAD_MODELS_DIR") {
+        let p = PathBuf::from(d);
+        if p.is_dir() {
+            roots.push(p);
+        }
+    }
+    if let Ok(h) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let m = PathBuf::from(h).join("models");
+        if m.is_dir() {
+            roots.push(m);
+        }
+    }
+
+    let hint_slug = cfg_base_hint
+        .as_deref()
+        .and_then(|s| s.rsplit('/').next())
+        .unwrap_or("qwen3.5-4b-base")
+        .to_ascii_lowercase();
+
+    let mut best: Option<(i32, PathBuf)> = None;
+    for root in roots {
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p == adapter_dir || !is_valid_llm_dir(&p) {
+                continue;
+            }
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            let norm = name.replace('_', "-");
+            let score = if norm == hint_slug {
+                100
+            } else if norm.contains("qwen3.5-4b-base") || norm.contains("qwen35-4b-base") {
+                90
+            } else if norm.contains("qwen3.5-4b") || norm.contains("qwen35-4b") {
+                75
+            } else if !hint_slug.is_empty() && norm.contains(&hint_slug) {
+                70
+            } else {
+                0
+            };
+            if score > 0 {
+                if best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
+                    best = Some((score, p));
+                }
+            }
+        }
+    }
+    if let Some((_, p)) = best {
+        return Ok(p);
+    }
+    Err(format!(
+        "Kev-4B base model '{}' not found locally; set RAD_KEV4B_BASE_MODEL or place Qwen3.5-4B-Base next to {}",
+        cfg_base_hint.as_deref().unwrap_or("Qwen/Qwen3.5-4B-Base"),
+        adapter_dir.display()
+    ))
+}
+
+struct Kev4BEngine {
+    stream: HipStream,
+    llm: std::sync::Mutex<StandardLlm>,
+    tokenizer: Tokenizer,
+    embed_idx: Option<SafetensorsEmbedIndex>,
+    head: Option<Kev4BHead>,
+    n_embd: usize,
+    max_ctx: usize,
+}
+
+impl Kev4BEngine {
+    fn load(adapter_dir: &Path, stream: HipStream) -> Result<Self, String> {
+        let base_dir = resolve_kev4b_base_model(adapter_dir)?;
+        let tok_cands = [
+            adapter_dir.join("tokenizer.json"),
+            base_dir.join("tokenizer.json"),
+        ];
+        let tok_path = tok_cands
+            .iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| format!("tokenizer.json not found in {} or {}", adapter_dir.display(), base_dir.display()))?;
+        let tokenizer = Tokenizer::from_file(tok_path).map_err(|e| format!("load kev-4b tokenizer: {e}"))?;
+        let max_ctx = 4096usize;
+        let llm = StandardLlm::load_with_lora(&base_dir, max_ctx, true, Some(adapter_dir))
+            .map_err(|e| format!("load kev-4b base+lora ({}): {e}", base_dir.display()))?;
+        let n_embd = llm.cfg.n_embd;
+        let embed_idx = SafetensorsEmbedIndex::open(&base_dir);
+        let head = Kev4BHead::load(adapter_dir, n_embd)?;
+        eprintln!(
+            "rad-decision Kev-4B loaded: base={}, n_embd={}, head={}, embed_idx={}",
+            base_dir.display(),
+            n_embd,
+            head.as_ref().map(|h| h.out_dim()).unwrap_or(0),
+            embed_idx.is_some()
+        );
+        Ok(Self {
+            stream,
+            llm: std::sync::Mutex::new(llm),
+            tokenizer,
+            embed_idx,
+            head,
+            n_embd,
+            max_ctx,
+        })
+    }
+
+    fn encode_ids(&self, text: &str, max_len: usize) -> Vec<i32> {
+        let mut ids: Vec<i32> = self
+            .tokenizer
+            .encode(text, false)
+            .map(|e| e.get_ids().iter().map(|&id| id as i32).collect())
+            .unwrap_or_default();
+        if ids.len() > max_len {
+            ids.truncate(max_len);
+        }
+        ids
+    }
+
+    fn hidden_for_ids(&self, llm: &mut StandardLlm, ids: &[i32]) -> Result<Option<Vec<f32>>, String> {
+        let Some(ref eidx) = self.embed_idx else {
+            return Ok(None);
+        };
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let last_tok = *ids.last().unwrap();
+        let Some(emb) = eidx.read_row(last_tok.max(0) as usize) else {
+            return Ok(None);
+        };
+        if ids.len() > 1 {
+            llm.prefill(&ids[..ids.len() - 1]).map_err(|e| format!("kev-4b prefill: {e}"))?;
+        }
+        let h = llm.step_hidden_in(&emb).map_err(|e| format!("kev-4b step_hidden_in: {e}"))?;
+        Ok(Some(h))
+    }
+
+    fn encode_embedding(&self, text: &str) -> Result<(Vec<f32>, usize), String> {
+        let mut ids = self.encode_ids(text, self.max_ctx.saturating_sub(4));
+        if ids.is_empty() {
+            ids.push(0);
+        }
+        let n_toks = ids.len();
+        let mut llm = self.llm.lock().map_err(|_| "kev-4b llm mutex poisoned".to_string())?;
+        llm.reset();
+        let Some(mut h) = self.hidden_for_ids(&mut llm, &ids)? else {
+            return Err("Kev-4B embedding extraction requires a safetensors base model with embed_tokens".to_string());
+        };
+        l2_normalize(&mut h);
+        Ok((h, n_toks))
+    }
+
+    fn score_question(&self, state_text: &str, q: &ParsedQuestion) -> Result<(Vec<f32>, usize), String> {
+        let k_m = q.options.len();
+        if k_m == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        let mut llm = self.llm.lock().map_err(|_| "kev-4b llm mutex poisoned".to_string())?;
+        llm.reset();
+        let budget = self.max_ctx.saturating_sub(32);
+
+        if let Some(ref head) = self.head {
+            if self.embed_idx.is_some() {
+                if head.out_dim() == 1 {
+                    let prefix = if q.instructions.is_empty() {
+                        format!("State:\n{}\n\nOptions:\n", state_text)
+                    } else {
+                        format!("Question: {}\n\nState:\n{}\n\nOptions:\n", q.instructions, state_text)
+                    };
+                    let mut total_toks = 0usize;
+                    let prefix_budget = (budget / 2).max(256).min(budget.saturating_sub(k_m * 4));
+                    let p_ids = self.encode_ids(&prefix, prefix_budget);
+                    if !p_ids.is_empty() {
+                        llm.prefill(&p_ids).map_err(|e| format!("kev-4b prefix prefill: {e}"))?;
+                        total_toks += p_ids.len();
+                    }
+                    let mut h_flat = vec![0.0f32; k_m * self.n_embd];
+                    let per_opt_budget = ((budget.saturating_sub(total_toks)) / k_m.max(1)).max(4);
+                    for (mi, (opt_id, crit)) in q.options.iter().enumerate() {
+                        let label = (b'A' + (mi as u8 % 26)) as char;
+                        let opt_txt = if crit.is_empty() {
+                            format!("{label}. {opt_id}\n")
+                        } else {
+                            format!("{label}. {opt_id}: {crit}\n")
+                        };
+                        let mut o_ids = self.encode_ids(&opt_txt, per_opt_budget);
+                        if o_ids.is_empty() {
+                            o_ids.push(0);
+                        }
+                        total_toks += o_ids.len();
+                        if let Some(h) = self.hidden_for_ids(&mut llm, &o_ids)? {
+                            if h.len() == self.n_embd {
+                                h_flat[mi * self.n_embd..(mi + 1) * self.n_embd].copy_from_slice(&h);
+                            }
+                        }
+                    }
+                    let raw = head.forward_batch(self.stream, &h_flat, k_m);
+                    let logits: Vec<f32> = raw.into_iter().map(|v| v / head.temperature).collect();
+                    return Ok((logits, total_toks.max(1)));
+                } else if head.out_dim() >= k_m {
+                    let mut prompt = if q.instructions.is_empty() {
+                        format!("State:\n{}\n\nOptions:\n", state_text)
+                    } else {
+                        format!("Question: {}\n\nState:\n{}\n\nOptions:\n", q.instructions, state_text)
+                    };
+                    for (mi, (opt_id, crit)) in q.options.iter().enumerate() {
+                        let label = (b'A' + (mi as u8 % 26)) as char;
+                        if crit.is_empty() {
+                            prompt.push_str(&format!("{label}. {opt_id}\n"));
+                        } else {
+                            prompt.push_str(&format!("{label}. {opt_id}: {crit}\n"));
+                        }
+                    }
+                    prompt.push_str("Answer:");
+                    let mut ids = self.encode_ids(&prompt, budget);
+                    if ids.is_empty() {
+                        ids.push(0);
+                    }
+                    let n_toks = ids.len();
+                    if let Some(h) = self.hidden_for_ids(&mut llm, &ids)? {
+                        let raw = head.forward_batch(self.stream, &h, 1);
+                        let logits: Vec<f32> = raw.into_iter().take(k_m).map(|v| v / head.temperature).collect();
+                        if logits.len() == k_m {
+                            return Ok((logits, n_toks));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut prompt = if q.instructions.is_empty() {
+            format!("State:\n{}\n\nChoose the best option:\n", state_text)
+        } else {
+            format!("Question: {}\n\nState:\n{}\n\nChoose the best option:\n", q.instructions, state_text)
+        };
+        let mut labels = Vec::with_capacity(k_m);
+        for (mi, (opt_id, crit)) in q.options.iter().enumerate() {
+            let label = ((b'A' + (mi as u8 % 26)) as char).to_string();
+            if crit.is_empty() {
+                prompt.push_str(&format!("{label}. {opt_id}\n"));
+            } else {
+                prompt.push_str(&format!("{label}. {opt_id}: {crit}\n"));
+            }
+            labels.push(label);
+        }
+        prompt.push_str("Answer: ");
+        let mut ids = self.encode_ids(&prompt, budget);
+        if ids.is_empty() {
+            ids.push(0);
+        }
+        let n_toks = ids.len();
+        llm.prefill(&ids).map_err(|e| format!("kev-4b prefill: {e}"))?;
+        let vocab_logits = llm.copy_logits().map_err(|e| format!("kev-4b copy_logits: {e}"))?;
+        let temp = self.head.as_ref().map(|h| h.temperature).unwrap_or(1.0);
+        let mut out_logits = Vec::with_capacity(k_m);
+        for (mi, (opt_id, _)) in q.options.iter().enumerate() {
+            let mut best = f32::NEG_INFINITY;
+            for cand in [
+                labels[mi].as_str(),
+                &format!(" {}", labels[mi]),
+                opt_id.as_str(),
+                &format!(" {opt_id}"),
+            ] {
+                if let Ok(enc) = self.tokenizer.encode(cand, false) {
+                    if let Some(&tid) = enc.get_ids().first() {
+                        if let Some(&lv) = vocab_logits.get(tid as usize) {
+                            if lv > best {
+                                best = lv;
+                            }
+                        }
+                    }
+                }
+            }
+            out_logits.push(if best.is_finite() { best / temp } else { 0.0 });
+        }
+        Ok((out_logits, n_toks))
     }
 }
 
@@ -1355,6 +2698,7 @@ enum LoadedDecisionBackend {
     Needle3(Needle3Engine),
     Mirage(MirageEngine),
     Clef2(Clef2HeadEngine),
+    Kev4B(Kev4BEngine),
 }
 
 pub(crate) struct DecisionEngineHandle {
@@ -1374,15 +2718,10 @@ impl DecisionEngineHandle {
         let stream = shared_decision_stream();
         let backend = match arch {
             DecisionArch::Laya => LoadedDecisionBackend::Laya(LayaEngine::load(&path, stream)?),
-            DecisionArch::Needle3 => LoadedDecisionBackend::Needle3(Needle3Engine::load(&path)?),
-            DecisionArch::Mirage => LoadedDecisionBackend::Mirage(MirageEngine::load(&path)?),
-            DecisionArch::Clef2 => LoadedDecisionBackend::Clef2(Clef2HeadEngine::load(&path)?),
-            DecisionArch::Kev4B => {
-                return Err(format!(
-                    "Kev-4B at {} is a LoRA adapter requiring Qwen/Qwen3.5-4B-Base + head.pt; use Laya or active Qwen4 LLM for local Jev/SystemOne scoring",
-                    path.display()
-                ));
-            }
+            DecisionArch::Needle3 => LoadedDecisionBackend::Needle3(Needle3Engine::load(&path, stream)?),
+            DecisionArch::Mirage => LoadedDecisionBackend::Mirage(MirageEngine::load(&path, stream)?),
+            DecisionArch::Clef2 => LoadedDecisionBackend::Clef2(Clef2HeadEngine::load(&path, stream)?),
+            DecisionArch::Kev4B => LoadedDecisionBackend::Kev4B(Kev4BEngine::load(&path, stream)?),
         };
         let model_id = path
             .file_name()
@@ -1406,6 +2745,10 @@ impl DecisionEngineHandle {
             LoadedDecisionBackend::Clef2(eng) => {
                 let (mut v, nt) = eng.project_text(text);
                 l2_normalize(&mut v);
+                Ok((v, None, nt))
+            }
+            LoadedDecisionBackend::Kev4B(eng) => {
+                let (v, nt) = eng.encode_embedding(text)?;
                 Ok((v, None, nt))
             }
             LoadedDecisionBackend::Laya(_) => {
@@ -1438,39 +2781,71 @@ impl DecisionEngineHandle {
                 act_prob = ap;
                 n_tokens = nt;
             }
+            LoadedDecisionBackend::Kev4B(eng) => {
+                let (logits, nt) = eng.score_question(state_text, q)?;
+                raw_logits = logits;
+                n_tokens = nt;
+            }
             LoadedDecisionBackend::Needle3(eng) => {
-                let (mut q_emb, conf, nt) = eng.encode(&query);
+                let opt_txts: Vec<String> = q
+                    .options
+                    .iter()
+                    .map(|(opt_id, crit)| if crit.is_empty() { opt_id.clone() } else { format!("{opt_id}: {crit}") })
+                    .collect();
+                let mut batch_refs: Vec<&str> = Vec::with_capacity(1 + opt_txts.len());
+                batch_refs.push(&query);
+                for ot in &opt_txts {
+                    batch_refs.push(ot.as_str());
+                }
+                let mut embs = eng.encode_batch(&batch_refs);
+                let (mut q_emb, conf, nt) = embs.remove(0);
                 n_tokens = nt;
                 l2_normalize(&mut q_emb);
                 extra_conf = Some(conf);
-                for (opt_id, crit) in &q.options {
-                    let opt_txt = if crit.is_empty() { opt_id.clone() } else { format!("{opt_id}: {crit}") };
-                    let (mut o_emb, _, _) = eng.encode(&opt_txt);
+                for ((mut o_emb, _, _), opt_txt) in embs.into_iter().zip(opt_txts.iter()) {
                     l2_normalize(&mut o_emb);
                     let cos = dot_f32(&q_emb, &o_emb);
-                    let lex = lexical_overlap_score(&query, &opt_txt);
+                    let lex = lexical_overlap_score(&query, opt_txt);
                     raw_logits.push(cos * 10.0 + lex * 4.5);
                 }
             }
             LoadedDecisionBackend::Mirage(eng) => {
-                let (q_emb, nt) = eng.encode(&query, image_b64);
+                let opt_txts: Vec<String> = q
+                    .options
+                    .iter()
+                    .map(|(opt_id, crit)| if crit.is_empty() { opt_id.clone() } else { format!("{opt_id}: {crit}") })
+                    .collect();
+                let mut batch_items: Vec<(&str, Option<&str>)> = Vec::with_capacity(1 + opt_txts.len());
+                batch_items.push((&query, image_b64));
+                for ot in &opt_txts {
+                    batch_items.push((ot.as_str(), None));
+                }
+                let mut embs = eng.encode_batch(&batch_items);
+                let (q_emb, nt) = embs.remove(0);
                 n_tokens = nt;
-                for (opt_id, crit) in &q.options {
-                    let opt_txt = if crit.is_empty() { opt_id.clone() } else { format!("{opt_id}: {crit}") };
-                    let (o_emb, _) = eng.encode(&opt_txt, None);
+                for ((o_emb, _), opt_txt) in embs.into_iter().zip(opt_txts.iter()) {
                     let cos = dot_f32(&q_emb, &o_emb);
-                    let lex = lexical_overlap_score(&query, &opt_txt);
+                    let lex = lexical_overlap_score(&query, opt_txt);
                     raw_logits.push(cos * 11.0 + lex * 4.0);
                 }
             }
             LoadedDecisionBackend::Clef2(eng) => {
-                let (q_emb, nt) = eng.project_text(&query);
+                let opt_txts: Vec<String> = q
+                    .options
+                    .iter()
+                    .map(|(opt_id, crit)| if crit.is_empty() { opt_id.clone() } else { format!("{opt_id}: {crit}") })
+                    .collect();
+                let mut batch_refs: Vec<&str> = Vec::with_capacity(1 + opt_txts.len());
+                batch_refs.push(&query);
+                for ot in &opt_txts {
+                    batch_refs.push(ot.as_str());
+                }
+                let mut embs = eng.project_texts_batch(&batch_refs);
+                let (q_emb, nt) = embs.remove(0);
                 n_tokens = nt;
-                for (opt_id, crit) in &q.options {
-                    let opt_txt = if crit.is_empty() { opt_id.clone() } else { format!("{opt_id}: {crit}") };
-                    let (o_emb, _) = eng.project_text(&opt_txt);
+                for ((o_emb, _), opt_txt) in embs.into_iter().zip(opt_txts.iter()) {
                     let cos = dot_f32(&q_emb, &o_emb);
-                    let lex = lexical_overlap_score(&query, &opt_txt);
+                    let lex = lexical_overlap_score(&query, opt_txt);
                     raw_logits.push(cos * eng.logit_scale + lex * 4.0);
                 }
             }

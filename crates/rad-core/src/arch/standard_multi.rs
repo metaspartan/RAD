@@ -166,14 +166,14 @@ impl StandardLlm {
     }
 
     pub fn enable_multi(&mut self, want_seqs: usize) -> Result<usize> {
-        if self.tt_qwen4.is_some() {
+        if self.tt_qwen4.is_some() || self.tt_muse().is_some() {
             if want_seqs <= 1 {
                 return Ok(1);
             }
             if let Some(ref m) = self.multi {
                 return Ok(m.max_seqs);
             }
-            let cap = want_seqs.min(8);
+            let cap = want_seqs.min(if self.tt_muse().is_some() { 16 } else { 8 });
             let mut extra = Vec::with_capacity(cap - 1);
             for _ in 1..cap {
                 extra.push(StdSeqSlot {
@@ -369,6 +369,17 @@ impl StandardLlm {
     }
 
     pub fn reset_seq(&mut self, seq: usize) {
+        if let Some(tt) = self.tt_muse() {
+            let _ = tt.reset_seq(seq);
+            if seq == 0 {
+                self.pos = 0;
+            } else if let Some(ref mut m) = self.multi {
+                if let Some(slot) = m.extra.get_mut(seq - 1) {
+                    slot.pos = 0;
+                }
+            }
+            return;
+        }
         if let Some(tt) = self.tt_qwen4.clone() {
             let _ = tt.reset_seq(seq);
             self.tt_reset_ple_prev(seq);
@@ -394,6 +405,21 @@ impl StandardLlm {
     }
 
     pub fn prefill_seq(&mut self, seq: usize, tokens: &[i32]) -> Result<i32> {
+        if let Some(tt) = self.tt_muse() {
+            if tokens.is_empty() {
+                anyhow::bail!("empty prompt");
+            }
+            let _ = tt.reset_seq(seq);
+            let tok = tt.prefill(seq, tokens, 0).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if seq == 0 {
+                self.pos = tokens.len();
+            } else if let Some(ref mut m) = self.multi {
+                if let Some(slot) = m.extra.get_mut(seq - 1) {
+                    slot.pos = tokens.len();
+                }
+            }
+            return Ok(tok);
+        }
         if let Some(tt) = self.tt_qwen4.clone() {
             if tokens.is_empty() {
                 anyhow::bail!("empty prompt");
@@ -555,6 +581,26 @@ impl StandardLlm {
     where
         F: FnMut(&mut Self, i32) -> i32,
     {
+        if let Some(tt) = self.tt_muse() {
+            let total = tokens.len();
+            if tokens.is_empty() || start_pos >= total {
+                anyhow::bail!("invalid prefill range start_pos={start_pos} total={total}");
+            }
+            if start_pos == 0 {
+                let _ = tt.reset_seq(seq);
+                ds.reset_ring_seq(seq);
+            }
+            let slice = &tokens[start_pos..];
+            let tok = tt.prefill(seq, slice, start_pos).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if seq == 0 {
+                self.pos = total;
+            } else if let Some(ref mut m) = self.multi {
+                if let Some(slot) = m.extra.get_mut(seq - 1) {
+                    slot.pos = total;
+                }
+            }
+            return Ok((on_first(self, tok), None));
+        }
         if let Some(tt) = self.tt_qwen4.clone() {
             let total = tokens.len();
             if tokens.is_empty() || start_pos >= total {
@@ -771,8 +817,8 @@ impl StandardLlm {
     }
 
     pub fn restore_prefix_seq(&mut self, seq: usize, snap: &crate::StdPrefixSnap) -> Result<()> {
-        if self.tt_qwen4.is_some() {
-            anyhow::bail!("prefix snapshot unsupported on tt_qwen4");
+        if self.tt_qwen4.is_some() || self.tt_muse().is_some() {
+            anyhow::bail!("prefix snapshot unsupported on native tt engine");
         }
         if seq == 0 {
             return self.restore_prefix_snapshot(snap);
@@ -786,6 +832,21 @@ impl StandardLlm {
     pub fn prefill_seq_chunk(&mut self, seq: usize, chunk_toks: &[i32], start_pos: usize, is_last: bool) -> Result<Option<i32>> {
         if chunk_toks.is_empty() {
             anyhow::bail!("empty prefill chunk");
+        }
+        if let Some(tt) = self.tt_muse() {
+            if start_pos == 0 {
+                let _ = tt.reset_seq(seq);
+            }
+            let tok = tt.prefill(seq, chunk_toks, start_pos).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let new_pos = start_pos + chunk_toks.len();
+            if seq == 0 {
+                self.pos = new_pos;
+            } else if let Some(ref mut m) = self.multi {
+                if let Some(slot) = m.extra.get_mut(seq - 1) {
+                    slot.pos = new_pos;
+                }
+            }
+            return Ok(if is_last { Some(tok) } else { None });
         }
         if let Some(tt) = self.tt_qwen4.clone() {
             if start_pos == 0 {
@@ -848,6 +909,18 @@ impl StandardLlm {
     }
 
     pub fn step_seq(&mut self, seq: usize, tok: i32) -> Result<i32> {
+        if let Some(tt) = self.tt_muse() {
+            let pos = self.seq_pos(seq);
+            let next = tt.step_decode(seq, tok, pos).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if seq == 0 {
+                self.pos = pos + 1;
+            } else if let Some(ref mut m) = self.multi {
+                if let Some(slot) = m.extra.get_mut(seq - 1) {
+                    slot.pos = pos + 1;
+                }
+            }
+            return Ok(next);
+        }
         if let Some(tt) = self.tt_qwen4.clone() {
             let pos = self.seq_pos(seq);
             let ple_emb = self.tt_gather_ple_seq(seq, &[tok]);
@@ -904,8 +977,8 @@ impl StandardLlm {
         &mut self,
         items: &[(usize, f32, i32, f32, f32, u64)],
     ) -> Result<Vec<i32>> {
-        if self.tt_qwen4.is_some() {
-            anyhow::bail!("sample_multi_logits_gpu_batch unsupported on tt_qwen4");
+        if self.tt_qwen4.is_some() || self.tt_muse().is_some() {
+            anyhow::bail!("sample_multi_logits_gpu_batch unsupported on native tt engine");
         }
         if items.is_empty() {
             return Ok(Vec::new());
@@ -1026,8 +1099,8 @@ impl StandardLlm {
     }
 
     pub fn copy_logits_multi(&mut self, idx: usize) -> Result<Vec<f32>> {
-        if self.tt_qwen4.is_some() {
-            anyhow::bail!("copy_logits_multi unsupported on tt_qwen4");
+        if self.tt_qwen4.is_some() || self.tt_muse().is_some() {
+            anyhow::bail!("copy_logits_multi unsupported on native tt engine");
         }
         self.materialize_logits_multi_if_screened()?;
         let m = self.multi.as_ref().ok_or_else(|| anyhow::anyhow!("multi not enabled"))?;
@@ -1095,6 +1168,34 @@ impl StandardLlm {
         if b == 0 || b != toks.len() {
             anyhow::bail!("invalid step_multi batch {b}");
         }
+        if let Some(tt) = self.tt_muse() {
+            if b == 1 {
+                return Ok(vec![self.step_seq(seqs[0], toks[0])?]);
+            }
+            let max_s = self.multi.as_ref().map(|m| m.max_seqs).unwrap_or(1);
+            for &sq in seqs {
+                if sq >= max_s {
+                    anyhow::bail!("seq {sq} >= max_seqs {max_s}");
+                }
+            }
+            let mut seq_ids_i32 = Vec::with_capacity(b);
+            let mut poss_i32 = Vec::with_capacity(b);
+            for &sq in seqs {
+                seq_ids_i32.push(sq as i32);
+                poss_i32.push(self.seq_pos(sq) as i32);
+            }
+            let out_toks = tt
+                .step_decode_batch(&seq_ids_i32, toks, &poss_i32)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            for &sq in seqs {
+                if sq == 0 {
+                    self.pos += 1;
+                } else if let Some(ref mut m) = self.multi {
+                    m.extra[sq - 1].pos += 1;
+                }
+            }
+            return Ok(out_toks);
+        }
         if let Some(tt) = self.tt_qwen4.clone() {
             if b == 1 {
                 return Ok(vec![self.step_seq(seqs[0], toks[0])?]);
@@ -1107,13 +1208,21 @@ impl StandardLlm {
             }
             let mut seq_ids_i32 = Vec::with_capacity(b);
             let mut poss_i32 = Vec::with_capacity(b);
-            let mut ple_batch = Vec::new();
-            for (&sq, &tk) in seqs.iter().zip(toks.iter()) {
+            let ple_dim = self.tt_ple_dim();
+            let mut ple_batch = if ple_dim > 0 {
+                let mut v = Vec::<u16>::with_capacity(b * ple_dim);
+                unsafe {
+                    v.set_len(b * ple_dim);
+                }
+                v
+            } else {
+                Vec::new()
+            };
+            for (u, (&sq, &tk)) in seqs.iter().zip(toks.iter()).enumerate() {
                 seq_ids_i32.push(sq as i32);
                 poss_i32.push(self.seq_pos(sq) as i32);
-                let row_ple = self.tt_gather_ple_seq(sq, &[tk]);
-                if !row_ple.is_empty() {
-                    ple_batch.extend_from_slice(&row_ple);
+                if ple_dim > 0 {
+                    self.tt_gather_ple_seq_into(sq, &[tk], &mut ple_batch[u * ple_dim..(u + 1) * ple_dim]);
                 }
             }
             let out_toks = tt
@@ -1396,6 +1505,7 @@ impl StandardLlm {
         let mut has_pending_res = false;
         let mut pending_post_ffn: *const f32 = std::ptr::null();
         let mut hc_next_norm_done = false;
+        let mut hc_next_pre_attn_done = false;
         let q_stride = self.cfg.n_head * self.cfg.head_dim;
         let kv_stride = self.cfg.n_head_kv * self.cfg.head_dim;
 
@@ -1462,7 +1572,10 @@ impl StandardLlm {
                 }
                 let mut hc_attn_q8_ready = false;
                 if let Some(ref hc) = self.hc {
-                    if hc_next_norm_done {
+                    if hc_next_pre_attn_done {
+                        hc_attn_q8_ready = true;
+                        hc_next_pre_attn_done = false;
+                    } else if hc_next_norm_done {
                         hc_attn_q8_ready = hc.pre_sublayer_from_normed(s, li, false, &self.norm_buf, self.xq_buf.ptr, b, attn_needs_q8 && !attn_rot_in)?;
                         hc_next_norm_done = false;
                     } else {
@@ -2699,13 +2812,52 @@ impl StandardLlm {
                 StdFfn::MoeStacked(moe) => {
                     let sc = self.stacked_moe_scratch.as_ref().ok_or_else(|| anyhow::anyhow!("missing stacked moe scratch"))?;
                     let dst_routed = if moe.shared.is_some() { &self.moe_accum } else { &self.proj_out };
-                    q4hc::run_stacked_moe_routed(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_routed, b, act_i, ffn_q8_ready)?;
+                    let defer_moe_red = b >= 2
+                        && b <= 128
+                        && moe.w_gate_s2.is_none()
+                        && moe.exl3_i8_bits.is_none()
+                        && moe.gguf_iq_types.is_none()
+                        && moe.ssd_stream.is_none()
+                        && moe.tt_moe_handle.is_none()
+                        && moe.shared.is_some()
+                        && moe.shared_gate.is_some()
+                        && self.tp_world <= 1
+                        && self.layers[li].post_ffn_norm.is_none()
+                        && (self.cfg.n_embd & 3) == 0
+                        && self.hc.as_ref().map_or(false, |h| h.hc_mult <= 4 && h.layers[li].ffn.fused_inject);
+                    if defer_moe_red {
+                        unsafe { ops_ext::rad_llm_moe_defer_reduce(self.moe_accum.ptr as *const f32, 1); }
+                    }
+                    let sh_done = if b <= 128 && moe.shared.is_some() {
+                        q4hc::run_stacked_moe_routed_with_shared(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_routed, &self.act_buf, &self.proj_out, b, act_i, ffn_q8_ready, None)?
+                    } else {
+                        q4hc::run_stacked_moe_routed(s, moe, sc, &self.cfg, &self.norm_buf, &self.xq_buf, &self.router_logits, dst_routed, b, act_i, ffn_q8_ready)?;
+                        false
+                    };
+                    if defer_moe_red {
+                        unsafe { ops_ext::rad_llm_moe_defer_reduce(std::ptr::null(), 0); }
+                    }
                     if let Some(ref sh) = moe.shared {
-                        Self::run_dense_mlp_on(s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i)?;
+                        if !sh_done {
+                            Self::run_dense_mlp_on(s, sh, self.hadamard.as_ref(), self.xq_buf.ptr, self.norm_buf.ptr as *const f32, self.rot_buf.ptr as *mut f32, self.gate_buf.ptr as *mut f32, self.up_buf.ptr as *mut f32, self.act_buf.ptr as *mut f32, self.xq_buf.ptr, self.proj_out.ptr as *mut f32, b, act_i)?;
+                        }
                         if let (Some(ref sg), Some(ref hc)) = (&moe.shared_gate, &self.hc) {
-                            if self.tp_world <= 1 {
+                            if self.tp_world <= 1 && self.layers[li].post_ffn_norm.is_none() {
                                 let can_fuse_next = li + 1 < self.layers.len() && self.ple.as_ref().map_or(true, |p| p.layer_slot_idx(global_li + 1).is_none());
-                                if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) {
+                                let next_attn_needs_q8 = if li + 1 < self.layers.len() {
+                                    match &self.layers[li + 1].attn {
+                                        StdAttn::ShortConv(sc) => !sc.rot_in && matches!(sc.in_proj.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                                        StdAttn::Gqa(gqa) => !gqa.rot_in && (matches!(gqa.wq.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0) || self.qsa.is_some()),
+                                        StdAttn::Gdn(gdn) => !gdn.rot_in && matches!(gdn.wqkv.fmt, LinearFormat::Q4_0 | LinearFormat::Q8_0),
+                                        StdAttn::Mla(_) => true,
+                                        StdAttn::Dsv41(_) => false,
+                                    }
+                                } else { false };
+                                let ring_ok = can_fuse_next && li + 1 < self.layers.len() && next_attn_needs_q8;
+                                if ring_ok && hc.try_post_ffn_shared_moe_next_pre_attn_ring(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps, true, false) {
+                                    hc_post_ffn_done = true;
+                                    hc_next_pre_attn_done = true;
+                                } else if can_fuse_next && hc.try_post_ffn_shared_moe_next_norm(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, self.xq_buf.ptr, b, self.cfg.rms_eps) {
                                     hc_post_ffn_done = true;
                                     hc_next_norm_done = true;
                                 } else if hc.try_post_ffn_shared_moe(s, li, &self.norm_buf, sg, &self.proj_out, &self.moe_accum, b) {

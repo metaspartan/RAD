@@ -1,8 +1,10 @@
 use crate::config::AudioConfig;
 use crate::wav::resample_linear;
 use anyhow::{anyhow, Result};
+use rad_core::arch::ops_ext;
 use rad_core::arch::standard::StandardLlm;
-use rad_core::weights::{dev_alloc, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
+use rad_core::ops;
+use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32, GpuLinear, LinearFormat, WeightSource};
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
 use std::sync::Mutex;
@@ -135,39 +137,6 @@ fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + (0.79788456 * (x + 0.044715 * x * x * x)).tanh())
 }
 
-fn layer_norm_1d(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
-    let n = x.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let mean = x.iter().map(|&v| v as f64).sum::<f64>() / n as f64;
-    let var = x.iter().map(|&v| { let d = v as f64 - mean; d * d }).sum::<f64>() / n as f64;
-    let inv = (1.0 / (var + eps as f64).sqrt()) as f32;
-    let mut out = vec![0.0f32; n];
-    for i in 0..n {
-        let wv = w.get(i).copied().unwrap_or(1.0);
-        let bv = b.get(i).copied().unwrap_or(0.0);
-        out[i] = ((x[i] as f64 - mean) as f32) * inv * wv + bv;
-    }
-    out
-}
-
-fn apply_rope_1d(vec: &mut [f32], n_heads: usize, hd: usize, pos: usize, base: f32) {
-    let half = hd / 2;
-    for h in 0..n_heads {
-        let off = h * hd;
-        for i in 0..half {
-            let freq = 1.0f32 / base.powf((2 * i) as f32 / hd as f32);
-            let ang = (pos as f32) * freq;
-            let (s, c) = ang.sin_cos();
-            let x0 = vec[off + i];
-            let x1 = vec[off + i + half];
-            vec[off + i] = x0 * c - x1 * s;
-            vec[off + i + half] = x0 * s + x1 * c;
-        }
-    }
-}
-
 struct Conv2dLayer {
     c_out: usize,
     c_in: usize,
@@ -237,14 +206,14 @@ impl Conv2dLayer {
 }
 
 struct FishEncLayer {
-    ln1_w: Vec<f32>,
-    ln1_b: Vec<f32>,
+    ln1_w: DevBuf,
+    ln1_b: DevBuf,
     wq: GpuLinear,
     wk: GpuLinear,
     wv: GpuLinear,
     wo: GpuLinear,
-    ln2_w: Vec<f32>,
-    ln2_b: Vec<f32>,
+    ln2_w: DevBuf,
+    ln2_b: DevBuf,
     fc1: GpuLinear,
     fc2: GpuLinear,
 }
@@ -258,8 +227,8 @@ struct FishAudioEncoder {
     conv3: Option<Conv2dLayer>,
     conv_out: Option<GpuLinear>,
     layers: Vec<FishEncLayer>,
-    ln_post_w: Vec<f32>,
-    ln_post_b: Vec<f32>,
+    ln_post_w: DevBuf,
+    ln_post_b: DevBuf,
     proj1: Option<GpuLinear>,
     proj2: Option<GpuLinear>,
 }
@@ -298,15 +267,24 @@ impl FishAudioEncoder {
                 src.load_linear_gpu(&format!("{p}.fc1.weight"), Some(&format!("{p}.fc1.bias")), LinearFormat::Q8_0),
                 src.load_linear_gpu(&format!("{p}.fc2.weight"), Some(&format!("{p}.fc2.bias")), LinearFormat::Q8_0),
             ) {
-                let ln1_w = src.load_f32(&format!("{p}.self_attn_layer_norm.weight")).unwrap_or_else(|_| vec![1.0; d_model]);
-                let ln1_b = src.load_f32(&format!("{p}.self_attn_layer_norm.bias")).unwrap_or_else(|_| vec![0.0; d_model]);
-                let ln2_w = src.load_f32(&format!("{p}.final_layer_norm.weight")).unwrap_or_else(|_| vec![1.0; d_model]);
-                let ln2_b = src.load_f32(&format!("{p}.final_layer_norm.bias")).unwrap_or_else(|_| vec![0.0; d_model]);
-                layers.push(FishEncLayer { ln1_w, ln1_b, wq, wk, wv, wo, ln2_w, ln2_b, fc1, fc2 });
+                let ln1_w_v = src.load_f32(&format!("{p}.self_attn_layer_norm.weight")).unwrap_or_else(|_| vec![1.0; d_model]);
+                let ln1_b_v = src.load_f32(&format!("{p}.self_attn_layer_norm.bias")).unwrap_or_else(|_| vec![0.0; d_model]);
+                let ln2_w_v = src.load_f32(&format!("{p}.final_layer_norm.weight")).unwrap_or_else(|_| vec![1.0; d_model]);
+                let ln2_b_v = src.load_f32(&format!("{p}.final_layer_norm.bias")).unwrap_or_else(|_| vec![0.0; d_model]);
+                if let (Ok(ln1_w), Ok(ln1_b), Ok(ln2_w), Ok(ln2_b)) = (
+                    upload_f32(&ln1_w_v),
+                    upload_f32(&ln1_b_v),
+                    upload_f32(&ln2_w_v),
+                    upload_f32(&ln2_b_v),
+                ) {
+                    layers.push(FishEncLayer { ln1_w, ln1_b, wq, wk, wv, wo, ln2_w, ln2_b, fc1, fc2 });
+                }
             }
         }
-        let ln_post_w = src.load_f32("audio_encoder.ln_post.weight").unwrap_or_else(|_| vec![1.0; d_model]);
-        let ln_post_b = src.load_f32("audio_encoder.ln_post.bias").unwrap_or_else(|_| vec![0.0; d_model]);
+        let ln_post_w_v = src.load_f32("audio_encoder.ln_post.weight").unwrap_or_else(|_| vec![1.0; d_model]);
+        let ln_post_b_v = src.load_f32("audio_encoder.ln_post.bias").unwrap_or_else(|_| vec![0.0; d_model]);
+        let ln_post_w = upload_f32(&ln_post_w_v).unwrap_or_else(|_| dev_alloc(d_model * 4).unwrap());
+        let ln_post_b = upload_f32(&ln_post_b_v).unwrap_or_else(|_| dev_alloc(d_model * 4).unwrap());
         let proj1 = src
             .first_existing(&["audio_encoder.proj1.weight", "audio_encoder.proj.weight"])
             .and_then(|n| src.load_linear_gpu(n, Some("audio_encoder.proj1.bias"), LinearFormat::Q8_0).ok());
@@ -329,20 +307,12 @@ impl FishAudioEncoder {
         }
     }
 
-    fn encode_audio(&self, s: HipStream, pcm_16k: &[f32], d_xq: &DevBuf) -> Result<Vec<f32>> {
+    fn encode_audio(&self, s: HipStream, pcm_16k: &[f32], _d_xq: &DevBuf) -> Result<Vec<f32>> {
         let (mel, n_frames) = compute_log_mel_128(pcm_16k);
-        let run_lin = |lin: &GpuLinear, x: &[f32]| -> Result<Vec<f32>> {
-            let d_in = rad_core::weights::upload_f32(x)?;
-            let d_o = dev_alloc(lin.n_out * 4)?;
-            lin.matmul(s, d_in.ptr as *const f32, d_xq.ptr, d_o.ptr as *mut f32, 1)?;
-            unsafe { rad_hip::hipStreamSynchronize(s); }
-            let mut out = vec![0.0f32; lin.n_out];
-            let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, lin.n_out * 4) };
-            dev_copy_to_host(&d_o, raw)?;
-            Ok(out)
-        };
-        let mut seq: Vec<Vec<f32>> = if let (Some(c1), Some(c2), Some(c3), Some(co)) = (&self.conv1, &self.conv2, &self.conv3, &self.conv_out) {
-            let mut toks = Vec::new();
+        let d_model = self.d_model;
+        let (d_x, n_tok) = if let (Some(c1), Some(c2), Some(c3), Some(co)) = (&self.conv1, &self.conv2, &self.conv3, &self.conv_out) {
+            let mut flat_chunks: Vec<f32> = Vec::new();
+            let mut total_t3 = 0usize;
             let block_frames = 100usize;
             let mut off = 0usize;
             while off < n_frames {
@@ -358,25 +328,34 @@ impl FishAudioEncoder {
                 let (h3, f3, t3) = c3.forward_s2_p1_gelu(&h2, f2, t2);
                 let c_out = c3.c_out;
                 let hw3 = f3 * t3;
+                let old_len = flat_chunks.len();
+                flat_chunks.resize(old_len + t3 * co.n_in, 0.0);
                 for t in 0..t3 {
-                    let mut flat = vec![0.0f32; co.n_in];
+                    let dst = &mut flat_chunks[old_len + t * co.n_in..old_len + (t + 1) * co.n_in];
                     for c in 0..c_out {
                         for f in 0..f3 {
                             let dst_idx = c * f3 + f;
-                            if dst_idx < flat.len() {
-                                flat[dst_idx] = h3[c * hw3 + f * t3 + t];
+                            if dst_idx < dst.len() {
+                                dst[dst_idx] = h3[c * hw3 + f * t3 + t];
                             }
                         }
                     }
-                    toks.push(run_lin(co, &flat)?);
                 }
+                total_t3 += t3;
                 off += cur_f;
             }
-            toks
+            if total_t3 == 0 {
+                return Ok(Vec::new());
+            }
+            let d_in = upload_f32(&flat_chunks)?;
+            let d_co_xq = dev_alloc(total_t3 * ((co.n_in + 31) / 32).max(1) * 40)?;
+            let d_x = dev_alloc(total_t3 * d_model * 4)?;
+            co.matmul(s, d_in.ptr as *const f32, d_co_xq.ptr, d_x.ptr as *mut f32, total_t3)?;
+            (d_x, total_t3)
         } else {
             let stride = 8usize;
             let n_tok = (n_frames / stride).clamp(1, 64);
-            let mut toks = vec![vec![0.0f32; self.d_model]; n_tok];
+            let mut flat = vec![0.0f32; n_tok * d_model];
             for t in 0..n_tok {
                 let f0 = (t * stride).min(n_frames.saturating_sub(1));
                 let f1 = ((t + 1) * stride).min(n_frames);
@@ -390,106 +369,215 @@ impl FishAudioEncoder {
                 for v in &mut pooled {
                     *v *= inv;
                 }
-                for i in 0..self.d_model {
-                    toks[t][i] = pooled[i % FISH_RT1_MEL_BINS];
+                for i in 0..d_model {
+                    flat[t * d_model + i] = pooled[i % FISH_RT1_MEL_BINS];
                 }
             }
-            toks
+            (upload_f32(&flat)?, n_tok)
         };
-        let n_tok = seq.len();
         if n_tok == 0 {
             return Ok(Vec::new());
         }
-        let d_model = self.d_model;
         let n_heads = self.n_heads;
         let hd = d_model / n_heads;
+        let half_d = hd / 2;
+        let max_ff = self.layers.iter().map(|l| l.fc1.n_out).max().unwrap_or(d_model * 4);
+        let max_k = d_model.max(max_ff).max(self.proj1.as_ref().map(|p| p.n_out).unwrap_or(0));
+        let d_xq = dev_alloc(n_tok * ((max_k + 31) / 32).max(1) * 40)?;
+        let d_norm = dev_alloc(n_tok * d_model * 4)?;
+        let d_q = dev_alloc(n_tok * d_model * 4)?;
+        let d_k = dev_alloc(n_tok * d_model * 4)?;
+        let d_v = dev_alloc(n_tok * d_model * 4)?;
+        let mut d_attn = dev_alloc(n_tok * d_model * 4)?;
+        let d_proj = dev_alloc(n_tok * d_model * 4)?;
+        let d_mid = dev_alloc(n_tok * max_ff * 4)?;
+
+        let mut cos_tbl = vec![0.0f32; n_tok * n_heads * half_d];
+        let mut sin_tbl = vec![0.0f32; n_tok * n_heads * half_d];
+        let mut inv_f = vec![0.0f32; half_d];
+        for i in 0..half_d {
+            inv_f[i] = 1.0f32 / (10000.0f32).powf((2 * i) as f32 / hd as f32);
+        }
+        for t in 0..n_tok {
+            let tf = t as f32;
+            for h in 0..n_heads {
+                let base = (t * n_heads + h) * half_d;
+                for i in 0..half_d {
+                    let (sn, cs) = (tf * inv_f[i]).sin_cos();
+                    cos_tbl[base + i] = cs;
+                    sin_tbl[base + i] = sn;
+                }
+            }
+        }
+        let d_cos = upload_f32(&cos_tbl)?;
+        let d_sin = upload_f32(&sin_tbl)?;
+
         let scale = 1.0 / (hd as f32).sqrt();
         for layer in &self.layers {
-            let mut qs = Vec::with_capacity(n_tok);
-            let mut ks = Vec::with_capacity(n_tok);
-            let mut vs = Vec::with_capacity(n_tok);
-            for t in 0..n_tok {
-                let xn = layer_norm_1d(&seq[t], &layer.ln1_w, &layer.ln1_b, 1e-5);
-                let mut q = run_lin(&layer.wq, &xn)?;
-                let mut k = run_lin(&layer.wk, &xn)?;
-                let v = run_lin(&layer.wv, &xn)?;
-                apply_rope_1d(&mut q, n_heads, hd, t, 10000.0);
-                apply_rope_1d(&mut k, n_heads, hd, t, 10000.0);
-                qs.push(q);
-                ks.push(k);
-                vs.push(v);
+            unsafe {
+                ops::rad_layernorm_f32(
+                    s,
+                    d_x.ptr as *const f32,
+                    layer.ln1_w.ptr as *const f32,
+                    layer.ln1_b.ptr as *const f32,
+                    d_norm.ptr as *mut f32,
+                    d_model as i32,
+                    n_tok as i32,
+                    1e-5,
+                );
             }
-            for t in 0..n_tok {
-                let win_start = t.saturating_sub(255);
-                let win_len = t + 1 - win_start;
-                let mut attn_out = vec![0.0f32; d_model];
-                for h in 0..n_heads {
-                    let h0 = h * hd;
-                    let mut scores = vec![0.0f32; win_len];
-                    let mut mx = f32::NEG_INFINITY;
-                    for (idx, j) in (win_start..=t).enumerate() {
-                        let mut dot = 0.0f32;
-                        for d in 0..hd {
-                            dot += qs[t][h0 + d] * ks[j][h0 + d];
+            layer.wq.matmul(s, d_norm.ptr as *const f32, d_xq.ptr, d_q.ptr as *mut f32, n_tok)?;
+            layer.wk.matmul(s, d_norm.ptr as *const f32, d_xq.ptr, d_k.ptr as *mut f32, n_tok)?;
+            layer.wv.matmul(s, d_norm.ptr as *const f32, d_xq.ptr, d_v.ptr as *mut f32, n_tok)?;
+            unsafe {
+                ops_ext::rad_flux_qk_norm_rope(
+                    s,
+                    d_q.ptr as *mut f32,
+                    d_k.ptr as *mut f32,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    d_cos.ptr as *const f32,
+                    d_sin.ptr as *const f32,
+                    n_tok as i32,
+                    n_heads as i32,
+                    hd as i32,
+                    -2.0,
+                );
+            }
+            if n_tok <= 256 {
+                unsafe {
+                    ops_ext::rad_flux_cross_attn(
+                        s,
+                        d_q.ptr as *const f32,
+                        d_k.ptr as *const f32,
+                        d_v.ptr as *const f32,
+                        d_attn.ptr as *mut f32,
+                        n_tok as i32,
+                        n_tok as i32,
+                        n_heads as i32,
+                        hd as i32,
+                        1,
+                    );
+                }
+            } else {
+                unsafe { rad_hip::hipStreamSynchronize(s); }
+                let mut q_h = vec![0.0f32; n_tok * d_model];
+                let mut k_h = vec![0.0f32; n_tok * d_model];
+                let mut v_h = vec![0.0f32; n_tok * d_model];
+                let mut o_h = vec![0.0f32; n_tok * d_model];
+                unsafe {
+                    dev_copy_to_host(&d_q, std::slice::from_raw_parts_mut(q_h.as_mut_ptr() as *mut u8, q_h.len() * 4))?;
+                    dev_copy_to_host(&d_k, std::slice::from_raw_parts_mut(k_h.as_mut_ptr() as *mut u8, k_h.len() * 4))?;
+                    dev_copy_to_host(&d_v, std::slice::from_raw_parts_mut(v_h.as_mut_ptr() as *mut u8, v_h.len() * 4))?;
+                }
+                for t in 0..n_tok {
+                    let win_start = t.saturating_sub(255);
+                    let win_len = t + 1 - win_start;
+                    for h in 0..n_heads {
+                        let h0 = h * hd;
+                        let mut scores = vec![0.0f32; win_len];
+                        let mut mx = f32::NEG_INFINITY;
+                        for (idx, j) in (win_start..=t).enumerate() {
+                            let mut dot = 0.0f32;
+                            for d in 0..hd {
+                                dot += q_h[t * d_model + h0 + d] * k_h[j * d_model + h0 + d];
+                            }
+                            let sv = dot * scale;
+                            scores[idx] = sv;
+                            if sv > mx {
+                                mx = sv;
+                            }
                         }
-                        let sv = dot * scale;
-                        scores[idx] = sv;
-                        if sv > mx {
-                            mx = sv;
+                        let mut denom = 0.0f32;
+                        for sv in &mut scores {
+                            *sv = (*sv - mx).exp();
+                            denom += *sv;
+                        }
+                        let inv_d = 1.0 / denom.max(1e-9);
+                        for (idx, j) in (win_start..=t).enumerate() {
+                            let w = scores[idx] * inv_d;
+                            for d in 0..hd {
+                                o_h[t * d_model + h0 + d] += w * v_h[j * d_model + h0 + d];
+                            }
                         }
                     }
-                    let mut denom = 0.0f32;
-                    for sv in &mut scores {
-                        *sv = (*sv - mx).exp();
-                        denom += *sv;
-                    }
-                    let inv_d = 1.0 / denom.max(1e-9);
-                    for (idx, j) in (win_start..=t).enumerate() {
-                        let w = scores[idx] * inv_d;
-                        for d in 0..hd {
-                            attn_out[h0 + d] += w * vs[j][h0 + d];
-                        }
-                    }
                 }
-                let proj = run_lin(&layer.wo, &attn_out)?;
-                for i in 0..d_model {
-                    seq[t][i] += proj[i];
-                }
-                let xn2 = layer_norm_1d(&seq[t], &layer.ln2_w, &layer.ln2_b, 1e-5);
-                let mut mid = run_lin(&layer.fc1, &xn2)?;
-                for v in &mut mid {
-                    *v = gelu(*v);
-                }
-                let ffn = run_lin(&layer.fc2, &mid)?;
-                for i in 0..d_model {
-                    seq[t][i] += ffn[i];
-                }
+                let raw_o = unsafe { std::slice::from_raw_parts(o_h.as_ptr() as *const u8, o_h.len() * 4) };
+                dev_copy_from(&mut d_attn, raw_o, Some(s))?;
+            }
+            layer.wo.matmul(s, d_attn.ptr as *const f32, d_xq.ptr, d_proj.ptr as *mut f32, n_tok)?;
+            unsafe {
+                ops_ext::rad_llm_res_add_batch(s, d_x.ptr as *mut f32, d_proj.ptr as *const f32, d_model as i32, n_tok as i32);
+                ops::rad_layernorm_f32(
+                    s,
+                    d_x.ptr as *const f32,
+                    layer.ln2_w.ptr as *const f32,
+                    layer.ln2_b.ptr as *const f32,
+                    d_norm.ptr as *mut f32,
+                    d_model as i32,
+                    n_tok as i32,
+                    1e-5,
+                );
+            }
+            layer.fc1.matmul(s, d_norm.ptr as *const f32, d_xq.ptr, d_mid.ptr as *mut f32, n_tok)?;
+            unsafe {
+                ops::rad_gelu_f32(s, d_mid.ptr as *mut f32, n_tok * layer.fc1.n_out);
+            }
+            layer.fc2.matmul(s, d_mid.ptr as *const f32, d_xq.ptr, d_proj.ptr as *mut f32, n_tok)?;
+            unsafe {
+                ops_ext::rad_llm_res_add_batch(s, d_x.ptr as *mut f32, d_proj.ptr as *const f32, d_model as i32, n_tok as i32);
             }
         }
-        let mut flat_out = Vec::with_capacity(n_tok * self.output_dim);
-        for t in 0..n_tok {
-            let xn = layer_norm_1d(&seq[t], &self.ln_post_w, &self.ln_post_b, 1e-5);
-            let h1 = if let Some(ref p1) = self.proj1 {
-                let mut v = run_lin(p1, &xn)?;
-                for x in &mut v {
-                    *x = gelu(*x);
-                }
-                v
+        unsafe {
+            ops::rad_layernorm_f32(
+                s,
+                d_x.ptr as *const f32,
+                self.ln_post_w.ptr as *const f32,
+                self.ln_post_b.ptr as *const f32,
+                d_norm.ptr as *mut f32,
+                d_model as i32,
+                n_tok as i32,
+                1e-5,
+            );
+        }
+        let (d_h1, h1_dim) = if let Some(ref p1) = self.proj1 {
+            let d_p1 = dev_alloc(n_tok * p1.n_out * 4)?;
+            p1.matmul(s, d_norm.ptr as *const f32, d_xq.ptr, d_p1.ptr as *mut f32, n_tok)?;
+            unsafe {
+                ops::rad_gelu_f32(s, d_p1.ptr as *mut f32, n_tok * p1.n_out);
+            }
+            (Some(d_p1), p1.n_out)
+        } else {
+            (None, d_model)
+        };
+        let h1_ptr = d_h1.as_ref().map(|b| b.ptr as *const f32).unwrap_or(d_norm.ptr as *const f32);
+        if let Some(ref p2) = self.proj2 {
+            let d_out = dev_alloc(n_tok * p2.n_out * 4)?;
+            p2.matmul(s, h1_ptr, d_xq.ptr, d_out.ptr as *mut f32, n_tok)?;
+            unsafe { rad_hip::hipStreamSynchronize(s); }
+            let mut flat_out = vec![0.0f32; n_tok * p2.n_out];
+            let raw = unsafe { std::slice::from_raw_parts_mut(flat_out.as_mut_ptr() as *mut u8, flat_out.len() * 4) };
+            dev_copy_to_host(&d_out, raw)?;
+            Ok(flat_out)
+        } else {
+            unsafe { rad_hip::hipStreamSynchronize(s); }
+            let mut h1_host = vec![0.0f32; n_tok * h1_dim];
+            let raw = unsafe { std::slice::from_raw_parts_mut(h1_host.as_mut_ptr() as *mut u8, h1_host.len() * 4) };
+            if let Some(ref b) = d_h1 {
+                dev_copy_to_host(b, raw)?;
             } else {
-                xn
-            };
-            let h2 = if let Some(ref p2) = self.proj2 {
-                run_lin(p2, &h1)?
-            } else {
-                let mut v = vec![0.0f32; self.output_dim];
+                dev_copy_to_host(&d_norm, raw)?;
+            }
+            let mut flat_out = vec![0.0f32; n_tok * self.output_dim];
+            for t in 0..n_tok {
+                let row = &h1_host[t * h1_dim..(t + 1) * h1_dim];
+                let dst = &mut flat_out[t * self.output_dim..(t + 1) * self.output_dim];
                 for i in 0..self.output_dim {
-                    v[i] = h1[i % h1.len().max(1)];
+                    dst[i] = row[i % h1_dim.max(1)];
                 }
-                v
-            };
-            flat_out.extend_from_slice(&h2);
+            }
+            Ok(flat_out)
         }
-        Ok(flat_out)
     }
 }
 

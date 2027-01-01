@@ -1437,6 +1437,12 @@ impl StandardLlm {
         if n_acc == 0 {
             return Ok(());
         }
+        if let Some(tt) = self.tt_muse() {
+            let pos0 = self.tt_last_pos0;
+            tt.commit_tree(0, path, pos0).map_err(|e| anyhow::anyhow!("{e}"))?;
+            self.pos = pos0 + n_acc;
+            return Ok(());
+        }
         if let Some(tt) = self.tt_qwen4.clone() {
             let pos0 = self.tt_last_pos0;
             tt.commit_tree(0, path, pos0).map_err(|e| anyhow::anyhow!("{e}"))?;

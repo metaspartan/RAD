@@ -1974,13 +1974,18 @@ impl PleState {
         self.ngram_size.saturating_sub(1)
     }
 
-    pub fn gather_host_bf16(&self, tokens: &[i32], prev_tokens: &[i32]) -> Vec<u16> {
+    pub fn ple_dim(&self) -> usize {
+        self.ple_embed_dim
+    }
+
+    pub fn gather_host_bf16_into(&self, tokens: &[i32], prev_tokens: &[i32], out: &mut [u16]) {
         let b = tokens.len();
         if b == 0 {
-            return Vec::new();
+            return;
         }
         let dim = self.ple_embed_dim;
-        let mut out = vec![0u16; b * dim];
+        debug_assert!(out.len() >= b * dim);
+        let out = &mut out[..b * dim];
         let n_prev = self.ngram_size.saturating_sub(1);
         let to_bf16 = |x: f32| -> u16 {
             let u = x.to_bits();
@@ -1991,7 +1996,7 @@ impl PleState {
             let n_thr = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
-                .min(8)
+                .min(32)
                 .min((b + 31) / 32)
                 .max(1);
             let rows_per_thr = (b + n_thr - 1) / n_thr;
@@ -2096,6 +2101,20 @@ impl PleState {
                 }
             }
         }
+    }
+
+    pub fn gather_host_bf16(&self, tokens: &[i32], prev_tokens: &[i32]) -> Vec<u16> {
+        let b = tokens.len();
+        if b == 0 {
+            return Vec::new();
+        }
+        let dim = self.ple_embed_dim;
+        let total = b * dim;
+        let mut out = Vec::<u16>::with_capacity(total);
+        unsafe {
+            out.set_len(total);
+        }
+        self.gather_host_bf16_into(tokens, prev_tokens, &mut out);
         out
     }
 

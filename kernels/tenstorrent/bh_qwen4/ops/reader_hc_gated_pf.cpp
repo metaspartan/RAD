@@ -85,25 +85,23 @@ FORCE_INLINE bool all_told(const uint32_t sem_addrs[4], uint32_t first_idx, uint
 void kernel_main() {
     constexpr uint32_t parts = get_compile_time_arg_val(0);
     constexpr uint32_t rank = get_compile_time_arg_val(1);
-    constexpr uint32_t tall = get_compile_time_arg_val(2);
-    constexpr uint32_t wide = get_compile_time_arg_val(3);
-    constexpr uint32_t high = get_compile_time_arg_val(4);
-    constexpr uint32_t update_mode = get_compile_time_arg_val(5);
-    constexpr uint32_t ys = get_compile_time_arg_val(6);
-    constexpr uint32_t reads = get_compile_time_arg_val(7);
-    constexpr uint32_t takes = get_compile_time_arg_val(8);
-    constexpr uint32_t has_sh_gated = get_compile_time_arg_val(9);
-    constexpr uint32_t early = get_compile_time_arg_val(10);
-    constexpr uint32_t group = get_compile_time_arg_val(11);
-    constexpr uint32_t groups = get_compile_time_arg_val(12);
-    constexpr uint32_t router_nt = get_compile_time_arg_val(13);
+    constexpr uint32_t wide = get_compile_time_arg_val(2);
+    constexpr uint32_t update_mode = get_compile_time_arg_val(3);
+    constexpr uint32_t ys = get_compile_time_arg_val(4);
+    constexpr uint32_t reads = get_compile_time_arg_val(5);
+    constexpr uint32_t takes = get_compile_time_arg_val(6);
+    constexpr uint32_t has_sh_gated = get_compile_time_arg_val(7);
+    constexpr uint32_t early = get_compile_time_arg_val(8);
+    constexpr uint32_t group = get_compile_time_arg_val(9);
+    constexpr uint32_t groups = get_compile_time_arg_val(10);
+    constexpr uint32_t router_nt = get_compile_time_arg_val(11);
 
     constexpr bool adds = (update_mode == 1u);
     constexpr bool begins = (update_mode == 2u);
     constexpr uint32_t sums = rank + takes;
     constexpr uint32_t take_cnt = (has_sh_gated != 0u) ? (ys - 1u) : ys;
 
-    constexpr auto s_h_args = TensorAccessorArgs<14>();
+    constexpr auto s_h_args = TensorAccessorArgs<12>();
     constexpr auto s_y0_args = TensorAccessorArgs<s_h_args.next_compile_time_args_offset()>();
     constexpr auto s_y1_args = TensorAccessorArgs<s_y0_args.next_compile_time_args_offset()>();
     constexpr auto s_y2_args = TensorAccessorArgs<s_y1_args.next_compile_time_args_offset()>();
@@ -116,38 +114,40 @@ void kernel_main() {
 
     const uint32_t line = get_arg_val<uint32_t>(0);
     const uint32_t column = get_arg_val<uint32_t>(1);
-    const uint32_t st_in_addr = get_arg_val<uint32_t>(2);
-    const uint32_t y0_addr = get_arg_val<uint32_t>(3);
-    const uint32_t y1_addr = get_arg_val<uint32_t>(4);
-    const uint32_t y2_addr = get_arg_val<uint32_t>(5);
-    const uint32_t take0_addr = get_arg_val<uint32_t>(6);
-    const uint32_t take1_addr = get_arg_val<uint32_t>(7);
-    const uint32_t rl_addr = get_arg_val<uint32_t>(8);
-    const uint32_t down_addr = get_arg_val<uint32_t>(9);
-    const uint32_t inj_addr = get_arg_val<uint32_t>(10);
-    const uint32_t up_addr = get_arg_val<uint32_t>(11);
-    const uint32_t scale_addr = get_arg_val<uint32_t>(12);
+    const uint32_t tall = get_arg_val<uint32_t>(2);
+    const uint32_t high = get_arg_val<uint32_t>(3);
+    const uint32_t st_in_addr = get_arg_val<uint32_t>(4);
+    const uint32_t y0_addr = get_arg_val<uint32_t>(5);
+    const uint32_t y1_addr = get_arg_val<uint32_t>(6);
+    const uint32_t y2_addr = get_arg_val<uint32_t>(7);
+    const uint32_t take0_addr = get_arg_val<uint32_t>(8);
+    const uint32_t take1_addr = get_arg_val<uint32_t>(9);
+    const uint32_t rl_addr = get_arg_val<uint32_t>(10);
+    const uint32_t down_addr = get_arg_val<uint32_t>(11);
+    const uint32_t inj_addr = get_arg_val<uint32_t>(12);
+    const uint32_t up_addr = get_arg_val<uint32_t>(13);
+    const uint32_t scale_addr = get_arg_val<uint32_t>(14);
 
-    const uint32_t sem_weights_addr = get_semaphore(get_arg_val<uint32_t>(13));
+    const uint32_t sem_weights_addr = get_semaphore(get_arg_val<uint32_t>(15));
     uint32_t sem_sq_addrs[4];
     uint32_t sem_pt_addrs[4];
     uint32_t sem_sm_addrs[4];
     for (uint32_t k = 0u; k < 4u; ++k) {
-        sem_sq_addrs[k] = get_semaphore(get_arg_val<uint32_t>(14u + k));
-        sem_pt_addrs[k] = get_semaphore(get_arg_val<uint32_t>(18u + k));
-        sem_sm_addrs[k] = get_semaphore(get_arg_val<uint32_t>(22u + k));
+        sem_sq_addrs[k] = get_semaphore(get_arg_val<uint32_t>(16u + k));
+        sem_pt_addrs[k] = get_semaphore(get_arg_val<uint32_t>(20u + k));
+        sem_sm_addrs[k] = get_semaphore(get_arg_val<uint32_t>(24u + k));
     }
-    const uint32_t sem_done_addr = get_semaphore(get_arg_val<uint32_t>(26));
+    const uint32_t sem_done_addr = get_semaphore(get_arg_val<uint32_t>(28));
 
-    const uint32_t col_top_xy = get_arg_val<uint32_t>(27);
-    const uint32_t col_bot_xy = get_arg_val<uint32_t>(28);
+    const uint32_t col_top_xy = get_arg_val<uint32_t>(29);
+    const uint32_t col_bot_xy = get_arg_val<uint32_t>(30);
     uint32_t line_xy[16];
     for (uint32_t c = 0u; c < wide; ++c) {
-        line_xy[c] = get_arg_val<uint32_t>(29u + c);
+        line_xy[c] = get_arg_val<uint32_t>(31u + c);
     }
     uint32_t col_xy[16];
     for (uint32_t l = 0u; l < high; ++l) {
-        col_xy[l] = get_arg_val<uint32_t>(29u + wide + l);
+        col_xy[l] = get_arg_val<uint32_t>(31u + wide + l);
     }
 
     const uint32_t first = (column * parts) / wide;
@@ -338,7 +338,7 @@ void kernel_main() {
                 });
                 weights_state = W_COMING;
             } else if (weights_state == W_COMING && trid_arrived(TRID_WEIGHTS)) {
-                if constexpr (high > 1u) {
+                if (high > 1u) {
                     my_pages([&](const MatrixSpec& m, uint32_t a, uint32_t n) {
                         const uint32_t bytes = m.tiles * get_tile_size(m.cb);
                         const uint32_t from = get_write_ptr(m.cb) + a * bytes;

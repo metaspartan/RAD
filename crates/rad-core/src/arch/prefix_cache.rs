@@ -99,8 +99,8 @@ impl StandardLlm {
     }
 
     pub fn materialize_in_place_snapshot(&self, snap: &StdPrefixSnap) -> Result<StdPrefixSnap> {
-        if self.tt_qwen4.is_some() {
-            anyhow::bail!("prefix snapshot unsupported on tt_qwen4");
+        if self.tt_qwen4.is_some() || self.tt_muse().is_some() {
+            anyhow::bail!("prefix snapshot unsupported on native tt engine");
         }
         if !snap.kv_in_place {
             return Ok(StdPrefixSnap {
@@ -233,8 +233,8 @@ impl StandardLlm {
     }
 
     pub fn save_prefix_snapshot_ext(&self, tokens: &[i32], d_last_hid: *const f32, kv_in_place: bool) -> Result<StdPrefixSnap> {
-        if self.tt_qwen4.is_some() {
-            anyhow::bail!("prefix snapshot unsupported on tt_qwen4");
+        if self.tt_qwen4.is_some() || self.tt_muse().is_some() {
+            anyhow::bail!("prefix snapshot unsupported on native tt engine");
         }
         let n = tokens.len();
         let (kb, vb) = if kv_in_place { (0, 0) } else { Self::kv_layer_bytes(n, self.cfg.n_head_kv, self.cfg.head_dim, self.kv_tq_bits) };
@@ -415,8 +415,8 @@ impl StandardLlm {
     }
 
     pub fn restore_prefix_snapshot(&mut self, snap: &StdPrefixSnap) -> Result<()> {
-        if self.tt_qwen4.is_some() {
-            anyhow::bail!("prefix snapshot unsupported on tt_qwen4");
+        if self.tt_qwen4.is_some() || self.tt_muse().is_some() {
+            anyhow::bail!("prefix snapshot unsupported on native tt engine");
         }
         self.flush_pending_multi_gdn_commit();
         self.seq0_clean = false;
@@ -537,6 +537,15 @@ impl StandardLlm {
         let total = tokens.len();
         if total == 0 || start_pos >= total {
             anyhow::bail!("invalid prefill range start_pos={start_pos} total={total}");
+        }
+        if let Some(tt) = self.tt_muse() {
+            if start_pos == 0 {
+                let _ = tt.reset_seq(0);
+            }
+            let slice = &tokens[start_pos..];
+            let tok = tt.prefill(0, slice, start_pos).map_err(|e| anyhow::anyhow!("{e}"))?;
+            self.pos = total;
+            return Ok((tok, dev_alloc(16)?, None, None));
         }
         if let Some(tt) = self.tt_qwen4.clone() {
             if start_pos == 0 {
@@ -765,6 +774,15 @@ impl StandardLlm {
         let total = tokens.len();
         if total == 0 || start_pos >= total {
             anyhow::bail!("invalid prefill range start_pos={start_pos} total={total}");
+        }
+        if let Some(tt) = self.tt_muse() {
+            if start_pos == 0 {
+                let _ = tt.reset_seq(0);
+            }
+            let slice = &tokens[start_pos..];
+            let tok = tt.prefill(0, slice, start_pos).map_err(|e| anyhow::anyhow!("{e}"))?;
+            self.pos = total;
+            return Ok((on_first(self, tok), None, None));
         }
         if let Some(tt) = self.tt_qwen4.clone() {
             if start_pos == 0 {

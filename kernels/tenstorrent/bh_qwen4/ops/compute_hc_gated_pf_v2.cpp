@@ -239,9 +239,7 @@ inline void hc_fast_activate() {
 template <
     uint32_t PARTS,
     uint32_t RANK,
-    uint32_t TALL,
     uint32_t WIDE,
-    uint32_t HIGH,
     uint32_t UPDATE_MODE,
     uint32_t YS,
     uint32_t STORES,
@@ -708,13 +706,13 @@ struct GatedComputeV2 {
         cb_pop_front(CB_NORMED, tiles_of_row);
     }
 
-    inline void run(uint32_t line, uint32_t column) {
+    inline void run(uint32_t line, uint32_t column, uint32_t tall, uint32_t high) {
         const uint32_t first = (column * PARTS) / WIDE;
         places = ((column + 1u) * PARTS) / WIDE - first;
         tiles_of_row = STREAMS * places;
         mine = column;
-        const uint32_t start = (line * TALL) / HIGH;
-        const uint32_t rows = ((line + 1u) * TALL) / HIGH - start;
+        const uint32_t start = (line * tall) / high;
+        const uint32_t rows = ((line + 1u) * tall) / high - start;
 
         compute_kernel_hw_startup<SrcOrder::Regular>(CB_NEW, CB_NEW, CB_NEW);
         binop_with_scalar_tile_init();
@@ -765,26 +763,26 @@ struct GatedComputeV2 {
 void kernel_main() {
     constexpr uint32_t parts = get_compile_time_arg_val(0);
     constexpr uint32_t rank = get_compile_time_arg_val(1);
-    constexpr uint32_t tall = get_compile_time_arg_val(2);
-    constexpr uint32_t wide = get_compile_time_arg_val(3);
-    constexpr uint32_t high = get_compile_time_arg_val(4);
-    constexpr uint32_t update_mode = get_compile_time_arg_val(5);
-    constexpr uint32_t ys = get_compile_time_arg_val(6);
-    constexpr uint32_t stores = get_compile_time_arg_val(7);
-    constexpr uint32_t reads = get_compile_time_arg_val(8);
-    constexpr uint32_t takes = get_compile_time_arg_val(9);
-    constexpr uint32_t has_sh_gated = get_compile_time_arg_val(10);
-    constexpr uint32_t eps_bits = get_compile_time_arg_val(11);
-    constexpr uint32_t inv_d_bits = get_compile_time_arg_val(12);
-    constexpr uint32_t inv_m_bits = get_compile_time_arg_val(13);
+    constexpr uint32_t wide = get_compile_time_arg_val(2);
+    constexpr uint32_t update_mode = get_compile_time_arg_val(3);
+    constexpr uint32_t ys = get_compile_time_arg_val(4);
+    constexpr uint32_t stores = get_compile_time_arg_val(5);
+    constexpr uint32_t reads = get_compile_time_arg_val(6);
+    constexpr uint32_t takes = get_compile_time_arg_val(7);
+    constexpr uint32_t has_sh_gated = get_compile_time_arg_val(8);
+    constexpr uint32_t eps_bits = get_compile_time_arg_val(9);
+    constexpr uint32_t inv_d_bits = get_compile_time_arg_val(10);
+    constexpr uint32_t inv_m_bits = get_compile_time_arg_val(11);
 
     const uint32_t line = get_arg_val<uint32_t>(0);
     const uint32_t column = get_arg_val<uint32_t>(1);
+    const uint32_t tall = get_arg_val<uint32_t>(2);
+    const uint32_t high = get_arg_val<uint32_t>(3);
 
     GatedComputeV2<
-        parts, rank, tall, wide, high,
+        parts, rank, wide,
         update_mode, ys, stores, reads, takes, has_sh_gated,
         eps_bits, inv_d_bits, inv_m_bits
     > worker{};
-    worker.run(line, column);
+    worker.run(line, column, tall, high);
 }

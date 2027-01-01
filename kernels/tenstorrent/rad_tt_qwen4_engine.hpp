@@ -271,4 +271,66 @@ int rad_tt_qwen4_dstreamer_draft_tree(
     uint64_t* out_anc
 );
 
+int rad_tt_qwen4_commit_and_draft_tree(
+    int64_t handle,
+    int seq_id,
+    const int32_t* path,
+    int n_acc,
+    int commit_pos0,
+    int32_t anchor_tok,
+    int draft_pos0,
+    int tree_b,
+    int max_total,
+    int32_t* out_toks,
+    int32_t* out_parents,
+    int32_t* out_depths,
+    uint64_t* out_anc
+);
+
+int rad_tt_qwen4_step_decode_batch_spec(
+    int64_t handle,
+    const int32_t* seq_ids,
+    const int32_t* tok_ids,
+    const int32_t* pos0s,
+    const int32_t* k_lens,
+    const uint16_t* ple_emb_bf16,
+    int n_seqs,
+    int auto_commit,
+    int32_t* out_preds,
+    int32_t* out_accepted
+);
+
+int rad_tt_qwen4_commit_batch_spec(
+    int64_t handle,
+    const int32_t* seq_ids,
+    const int32_t* acc_lens,
+    int n_seqs
+);
+
+int rad_tt_qwen4_dstreamer_draft_multi_k(
+    int64_t handle,
+    const int32_t* seq_ids,
+    const int32_t* anchor_toks,
+    const int32_t* pos0s,
+    const int32_t* k_lens,
+    int n_seqs,
+    int32_t* out_draft_toks
+);
+
+int rad_tt_qwen4_prefix_slot_count(int64_t handle);
+
+int rad_tt_qwen4_prefix_save(
+    int64_t handle,
+    int slot_id,
+    int seq_id,
+    int n_tok
+);
+
+int rad_tt_qwen4_prefix_restore(
+    int64_t handle,
+    int slot_id,
+    int seq_id,
+    int* out_n_tok
+);
+
 }

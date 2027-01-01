@@ -64,24 +64,36 @@ void rad_tt_bridge_shutdown() {
 #ifdef RAD_WITH_TT_METAL
     auto& st = bh_dit::state();
     std::lock_guard<std::recursive_mutex> lk(st.mtx);
-    st.gemm_plans.clear();
-    st.fa_plans.clear();
-    st.norm_plan.reset();
-    st.qk_plans.clear();
-    st.elt_plan.reset();
-    st.vae_norm_plan.reset();
-    st.vae_spatial_plan_multi.reset();
-    st.vae_spatial_plan_single.reset();
+    for (int d = 0; d < 8; ++d) {
+        st.devs[d].gemm_plans.clear();
+        st.devs[d].fa_plans.clear();
+        st.devs[d].norm_plan.reset();
+        st.devs[d].qk_plans.clear();
+        st.devs[d].elt_plan.reset();
+        st.devs[d].vae_norm_plan.reset();
+        st.devs[d].vae_spatial_plan_multi.reset();
+        st.devs[d].vae_spatial_plan_single.reset();
+        st.devs[d].dummy_dram.reset();
+        st.devs[d].dram_alloc_bytes.store(0ULL, std::memory_order_relaxed);
+    }
     for (auto& kv : st.bufs) {
         if (kv.second) {
             kv.second->weight_cache.clear();
             kv.second->dev_buf.reset();
             kv.second->dev_buf_bytes = 0;
+            kv.second->dev_buf_dev_id = -1;
         }
     }
-    st.dummy_dram.reset();
 #endif
 }
+
+struct ScopedBhDev {
+    int prev;
+    explicit ScopedBhDev(int dev_id) : prev(bh_dit::cur_dev_tls()) {
+        if (dev_id >= 0 && dev_id < 8) bh_dit::cur_dev_tls() = dev_id;
+    }
+    ~ScopedBhDev() { bh_dit::cur_dev_tls() = prev; }
+};
 
 extern "C" {
 RAD_TT_API int hipMalloc(void** ptr, size_t size);
@@ -104,7 +116,7 @@ int rad_tt_bh_dit_adaln_mrope(
     int head_dim,
     int norm_kind,
     float eps) {
-    (void)dev_id;
+    ScopedBhDev sdev(dev_id);
 #ifdef RAD_WITH_TT_METAL
     if (!bh_dit::bh_active() || !x || !out || seq <= 0 || dim <= 0 || head_dim <= 0 || (dim & 15) != 0) return -1;
     void *dx = nullptr, *dmod = nullptr, *dy = nullptr;
@@ -190,7 +202,7 @@ int rad_tt_bh_sdpa(
     int dev_id,
     const float* q, const float* k, const float* v, float* out,
     int q_len, int kv_len, int n_head, int n_head_kv, int dh, int is_causal) {
-    (void)dev_id;
+    ScopedBhDev sdev(dev_id);
 #ifdef RAD_WITH_TT_METAL
     if (!bh_dit::bh_active() || !q || !k || !v || !out || q_len <= 0 || kv_len <= 0 || n_head <= 0 || dh <= 0) return -1;
     int nkv = (n_head_kv > 0) ? n_head_kv : n_head;
@@ -220,7 +232,7 @@ int rad_tt_bh_vae_gn_silu_conv2d(
     const float* conv_w, const float* conv_b, float* out,
     int c_in, int h, int w, int groups, int c_out,
     int kh, int kw, int stride, int pad, float eps, int fuse_silu) {
-    (void)dev_id;
+    ScopedBhDev sdev(dev_id);
 #ifdef RAD_WITH_TT_METAL
     if (!bh_dit::bh_active() || !x || !conv_w || !out) return -1;
     int hw = h * w;
@@ -260,7 +272,7 @@ int rad_tt_bh_rmsnorm_rope(
     int dev_id,
     float* x, const float* weight, const float* cos_tab, const float* sin_tab,
     int seq, int n_head, int head_dim, float eps) {
-    (void)dev_id;
+    ScopedBhDev sdev(dev_id);
 #ifdef RAD_WITH_TT_METAL
     if (!bh_dit::bh_active() || !x || !weight || !cos_tab || !sin_tab || seq <= 0 || n_head <= 0 || head_dim <= 0) return -1;
     int dim = n_head * head_dim;
@@ -308,9 +320,11 @@ RAD_TT_API int hipMalloc(void** ptr, size_t size) {
 #else
     if (posix_memalign(&p, 64, sz) != 0 || !p) { *ptr = nullptr; return 2; }
 #endif
+    int dev_id = bh_dit::cur_dev_clamped();
     auto ent = std::make_unique<bh_dit::TtDevBuf>();
     ent->host_ptr = p;
     ent->size = sz;
+    ent->alloc_dev_id = dev_id;
     ent->host_dirty = false;
     ent->dev_dirty = false;
     ent->version = 1;
@@ -319,7 +333,7 @@ RAD_TT_API int hipMalloc(void** ptr, size_t size) {
         std::lock_guard<std::recursive_mutex> lk(st.mtx);
         st.bufs[reinterpret_cast<uintptr_t>(p)] = std::move(ent);
     }
-    st.logical_alloc_bytes.fetch_add(static_cast<uint64_t>(sz), std::memory_order_relaxed);
+    st.devs[dev_id].logical_alloc_bytes.fetch_add(static_cast<uint64_t>(sz), std::memory_order_relaxed);
     *ptr = p;
     return 0;
 }
@@ -337,13 +351,15 @@ RAD_TT_API int hipFree(void* ptr) {
         }
     }
     if (owned) {
-        st.logical_alloc_bytes.fetch_sub(static_cast<uint64_t>(owned->size), std::memory_order_relaxed);
+        bh_dit::sub_dev_logical_bytes(owned->alloc_dev_id, static_cast<uint64_t>(owned->size));
 #ifdef RAD_WITH_TT_METAL
         if (owned->dev_buf_bytes > 0u) {
+            bh_dit::sub_dev_dram_bytes(owned->dev_buf_dev_id, owned->dev_buf_bytes);
             rad_tt_shared_sub_dram_bytes(owned->dev_buf_bytes);
             owned->dev_buf.reset();
         }
         for (auto& kv : owned->weight_cache) {
+            bh_dit::sub_dev_dram_bytes(kv.second.dev_id, kv.second.bytes);
             rad_tt_shared_sub_dram_bytes(kv.second.bytes);
         }
         owned->weight_cache.clear();
@@ -392,7 +408,10 @@ RAD_TT_API int hipMemcpy(void* dst, const void* src, size_t size, int kind) {
 
 #ifdef RAD_WITH_TT_METAL
     if (kind == 3 && db && sb && bh_dit::bh_active() && (size & 3u) == 0u && (doff & 3u) == 0u && (soff & 3u) == 0u) {
-        if (sb->dev_dirty || db->dev_dirty) {
+        int cur_d = bh_dit::cur_dev_clamped();
+        bool same_dev = (sb->dev_buf_dev_id < 0 || sb->dev_buf_dev_id == cur_d)
+            && (db->dev_buf_dev_id < 0 || db->dev_buf_dev_id == cur_d);
+        if (same_dev && (sb->dev_dirty || db->dev_dirty)) {
             auto dev = bh_dit::get_dev();
             if (dev) {
                 uint32_t n_elems = static_cast<uint32_t>(size >> 2);
@@ -426,7 +445,10 @@ RAD_TT_API int hipMemcpy(void* dst, const void* src, size_t size, int kind) {
         db->q8_alias.valid = false;
 #ifdef RAD_WITH_TT_METAL
         if (!db->weight_cache.empty()) {
-            for (auto& kv : db->weight_cache) rad_tt_shared_sub_dram_bytes(kv.second.bytes);
+            for (auto& kv : db->weight_cache) {
+                bh_dit::sub_dev_dram_bytes(kv.second.dev_id, kv.second.bytes);
+                rad_tt_shared_sub_dram_bytes(kv.second.bytes);
+            }
             db->weight_cache.clear();
         }
 #endif
@@ -439,8 +461,17 @@ RAD_TT_API int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind,
     return hipMemcpy(dst, src, size, kind);
 }
 
-RAD_TT_API int hipMemcpyPeerAsync(void* dst, int, const void* src, int, size_t size, void*) {
-    return hipMemcpy(dst, src, size, 3);
+RAD_TT_API int hipMemcpyPeerAsync(void* dst, int dst_dev, const void* src, int src_dev, size_t size, void*) {
+    if (dst_dev == src_dev) {
+        ScopedBhDev sdev(dst_dev);
+        return hipMemcpy(dst, src, size, 3);
+    }
+    {
+        ScopedBhDev ssrc(src_dev);
+        bh_dit::sync_read(src);
+    }
+    ScopedBhDev sdst(dst_dev);
+    return hipMemcpy(dst, src, size, 1);
 }
 
 RAD_TT_API int hipMemset(void* dst, int value, size_t size) {
@@ -530,12 +561,21 @@ RAD_TT_API int hipGetDeviceCount(int* count) {
     return 0;
 }
 RAD_TT_API int hipGetDevice(int* dev) {
-    if (dev) *dev = bh_dit::state().cur_dev;
+    if (dev) *dev = bh_dit::cur_dev_clamped();
     return 0;
 }
 RAD_TT_API int hipSetDevice(int dev) {
-    if (dev >= 0 && dev < 8) bh_dit::state().cur_dev = dev;
-    return 0;
+    int ndev = 1;
+    hipGetDeviceCount(&ndev);
+    if (dev >= 0 && dev < 8 && dev < ndev) {
+        bh_dit::cur_dev_tls() = dev;
+        return 0;
+    }
+    if (dev >= 0 && dev < 8) {
+        bh_dit::cur_dev_tls() = dev;
+        return 0;
+    }
+    return 101;
 }
 RAD_TT_API int hipSetDeviceFlags(unsigned int) { return 0; }
 RAD_TT_API int hipGetDeviceProperties(void* prop, int) {
@@ -545,11 +585,26 @@ RAD_TT_API int hipGetDeviceProperties(void* prop, int) {
     return 0;
 }
 RAD_TT_API int hipMemGetInfo(size_t* free_b, size_t* total_b) {
+    int d = bh_dit::cur_dev_clamped();
+    auto& ds = bh_dit::state().devs[d];
     uint64_t total = bh_dit::BH_GDDR6_TOTAL_BYTES;
-    uint64_t used = bh_dit::state().logical_alloc_bytes.load(std::memory_order_relaxed);
+    uint64_t used = ds.logical_alloc_bytes.load(std::memory_order_relaxed);
+    uint64_t dev_dram = ds.dram_alloc_bytes.load(std::memory_order_relaxed);
+    if (dev_dram > used) used = dev_dram;
 #ifdef RAD_WITH_TT_METAL
-    uint64_t dram_u = rad_tt_dram_bytes_allocated();
-    if (dram_u > used) used = dram_u;
+    int ndev = rad_tt_device_count();
+    if (ndev <= 1) {
+        uint64_t dram_u = rad_tt_dram_bytes_allocated();
+        if (dram_u > used) used = dram_u;
+    } else {
+        uint64_t all_bridge_dram = 0ULL;
+        for (int i = 0; i < 8; ++i) all_bridge_dram += bh_dit::state().devs[i].dram_alloc_bytes.load(std::memory_order_relaxed);
+        uint64_t global_dram = rad_tt_dram_bytes_allocated();
+        if (global_dram > all_bridge_dram) {
+            uint64_t extra_per_dev = (global_dram - all_bridge_dram) / static_cast<uint64_t>(ndev);
+            if (dev_dram + extra_per_dev > used) used = dev_dram + extra_per_dev;
+        }
+    }
 #endif
     uint64_t reserve = 1ULL << 30;
     uint64_t avail = (total > used + reserve) ? (total - used - reserve) : (256ULL << 20);
@@ -558,8 +613,12 @@ RAD_TT_API int hipMemGetInfo(size_t* free_b, size_t* total_b) {
     return 0;
 }
 RAD_TT_API int hipGetLastError(void) { return bh_dit::state().last_err; }
-RAD_TT_API int hipDeviceCanAccessPeer(int* can, int, int) {
-    if (can) *can = 0;
+RAD_TT_API int hipDeviceCanAccessPeer(int* can, int device, int peer_device) {
+    int ndev = 1;
+    hipGetDeviceCount(&ndev);
+    if (can) {
+        *can = (device >= 0 && peer_device >= 0 && device < ndev && peer_device < ndev && device != peer_device) ? 1 : 0;
+    }
     return 0;
 }
 RAD_TT_API int hipDeviceEnablePeerAccess(int, unsigned int) { return 0; }
@@ -581,7 +640,10 @@ RAD_TT_API int rad_cache_clear() {
     std::lock_guard<std::recursive_mutex> lk(st.mtx);
     for (auto& kv : st.bufs) {
         if (kv.second && !kv.second->weight_cache.empty()) {
-            for (auto& wk : kv.second->weight_cache) rad_tt_shared_sub_dram_bytes(wk.second.bytes);
+            for (auto& wk : kv.second->weight_cache) {
+                bh_dit::sub_dev_dram_bytes(wk.second.dev_id, wk.second.bytes);
+                rad_tt_shared_sub_dram_bytes(wk.second.bytes);
+            }
             kv.second->weight_cache.clear();
         }
     }

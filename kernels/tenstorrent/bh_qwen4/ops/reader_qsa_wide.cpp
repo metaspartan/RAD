@@ -364,6 +364,8 @@ static inline void run_qsa_wide_reader() {
         const uint32_t sem_bcast_addr = get_semaphore(get_common_arg_val<uint32_t>(6));
         const uint32_t mcast_xy0 = get_common_arg_val<uint32_t>(7);
         const uint32_t mcast_xy1 = get_common_arg_val<uint32_t>(8);
+        const uint32_t mt_rt = get_common_arg_val<uint32_t>(9);
+        const uint32_t sem_tm_done_addr = get_semaphore(get_common_arg_val<uint32_t>(10));
         const uint32_t cid = get_absolute_logical_y() * gx + get_absolute_logical_x();
 
         const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
@@ -381,13 +383,12 @@ static inline void run_qsa_wide_reader() {
 
         const uint32_t l1_ctrl = get_write_ptr(cb_ctrl);
         const uint32_t l1_kvpt = get_write_ptr(cb_kvpt);
-        const uint32_t l1_iq = get_write_ptr(cb_iq);
+        const uint32_t l1_one_addr = get_write_ptr(cb_cand_out) + 256u;
 
-        uint32_t n_avail = 0u;
-        uint32_t n_idx_blks = 0u;
+        uint32_t n_full_past = 0u;
+        bool any_qsa = false;
 
         if (cid == 0u) {
-            const uint32_t l1_one_addr = get_write_ptr(cb_cand_out) + 256u;
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_one_addr) = 1u;
             qw_fence(l1_one_addr);
 
@@ -395,23 +396,18 @@ static inline void run_qsa_wide_reader() {
             noc_async_read_barrier();
             invalidate_l1_cache();
             const uint32_t kv_len = reinterpret_cast<const uint32_t*>(l1_ctrl)[2];
-            n_avail = kv_len >> 5;
-            n_idx_blks = (n_avail > 64u) ? ((n_avail + 3u) >> 2) : 0u;
+            n_full_past = kv_len >> 5;
+            any_qsa = ((n_full_past + mt_rt) > 65u);
 
-            if (n_idx_blks > 0u) {
+            if (any_qsa) {
                 noc_async_read_page(gqa_li, s_kvpt, l1_kvpt);
-                for (uint32_t t = 0u; t < 16u; ++t) {
-                    noc_async_read_page(t, s_iq, l1_iq + t * 1088u);
-                }
                 noc_async_read_barrier();
             }
 
             if constexpr (n_workers > 1u) {
                 qw_mcast_write(l1_ctrl, qw_mcast_addr(mcast_xy0, mcast_xy1, l1_ctrl), 64u, n_workers - 1u);
-                if (n_idx_blks > 0u) {
+                if (any_qsa) {
                     qw_mcast_write(l1_kvpt, qw_mcast_addr(mcast_xy0, mcast_xy1, l1_kvpt), 4096u, n_workers - 1u);
-                    qw_mcast_write(l1_iq, qw_mcast_addr(mcast_xy0, mcast_xy1, l1_iq), 8u * 1088u, n_workers - 1u);
-                    qw_mcast_write(l1_iq + 8u * 1088u, qw_mcast_addr(mcast_xy0, mcast_xy1, l1_iq + 8u * 1088u), 8u * 1088u, n_workers - 1u);
                 }
                 noc_async_write_barrier();
                 qw_mcast_flag(l1_one_addr, qw_mcast_addr(mcast_xy0, mcast_xy1, sem_bcast_addr), n_workers - 1u);
@@ -424,56 +420,89 @@ static inline void run_qsa_wide_reader() {
             qw_fence(sem_bcast_addr);
             invalidate_l1_cache();
             const uint32_t kv_len = reinterpret_cast<const uint32_t*>(l1_ctrl)[2];
-            n_avail = kv_len >> 5;
-            n_idx_blks = (n_avail > 64u) ? ((n_avail + 3u) >> 2) : 0u;
+            n_full_past = kv_len >> 5;
+            any_qsa = ((n_full_past + mt_rt) > 65u);
         }
 
-        const uint32_t base_ib = n_idx_blks / n_workers;
-        const uint32_t rem_ib = n_idx_blks % n_workers;
-        const uint32_t ib_start = cid * base_ib + ((cid < rem_ib) ? cid : rem_ib);
-        const uint32_t ib_cnt = base_ib + ((cid < rem_ib) ? 1u : 0u);
-
-        cb_reserve_back(cb_meta_c, 1u);
-        const uint32_t lmc = get_write_ptr(cb_meta_c);
-        *reinterpret_cast<volatile uint32_t*>(lmc) = ib_cnt;
-        qw_fence(lmc);
-        cb_push_back(cb_meta_c, 1u);
-
-        cb_reserve_back(cb_meta_w, 1u);
-        const uint32_t lmw = get_write_ptr(cb_meta_w);
-        volatile uint32_t* mpw = reinterpret_cast<volatile uint32_t*>(lmw);
-        mpw[0] = n_avail;
-        mpw[1] = n_idx_blks;
-        mpw[2] = ib_start;
-        mpw[3] = ib_cnt;
-        qw_fence(lmw + 12u);
-        cb_push_back(cb_meta_w, 1u);
-
-        if (ib_cnt == 0u) {
-            return;
+        if (any_qsa) {
+            cb_reserve_back(cb_ones, 1u);
+            qw_fill_bf16(get_write_ptr(cb_ones), 0x3F80u);
+            cb_push_back(cb_ones, 1u);
         }
-
-        cb_reserve_back(cb_ones, 1u);
-        qw_fill_bf16(get_write_ptr(cb_ones), 0x3F80u);
-        cb_push_back(cb_ones, 1u);
-
-        cb_reserve_back(cb_iq, 16u);
-        cb_push_back(cb_iq, 16u);
 
         invalidate_l1_cache();
         const uint32_t* kvpt = reinterpret_cast<const uint32_t*>(l1_kvpt);
         const uint32_t max_idx_blks = max_ctx >> 7;
+        volatile tt_l1_ptr uint32_t* sb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_bcast_addr);
+        volatile tt_l1_ptr uint32_t* std_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_tm_done_addr);
 
-        for (uint32_t it = 0u; it < ib_cnt; ++it) {
-            const uint32_t ib = ib_start + it;
-            const uint32_t sib = (max_idx_blks > 0u) ? (ib % max_idx_blks) : ib;
-            cb_reserve_back(cb_ik, 4u);
-            const uint32_t l_ik = get_write_ptr(cb_ik);
-            for (uint32_t d = 0u; d < 4u; ++d) {
-                noc_async_read(qw_idx_noc_addr(kvpt, sib, d), l_ik + d * 1088u, 1088u);
+        for (uint32_t tm = 0u; tm < mt_rt; ++tm) {
+            const uint32_t n_avail = n_full_past + tm;
+            const uint32_t n_idx_blks = (n_avail > 64u) ? ((n_avail + 3u) >> 2) : 0u;
+            const uint32_t base_ib = n_idx_blks / n_workers;
+            const uint32_t rem_ib = n_idx_blks % n_workers;
+            const uint32_t ib_start = cid * base_ib + ((cid < rem_ib) ? cid : rem_ib);
+            const uint32_t ib_cnt = base_ib + ((cid < rem_ib) ? 1u : 0u);
+
+            if (n_idx_blks > 0u) {
+                cb_reserve_back(cb_iq, 16u);
+                const uint32_t l1_iq = get_write_ptr(cb_iq);
+                if (cid == 0u) {
+                    const uint32_t iq_base = tm * 16u;
+                    for (uint32_t t = 0u; t < 16u; ++t) {
+                        noc_async_read_page(iq_base + t, s_iq, l1_iq + t * 1088u);
+                    }
+                    noc_async_read_barrier();
+                    if constexpr (n_workers > 1u) {
+                        qw_mcast_write(l1_iq, qw_mcast_addr(mcast_xy0, mcast_xy1, l1_iq), 8u * 1088u, n_workers - 1u);
+                        qw_mcast_write(l1_iq + 8u * 1088u, qw_mcast_addr(mcast_xy0, mcast_xy1, l1_iq + 8u * 1088u), 8u * 1088u, n_workers - 1u);
+                        noc_async_write_barrier();
+                        qw_mcast_flag(l1_one_addr, qw_mcast_addr(mcast_xy0, mcast_xy1, sem_bcast_addr), n_workers - 1u);
+                        noc_async_write_barrier();
+                    }
+                } else {
+                    noc_semaphore_wait(sb, 1u);
+                    *sb = 0u;
+                    qw_fence(sem_bcast_addr);
+                }
+                cb_push_back(cb_iq, 16u);
             }
-            noc_async_read_barrier();
-            cb_push_back(cb_ik, 4u);
+
+            cb_reserve_back(cb_meta_c, 1u);
+            const uint32_t lmc = get_write_ptr(cb_meta_c);
+            volatile uint32_t* mpc = reinterpret_cast<volatile uint32_t*>(lmc);
+            mpc[0] = ib_cnt;
+            mpc[1] = (n_idx_blks > 0u) ? 1u : 0u;
+            qw_fence(lmc + 4u);
+            cb_push_back(cb_meta_c, 1u);
+
+            cb_reserve_back(cb_meta_w, 1u);
+            const uint32_t lmw = get_write_ptr(cb_meta_w);
+            volatile uint32_t* mpw = reinterpret_cast<volatile uint32_t*>(lmw);
+            mpw[0] = n_avail;
+            mpw[1] = n_idx_blks;
+            mpw[2] = ib_start;
+            mpw[3] = ib_cnt;
+            qw_fence(lmw + 12u);
+            cb_push_back(cb_meta_w, 1u);
+
+            for (uint32_t it = 0u; it < ib_cnt; ++it) {
+                const uint32_t ib = ib_start + it;
+                const uint32_t sib = (max_idx_blks > 0u) ? (ib % max_idx_blks) : ib;
+                cb_reserve_back(cb_ik, 4u);
+                const uint32_t l_ik = get_write_ptr(cb_ik);
+                for (uint32_t d = 0u; d < 4u; ++d) {
+                    noc_async_read(qw_idx_noc_addr(kvpt, sib, d), l_ik + d * 1088u, 1088u);
+                }
+                noc_async_read_barrier();
+                cb_push_back(cb_ik, 4u);
+            }
+
+            if (n_idx_blks > 0u && tm + 1u < mt_rt && cid == 0u) {
+                noc_semaphore_wait(std_p, 1u);
+                *std_p = 0u;
+                qw_fence(sem_tm_done_addr);
+            }
         }
     }
 }

@@ -14,9 +14,9 @@ constexpr uint32_t TRIDS = 12u;
 
 template <uint32_t TALL>
 struct BhFusedRoute {
-    static constexpr uint32_t MAX_EXPS = (TALL == 16u) ? 128u : 64u;
-    static constexpr uint32_t ORDER_PAD = (TALL == 16u) ? 28u : 28u;
-    static constexpr uint32_t WT_OFF = (TALL == 16u) ? 320u : 192u;
+    static constexpr uint32_t MAX_EXPS = (TALL == 32u) ? 256u : ((TALL == 16u) ? 128u : 64u);
+    static constexpr uint32_t ORDER_PAD = 28u;
+    static constexpr uint32_t WT_OFF = (TALL == 32u) ? 576u : ((TALL == 16u) ? 320u : 192u);
     uint32_t n_exp;
     uint32_t m_tokens;
     uint16_t exp_id[MAX_EXPS];
@@ -29,6 +29,8 @@ static_assert(offsetof(BhFusedRoute<8u>, sh_gate_bf16) == 192u);
 static_assert(sizeof(BhFusedRoute<8u>) == 1232u);
 static_assert(offsetof(BhFusedRoute<16u>, sh_gate_bf16) == 320u);
 static_assert(sizeof(BhFusedRoute<16u>) == 4448u);
+static_assert(offsetof(BhFusedRoute<32u>, sh_gate_bf16) == 576u);
+static_assert(sizeof(BhFusedRoute<32u>) == 17024u);
 
 FORCE_INLINE void l1_fence(uint32_t addr) {
     const uint32_t v = *reinterpret_cast<const volatile uint32_t*>(addr);
@@ -265,10 +267,18 @@ static inline uint16_t sigmoid_bf16(uint16_t u) {
 
 template <uint32_t TALL>
 static inline void find_tile_row_top8(uint32_t r_src, uint32_t r, uint32_t* out8) {
-    constexpr uint32_t FACE1_U16 = TALL * 16u;
     const uint16_t* tile = reinterpret_cast<const uint16_t*>(r_src);
-    const uint32_t* row0 = reinterpret_cast<const uint32_t*>(tile + (r << 4));
-    const uint32_t* row1 = reinterpret_cast<const uint32_t*>(tile + FACE1_U16 + (r << 4));
+    uint32_t row_off0;
+    uint32_t row_off1;
+    if constexpr (TALL == 32u) {
+        row_off0 = (r < 16u) ? (r << 4) : (512u + ((r - 16u) << 4));
+        row_off1 = row_off0 + 256u;
+    } else {
+        row_off0 = r << 4;
+        row_off1 = (TALL * 16u) + row_off0;
+    }
+    const uint32_t* row0 = reinterpret_cast<const uint32_t*>(tile + row_off0);
+    const uint32_t* row1 = reinterpret_cast<const uint32_t*>(tile + row_off1);
     uint32_t top[8];
     uint32_t x[8];
     auto load8 = [](const uint32_t* src, uint32_t ic0, uint32_t* dst) {
@@ -379,9 +389,9 @@ template <
     uint32_t TALL
 >
 static inline void run_writer_moe_dec_fused() {
-    static_assert(TALL == 8u || TALL == 16u);
+    static_assert(TALL == 8u || TALL == 16u || TALL == 32u);
     constexpr uint32_t X_TILE_BYTES = TALL * 32u * 2u;
-    constexpr uint32_t X_TILE_SHIFT = (TALL == 16u) ? 10u : 9u;
+    constexpr uint32_t X_TILE_SHIFT = (TALL == 32u) ? 11u : ((TALL == 16u) ? 10u : 9u);
     constexpr uint32_t PART_BYTES = TALL * 32u * 4u;
     constexpr uint32_t MAX_HEAP_TILES = (WIDE_CORES * PART_BYTES + 4095u) >> 12;
     constexpr uint32_t MAX_FUSED_EXPS = BhFusedRoute<TALL>::MAX_EXPS;
@@ -475,7 +485,9 @@ static inline void run_writer_moe_dec_fused() {
 
     if (me < 64u && (me & 1u) != 0u) {
         uint64_t x_noc = x_acc.get_noc_addr(me);
-        if constexpr (TALL == 16u) {
+        if constexpr (TALL == 32u) {
+            noc_async_read_one_packet(x_noc, sum_base, 2048u);
+        } else if constexpr (TALL == 16u) {
             noc_async_read_one_packet(x_noc, sum_base, 1024u);
         } else {
             noc_async_read_one_packet(x_noc, sum_base, 256u);
@@ -559,13 +571,19 @@ static inline void run_writer_moe_dec_fused() {
             noc_semaphore_inc(get_noc_addr(p1_x, p1_y, sem_r_tile_addr), 1u);
             noc_semaphore_inc(get_noc_addr(p2_x, p2_y, sem_r_tile_addr), 1u);
 
-            uint32_t* out1 = reinterpret_cast<uint32_t*>(sum_base + 64u);
+            constexpr uint32_t OUT1_OFF = (TALL == 32u) ? 128u : 64u;
+            uint32_t* out1 = reinterpret_cast<uint32_t*>(sum_base + OUT1_OFF);
             find_tile_row_top8<TALL>(r_src, 7u, out1);
-            if constexpr (TALL == 16u) {
+            if constexpr (TALL == 32u) {
                 find_tile_row_top8<TALL>(r_src, 15u, out1 + 8u);
-                l1_fence(sum_base + 124u);
+                find_tile_row_top8<TALL>(r_src, 23u, out1 + 16u);
+                find_tile_row_top8<TALL>(r_src, 31u, out1 + 24u);
+                l1_fence(sum_base + OUT1_OFF + 124u);
+            } else if constexpr (TALL == 16u) {
+                find_tile_row_top8<TALL>(r_src, 15u, out1 + 8u);
+                l1_fence(sum_base + OUT1_OFF + 60u);
             } else {
-                l1_fence(sum_base + 92u);
+                l1_fence(sum_base + OUT1_OFF + 28u);
             }
             noc_semaphore_wait(sem_r_half_ptr, 2u);
             noc_semaphore_set(sem_r_half_ptr, 0u);
@@ -574,23 +592,29 @@ static inline void run_writer_moe_dec_fused() {
             uint32_t m7_xy = unpack_xy(77u, 7u);
             uint32_t m7_x = (m7_xy >> 8) & 0xFFu;
             uint32_t m7_y = m7_xy & 0xFFu;
-            noc_async_write_one_packet(sum_base + 64u, get_noc_addr(m7_x, m7_y, sum_base + (r_tile_n << 5)), 32u);
-            if constexpr (TALL == 16u) {
-                noc_async_write_one_packet(sum_base + 96u, get_noc_addr(m7_x, m7_y, sum_base + 256u + (r_tile_n << 5)), 32u);
+            noc_async_write_one_packet(sum_base + OUT1_OFF, get_noc_addr(m7_x, m7_y, sum_base + (r_tile_n << 5)), 32u);
+            if constexpr (TALL >= 16u) {
+                noc_async_write_one_packet(sum_base + OUT1_OFF + 32u, get_noc_addr(m7_x, m7_y, sum_base + 256u + (r_tile_n << 5)), 32u);
+            }
+            if constexpr (TALL == 32u) {
+                noc_async_write_one_packet(sum_base + OUT1_OFF + 64u, get_noc_addr(m7_x, m7_y, sum_base + 512u + (r_tile_n << 5)), 32u);
+                noc_async_write_one_packet(sum_base + OUT1_OFF + 96u, get_noc_addr(m7_x, m7_y, sum_base + 768u + (r_tile_n << 5)), 32u);
             }
             noc_async_write_barrier();
-            noc_semaphore_inc(get_noc_addr(m7_x, m7_y, sem_r_tile_addr), 1u);
-            if constexpr (TALL == 16u) {
-                noc_semaphore_inc(get_noc_addr(m7_x, m7_y, sem_r_half_addr), 1u);
+            noc_semaphore_inc(get_noc_addr(m7_x, m7_y, sem_r_tile_addr), (TALL == 32u) ? 2u : 1u);
+            if constexpr (TALL >= 16u) {
+                noc_semaphore_inc(get_noc_addr(m7_x, m7_y, sem_r_half_addr), (TALL == 32u) ? 2u : 1u);
             }
         } else {
             const uint16_t* t8 = reinterpret_cast<const uint16_t*>(r_src);
             uint16_t* shg = reinterpret_cast<uint16_t*>(sum_base);
             for (uint32_t r = 0u; r < TALL; ++r) {
-                shg[r] = sigmoid_bf16(t8[r << 4]);
+                uint32_t t8_off = (TALL == 32u && r >= 16u) ? (512u + ((r - 16u) << 4)) : (r << 4);
+                shg[r] = sigmoid_bf16(t8[t8_off]);
             }
             l1_fence(sum_base + (TALL << 1) - 4u);
-            noc_async_write_one_packet(sum_base, get_noc_addr(c109_x, c109_y, sum_base + 512u), TALL << 1);
+            constexpr uint32_t C109_SH_OFF = (TALL == 32u) ? 1024u : 512u;
+            noc_async_write_one_packet(sum_base, get_noc_addr(c109_x, c109_y, sum_base + C109_SH_OFF), TALL << 1);
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(c109_x, c109_y, sem_rt_rdy_addr), 1u);
         }
@@ -606,55 +630,84 @@ static inline void run_writer_moe_dec_fused() {
         invalidate_l1_cache();
 
         uint32_t r_src = get_write_ptr(cb_r_out);
-        uint32_t* out1 = reinterpret_cast<uint32_t*>(sum_base + 64u);
+        constexpr uint32_t OUT1_OFF = (TALL == 32u) ? 128u : 64u;
+        uint32_t* out1 = reinterpret_cast<uint32_t*>(sum_base + OUT1_OFF);
         find_tile_row_top8<TALL>(r_src, r0, out1);
-        if constexpr (TALL == 16u) {
+        if constexpr (TALL == 32u) {
             find_tile_row_top8<TALL>(r_src, r0 + 8u, out1 + 8u);
-            l1_fence(sum_base + 124u);
+            find_tile_row_top8<TALL>(r_src, r0 + 16u, out1 + 16u);
+            find_tile_row_top8<TALL>(r_src, r0 + 24u, out1 + 24u);
+            l1_fence(sum_base + OUT1_OFF + 124u);
+        } else if constexpr (TALL == 16u) {
+            find_tile_row_top8<TALL>(r_src, r0 + 8u, out1 + 8u);
+            l1_fence(sum_base + OUT1_OFF + 60u);
         } else {
-            l1_fence(sum_base + 92u);
+            l1_fence(sum_base + OUT1_OFF + 28u);
         }
         uint32_t m_xy = unpack_xy(77u, r0);
         uint32_t m_x = (m_xy >> 8) & 0xFFu;
         uint32_t m_y = m_xy & 0xFFu;
-        noc_async_write_one_packet(sum_base + 64u, get_noc_addr(m_x, m_y, sum_base + (c << 5)), 32u);
-        if constexpr (TALL == 16u) {
-            noc_async_write_one_packet(sum_base + 96u, get_noc_addr(m_x, m_y, sum_base + 256u + (c << 5)), 32u);
+        noc_async_write_one_packet(sum_base + OUT1_OFF, get_noc_addr(m_x, m_y, sum_base + (c << 5)), 32u);
+        if constexpr (TALL >= 16u) {
+            noc_async_write_one_packet(sum_base + OUT1_OFF + 32u, get_noc_addr(m_x, m_y, sum_base + 256u + (c << 5)), 32u);
+        }
+        if constexpr (TALL == 32u) {
+            noc_async_write_one_packet(sum_base + OUT1_OFF + 64u, get_noc_addr(m_x, m_y, sum_base + 512u + (c << 5)), 32u);
+            noc_async_write_one_packet(sum_base + OUT1_OFF + 96u, get_noc_addr(m_x, m_y, sum_base + 768u + (c << 5)), 32u);
         }
         noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(m_x, m_y, sem_r_tile_addr), 1u);
-        if constexpr (TALL == 16u) {
-            noc_semaphore_inc(get_noc_addr(m_x, m_y, sem_r_half_addr), 1u);
+        noc_semaphore_inc(get_noc_addr(m_x, m_y, sem_r_tile_addr), (TALL == 32u) ? 2u : 1u);
+        if constexpr (TALL >= 16u) {
+            noc_semaphore_inc(get_noc_addr(m_x, m_y, sem_r_half_addr), (TALL == 32u) ? 2u : 1u);
         }
     } else if (is_merger) {
-        if constexpr (TALL == 16u) {
+        if constexpr (TALL >= 16u) {
             uint32_t r = (core_num - MERGE_BASE) + 8u;
-            noc_semaphore_wait(sem_r_half_ptr, 8u);
+            constexpr uint32_t NEED_OFFERS = (TALL == 32u) ? 16u : 8u;
+            constexpr uint32_t C109_WTS_OFF = (TALL == 32u) ? 512u : 256u;
+            constexpr uint32_t SCR_IDS_OFF = (TALL == 32u) ? 1088u : 576u;
+            constexpr uint32_t SCR_WTS_OFF = (TALL == 32u) ? 1120u : 608u;
+            noc_semaphore_wait(sem_r_half_ptr, NEED_OFFERS);
             noc_semaphore_set(sem_r_half_ptr, 0u);
             l1_fence(sem_r_half_addr);
             invalidate_l1_cache();
 
-            uint16_t* ids_out = reinterpret_cast<uint16_t*>(sum_base + 576u);
+            uint16_t* ids_out = reinterpret_cast<uint16_t*>(sum_base + SCR_IDS_OFF);
             uint16_t logits[8];
             merge_row_top8_ids(sum_base + 256u, ids_out, logits);
-            l1_fence(sum_base + 588u);
-            noc_async_write_one_packet(sum_base + 576u, get_noc_addr(c109_x, c109_y, sum_base + (r << 4)), 16u);
+            l1_fence(sum_base + SCR_IDS_OFF + 12u);
+            noc_async_write_one_packet(sum_base + SCR_IDS_OFF, get_noc_addr(c109_x, c109_y, sum_base + (r << 4)), 16u);
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(c109_x, c109_y, sem_r_tile_addr), 1u);
 
-            uint16_t* wts_out = reinterpret_cast<uint16_t*>(sum_base + 608u);
+            uint16_t* wts_out = reinterpret_cast<uint16_t*>(sum_base + SCR_WTS_OFF);
             softmax_top8_bf16(logits, wts_out);
-            l1_fence(sum_base + 620u);
-            noc_async_write_one_packet(sum_base + 608u, get_noc_addr(c109_x, c109_y, sum_base + 256u + (r << 4)), 16u);
+            l1_fence(sum_base + SCR_WTS_OFF + 12u);
+            noc_async_write_one_packet(sum_base + SCR_WTS_OFF, get_noc_addr(c109_x, c109_y, sum_base + C109_WTS_OFF + (r << 4)), 16u);
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(c109_x, c109_y, sem_rt_rdy_addr), 1u);
+
+            if constexpr (TALL == 32u) {
+                uint32_t r2 = r + 16u;
+                merge_row_top8_ids(sum_base + 768u, ids_out, logits);
+                l1_fence(sum_base + SCR_IDS_OFF + 12u);
+                noc_async_write_one_packet(sum_base + SCR_IDS_OFF, get_noc_addr(c109_x, c109_y, sum_base + (r2 << 4)), 16u);
+                noc_async_write_barrier();
+                noc_semaphore_inc(get_noc_addr(c109_x, c109_y, sem_r_tile_addr), 1u);
+
+                softmax_top8_bf16(logits, wts_out);
+                l1_fence(sum_base + SCR_WTS_OFF + 12u);
+                noc_async_write_one_packet(sum_base + SCR_WTS_OFF, get_noc_addr(c109_x, c109_y, sum_base + C109_WTS_OFF + (r2 << 4)), 16u);
+                noc_async_write_barrier();
+                noc_semaphore_inc(get_noc_addr(c109_x, c109_y, sem_rt_rdy_addr), 1u);
+            }
         }
     } else if (me == 109u) {
         const uint32_t l1_ids_gather = sum_base;
-        const uint32_t l1_wts_gather = sum_base + 256u;
-        const uint32_t l1_sh_gate = sum_base + 512u;
-        const uint32_t l1_exp_slot = sum_base + 640u;
-        const uint32_t l1_meta_109 = sum_base + 896u;
+        const uint32_t l1_wts_gather = sum_base + ((TALL == 32u) ? 512u : 256u);
+        const uint32_t l1_sh_gate = sum_base + ((TALL == 32u) ? 1024u : 512u);
+        const uint32_t l1_exp_slot = sum_base + ((TALL == 32u) ? 1152u : 640u);
+        const uint32_t l1_meta_109 = sum_base + ((TALL == 32u) ? 1408u : 896u);
         constexpr uint32_t WT_NEED = TALL + ((ROUTER_NT >= 9u) ? 1u : 0u);
 
         noc_semaphore_wait(sem_r_half_ptr, 1u);
@@ -853,7 +906,7 @@ static inline void run_writer_moe_dec_fused() {
         }
         uint32_t last_pass_base = (routed_units / WIDE_CORES) * WIDE_CORES;
         uint32_t rem_units = routed_units - last_pass_base;
-        uint32_t base_win = (active_routed <= 32u) ? 6u : ((active_routed < 76u) ? 4u : 2u);
+        uint32_t base_win = (active_routed <= 32u) ? 6u : ((active_routed < 76u) ? 4u : 3u);
         uint32_t tail_win = (rem_units > 0u && rem_units <= 32u) ? 6u : ((rem_units > 0u && rem_units < 76u) ? 4u : base_win);
         uint32_t uid = core_num;
         uint32_t g = GROUPS_PER_UNIT;
@@ -982,7 +1035,9 @@ static inline void run_writer_moe_dec_fused() {
         cb_wait_front(cb_y, 1u);
         const uint32_t l_y = get_read_ptr(cb_y);
         const uint64_t dst_noc = moe_out_acc.get_noc_addr(me);
-        if constexpr (TALL == 16u) {
+        if constexpr (TALL == 32u) {
+            noc_async_write_one_packet(l_y, dst_noc, 2048u);
+        } else if constexpr (TALL == 16u) {
             noc_async_write_one_packet(l_y, dst_noc, 1024u);
         } else {
             noc_async_write_one_packet(l_y, dst_noc, 256u);

@@ -79,6 +79,31 @@ KERNELS=(
     bh_dit/writer_eltwise.cpp
     bh_dit/kernel_vae_norm.cpp
     bh_dit/kernel_vae_spatial.cpp
+    bh_ccl/bh_ccl_common.hpp
+    bh_ccl/bh_ccl_init_routes.cpp
+    bh_ccl/bh_ccl_allreduce_l1_reader.cpp
+    bh_ccl/bh_ccl_allreduce_l1_sender.cpp
+    bh_ccl/bh_ccl_allreduce_l1_compute.cpp
+    bh_ccl/bh_ccl_direct_wire_dram.cpp
+    bh_ccl/bh_ccl_top16_merge.cpp
+    bh_qwen4/ops/reader_dram_copy.cpp
+    bh_muse/bh_muse_layout.hpp
+    bh_muse/ops/embed_muse.cpp
+    bh_muse/ops/reader_muse_norm.cpp
+    bh_muse/ops/compute_muse_norm.cpp
+    bh_muse/ops/writer_muse_norm.cpp
+    bh_muse/ops/reader_muse_attn.cpp
+    bh_muse/ops/compute_muse_attn.cpp
+    bh_muse/ops/writer_muse_attn.cpp
+    bh_muse/ops/muse_commit_kv.cpp
+    bh_muse/ops/muse_extract_row.cpp
+    bh_muse/mm/reader_muse_mm_dec.cpp
+    bh_muse/mm/compute_muse_mm_dec.cpp
+    bh_muse/mm/writer_muse_mm_dec.cpp
+    bh_muse/mm/reader_muse_mm_pf.cpp
+    bh_muse/mm/compute_muse_mm_pf.cpp
+    bh_muse/mm/writer_muse_mm_pf.cpp
+    config/p150a_1x2.textproto
 )
 
 for k in "${KERNELS[@]}"; do
@@ -88,7 +113,7 @@ for k in "${KERNELS[@]}"; do
     fi
 done
 
-"${CXX}" "${FLAGS[@]}" "${SCRIPT_DIR}/rad_tt_host.cpp" "${SCRIPT_DIR}/rad_tt_qwen4_engine.cpp" "${SCRIPT_DIR}/rad_tt_ops_bridge.cpp" "${LIBS[@]}" -o "${OUT}.tmp"
+"${CXX}" "${FLAGS[@]}" "${SCRIPT_DIR}/rad_tt_host.cpp" "${SCRIPT_DIR}/rad_tt_qwen4_engine.cpp" "${SCRIPT_DIR}/rad_tt_muse_engine.cpp" "${SCRIPT_DIR}/rad_tt_ops_bridge.cpp" "${LIBS[@]}" -o "${OUT}.tmp"
 mv -f "${OUT}.tmp" "${OUT}"
 ln -sf librad_tt_ops.so "${SCRIPT_DIR}/librad_ops.so"
 echo "Built ${OUT} + librad_ops.so (${#KERNELS[@]} Blackhole kernels registered)"

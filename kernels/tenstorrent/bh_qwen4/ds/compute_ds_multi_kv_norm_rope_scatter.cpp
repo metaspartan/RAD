@@ -41,13 +41,13 @@ static inline void dkrs_sfpu_begin() {
     TTI_SFPCONFIG(0, 11, 0);
 }
 
-template <uint32_t EPS_BITS>
-static inline void dkrs_rmsnorm4_inv_16x32() {
+template <uint32_t EPS_BITS, uint32_t TALL>
+static inline void dkrs_rmsnorm4_inv() {
     constexpr float eps = __builtin_bit_cast(float, EPS_BITS);
+    constexpr uint32_t G_GROUPS = (TALL == 32u) ? 8u : 4u;
     dkrs_sfpu_begin();
-#pragma GCC unroll 4
-    for (uint32_t g = 0u; g < 4u; ++g) {
-        const uint32_t v = g << 1;
+    for (uint32_t g = 0u; g < G_GROUPS; ++g) {
+        const uint32_t v = ((g & 4u) << 2) | ((g & 3u) << 1);
         sfpi::vFloat sum = 0.0f;
 #pragma GCC unroll 4
         for (uint32_t t = 0u; t < 4u; ++t) {
@@ -67,11 +67,12 @@ static inline void dkrs_rmsnorm4_inv_16x32() {
     _llk_math_eltwise_sfpu_done_();
 }
 
-static inline void dkrs_rope_pair_16x32() {
+template <uint32_t TALL>
+static inline void dkrs_rope_pair() {
+    constexpr uint32_t G_GROUPS = (TALL == 32u) ? 8u : 4u;
     dkrs_sfpu_begin();
-#pragma GCC unroll 4
-    for (uint32_t g = 0u; g < 4u; ++g) {
-        const uint32_t v = g << 1;
+    for (uint32_t g = 0u; g < G_GROUPS; ++g) {
+        const uint32_t v = ((g & 4u) << 2) | ((g & 3u) << 1);
         const uint32_t off[4] = {0u, 1u, 8u, 9u};
 #pragma GCC unroll 4
         for (uint32_t k = 0u; k < 4u; ++k) {
@@ -93,6 +94,8 @@ static inline void dkrs_rope_pair_16x32() {
 
 void kernel_main() {
     constexpr uint32_t eps_bits = get_compile_time_arg_val(0);
+    constexpr uint32_t tall = get_compile_time_arg_val(1);
+    static_assert(tall == 16u || tall == 32u);
 
     constexpr tt::CBIndex cb_x = tt::CBIndex::c_0;
     constexpr tt::CBIndex cb_w = tt::CBIndex::c_1;
@@ -115,7 +118,7 @@ void kernel_main() {
     for (uint32_t d = 0u; d < 4u; ++d) {
         mul_tiles(cb_x, cb_x, d, d, d);
     }
-    MATH((dkrs_rmsnorm4_inv_16x32<eps_bits>()));
+    MATH((dkrs_rmsnorm4_inv<eps_bits, tall>()));
     tile_regs_commit();
     tile_regs_wait();
     cb_reserve_back(cb_inv, 1u);
@@ -175,7 +178,7 @@ void kernel_main() {
         mul_tiles(cb_cs, cb_cs, off + 1u, 4u + off + 1u, 1u);
         mul_tiles(cb_cs, cb_cs, off + 1u, 4u + off + 0u, 2u);
         mul_tiles(cb_cs, cb_cs, off + 0u, 4u + off + 1u, 3u);
-        MATH((dkrs_rope_pair_16x32()));
+        MATH((dkrs_rope_pair<tall>()));
         tile_regs_commit();
         tile_regs_wait();
         pack_tile<true>(0u, cb_cs_comb, off + 0u);
@@ -198,7 +201,7 @@ void kernel_main() {
     mul_tiles(cb_tmp4, cb_cs_comb, 2u, 1u, 1u);
     mul_tiles(cb_tmp4, cb_cs_comb, 2u, 0u, 2u);
     mul_tiles(cb_tmp4, cb_cs_comb, 0u, 1u, 3u);
-    MATH((dkrs_rope_pair_16x32()));
+    MATH((dkrs_rope_pair<tall>()));
     tile_regs_commit();
     tile_regs_wait();
     pack_tile<true>(0u, cb_out, 0u);
@@ -211,7 +214,7 @@ void kernel_main() {
     mul_tiles(cb_tmp4, cb_cs_comb, 3u, 3u, 1u);
     mul_tiles(cb_tmp4, cb_cs_comb, 3u, 2u, 2u);
     mul_tiles(cb_tmp4, cb_cs_comb, 1u, 3u, 3u);
-    MATH((dkrs_rope_pair_16x32()));
+    MATH((dkrs_rope_pair<tall>()));
     tile_regs_commit();
     tile_regs_wait();
     pack_tile<true>(0u, cb_out, 1u);

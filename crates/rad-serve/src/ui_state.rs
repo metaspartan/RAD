@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 
 const MAX_HISTORY_POINTS: usize = 180;
-const MAX_RECENT_REQUESTS: usize = 60;
+const MAX_RECENT_REQUESTS: usize = 120;
 const MAX_LOG_ENTRIES: usize = 200;
 const TOOL_WAIT_TTL_MS: u64 = 45_000;
 
@@ -17,6 +17,15 @@ fn clean_f64(v: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+fn percentile_f64(vals: &mut [f64], q: f64) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = ((vals.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
+    clean_f64(vals[idx.min(vals.len() - 1)])
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -322,6 +331,9 @@ pub(crate) struct HistoryPoint {
     pub(crate) active_reqs: i64,
     pub(crate) vram_used_gb: f64,
     pub(crate) gpu_util_pct: f32,
+    pub(crate) power_w: f32,
+    pub(crate) temp_c: f32,
+    pub(crate) ttft_ms: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -334,10 +346,13 @@ pub(crate) struct RequestRecord {
     pub(crate) cached_tokens: usize,
     pub(crate) output_tokens: usize,
     pub(crate) ttft_ms: f64,
+    pub(crate) itl_ms: f64,
     pub(crate) prefill_tps: f64,
     pub(crate) decode_tps: f64,
     pub(crate) duration_ms: f64,
     pub(crate) spec_avg_emit: f64,
+    pub(crate) slot_id: Option<usize>,
+    pub(crate) status: String,
     pub(crate) finish_reason: String,
     pub(crate) extra: Option<String>,
 }
@@ -365,6 +380,16 @@ pub(crate) struct GpuHwInfo {
     pub(crate) power_w: Option<f32>,
     pub(crate) sclk_mhz: Option<u32>,
     pub(crate) mclk_mhz: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) l1_used_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) l1_total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) worker_tensix_cores: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) eth_active_channels: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) eth_retrains: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -731,10 +756,13 @@ impl UiTelemetry {
             cached_tokens: 0,
             output_tokens: frames,
             ttft_ms: dit_s * 1000.0,
+            itl_ms: 0.0,
             prefill_tps: 0.0,
             decode_tps: 0.0,
             duration_ms: elapsed_ms,
             spec_avg_emit: 0.0,
+            slot_id: None,
+            status: "ok".to_string(),
             finish_reason: "video".to_string(),
             extra: Some(format!("{width}x{height} · {frames}f · {elapsed_s:.2}s")),
         };
@@ -848,10 +876,13 @@ impl UiTelemetry {
             cached_tokens: 0,
             output_tokens: faces,
             ttft_ms: elapsed_ms,
+            itl_ms: 0.0,
             prefill_tps: 0.0,
             decode_tps: 0.0,
             duration_ms: elapsed_ms,
             spec_avg_emit: 0.0,
+            slot_id: None,
+            status: "ok".to_string(),
             finish_reason: "3d".to_string(),
             extra: Some(format!("{vertices}v · {faces}f · {elapsed_s:.2}s")),
         };
@@ -967,10 +998,13 @@ impl UiTelemetry {
             cached_tokens: 0,
             output_tokens: 1,
             ttft_ms: elapsed_ms,
+            itl_ms: 0.0,
             prefill_tps: 0.0,
             decode_tps: 0.0,
             duration_ms: elapsed_ms,
             spec_avg_emit: 0.0,
+            slot_id: None,
+            status: "ok".to_string(),
             finish_reason: "audio".to_string(),
             extra: Some(format!("{sample_rate}Hz · {dur_s:.2}s · RTF={rtf:.3}")),
         };
@@ -1570,11 +1604,11 @@ impl UiTelemetry {
             if pp_tps > g.best_prefill_tps {
                 g.best_prefill_tps = pp_tps;
             }
-            let (last_dec, last_vram, last_util) = g
+            let (last_dec, last_vram, last_util, last_pwr, last_tmp) = g
                 .history
                 .back()
-                .map(|p| (p.decode_tps, p.vram_used_gb, p.gpu_util_pct))
-                .unwrap_or((0.0, 0.0, 0.0));
+                .map(|p| (p.decode_tps, p.vram_used_gb, p.gpu_util_pct, p.power_w, p.temp_c))
+                .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
             if g.history.len() >= MAX_HISTORY_POINTS {
                 g.history.pop_front();
             }
@@ -1585,6 +1619,9 @@ impl UiTelemetry {
                 active_reqs: 1,
                 vram_used_gb: last_vram,
                 gpu_util_pct: last_util,
+                power_w: last_pwr,
+                temp_c: last_tmp,
+                ttft_ms: clean_f64(pp_ms),
             });
         }
         self.wake();
@@ -1820,11 +1857,11 @@ impl UiTelemetry {
                 g.session_prefill_tokens += prompt_tokens as u64;
                 g.session_prefill_ms += pp_ms;
             }
-            let (last_vram, last_util) = g
+            let (last_vram, last_util, last_pwr, last_tmp) = g
                 .history
                 .back()
-                .map(|p| (p.vram_used_gb, p.gpu_util_pct))
-                .unwrap_or((0.0, 0.0));
+                .map(|p| (p.vram_used_gb, p.gpu_util_pct, p.power_w, p.temp_c))
+                .unwrap_or((0.0, 0.0, 0.0, 0.0));
             if g.history.len() >= MAX_HISTORY_POINTS {
                 g.history.pop_front();
             }
@@ -1835,7 +1872,22 @@ impl UiTelemetry {
                 active_reqs: 1,
                 vram_used_gb: last_vram,
                 gpu_util_pct: last_util,
+                power_w: last_pwr,
+                temp_c: last_tmp,
+                ttft_ms: clean_f64(pp_ms),
             });
+            let itl_ms = if output_tokens > 1 && dec_ms > 0.5 {
+                clean_f64(dec_ms / (output_tokens - 1) as f64)
+            } else if output_tokens == 1 && dec_ms > 0.5 {
+                clean_f64(dec_ms)
+            } else {
+                0.0
+            };
+            let req_status = match eff_fr.as_str() {
+                "error" => "error",
+                "cancelled" => "cancelled",
+                _ => "ok",
+            };
             let rec = RequestRecord {
                 id: rec_id,
                 ts_unix: now_secs(),
@@ -1845,10 +1897,13 @@ impl UiTelemetry {
                 cached_tokens,
                 output_tokens,
                 ttft_ms: pp_ms,
+                itl_ms,
                 prefill_tps: pp_tps,
                 decode_tps: dec_tps,
                 duration_ms: pp_ms + dec_ms,
                 spec_avg_emit: spec_avg,
+                slot_id: Some(seq),
+                status: req_status.to_string(),
                 finish_reason: eff_fr.clone(),
                 extra: eff_extra.clone(),
             };
@@ -1933,10 +1988,13 @@ impl UiTelemetry {
             cached_tokens: 0,
             output_tokens: 1,
             ttft_ms: text_ms,
+            itl_ms: 0.0,
             prefill_tps: 0.0,
             decode_tps: 0.0,
             duration_ms: total_ms,
             spec_avg_emit: 0.0,
+            slot_id: None,
+            status: "ok".to_string(),
             finish_reason: "image".to_string(),
             extra: Some(format!("{width}x{height} · {steps}st · {:.2}s", total_ms / 1000.0)),
         };
@@ -1993,11 +2051,19 @@ impl UiTelemetry {
 
     pub(crate) fn sample_tick(&self, active_reqs: i64) -> HardwareSnapshot {
         let hw = self.collect_hardware();
-        let (vram_gb, gpu_util) = hw
-            .gpus
-            .first()
-            .map(|g| (g.vram_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0), g.gpu_util_pct))
-            .unwrap_or((0.0, 0.0));
+        let (vram_gb, gpu_util, total_power_w, max_temp_c) = if hw.gpus.is_empty() {
+            (0.0, 0.0, 0.0f32, 0.0f32)
+        } else {
+            let v_bytes: u64 = hw.gpus.iter().map(|g| g.vram_used_bytes).sum();
+            let avg_u = hw.gpus.iter().map(|g| g.gpu_util_pct).sum::<f32>() / hw.gpus.len() as f32;
+            let pwr = hw.gpus.iter().filter_map(|g| g.power_w).sum::<f32>();
+            let tmp = hw
+                .gpus
+                .iter()
+                .filter_map(|g| g.temp_c)
+                .fold(0.0f32, f32::max);
+            (v_bytes as f64 / (1024.0 * 1024.0 * 1024.0), avg_u, pwr, tmp)
+        };
         let (active_dec_tps, any_prefilling, any_generating, has_stable_dec) = self
             .slots
             .lock()
@@ -2034,6 +2100,7 @@ impl UiTelemetry {
             if g.history.len() >= MAX_HISTORY_POINTS {
                 g.history.pop_front();
             }
+            let last_ttft = g.last_prefill_ms;
             g.history.push_back(HistoryPoint {
                 ts_ms: now_ms(),
                 decode_tps: dec_val,
@@ -2041,6 +2108,9 @@ impl UiTelemetry {
                 active_reqs: eff_active,
                 vram_used_gb: (vram_gb * 100.0).round() / 100.0,
                 gpu_util_pct: gpu_util,
+                power_w: (total_power_w * 10.0).round() / 10.0,
+                temp_c: (max_temp_c * 10.0).round() / 10.0,
+                ttft_ms: clean_f64(last_ttft),
             });
         }
         hw
@@ -2168,6 +2238,22 @@ impl UiTelemetry {
             } else {
                 None
             };
+            let mut ttft_samples: Vec<f64> = g
+                .requests
+                .iter()
+                .filter(|r| !matches!(r.kind.as_str(), "image" | "video" | "3d" | "audio") && r.ttft_ms > 0.0)
+                .map(|r| r.ttft_ms)
+                .collect();
+            let mut itl_samples: Vec<f64> = g
+                .requests
+                .iter()
+                .filter(|r| !matches!(r.kind.as_str(), "image" | "video" | "3d" | "audio") && r.itl_ms > 0.0)
+                .map(|r| r.itl_ms)
+                .collect();
+            let ttft_p50_ms = percentile_f64(&mut ttft_samples, 0.50);
+            let ttft_p99_ms = percentile_f64(&mut ttft_samples, 0.99);
+            let itl_p50_ms = percentile_f64(&mut itl_samples, 0.50);
+            let itl_p99_ms = percentile_f64(&mut itl_samples, 0.99);
             let sum = serde_json::json!({
                 "phase": phase,
                 "idle_secs": idle_secs,
@@ -2187,6 +2273,10 @@ impl UiTelemetry {
                 "last_prompt_tokens": g.last_prompt_tokens,
                 "last_cached_tokens": g.last_cached_tokens,
                 "last_prefill_ms": clean_f64(g.last_prefill_ms),
+                "ttft_p50_ms": ttft_p50_ms,
+                "ttft_p99_ms": ttft_p99_ms,
+                "itl_p50_ms": itl_p50_ms,
+                "itl_p99_ms": itl_p99_ms,
                 "active_tools": active_tools,
                 "tool_wait_secs": tool_wait_secs,
                 "prefix_cache_entries": g.prefix_cache_entries,
@@ -2389,19 +2479,37 @@ impl UiTelemetry {
         } else {
             read_gpus()
         };
+        let tt_mesh_active = rad_tenstorrent::resident::mesh_is_tp2_active();
+        let tt_active_eth_channels: usize = tt_devs.iter().map(|d| d.active_eth_channels()).max().unwrap_or(0);
+        let tt_fabric_up = tt_mesh_active || tt_active_eth_channels > 0;
+        let tt_link_label = if tt_cluster.card_count >= 2 {
+            if tt_fabric_up {
+                "800G QSFP-DD TT-Fabric"
+            } else {
+                "800G Unlinked"
+            }
+        } else {
+            ""
+        };
         for tt in &tt_devs {
             let next_id = gpus.len();
             let l1_mb = tt.l1_used_bytes as f64 / (1024.0 * 1024.0);
             let l1_tot_mb = tt.spec.sram_bytes as f64 / (1024.0 * 1024.0);
+            let eth_ch = tt.active_eth_channels();
+            let eth_ret = tt.eth_retrains();
             let mut tags = Vec::new();
-            tags.push(format!("{} Tensix", tt.spec.total_tensix_cores));
+            tags.push(format!("{}/{} Tensix", tt.worker_tensix_cores(), tt.spec.total_tensix_cores));
             if tt.l1_used_bytes > 0 {
                 tags.push(format!("L1 {:.0}/{:.0} MB", l1_mb, l1_tot_mb));
             } else {
                 tags.push(format!("{:.0} MB L1", l1_tot_mb));
             }
             if tt_cluster.tp2_ready {
-                tags.push("TP=2".to_string());
+                if tt_fabric_up {
+                    tags.push(format!("TP=2 · 800G ({}ch)", eth_ch.max(2)));
+                } else {
+                    tags.push("800G Unlinked".to_string());
+                }
             }
             if let Some(ref fw) = tt.fw_version {
                 tags.push(format!("FW {}", fw));
@@ -2417,12 +2525,17 @@ impl UiTelemetry {
                 vendor: "Tenstorrent".to_string(),
                 vram_used_bytes: tt.dram_used_bytes,
                 vram_total_bytes: tt.dram_total_bytes,
-                gpu_util_pct: if tt.is_idle { 0.0 } else if tt.dram_used_bytes > 0 { 5.0 } else { 0.0 },
+                gpu_util_pct: if tt.is_idle { 0.0 } else if tt.dram_used_bytes > 0 || tt.l1_used_bytes > 0 { 5.0 } else { 0.0 },
                 temp_c: tt.asic_temp_c,
                 junction_temp_c: None,
                 power_w: tt.power_w,
                 sclk_mhz: tt.aiclk_mhz,
                 mclk_mhz: None,
+                l1_used_bytes: Some(tt.l1_used_bytes),
+                l1_total_bytes: Some(tt.spec.sram_bytes),
+                worker_tensix_cores: Some(tt.worker_tensix_cores()),
+                eth_active_channels: Some(eth_ch),
+                eth_retrains: Some(eth_ret),
             });
         }
         if gpus.is_empty() {
@@ -2432,11 +2545,13 @@ impl UiTelemetry {
             backend = if tt_cluster.tp2_ready {
                 let first_tag = tt_devs.first().map(|d| format!("{:?}", d.board).to_lowercase()).unwrap_or_else(|| "blackhole".to_string());
                 format!(
-                    "Tenstorrent TP=2 ({}x {} · {} Tensix · {} MB L1)",
+                    "Tenstorrent {} ({}x {} · {} Tensix · {} MB L1 · {})",
+                    if tt_fabric_up { "TP=2" } else { "2x" },
                     tt_cluster.card_count,
                     first_tag,
                     tt_cluster.total_tensix_cores,
-                    tt_cluster.total_sram_bytes / (1024 * 1024)
+                    tt_cluster.total_sram_bytes / (1024 * 1024),
+                    tt_link_label
                 )
             } else {
                 let first_name = tt_devs.first().map(|d| d.spec.model_name.as_str()).unwrap_or("Blackhole");
@@ -2446,7 +2561,13 @@ impl UiTelemetry {
             if tt_cluster.card_count > 0 {
                 let first_name = tt_devs.first().map(|d| d.spec.model_name.as_str()).unwrap_or("Blackhole");
                 backend = if tt_cluster.tp2_ready {
-                    format!("Tenstorrent TP=2 ({}x {} Tensix)", tt_cluster.card_count, tt_cluster.total_tensix_cores / tt_cluster.card_count.max(1))
+                    format!(
+                        "Tenstorrent {} ({}x {} Tensix · {})",
+                        if tt_fabric_up { "TP=2" } else { "2x" },
+                        tt_cluster.card_count,
+                        tt_cluster.total_tensix_cores / tt_cluster.card_count.max(1),
+                        tt_link_label
+                    )
                 } else {
                     format!("Tenstorrent ({})", first_name.trim_start_matches("Tenstorrent "))
                 };
@@ -2881,6 +3002,11 @@ fn read_gpus() -> Vec<GpuHwInfo> {
                     power_w,
                     sclk_mhz,
                     mclk_mhz,
+                    l1_used_bytes: None,
+                    l1_total_bytes: None,
+                    worker_tensix_cores: None,
+                    eth_active_channels: None,
+                    eth_retrains: None,
                 });
             }
             gpus.sort_by(|a, b| b.vram_total_bytes.cmp(&a.vram_total_bytes));
@@ -2924,6 +3050,11 @@ fn read_gpus() -> Vec<GpuHwInfo> {
                             power_w: power,
                             sclk_mhz: sclk,
                             mclk_mhz: mclk,
+                            l1_used_bytes: None,
+                            l1_total_bytes: None,
+                            worker_tensix_cores: None,
+                            eth_active_channels: None,
+                            eth_retrains: None,
                         });
                     }
                 }
@@ -2963,6 +3094,11 @@ fn read_gpus() -> Vec<GpuHwInfo> {
                 power_w: None,
                 sclk_mhz: None,
                 mclk_mhz: None,
+                l1_used_bytes: None,
+                l1_total_bytes: None,
+                worker_tensix_cores: None,
+                eth_active_channels: None,
+                eth_retrains: None,
             });
         }
     }

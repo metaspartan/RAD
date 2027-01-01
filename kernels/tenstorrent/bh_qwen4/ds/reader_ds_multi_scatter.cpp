@@ -40,7 +40,8 @@ FORCE_INLINE void copy_tile32_row_ms(uint32_t src_addr, uint32_t src_r, uint32_t
 }
 
 void kernel_main() {
-    constexpr auto s_ctrl_args = TensorAccessorArgs<0u>();
+    constexpr uint32_t spec_mode = get_compile_time_arg_val(0);
+    constexpr auto s_ctrl_args = TensorAccessorArgs<1u>();
     constexpr auto s_tbl_args = TensorAccessorArgs<s_ctrl_args.next_compile_time_args_offset()>();
     constexpr auto s_src_args = TensorAccessorArgs<s_tbl_args.next_compile_time_args_offset()>();
     constexpr auto s_ring_args = TensorAccessorArgs<s_src_args.next_compile_time_args_offset()>();
@@ -81,11 +82,24 @@ void kernel_main() {
     const uint32_t ring_cap = ring_tiles << 5;
 
     for (uint32_t u = 0u; u < n_seqs; ++u) {
-        int32_t acc_i = prev_path[u];
-        if (acc_i <= 0) {
+        uint32_t acc = 0u;
+        uint32_t row_off = u << 1;
+        if constexpr (spec_mode != 0u) {
+            uint32_t packed = static_cast<uint32_t>(prev_path[u]);
+            acc = packed & 0xFFu;
+            row_off = (packed >> 8) & 0xFFu;
+            if (acc > 4u) {
+                acc = 4u;
+            }
+        } else {
+            int32_t acc_i = prev_path[u];
+            if (acc_i > 0) {
+                acc = (acc_i > 2) ? 2u : static_cast<uint32_t>(acc_i);
+            }
+        }
+        if (acc == 0u) {
             continue;
         }
-        uint32_t acc = (acc_i > 2) ? 2u : static_cast<uint32_t>(acc_i);
         uint32_t sid = tail_pad[u] & 15u;
         uint32_t ring_addr = ring_tbl[sid];
         if (ring_addr == 0u) {
@@ -97,7 +111,7 @@ void kernel_main() {
 
         uint32_t open_dpage = 0xFFFFFFFFu;
         for (uint32_t step = 0u; step < acc; ++step) {
-            uint32_t src_r = (u << 1) + step;
+            uint32_t src_r = row_off + step;
             uint32_t abs_s = p0 + step;
             uint32_t slot = ds_ring_slot_ms(abs_s, ring_cap);
             uint32_t d_blk = slot >> 5;

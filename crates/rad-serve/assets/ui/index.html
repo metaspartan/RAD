@@ -27,10 +27,59 @@
       <button class="top-action hidden" id="btnLockTop">Lock</button>
     </div>
     <div class="topbar-right">
+      <span class="hw-backend-badge" id="backendBadge">NATIVE</span>
+      <button type="button" class="top-action top-action-accent" id="btnOpenSnippets" title="Copy-ready SDK, Cybara, Cursor, Cline, Claude Code &amp; cURL configs">Connect</button>
+      <button type="button" class="top-action" id="btnOpenTrace" title="Live Request Trace &amp; Traffic Inspector">Inspector</button>
+      <button type="button" class="top-action" id="btnToggleHud" title="Show or collapse live execution HUD strip">HUD</button>
+      <button type="button" class="top-action" id="btnToggleTheme" title="Switch Dark / Light appearance">Theme</button>
       <span class="top-status status-idle" id="statusText">Idle</span>
       <span class="top-addr" id="addrPill">:8088</span>
     </div>
   </header>
+
+  <section class="hud-strip" id="hudStrip" aria-label="Live Execution Telemetry">
+    <div class="hud-inner">
+      <div class="hud-cell">
+        <span class="hud-k">DECODE</span>
+        <span class="hud-v"><strong class="c-mint" id="hudDec">0.0</strong><i class="hud-u">t/s</i></span>
+      </div>
+      <div class="hud-cell">
+        <span class="hud-k">PREFILL</span>
+        <span class="hud-v"><strong class="c-slate" id="hudPp">0</strong><i class="hud-u">t/s</i></span>
+      </div>
+      <div class="hud-cell">
+        <span class="hud-k">TTFT p50/p99</span>
+        <span class="hud-v"><strong id="hudTtft">-- / --</strong></span>
+      </div>
+      <div class="hud-cell">
+        <span class="hud-k">ITL p50/p99</span>
+        <span class="hud-v"><strong id="hudItl">-- / --</strong></span>
+      </div>
+      <div class="hud-cell">
+        <span class="hud-k">SPEC ACCEPT</span>
+        <span class="hud-v"><strong id="hudSpec">--</strong></span>
+      </div>
+      <div class="hud-cell">
+        <span class="hud-k">SLOTS</span>
+        <span class="hud-v"><strong id="hudSlots">0/1</strong><span class="hud-slot-dots" id="hudSlotDots"></span></span>
+      </div>
+      <div class="hud-cell hud-cell-mem" id="hudMemWrap" title="Memory tiers: Mint VRAM/GDDR6 · Ochre L1 SRAM · Slate Prefix/MFlashKV">
+        <div class="hud-mem-top">
+          <span class="hud-k">MEM TIERS</span>
+          <strong id="hudMemLbl">0.0 / 0.0 GB</strong>
+        </div>
+        <div class="hud-mem-bar">
+          <i class="hm-vram" id="hmVram" style="width:0%"></i>
+          <i class="hm-l1" id="hmL1" style="width:0%"></i>
+          <i class="hm-prefix" id="hmPrefix" style="width:0%"></i>
+        </div>
+      </div>
+      <div class="hud-cell hud-cell-hw">
+        <span class="hud-k">SILICON</span>
+        <span class="hud-v"><strong id="hudHw">--W · --C · --MHz</strong></span>
+      </div>
+    </div>
+  </section>
 
   <main class="main">
     <section class="hero">
@@ -96,6 +145,7 @@
     <nav class="tabs" id="tabBar">
       <button class="tab active" data-tab="requests">Requests <span class="t-cnt" id="cntReqs">0</span></button>
       <button class="tab" data-tab="slots">Slots <span class="t-cnt" id="cntSlots">0/1</span></button>
+      <button class="tab" data-tab="bench">Bench</button>
       <button class="tab" data-tab="studio">Studio</button>
       <button class="tab" data-tab="realtime">Voice</button>
       <button class="tab" data-tab="audio">Audio</button>
@@ -114,24 +164,39 @@
     <section class="panel active" id="tab-requests">
       <div class="req-grid">
         <div class="req-main">
+          <div class="sec-head req-toolbar">
+            <div class="mod-tabs" id="reqFilterPills">
+              <button class="f-btn active" data-rkind="all">All</button>
+              <button class="f-btn" data-rkind="chat">Chat</button>
+              <button class="f-btn" data-rkind="responses">Responses</button>
+              <button class="f-btn" data-rkind="messages">Messages</button>
+              <button class="f-btn" data-rkind="media">Media</button>
+            </div>
+            <div class="inline-ctrls">
+              <input id="reqSearch" class="inp-search inp-search-sm" type="search" placeholder="Filter ID, model, tool...">
+              <button type="button" class="btn-line" id="btnOpenReqDrawer">Inspect Trace</button>
+            </div>
+          </div>
           <div class="table-wrap">
-            <table class="tbl">
+            <table class="tbl tbl-interactive">
               <thead>
                 <tr>
                   <th>Time</th>
                   <th>ID</th>
                   <th>Type</th>
+                  <th class="num">Slot</th>
                   <th class="num">Prompt</th>
                   <th class="num">Cached</th>
                   <th class="num">Out</th>
                   <th class="num">TTFT</th>
+                  <th class="num">ITL</th>
                   <th class="num">Prefill</th>
                   <th class="num">Decode</th>
                   <th class="num">Total</th>
                 </tr>
               </thead>
               <tbody id="reqTbody">
-                <tr><td colspan="10" class="empty">No completed requests yet. Open Studio or send traffic to the API port.</td></tr>
+                <tr><td colspan="12" class="empty">No completed requests yet. Open Studio or send traffic to the API port.</td></tr>
               </tbody>
             </table>
           </div>
@@ -148,6 +213,23 @@
             </div>
             <div class="bar-box">
               <canvas id="tokBarChart"></canvas>
+            </div>
+          </div>
+
+          <div class="side-sec">
+            <div class="sec-head">
+              <span class="sec-title">LIVE TTFT &amp; POWER</span>
+              <span class="sec-sub" id="reqSparkMeta">-- ms · -- W</span>
+            </div>
+            <div class="mini-sparks-grid">
+              <div class="mini-spark-card">
+                <div class="mini-spark-head"><span>TTFT (ms)</span><strong id="reqTtftP5099">--</strong></div>
+                <div class="mini-spark-box"><canvas id="ttftSparkChart"></canvas></div>
+              </div>
+              <div class="mini-spark-card">
+                <div class="mini-spark-head"><span>POWER / TEMP</span><strong id="reqPwrTemp">--</strong></div>
+                <div class="mini-spark-box"><canvas id="powerSparkChart"></canvas></div>
+              </div>
             </div>
           </div>
 
@@ -172,6 +254,25 @@
     </section>
 
     <section class="panel" id="tab-slots">
+      <div class="mem-tier-card" id="memTierCard">
+        <div class="sec-head">
+          <span class="sec-title">MEMORY TIER &amp; KV / PREFIX MATRIX</span>
+          <span class="sec-sub" id="mtSummaryBadge">VRAM · KV · Prefix Pool</span>
+        </div>
+        <div class="mt-bar-track" title="VRAM / GDDR6 · L1 SRAM · MFlashKV RAM · Prefix Cache">
+          <div class="mt-seg mt-vram" id="mtBarVram" style="width:0%"></div>
+          <div class="mt-seg mt-l1" id="mtBarL1" style="width:0%"></div>
+          <div class="mt-seg mt-mflash" id="mtBarMflash" style="width:0%"></div>
+        </div>
+        <div class="mt-grid">
+          <div class="mt-item"><span><i class="sw sw-mint"></i>VRAM / GDDR6</span><strong id="mtVramVal">0.0 / 0.0 GB</strong></div>
+          <div class="mt-item"><span><i class="sw sw-ochre"></i>L1 SRAM</span><strong id="mtL1Val">--</strong></div>
+          <div class="mt-item"><span><i class="sw sw-slate"></i>Prefix Pool</span><strong id="mtPrefixVal">0 tok · 0 snap</strong></div>
+          <div class="mt-item"><span>MFlashKV Tier</span><strong id="mtMflashVal">Disabled</strong></div>
+          <div class="mt-item"><span>KV Blocks Used / Shared</span><strong id="mtKvBlocksVal">0 / 0</strong></div>
+          <div class="mt-item"><span>Host System RAM</span><strong id="mtHostVal">--</strong></div>
+        </div>
+      </div>
       <div class="slots-wrap" id="slotsGrid"></div>
       <div class="sub-split">
         <div class="sub-col">
@@ -212,9 +313,114 @@
       </div>
     </section>
 
+    <section class="panel" id="tab-bench">
+      <div class="bench-head-card">
+        <div class="sec-head">
+          <span class="sec-title">PRECISION TELEMETRY &amp; LIVE QUICK BENCHMARK</span>
+          <span class="sec-sub" id="benchModelSub">Targets running /v1/chat/completions</span>
+        </div>
+        <div class="bench-controls">
+          <div class="inline-ctrls">
+            <button type="button" class="btn-solid" id="btnBenchFull">Run Full Suite</button>
+            <button type="button" class="btn-line" id="btnBenchSolo">Solo Decode</button>
+            <button type="button" class="btn-line" id="btnBenchPrefix">Cold / Warm Prefix</button>
+            <button type="button" class="btn-line" id="btnBenchConc">Concurrency Probe</button>
+            <button type="button" class="btn-line btn-stop hidden" id="btnBenchStop">Stop</button>
+          </div>
+          <div class="inline-ctrls">
+            <label class="lbl-num">Out tok <input id="benchMaxTok" class="inp-num" type="number" min="32" max="1024" step="32" value="128"></label>
+            <label class="lbl-num">Prefix tok
+              <select id="benchPrefixTok" class="inp-sel inp-sel-xs">
+                <option value="1024">1K</option>
+                <option value="1536" selected>1.5K</option>
+                <option value="3072">3K</option>
+              </select>
+            </label>
+            <label class="lbl-num">Streams
+              <select id="benchConcN" class="inp-sel inp-sel-xs">
+                <option value="2">2x</option>
+                <option value="4" selected>4x</option>
+                <option value="8">8x</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div class="bench-progress-wrap">
+          <div class="hair-bar"><div class="hair-fill" id="benchProgressBar" style="width:0%"></div></div>
+          <div class="bench-status-row">
+            <span id="benchStatus">Ready. Click any probe to benchmark the active model live.</span>
+            <span class="sec-sub" id="benchClock">--</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="bench-scorecard" id="benchScorecard">
+        <div class="kpi-card">
+          <span class="kpi-k">SOLO DECODE</span>
+          <strong class="kpi-v c-mint" id="bsSoloDec">--</strong>
+          <span class="kpi-sub" id="bsSoloSub">run solo probe</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-k">TTFT / ITL</span>
+          <strong class="kpi-v" id="bsSoloTtft">--</strong>
+          <span class="kpi-sub" id="bsSoloItl">first token &amp; inter-token</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-k">WARM PREFIX GAIN</span>
+          <strong class="kpi-v c-slate" id="bsPrefixGain">--</strong>
+          <span class="kpi-sub" id="bsPrefixSub">cold vs warm TTFT</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-k">CONCURRENT AGG</span>
+          <strong class="kpi-v c-mint" id="bsConcAgg">--</strong>
+          <span class="kpi-sub" id="bsConcSub">parallel streams</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-k">SPECULATIVE GAIN</span>
+          <strong class="kpi-v c-ochre" id="bsSpecGain">--</strong>
+          <span class="kpi-sub" id="bsSpecSub">tok/step emit ratio</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-k">POWER &amp; EFFICIENCY</span>
+          <strong class="kpi-v" id="bsPowerEff">--</strong>
+          <span class="kpi-sub" id="bsPowerSub">watts &amp; tok/s/W</span>
+        </div>
+      </div>
+
+      <div class="sec-block">
+        <div class="sec-head">
+          <span class="sec-title">BENCHMARK RUN SCORECARD HISTORY</span>
+          <div class="inline-ctrls">
+            <button type="button" class="btn-line" id="btnBenchCopyMd">Copy Markdown</button>
+            <button type="button" class="btn-line" id="btnBenchClear">Clear</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Probe</th>
+                <th>Model</th>
+                <th class="num">Streams</th>
+                <th class="num">TTFT</th>
+                <th class="num">ITL</th>
+                <th class="num">Decode</th>
+                <th class="num">Prefill / Gain</th>
+                <th class="num">Power</th>
+              </tr>
+            </thead>
+            <tbody id="benchHistTbody">
+              <tr><td colspan="9" class="empty">No benchmark runs yet in this session.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <section class="panel" id="tab-studio">
-      <div class="studio-split">
-        <div class="studio-pane">
+      <div class="studio-split" id="studioSplit">
+        <div class="studio-pane studio-chat-pane">
           <div class="sec-head">
             <span class="sec-title">CHAT PLAYGROUND</span>
             <div class="inline-ctrls">
@@ -222,6 +428,8 @@
               <label class="toggle toggle-sm"><input type="checkbox" id="chatThink"><span class="toggle-track"><span class="toggle-thumb"></span></span><span class="toggle-lbl">Think</span></label>
               <label class="lbl-num">Temp <input class="inp-num" id="chatTemp" type="number" step="0.1" min="0" max="2" value="0.0"></label>
               <label class="lbl-num">Max <input class="inp-num" id="chatMaxTok" type="number" step="64" min="16" max="8192" value="512"></label>
+              <button class="btn-line active" id="btnToggleChatRail" type="button" title="Toggle live telemetry side rail">Live Rail</button>
+              <button class="btn-line" id="btnChatFocus" type="button" title="Expand chat + live telemetry rail across full width">Focus</button>
               <button class="btn-line" id="btnCopyLlmCurl" type="button" title="Copy curl command for current LLM endpoint">cURL</button>
               <button class="btn-line" id="btnExportChat">Export</button>
               <button class="btn-line" id="btnClearChat">Clear</button>
@@ -258,8 +466,39 @@
           <div class="sys-row">
             <input id="chatSysPrompt" class="inp-wide" type="text" placeholder="Optional system prompt for this playground session...">
           </div>
-          <div class="chat-feed" id="chatFeed">
-            <div class="empty">Send a message to stream tokens live from the loaded LLM while watching decode and topology respond above.</div>
+          <div class="chat-stage-split" id="chatStageSplit">
+            <div class="chat-feed" id="chatFeed">
+              <div class="empty">Send a message to stream tokens live from the loaded LLM while watching decode and topology respond above.</div>
+            </div>
+            <aside class="chat-tel-rail" id="chatTelRail">
+              <div class="cr-head">
+                <span class="cr-title">LIVE TELEMETRY</span>
+                <span class="cr-pill" id="crPhase">IDLE</span>
+              </div>
+              <div class="cr-hero">
+                <strong id="crDecVal">0.0</strong>
+                <span>tok/s</span>
+              </div>
+              <div class="cr-spark-box">
+                <canvas id="chatRailSpark"></canvas>
+              </div>
+              <div class="cr-metrics">
+                <div class="cr-m"><span>TTFT</span><strong id="crTtft">--</strong></div>
+                <div class="cr-m"><span>ITL</span><strong id="crItl">--</strong></div>
+                <div class="cr-m"><span>PREFILL</span><strong id="crPrefill">--</strong></div>
+                <div class="cr-m"><span>CACHE HIT</span><strong id="crCache">--</strong></div>
+                <div class="cr-m"><span>SPEC EMIT</span><strong id="crSpec">--</strong></div>
+                <div class="cr-m"><span>TOKENS</span><strong id="crTokens">0</strong></div>
+              </div>
+              <div class="cr-ctx">
+                <div class="cr-ctx-top"><span>KV / CTX</span><strong id="crCtxLbl">0%</strong></div>
+                <div class="hair-bar"><div class="hair-fill slate" id="crCtxBar" style="width:0%"></div></div>
+              </div>
+              <div class="cr-foot">
+                <span id="crHwThermal">--C · --W</span>
+                <span id="crSlotTag">Slot --</span>
+              </div>
+            </aside>
           </div>
           <div class="compose">
             <textarea id="chatInput" rows="2" placeholder="Message model... (Ctrl+Enter to send)"></textarea>
@@ -268,7 +507,7 @@
           </div>
         </div>
 
-        <div class="studio-pane">
+        <div class="studio-pane studio-img-pane" id="studioImgPane">
           <div class="sec-head">
             <span class="sec-title">IMAGE STUDIO</span>
             <div class="pipe-hdr-ctrls">
@@ -1064,6 +1303,25 @@
     </section>
 
     <section class="panel" id="tab-hardware">
+      <div class="hw-spark-strip">
+        <div class="hw-spark-card">
+          <div class="sec-head">
+            <span class="sec-title">LIVE SILICON POWER (W)</span>
+            <span class="sec-sub" id="hwPowerNow">-- W</span>
+          </div>
+          <div class="hw-spark-box"><canvas id="hwPowerSpark"></canvas></div>
+        </div>
+        <div class="hw-spark-card">
+          <div class="sec-head">
+            <span class="sec-title">LIVE SILICON TEMP (C)</span>
+            <div class="inline-ctrls">
+              <span class="sec-sub" id="hwTempNow">-- C</span>
+              <button type="button" class="btn-line" id="btnHwOpenBench">Quick Bench</button>
+            </div>
+          </div>
+          <div class="hw-spark-box"><canvas id="hwTempSpark"></canvas></div>
+        </div>
+      </div>
       <div class="sec-block hidden" id="clusterSection">
         <div class="sec-head">
           <span class="sec-title">CONNECTED CLUSTER NODES</span>
@@ -1256,7 +1514,10 @@
           <div class="rule"></div>
           <div class="sec-head">
             <span class="sec-title">API ENDPOINTS</span>
-            <span class="sec-sub" id="snippetPort">:8088</span>
+            <div class="inline-ctrls">
+              <span class="sec-sub" id="snippetPort">:8088</span>
+              <button type="button" class="btn-line" id="btnSettingsOpenSnippets">All SDK &amp; IDE Snippets</button>
+            </div>
           </div>
           <div class="snip">
             <div class="snip-head"><span>OpenAI Chat Completions</span><button class="btn-line copy-btn" data-copy="snipChat">Copy</button></div>
@@ -1506,6 +1767,50 @@
       <button type="button" class="btn-line" data-pm-act="update_apply">Pull &amp; Rebuild Peer</button>
       <button type="button" class="btn-line btn-stop" data-pm-act="restart">Restart Peer</button>
     </div>
+  </div>
+</div>
+
+<div class="drawer-bg hidden" id="reqInspectorDrawer">
+  <div class="drawer-panel">
+    <div class="sec-head">
+      <div class="inline-ctrls">
+        <span class="sec-title">PRISM REQUEST TRACE INSPECTOR</span>
+        <span class="sec-pill sec-pill-open" id="drawerReqCount">0 traces</span>
+      </div>
+      <button type="button" class="btn-line" id="btnCloseTrace">Close</button>
+    </div>
+    <div class="drawer-body">
+      <div class="drawer-list" id="drawerReqList">
+        <div class="empty">No API requests recorded yet.</div>
+      </div>
+      <div class="drawer-detail" id="drawerReqDetail">
+        <div class="empty">Select a request trace to inspect latency waterfall, token cache savings, and slot telemetry.</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg hidden" id="snippetsModal">
+  <div class="modal modal-wide modal-snippets">
+    <div class="sec-head">
+      <div class="inline-ctrls">
+        <span class="sec-title">CONNECT CLIENT · ONE-CLICK SNIPPETS</span>
+        <span class="sec-pill sec-pill-open" id="snipLiveUrl">http://127.0.0.1:8088/v1</span>
+      </div>
+      <button type="button" class="btn-line" id="btnCloseSnippets">Close</button>
+    </div>
+    <div class="snip-modal-meta">
+      <span>Active Model: <strong class="c-mint" id="snipActiveModel">--</strong></span>
+      <span>Auth: <strong id="snipAuthMode">Open Local-Net</strong></span>
+    </div>
+    <div class="mod-tabs snip-client-tabs" id="snipClientTabs">
+      <button type="button" class="f-btn active" data-sclient="openai">OpenAI SDK</button>
+      <button type="button" class="f-btn" data-sclient="anthropic">Anthropic SDK</button>
+      <button type="button" class="f-btn" data-sclient="cybara">Cybara</button>
+      <button type="button" class="f-btn" data-sclient="ide">Cursor / Cline / Claude Code</button>
+      <button type="button" class="f-btn" data-sclient="curl">cURL</button>
+    </div>
+    <div class="snip-modal-body" id="snipModalBody"></div>
   </div>
 </div>
 

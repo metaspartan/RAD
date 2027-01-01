@@ -93,11 +93,12 @@ static inline void dam_sfpu_begin() {
     TTI_SFPCONFIG(0, 11, 0);
 }
 
-template <uint32_t EPS_BITS>
-static inline void dam_rmsnorm4_inv_8x32() {
+template <uint32_t EPS_BITS, uint32_t STEP_K>
+static inline void dam_rmsnorm4_inv() {
     constexpr float eps = __builtin_bit_cast(float, EPS_BITS);
+    constexpr uint32_t G_GROUPS = (STEP_K == 4u) ? 4u : 2u;
     dam_sfpu_begin();
-    for (uint32_t g = 0u; g < 2u; ++g) {
+    for (uint32_t g = 0u; g < G_GROUPS; ++g) {
         sfpi::vFloat sum = 0.0f;
 #pragma GCC unroll 4
         for (uint32_t t = 0u; t < 4u; ++t) {
@@ -118,9 +119,11 @@ static inline void dam_rmsnorm4_inv_8x32() {
     _llk_math_eltwise_sfpu_done_();
 }
 
-static inline void dam_rope_pair_8x32() {
+template <uint32_t STEP_K>
+static inline void dam_rope_pair() {
+    constexpr uint32_t G_GROUPS = (STEP_K == 4u) ? 4u : 2u;
     dam_sfpu_begin();
-    for (uint32_t g = 0u; g < 2u; ++g) {
+    for (uint32_t g = 0u; g < G_GROUPS; ++g) {
         const uint32_t off[4] = {0u, 1u, 8u, 9u};
 #pragma GCC unroll 4
         for (uint32_t k = 0u; k < 4u; ++k) {
@@ -138,10 +141,13 @@ static inline void dam_rope_pair_8x32() {
     _llk_math_eltwise_sfpu_done_();
 }
 
-static __attribute__((noinline)) void dam_weigh_block_8x32(uint32_t n_blk, uint32_t mask_mode, uint32_t mask_val) {
+template <uint32_t STEP_K>
+static __attribute__((noinline)) void dam_weigh_block(uint32_t n_blk, uint32_t mask_mode, uint32_t mask_val) {
+    constexpr uint32_t G_GROUPS = (STEP_K == 4u) ? 4u : 2u;
+    constexpr int32_t ROW_MASK = static_cast<int32_t>(STEP_K - 1u);
     dam_sfpu_begin();
     TTI_SFPCONFIG(0, 0xf, 1);
-    for (uint32_t g = 0u; g < 2u; ++g) {
+    for (uint32_t g = 0u; g < G_GROUPS; ++g) {
         for (uint32_t t = 0u; t < n_blk; ++t) {
             const uint32_t tb = t << 5;
             sfpi::vFloat x0 = sfpi::dst_reg[tb + 0u];
@@ -173,7 +179,7 @@ static __attribute__((noinline)) void dam_weigh_block_8x32(uint32_t n_blk, uint3
                 v_endif;
             } else if (mask_mode == 3u) {
                 const sfpi::vInt col2 = sfpi::vConstTileId & 14;
-                const sfpi::vInt row = (sfpi::vConstTileId >> 4) & 1;
+                const sfpi::vInt row = (sfpi::vConstTileId >> 4) & ROW_MASK;
                 const int32_t lim = static_cast<int32_t>(mask_val);
                 sfpi::dst_reg[tb + 8u] = -1e10f;
                 sfpi::dst_reg[tb + 9u] = -1e10f;
@@ -249,9 +255,11 @@ static __attribute__((noinline)) void dam_weigh_block_8x32(uint32_t n_blk, uint3
     _llk_math_eltwise_sfpu_done_();
 }
 
-static __attribute__((noinline)) void dam_merge_ml_8x32() {
+template <uint32_t STEP_K>
+static __attribute__((noinline)) void dam_merge_ml() {
+    constexpr uint32_t G_GROUPS = (STEP_K == 4u) ? 4u : 2u;
     dam_sfpu_begin();
-    for (uint32_t g = 0u; g < 2u; ++g) {
+    for (uint32_t g = 0u; g < G_GROUPS; ++g) {
         {
             const sfpi::vFloat mp = sfpi::dst_reg[0u];
             const sfpi::vFloat ml = sfpi::dst_reg[64u];
@@ -300,9 +308,11 @@ static __attribute__((noinline)) void dam_merge_ml_8x32() {
     _llk_math_eltwise_sfpu_done_();
 }
 
-static inline void dam_add_pairs4_8x32() {
+template <uint32_t STEP_K>
+static inline void dam_add_pairs4() {
+    constexpr uint32_t G_GROUPS = (STEP_K == 4u) ? 4u : 2u;
     dam_sfpu_begin();
-    for (uint32_t g = 0u; g < 2u; ++g) {
+    for (uint32_t g = 0u; g < G_GROUPS; ++g) {
 #pragma GCC unroll 4
         for (uint32_t t = 0u; t < 4u; ++t) {
             const uint32_t a = t << 5;
@@ -326,9 +336,11 @@ static inline void dam_add_pairs4_8x32() {
     _llk_math_eltwise_sfpu_done_();
 }
 
-static inline void dam_recip_bcast_8x32() {
+template <uint32_t STEP_K>
+static inline void dam_recip_bcast() {
+    constexpr uint32_t G_GROUPS = (STEP_K == 4u) ? 4u : 2u;
     dam_sfpu_begin();
-    for (uint32_t g = 0u; g < 2u; ++g) {
+    for (uint32_t g = 0u; g < G_GROUPS; ++g) {
         const sfpi::vFloat l_val = sfpi::dst_reg[0u];
         sfpi::vFloat inv_l = 0.0f;
         v_if (l_val > 1e-20f) {
@@ -349,6 +361,7 @@ static inline void dam_recip_bcast_8x32() {
 }
 #endif
 
+template <uint32_t STEP_K>
 static __attribute__((noinline)) void combine_cs_dam(
     tt::CBIndex cb_cs_raw,
     tt::CBIndex cb_cs_comb
@@ -365,7 +378,7 @@ static __attribute__((noinline)) void combine_cs_dam(
         mul_tiles(cb_cs_raw, cb_cs_raw, off + 1u, 4u + off + 1u, 1u);
         mul_tiles(cb_cs_raw, cb_cs_raw, off + 1u, 4u + off + 0u, 2u);
         mul_tiles(cb_cs_raw, cb_cs_raw, off + 0u, 4u + off + 1u, 3u);
-        MATH((dam_rope_pair_8x32()));
+        MATH((dam_rope_pair<STEP_K>()));
         tile_regs_commit();
         tile_regs_wait();
         pack_tile<true>(0u, cb_cs_comb, off + 0u);
@@ -377,7 +390,7 @@ static __attribute__((noinline)) void combine_cs_dam(
     cb_pop_front(cb_cs_raw, 8u);
 }
 
-template <uint32_t EPS_BITS>
+template <uint32_t EPS_BITS, uint32_t STEP_K>
 static __attribute__((noinline)) void rmsnorm_rope_4_dam(
     tt::CBIndex cb_x,
     tt::CBIndex cb_w,
@@ -396,7 +409,7 @@ static __attribute__((noinline)) void rmsnorm_rope_4_dam(
     for (uint32_t d = 0u; d < 4u; ++d) {
         mul_tiles(cb_x, cb_x, d, d, d);
     }
-    MATH((dam_rmsnorm4_inv_8x32<EPS_BITS>()));
+    MATH((dam_rmsnorm4_inv<EPS_BITS, STEP_K>()));
     tile_regs_commit();
     tile_regs_wait();
     cb_reserve_back(cb_inv, 1u);
@@ -455,7 +468,7 @@ static __attribute__((noinline)) void rmsnorm_rope_4_dam(
     mul_tiles(cb_tmp4, cb_cs_comb, 2u, 1u, 1u);
     mul_tiles(cb_tmp4, cb_cs_comb, 2u, 0u, 2u);
     mul_tiles(cb_tmp4, cb_cs_comb, 0u, 1u, 3u);
-    MATH((dam_rope_pair_8x32()));
+    MATH((dam_rope_pair<STEP_K>()));
     tile_regs_commit();
     tile_regs_wait();
     pack_tile<true>(0u, cb_dst, 0u);
@@ -468,7 +481,7 @@ static __attribute__((noinline)) void rmsnorm_rope_4_dam(
     mul_tiles(cb_tmp4, cb_cs_comb, 3u, 3u, 1u);
     mul_tiles(cb_tmp4, cb_cs_comb, 3u, 2u, 2u);
     mul_tiles(cb_tmp4, cb_cs_comb, 1u, 3u, 3u);
-    MATH((dam_rope_pair_8x32()));
+    MATH((dam_rope_pair<STEP_K>()));
     tile_regs_commit();
     tile_regs_wait();
     pack_tile<true>(0u, cb_dst, 1u);
@@ -480,6 +493,7 @@ static __attribute__((noinline)) void rmsnorm_rope_4_dam(
     cb_pop_front(cb_tmp4, 4u);
 }
 
+template <uint32_t STEP_K>
 static __attribute__((noinline)) void flash_batch_dam(
     tt::CBIndex cb_q,
     tt::CBIndex cb_k_src,
@@ -509,7 +523,7 @@ static __attribute__((noinline)) void flash_batch_dam(
             matmul_tiles(cb_q, cb_k_src, d, kb + d, j);
         }
     }
-    MATH((dam_weigh_block_8x32(n_blk, mask_mode, mask_val)));
+    MATH((dam_weigh_block<STEP_K>(n_blk, mask_mode, mask_val)));
     tile_regs_commit();
     tile_regs_wait();
     cb_reserve_back(cb_p, 4u);
@@ -546,7 +560,7 @@ static __attribute__((noinline)) void flash_batch_dam(
         copy_tile(cb_l, 0u, 1u);
         copy_tile(cb_alpha, 0u, 2u);
         copy_tile(cb_alpha, 1u, 3u);
-        MATH((dam_merge_ml_8x32()));
+        MATH((dam_merge_ml<STEP_K>()));
         tile_regs_commit();
         tile_regs_wait();
         UNPACK((ckernel::unpacker::wait_for_idle()));
@@ -609,7 +623,7 @@ static __attribute__((noinline)) void flash_batch_dam(
             mul_tiles(cb_o, cb_alpha, d, 0u, d);
             mul_tiles(cb_o_loc, cb_alpha, d, 1u, 4u + d);
         }
-        MATH((dam_add_pairs4_8x32()));
+        MATH((dam_add_pairs4<STEP_K>()));
         tile_regs_commit();
         tile_regs_wait();
         UNPACK((ckernel::unpacker::wait_for_idle()));
@@ -632,6 +646,8 @@ void kernel_main() {
     constexpr uint32_t has_norm_rope = get_compile_time_arg_val(0);
     constexpr uint32_t eps_bits = get_compile_time_arg_val(1);
     constexpr uint32_t causal = get_compile_time_arg_val(2);
+    constexpr uint32_t step_k = get_compile_time_arg_val(3);
+    static_assert(step_k == 2u || step_k == 4u);
 
     uint32_t sync_l1_addr = get_arg_val<uint32_t>(0);
 
@@ -686,7 +702,7 @@ void kernel_main() {
     MATH((ckernel::llk_math_sfpu_init_once()));
 
     if constexpr (has_norm_rope != 0u) {
-        combine_cs_dam(cb_cs, cb_cs_comb);
+        combine_cs_dam<step_k>(cb_cs, cb_cs_comb);
         cb_wait_front(cb_cs_comb, 4u);
     }
 
@@ -695,8 +711,8 @@ void kernel_main() {
 
     tt::CBIndex cb_q_use = cb_q_raw;
     if constexpr (has_norm_rope != 0u) {
-        rmsnorm_rope_4_dam<eps_bits>(cb_q_raw, cb_qw, cb_cs_comb, cb_tmp4, cb_inv, cb_q);
-        rmsnorm_rope_4_dam<eps_bits>(cb_k_raw, cb_kw, cb_cs_comb, cb_tmp4, cb_inv, cb_kblk_8);
+        rmsnorm_rope_4_dam<eps_bits, step_k>(cb_q_raw, cb_qw, cb_cs_comb, cb_tmp4, cb_inv, cb_q);
+        rmsnorm_rope_4_dam<eps_bits, step_k>(cb_k_raw, cb_kw, cb_cs_comb, cb_tmp4, cb_inv, cb_kblk_8);
         cb_q_use = cb_q;
     }
     cb_wait_front(cb_q_use, 4u);
@@ -708,16 +724,16 @@ void kernel_main() {
         if (cnt > 4u) {
             cnt = 4u;
         }
-        flash_batch_dam(cb_q_use, cb_k, cb_v, cb_p, cb_o, cb_o_loc, cb_m, cb_l, cb_alpha, cnt, 0u, 0u, 16u, 16u, first_blk);
+        flash_batch_dam<step_k>(cb_q_use, cb_k, cb_v, cb_p, cb_o, cb_o_loc, cb_m, cb_l, cb_alpha, cnt, 0u, 0u, 16u, 16u, first_blk);
         b += cnt;
     }
     if (full_end < n_ring_blks) {
-        flash_batch_dam(cb_q_use, cb_k, cb_v, cb_p, cb_o, cb_o_loc, cb_m, cb_l, cb_alpha, 1u, 1u, tail_valid, 16u, 16u, first_blk);
+        flash_batch_dam<step_k>(cb_q_use, cb_k, cb_v, cb_p, cb_o, cb_o_loc, cb_m, cb_l, cb_alpha, 1u, 1u, tail_valid, 16u, 16u, first_blk);
     }
 
     tt::CBIndex cb_kb_src = (has_norm_rope != 0u) ? cb_kblk_32 : cb_k;
     uint32_t kb_pop = (has_norm_rope != 0u) ? 4u : 16u;
-    flash_batch_dam(cb_q_use, cb_kb_src, cb_v, cb_p, cb_o, cb_o_loc, cb_m, cb_l, cb_alpha, 1u, (causal != 0u) ? 3u : 1u, 2u, kb_pop, 16u, first_blk);
+    flash_batch_dam<step_k>(cb_q_use, cb_kb_src, cb_v, cb_p, cb_o, cb_o_loc, cb_m, cb_l, cb_alpha, 1u, (causal != 0u) ? 3u : 1u, step_k, kb_pop, 16u, first_blk);
 
     UNPACK((ckernel::unpacker::wait_for_idle()));
     cb_pop_front(cb_q_use, 4u);
@@ -730,7 +746,7 @@ void kernel_main() {
     copy_init(cb_l);
     tile_regs_acquire();
     copy_tile(cb_l, 0u, 0u);
-    MATH((dam_recip_bcast_8x32()));
+    MATH((dam_recip_bcast<step_k>()));
     tile_regs_commit();
     tile_regs_wait();
     UNPACK((ckernel::unpacker::wait_for_idle()));

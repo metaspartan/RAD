@@ -214,7 +214,12 @@ __attribute__((noinline)) void hc_fast_activate(uint32_t first_tile = 0u) {
     }
     TTI_SFPSTORE(2, f32, ckernel::ADDR_MOD_7, 0);
     TTI_SFPSTORE(3, f32, ckernel::ADDR_MOD_7, 2);
-    if constexpr (TALL == 16u) {
+    if constexpr (TALL == 32u) {
+        for (uint32_t k = 0u; k < 15u; ++k) {
+            TTI_INCRWC(0, 4, 0, 0);
+            TTI_REPLAY(0, 32, 0, 0);
+        }
+    } else if constexpr (TALL == 16u) {
         for (uint32_t k = 0u; k < 7u; ++k) {
             TTI_INCRWC(0, 4, 0, 0);
             TTI_REPLAY(0, 32, 0, 0);
@@ -233,7 +238,12 @@ __attribute__((noinline)) void hc_fast_activate(uint32_t first_tile = 0u) {
         _llk_math_eltwise_sfpu_start_(first_tile + t);
         TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
         TTI_REPLAY(0, 32, 0, 0);
-        if constexpr (TALL == 16u) {
+        if constexpr (TALL == 32u) {
+            for (uint32_t k = 0u; k < 15u; ++k) {
+                TTI_INCRWC(0, 4, 0, 0);
+                TTI_REPLAY(0, 32, 0, 0);
+            }
+        } else if constexpr (TALL == 16u) {
             for (uint32_t k = 0u; k < 7u; ++k) {
                 TTI_INCRWC(0, 4, 0, 0);
                 TTI_REPLAY(0, 32, 0, 0);
@@ -305,7 +315,7 @@ template <uint32_t TALL, uint32_t SCALE_BF16>
 __attribute__((noinline)) void hc_activate_dot4() {
     constexpr uint32_t f32 = sfpi::SFPLOAD_MOD0_FMT_FP32;
     constexpr uint32_t zero = p_sfpu::LCONST_0;
-    constexpr uint32_t N_PAIRS = (TALL == 16u) ? 8u : 4u;
+    constexpr uint32_t N_PAIRS = TALL >> 1;
     hc_sfpu_prep();
     _llk_math_eltwise_sfpu_start_(0);
     hc_set_const<11, 0xa88b>();
@@ -322,8 +332,8 @@ __attribute__((noinline)) void hc_activate_dot4() {
         TTI_SFPMAD(7, 0, zero, 7, 0);
         TTI_SFPSTORE(6, f32, ckernel::ADDR_MOD_7, 0);
         TTI_SFPSTORE(7, f32, ckernel::ADDR_MOD_7, 2);
-        if constexpr (TALL == 16u) {
-            if (p + 1u < 8u) {
+        if constexpr (TALL == 32u || TALL == 16u) {
+            if (p + 1u < N_PAIRS) {
                 TTI_INCRWC(0, 4, 0, 0);
             }
         } else {
@@ -342,12 +352,12 @@ __attribute__((noinline)) void hc_activate_dot4() {
 
 template <uint32_t TALL, uint32_t DST_Y0, uint32_t DST_Y1, uint32_t DST_G>
 __attribute__((noinline)) void hc_bcast_col0_fma() {
-    constexpr uint32_t GROUPS = (TALL == 16u) ? 4u : 2u;
+    constexpr uint32_t GROUPS = TALL >> 2;
     hc_sfpu_prep();
     _llk_math_eltwise_sfpu_start_(0);
     hc_sfpu_restore_l11_and_tid();
     for (uint32_t g = 0u; g < GROUPS; ++g) {
-        const uint32_t v = g << 1;
+        const uint32_t v = ((g & 4u) << 2) | ((g & 3u) << 1);
         sfpi::vFloat gv = hc_f32_load(DST_G, v);
         v_if ((sfpi::vConstTileId & 14) != 0) {
             gv = 0.0f;
@@ -365,12 +375,12 @@ __attribute__((noinline)) void hc_bcast_col0_fma() {
 
 template <uint32_t TALL>
 __attribute__((noinline)) void hc_squares_same_to_tile4() {
-    constexpr uint32_t GROUPS = (TALL == 16u) ? 4u : 2u;
+    constexpr uint32_t GROUPS = TALL >> 2;
     hc_sfpu_prep();
     _llk_math_eltwise_sfpu_start_(0);
     hc_sfpu_restore_l11_and_tid();
     for (uint32_t g = 0u; g < GROUPS; ++g) {
-        const uint32_t v = g << 1;
+        const uint32_t v = ((g & 4u) << 2) | ((g & 3u) << 1);
         const sfpi::vFloat x0 = hc_f32_load(0u, v);
         const sfpi::vFloat x1 = hc_f32_load(0u, v + 1u);
         const sfpi::vFloat x2 = hc_f32_load(0u, v + 8u);
@@ -387,12 +397,12 @@ __attribute__((noinline)) void hc_squares_same_to_tile4() {
 
 template <uint32_t TALL>
 __attribute__((noinline)) void hc_squares_4_to_tile4() {
-    constexpr uint32_t GROUPS = (TALL == 16u) ? 4u : 2u;
+    constexpr uint32_t GROUPS = TALL >> 2;
     hc_sfpu_prep();
     _llk_math_eltwise_sfpu_start_(0);
     hc_sfpu_restore_l11_and_tid();
     for (uint32_t g = 0u; g < GROUPS; ++g) {
-        const uint32_t v = g << 1;
+        const uint32_t v = ((g & 4u) << 2) | ((g & 3u) << 1);
         auto sq_of = [&](uint32_t s) -> sfpi::vFloat {
             const sfpi::vFloat x0 = hc_f32_load(s, v);
             sfpi::vFloat sq = x0 * x0;
@@ -412,12 +422,12 @@ __attribute__((noinline)) void hc_squares_4_to_tile4() {
 
 template <uint32_t TALL, bool COMPUTE_SQ>
 __attribute__((noinline)) void hc_add1_and_squares() {
-    constexpr uint32_t GROUPS = (TALL == 16u) ? 4u : 2u;
+    constexpr uint32_t GROUPS = TALL >> 2;
     hc_sfpu_prep();
     _llk_math_eltwise_sfpu_start_(0);
     hc_sfpu_restore_l11_and_tid();
     for (uint32_t g = 0u; g < GROUPS; ++g) {
-        const uint32_t v = g << 1;
+        const uint32_t v = ((g & 4u) << 2) | ((g & 3u) << 1);
         const auto upd_one = [&](uint32_t s, sfpi::vFloat ts) {
             hc_f32_store(s, v, hc_f32_load(s, v) + ts * hc_f32_load(4u, v));
             hc_f32_store(s, v + 1u, hc_f32_load(s, v + 1u) + ts * hc_f32_load(4u, v + 1u));
@@ -449,12 +459,12 @@ __attribute__((noinline)) void hc_add1_and_squares() {
 
 template <uint32_t TALL, bool COMPUTE_SQ>
 __attribute__((noinline)) void hc_add2_and_squares() {
-    constexpr uint32_t GROUPS = (TALL == 16u) ? 4u : 2u;
+    constexpr uint32_t GROUPS = TALL >> 2;
     hc_sfpu_prep();
     _llk_math_eltwise_sfpu_start_(0);
     hc_sfpu_restore_l11_and_tid();
     for (uint32_t g = 0u; g < GROUPS; ++g) {
-        const uint32_t v = g << 1;
+        const uint32_t v = ((g & 4u) << 2) | ((g & 3u) << 1);
         const auto upd_one = [&](uint32_t s, sfpi::vFloat tsa, sfpi::vFloat tsb) {
             hc_f32_store(s, v, hc_f32_load(s, v) + tsa * hc_f32_load(4u, v) + tsb * hc_f32_load(6u, v));
             hc_f32_store(s, v + 1u, hc_f32_load(s, v + 1u) + tsa * hc_f32_load(4u, v + 1u) + tsb * hc_f32_load(6u, v + 1u));
@@ -486,22 +496,23 @@ __attribute__((noinline)) void hc_add2_and_squares() {
 
 template <uint32_t TALL>
 __attribute__((noinline)) void hc_norm_4() {
-    constexpr uint32_t GROUPS = (TALL == 16u) ? 4u : 2u;
+    constexpr uint32_t GROUPS = TALL >> 2;
     hc_sfpu_prep();
     _llk_math_eltwise_sfpu_start_(0);
     hc_sfpu_restore_l11_and_tid();
     for (uint32_t g = 0u; g < GROUPS; ++g) {
-        const uint32_t v = g << 1;
+        const uint32_t v = ((g & 4u) << 2) | ((g & 3u) << 1);
+        const uint32_t fv = (TALL == 32u) ? ((g < 4u) ? (g << 1) : (8u + ((g - 4u) << 1))) : (g << 1);
         const auto mul_one = [&](uint32_t s, sfpi::vFloat fs) {
             hc_f32_store(s, v, hc_f32_load(s, v) * fs);
             hc_f32_store(s, v + 1u, hc_f32_load(s, v + 1u) * fs);
             hc_f32_store(s, v + 8u, hc_f32_load(s, v + 8u) * fs);
             hc_f32_store(s, v + 9u, hc_f32_load(s, v + 9u) * fs);
         };
-        mul_one(0u, hc_of_stream<0u>(hc_f32_load(4u, v)));
-        mul_one(1u, hc_of_stream<1u>(hc_f32_load(4u, v)));
-        mul_one(2u, hc_of_stream<2u>(hc_f32_load(4u, v)));
-        mul_one(3u, hc_of_stream<3u>(hc_f32_load(4u, v)));
+        mul_one(0u, hc_of_stream<0u>(hc_f32_load(4u, fv)));
+        mul_one(1u, hc_of_stream<1u>(hc_f32_load(4u, fv)));
+        mul_one(2u, hc_of_stream<2u>(hc_f32_load(4u, fv)));
+        mul_one(3u, hc_of_stream<3u>(hc_f32_load(4u, fv)));
     }
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
     _llk_math_eltwise_sfpu_done_();
@@ -509,11 +520,11 @@ __attribute__((noinline)) void hc_norm_4() {
 
 template <uint32_t TALL>
 __attribute__((noinline)) void hc_sum4_tiles_to_0() {
-    constexpr uint32_t GROUPS = (TALL == 16u) ? 4u : 2u;
+    constexpr uint32_t GROUPS = TALL >> 2;
     hc_sfpu_prep();
     _llk_math_eltwise_sfpu_start_(0);
     for (uint32_t g = 0u; g < GROUPS; ++g) {
-        const uint32_t v = g << 1;
+        const uint32_t v = ((g & 4u) << 2) | ((g & 3u) << 1);
         const uint32_t idx[4] = {v, v + 1u, v + 8u, v + 9u};
         for (uint32_t k = 0u; k < 4u; ++k) {
             const uint32_t i = idx[k];
@@ -528,11 +539,11 @@ __attribute__((noinline)) void hc_sum4_tiles_to_0() {
 
 template <uint32_t TALL>
 __attribute__((noinline)) void hc_sum4_fold_f1_to_f0() {
-    constexpr uint32_t GROUPS = (TALL == 16u) ? 4u : 2u;
+    constexpr uint32_t GROUPS = TALL >> 2;
     hc_sfpu_prep();
     _llk_math_eltwise_sfpu_start_(0);
     for (uint32_t g = 0u; g < GROUPS; ++g) {
-        const uint32_t v = g << 1;
+        const uint32_t v = ((g & 4u) << 2) | ((g & 3u) << 1);
         for (uint32_t o = 0u; o < 2u; ++o) {
             const uint32_t i0 = v + o;
             const uint32_t i1 = i0 + 8u;
@@ -552,7 +563,7 @@ template <uint32_t TALL, uint32_t S>
 FORCE_INLINE void hc_scale_one_stream() {
     constexpr uint32_t f32 = sfpi::SFPLOAD_MOD0_FMT_FP32;
     constexpr uint32_t zero = p_sfpu::LCONST_0;
-    constexpr uint32_t GROUPS = (TALL == 16u) ? 4u : 2u;
+    constexpr uint32_t LO_GROUPS = (TALL == 8u) ? 2u : 4u;
     constexpr uint32_t sb = S * 4u;
     constexpr uint32_t db = S * 64u;
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
@@ -560,7 +571,7 @@ FORCE_INLINE void hc_scale_one_stream() {
     TTI_SFPLOAD(1, f32, ckernel::ADDR_MOD_7, 258u + sb);
     TTI_SFPLOAD(2, f32, ckernel::ADDR_MOD_7, 272u + sb);
     TTI_SFPLOAD(3, f32, ckernel::ADDR_MOD_7, 274u + sb);
-    for (uint32_t gr = 0u; gr < GROUPS; ++gr) {
+    for (uint32_t gr = 0u; gr < LO_GROUPS; ++gr) {
         TTI_SFPLOAD(4, f32, ckernel::ADDR_MOD_7, db);
         TTI_SFPLOAD(5, f32, ckernel::ADDR_MOD_7, db + 2u);
         TTI_SFPLOAD(6, f32, ckernel::ADDR_MOD_7, db + 16u);
@@ -573,8 +584,28 @@ FORCE_INLINE void hc_scale_one_stream() {
         TTI_SFPSTORE(5, f32, ckernel::ADDR_MOD_7, db + 2u);
         TTI_SFPSTORE(6, f32, ckernel::ADDR_MOD_7, db + 16u);
         TTI_SFPSTORE(7, f32, ckernel::ADDR_MOD_7, db + 18u);
-        if (gr + 1u < GROUPS) {
+        if (gr + 1u < LO_GROUPS) {
             TTI_INCRWC(0, 4, 0, 0);
+        }
+    }
+    if constexpr (TALL == 32u) {
+        TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+        for (uint32_t gr = 0u; gr < 4u; ++gr) {
+            TTI_SFPLOAD(4, f32, ckernel::ADDR_MOD_7, db + 32u);
+            TTI_SFPLOAD(5, f32, ckernel::ADDR_MOD_7, db + 34u);
+            TTI_SFPLOAD(6, f32, ckernel::ADDR_MOD_7, db + 48u);
+            TTI_SFPLOAD(7, f32, ckernel::ADDR_MOD_7, db + 50u);
+            TTI_SFPMAD(4, 0, zero, 4, 0);
+            TTI_SFPMAD(5, 1, zero, 5, 0);
+            TTI_SFPMAD(6, 2, zero, 6, 0);
+            TTI_SFPMAD(7, 3, zero, 7, 0);
+            TTI_SFPSTORE(4, f32, ckernel::ADDR_MOD_7, db + 32u);
+            TTI_SFPSTORE(5, f32, ckernel::ADDR_MOD_7, db + 34u);
+            TTI_SFPSTORE(6, f32, ckernel::ADDR_MOD_7, db + 48u);
+            TTI_SFPSTORE(7, f32, ckernel::ADDR_MOD_7, db + 50u);
+            if (gr + 1u < 4u) {
+                TTI_INCRWC(0, 4, 0, 0);
+            }
         }
     }
 }
@@ -583,7 +614,7 @@ template <uint32_t TALL>
 __attribute__((noinline)) void hc_scale_normed_and_zero4() {
     constexpr uint32_t f32 = sfpi::SFPLOAD_MOD0_FMT_FP32;
     constexpr uint32_t zero = p_sfpu::LCONST_0;
-    constexpr uint32_t GROUPS = (TALL == 16u) ? 4u : 2u;
+    constexpr uint32_t LO_GROUPS = (TALL == 8u) ? 2u : 4u;
     hc_sfpu_prep();
     _llk_math_eltwise_sfpu_start_(0);
     TTI_SFPLOAD(0, f32, ckernel::ADDR_MOD_7, 256u);
@@ -625,7 +656,7 @@ __attribute__((noinline)) void hc_scale_normed_and_zero4() {
     hc_scale_one_stream<TALL, 2u>();
     hc_scale_one_stream<TALL, 3u>();
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-    for (uint32_t gr = 0u; gr < GROUPS; ++gr) {
+    for (uint32_t gr = 0u; gr < LO_GROUPS; ++gr) {
         TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 256u);
         TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 258u);
         TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 272u);
@@ -642,8 +673,32 @@ __attribute__((noinline)) void hc_scale_normed_and_zero4() {
         TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 450u);
         TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 464u);
         TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 466u);
-        if (gr + 1u < GROUPS) {
+        if (gr + 1u < LO_GROUPS) {
             TTI_INCRWC(0, 4, 0, 0);
+        }
+    }
+    if constexpr (TALL == 32u) {
+        TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+        for (uint32_t gr = 0u; gr < 4u; ++gr) {
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 288u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 290u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 304u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 306u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 352u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 354u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 368u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 370u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 416u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 418u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 432u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 434u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 480u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 482u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 496u);
+            TTI_SFPSTORE(zero, f32, ckernel::ADDR_MOD_7, 498u);
+            if (gr + 1u < 4u) {
+                TTI_INCRWC(0, 4, 0, 0);
+            }
         }
     }
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
@@ -655,26 +710,31 @@ template <uint32_t TALL, uint32_t INV_D_BITS, uint32_t EPS_BITS>
 __attribute__((noinline)) void hc_invert_rms_packed() {
     constexpr float inv_d = __builtin_bit_cast(float, INV_D_BITS);
     constexpr float eps = __builtin_bit_cast(float, EPS_BITS);
-    constexpr uint32_t GROUPS = (TALL == 16u) ? 4u : 2u;
-    constexpr uint32_t SLOT1 = (TALL == 16u) ? 4u : 2u;
+    constexpr uint32_t GROUPS = TALL >> 2;
     hc_sfpu_prep();
     _llk_math_eltwise_sfpu_start_(0);
     hc_sfpu_restore_l11_and_tid();
     for (uint32_t g = 0u; g < GROUPS; ++g) {
         const uint32_t v0 = g;
-        const uint32_t v1 = g + SLOT1;
-        const uint32_t v2 = g + 8u;
-        const uint32_t v3 = g + 8u + SLOT1;
+        const uint32_t v1 = (TALL == 32u) ? (g + 8u) : (g + GROUPS);
+        const uint32_t v2 = (TALL == 32u) ? (g + 16u) : (g + 8u);
+        const uint32_t v3 = (TALL == 32u) ? (g + 24u) : (g + 8u + GROUPS);
         sfpi::vFloat sum = (hc_f32_load(0u, v0) + hc_f32_load(1u, v0)) + (hc_f32_load(2u, v0) + hc_f32_load(3u, v0));
         sum += (hc_f32_load(0u, v1) + hc_f32_load(1u, v1)) + (hc_f32_load(2u, v1) + hc_f32_load(3u, v1));
         sum += (hc_f32_load(0u, v2) + hc_f32_load(1u, v2)) + (hc_f32_load(2u, v2) + hc_f32_load(3u, v2));
         sum += (hc_f32_load(0u, v3) + hc_f32_load(1u, v3)) + (hc_f32_load(2u, v3) + hc_f32_load(3u, v3));
         const sfpi::vFloat inv = hc_inverse_root(sum * inv_d + eps);
-        const uint32_t d = g << 1;
-        hc_f32_store(4u, d, inv);
-        hc_f32_store(4u, d + 1u, inv);
-        hc_f32_store(4u, d + 8u, 0.0f);
-        hc_f32_store(4u, d + 9u, 0.0f);
+        if constexpr (TALL == 32u) {
+            const uint32_t d = (g < 4u) ? (g << 1) : (8u + ((g - 4u) << 1));
+            hc_f32_store(4u, d, inv);
+            hc_f32_store(4u, d + 1u, inv);
+        } else {
+            const uint32_t d = g << 1;
+            hc_f32_store(4u, d, inv);
+            hc_f32_store(4u, d + 1u, inv);
+            hc_f32_store(4u, d + 8u, 0.0f);
+            hc_f32_store(4u, d + 9u, 0.0f);
+        }
     }
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
     _llk_math_eltwise_sfpu_done_();
@@ -700,7 +760,7 @@ template <
     uint32_t TALL
 >
 struct GatedDecL1Compute {
-    static_assert(TALL == 8u || TALL == 16u);
+    static_assert(TALL == 8u || TALL == 16u || TALL == 32u);
     static constexpr bool ADDS = (UPDATE_MODE == 1u);
     static constexpr bool BEGINS = (UPDATE_MODE == 2u);
     static constexpr uint32_t TAKE_CNT = (HAS_SH_GATED != 0u) ? (YS - 1u) : YS;
@@ -1149,10 +1209,17 @@ struct GatedDecL1Compute {
             MATH((hc_sum4_tiles_to_0<TALL>()));
             MATH((hc_fast_activate<TALL, true, 0x3F00u, 1u>(0u)));
         } else {
-            for (uint32_t i = 0u; i < 32u; i += 2u) {
-                add_tiles(CB_REDUCE_IN, CB_REDUCE_IN, i, i + 1u, (i >> 1) & 3u);
+            if constexpr (TALL == 32u) {
+                for (uint32_t i = 0u; i < PARTS; i += 2u) {
+                    add_tiles(CB_REDUCE_IN, CB_REDUCE_IN, i, i + 1u, (i >> 1) & 3u);
+                }
+                MATH((hc_sum4_tiles_to_0<TALL>()));
+            } else {
+                for (uint32_t i = 0u; i < 32u; i += 2u) {
+                    add_tiles(CB_REDUCE_IN, CB_REDUCE_IN, i, i + 1u, (i >> 1) & 3u);
+                }
+                MATH((hc_sum4_fold_f1_to_f0<TALL>()));
             }
-            MATH((hc_sum4_fold_f1_to_f0<TALL>()));
             MATH((hc_fast_activate<TALL, false, 0x3F80u, 1u>(0u)));
         }
         tile_regs_commit();

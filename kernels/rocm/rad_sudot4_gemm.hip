@@ -154,24 +154,43 @@ __global__ __launch_bounds__(NGRP * 8) void gemm_q4_0_sudot4_nt8_k(const uint8_t
     const __half* dr0 = reinterpret_cast<const __half*>(wr0 + (size_t)nblk * 16);
     const uint4* qr1 = reinterpret_cast<const uint4*>(wr1);
     const __half* dr1 = reinterpret_cast<const __half*>(wr1 + (size_t)nblk * 16);
-    __shared__ q8_1_blk sm_x[NT][8];
+    __shared__ q8_1_blk sm_x[2][NT][8];
     float a0[NT], a1[NT];
 #pragma unroll
     for (int m = 0; m < NT; ++m) { a0[m] = 0.0f; a1[m] = 0.0f; }
-    for (int b0 = 0; b0 < nblk; b0 += 8) {
-        int b = b0 + lane8;
-        uint4 q4a = make_uint4(0u, 0u, 0u, 0u), q4b = make_uint4(0u, 0u, 0u, 0u);
-        __half dha = __float2half(0.0f), dhb = __float2half(0.0f);
-        if (v0 && b < nblk) {
-            q4a = qr0[b]; dha = dr0[b];
-            q4b = qr1[b]; dhb = dr1[b];
+    uint4 q4a = make_uint4(0u, 0u, 0u, 0u), q4b = make_uint4(0u, 0u, 0u, 0u);
+    __half dha = __float2half(0.0f), dhb = __float2half(0.0f);
+    if (nblk > 0) {
+        if (v0 && lane8 < nblk) {
+            q4a = qr0[lane8]; dha = dr0[lane8];
+            q4b = qr1[lane8]; dhb = dr1[lane8];
         }
         if (tid < NT * 8) {
             int tm = tid >> 3;
             int tb = tid & 7;
-            if (b0 + tb < nblk) sm_x[tm][tb] = Xq[(size_t)(t0 + tm) * nblk + b0 + tb];
+            if (tb < nblk) sm_x[0][tm][tb] = Xq[(size_t)(t0 + tm) * nblk + tb];
         }
         __syncthreads();
+    }
+    for (int b0 = 0, step = 0; b0 < nblk; b0 += 8, ++step) {
+        int cur = step & 1;
+        int nxt = cur ^ 1;
+        int b = b0 + lane8;
+        int nb0 = b0 + 8;
+        uint4 n_q4a = make_uint4(0u, 0u, 0u, 0u), n_q4b = make_uint4(0u, 0u, 0u, 0u);
+        __half n_dha = __float2half(0.0f), n_dhb = __float2half(0.0f);
+        if (nb0 < nblk) {
+            int nb = nb0 + lane8;
+            if (v0 && nb < nblk) {
+                n_q4a = qr0[nb]; n_dha = dr0[nb];
+                n_q4b = qr1[nb]; n_dhb = dr1[nb];
+            }
+            if (tid < NT * 8) {
+                int tm = tid >> 3;
+                int tb = tid & 7;
+                if (nb0 + tb < nblk) sm_x[nxt][tm][tb] = Xq[(size_t)(t0 + tm) * nblk + nb0 + tb];
+            }
+        }
         if (v0 && b < nblk) {
             float dwa = __half2float(dha);
             float dwb = __half2float(dhb);
@@ -185,7 +204,7 @@ __global__ __launch_bounds__(NGRP * 8) void gemm_q4_0_sudot4_nt8_k(const uint8_t
             int32_t wb6 = (int32_t)((q4b.z >> 4) & 0x0F0F0F0Fu), wb7 = (int32_t)((q4b.w >> 4) & 0x0F0F0F0Fu);
 #pragma unroll
             for (int m = 0; m < NT; ++m) {
-                const q8_1_blk xb = sm_x[m][lane8];
+                const q8_1_blk xb = sm_x[cur][m][lane8];
                 int32_t sa = 0, sb = 0;
                 sa = rad_sudot4(false, wa0, true, xb.q[0], sa, false);
                 sb = rad_sudot4(false, wb0, true, xb.q[0], sb, false);
@@ -208,7 +227,9 @@ __global__ __launch_bounds__(NGRP * 8) void gemm_q4_0_sudot4_nt8_k(const uint8_t
                 a1[m] = fmaf(dwb * xb.d, (float)sb - x8, a1[m]);
             }
         }
-        __syncthreads();
+        q4a = n_q4a; q4b = n_q4b;
+        dha = n_dha; dhb = n_dhb;
+        if (nb0 < nblk) __syncthreads();
     }
     if (!v0) return;
 #pragma unroll

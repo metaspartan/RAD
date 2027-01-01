@@ -1,6 +1,7 @@
 pub mod device;
 pub mod dstreamer_sram;
 pub mod modalities;
+pub mod muse_engine;
 pub mod ops;
 pub mod qwen4_engine;
 pub mod tile;
@@ -20,6 +21,7 @@ pub use modalities::{
     apply_3d_rope_inplace, DecisionPoolMode, DitNormKind, ModalityKind, ModalityModelProfile,
     ModalitySramPlan, ModalitySramPlanner,
 };
+pub use muse_engine::{MuseDenseSlot, MuseVecSlot, TtMuseEngine};
 pub use ops::{
     resident, BlackholeEngine, DualBlackholeMesh, L1WeightFormat, MoeWeightFormat, P300x2DualMesh,
     TQ3_CENTROIDS, TQ4_CENTROIDS,
@@ -1045,5 +1047,43 @@ mod tests {
         println!("{}", needle_bf16_2x.summary_line());
         assert_eq!(needle_bf16_2x.residency_mode, SramResidencyMode::AllL1Resident);
         assert!(needle_bf16_2x.zero_dram_weight_reads);
+    }
+
+    #[test]
+    fn muse_glimmer_engine_abi_and_memory_budget() {
+        assert_eq!(MuseDenseSlot::LmHead as i32, 0);
+        assert_eq!(MuseDenseSlot::AttnQ as i32, 10);
+        assert_eq!(MuseDenseSlot::AttnGate as i32, 11);
+        assert_eq!(MuseDenseSlot::AttnK as i32, 12);
+        assert_eq!(MuseDenseSlot::AttnV as i32, 13);
+        assert_eq!(MuseDenseSlot::AttnO as i32, 14);
+        assert_eq!(MuseDenseSlot::FfnGate as i32, 20);
+        assert_eq!(MuseDenseSlot::FfnUp as i32, 21);
+        assert_eq!(MuseDenseSlot::FfnDown as i32, 22);
+        assert_eq!(MuseVecSlot::OutNorm as i32, 0);
+        assert_eq!(MuseVecSlot::AttnNorm as i32, 10);
+        assert_eq!(MuseVecSlot::PostAttnNorm as i32, 11);
+        assert_eq!(MuseVecSlot::FfnNorm as i32, 12);
+        assert_eq!(MuseVecSlot::PostFfnNorm as i32, 13);
+        assert_eq!(MuseVecSlot::QNorm as i32, 14);
+        assert_eq!(MuseVecSlot::KNorm as i32, 15);
+
+        let n_layers = 52u64;
+        let hidden_t = 6656u64 / 32;
+        let ff_t = 19968u64 / 32;
+        let qkvg_t = (4096u64 + 4096 + 256 + 256) / 32;
+        let o_in_t = 4096u64 / 32;
+        let vocab_t = (202048u64 + 31) / 32;
+        let layer_bfp4 = (hidden_t * qkvg_t + o_in_t * hidden_t + hidden_t * (2 * ff_t) + ff_t * hidden_t) * (BFP4_TILE_BYTES as u64);
+        let lm_head_bfp4 = hidden_t * vocab_t * (BFP4_TILE_BYTES as u64);
+        let total_weights_bfp4 = n_layers * layer_bfp4 + lm_head_bfp4;
+        assert!(total_weights_bfp4 < 16u64 << 30, "bfp4 weights exceed 16 GiB: {total_weights_bfp4}");
+
+        let swa_layers = (0..n_layers).filter(|l| (l % 4) != 3).count();
+        let glob_layers = (0..n_layers).filter(|l| (l % 4) == 3).count();
+        assert_eq!(swa_layers, 39);
+        assert_eq!(glob_layers, 13);
+        let swa_ring_bf16_bytes = (swa_layers as u64) * 2 * 64 * 2 * 4 * 2048;
+        assert!(swa_ring_bf16_bytes <= 84 * 1024 * 1024);
     }
 }

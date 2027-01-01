@@ -1113,6 +1113,7 @@ extern "C" int rad_rocm_gqa_prefill_dh256_fast_ring(
     if (n_head_kv <= 0 || (n_head % n_head_kv) != 0) return 1;
     int gqa = n_head / n_head_kv;
     if (gqa < 1 || gqa > 32) return 1;
+    rad_rocm_invalidate_xi8(out);
 #if defined(RAD_GFX12)
     if (b_cnt >= 16) {
         int qtok_fp8 = 128 / gqa;
@@ -1147,6 +1148,7 @@ extern "C" int rad_rocm_gqa_decode_fp16_fast_dh256(
 ) {
     int gqa = (n_head_kv > 0) ? (n_head / n_head_kv) : 99;
     if (gqa < 1 || gqa > 16 || n_splits < 1 || n_splits > 256) return 1;
+    rad_rocm_invalidate_xi8(out);
     int ring_mask = rad_rocm_kv_ring_mask(kc);
     rad_rocm_gqa_decode_fp16_wmma128_dh256_k<<<dim3(n_head_kv, n_splits), dim3(128), 0, s>>>(
         q, kc, vc, d_pos, seq_len_arg, sk_m, sk_l, sk_o,
@@ -1166,7 +1168,7 @@ extern "C" int rad_rocm_gqa_tree_splitk_dh256_fast(
     int ns = want_q8 ? -n_splits : n_splits;
     int gqa = n_head / n_head_kv;
     if (gqa < 1 || ns < 1 || ns > 256) return 1;
-    if (want_q8) rad_rocm_invalidate_xi8(out);
+    rad_rocm_invalidate_xi8(out);
     int ring_mask = rad_rocm_kv_ring_mask(kc);
     int n_qblk = (gqa * b_cnt + 63) / 64;
     rad_rocm_gqa_tree_splitk_dh256_fast_k<<<dim3(n_head_kv, n_qblk, ns), dim3(256), 0, s>>>(
@@ -1512,7 +1514,7 @@ extern "C" int rad_rocm_gqa_tree_splitk_dh128_fast(
     int ns = want_q8 ? -n_splits : n_splits;
     int gqa = n_head / n_head_kv;
     if (gqa < 1 || ns < 1 || ns > 128) return 1;
-    if (want_q8) rad_rocm_invalidate_xi8(out);
+    rad_rocm_invalidate_xi8(out);
     int ring_mask = rad_rocm_kv_ring_mask(kc);
     int n_qblk = (gqa * b_cnt + 63) / 64;
     rad_rocm_gqa_tree_splitk_dh128_fast_k<<<dim3(n_head_kv, n_qblk, ns), dim3(128), 0, s>>>(
@@ -1956,6 +1958,7 @@ extern "C" int rad_rocm_gqa_prefill_dh128_fast_ring(
     if (n_head_kv <= 0 || (n_head % n_head_kv) != 0) return 1;
     int gqa = n_head / n_head_kv;
     if (gqa < 1 || gqa > 64) return 1;
+    rad_rocm_invalidate_xi8(out);
     int qtok_per_blk = 128 / gqa;
     dim3 gr(n_head_kv, (b_cnt + qtok_per_blk - 1) / qtok_per_blk);
 #if defined(RAD_GFX12)

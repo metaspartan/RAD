@@ -126,6 +126,7 @@ struct WeightTileEntry {
     uint32_t nt = 0;
     bool is_bfp4 = false;
     uint64_t bytes = 0;
+    int dev_id = 0;
 };
 #endif
 
@@ -140,11 +141,13 @@ struct Q8Alias {
 struct TtDevBuf {
     void* host_ptr = nullptr;
     size_t size = 0;
+    int alloc_dev_id = 0;
     bool host_dirty = false;
     bool dev_dirty = false;
     uint64_t version = 1;
     Q8Alias q8_alias{};
 #ifdef RAD_WITH_TT_METAL
+    int dev_buf_dev_id = -1;
     std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> dev_buf;
     uint64_t dev_buf_bytes = 0;
     std::unordered_map<uint64_t, WeightTileEntry> weight_cache;
@@ -184,12 +187,9 @@ struct Simple1KernelPlan {
 };
 #endif
 
-struct BridgeState {
-    std::recursive_mutex mtx;
-    std::map<uintptr_t, std::unique_ptr<TtDevBuf>> bufs;
+struct DevState {
     std::atomic<uint64_t> logical_alloc_bytes{0};
-    int cur_dev = 0;
-    int last_err = 0;
+    std::atomic<uint64_t> dram_alloc_bytes{0};
 #ifdef RAD_WITH_TT_METAL
     std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> dummy_dram;
     std::unordered_map<uint64_t, std::unique_ptr<GemmPlan>> gemm_plans;
@@ -200,6 +200,15 @@ struct BridgeState {
     std::unique_ptr<Simple1KernelPlan> vae_norm_plan;
     std::unique_ptr<Simple1KernelPlan> vae_spatial_plan_multi;
     std::unique_ptr<Simple1KernelPlan> vae_spatial_plan_single;
+#endif
+};
+
+struct BridgeState {
+    std::recursive_mutex mtx;
+    std::map<uintptr_t, std::unique_ptr<TtDevBuf>> bufs;
+    DevState devs[8];
+    int last_err = 0;
+#ifdef RAD_WITH_TT_METAL
     std::vector<uint32_t> io_scratch;
 #endif
 };
@@ -207,6 +216,38 @@ struct BridgeState {
 static inline BridgeState& state() {
     static BridgeState* st = new BridgeState();
     return *st;
+}
+
+static inline int& cur_dev_tls() {
+    static thread_local int dev = 0;
+    return dev;
+}
+
+static inline int cur_dev_clamped() {
+    int d = cur_dev_tls();
+    return (d >= 0 && d < 8) ? d : 0;
+}
+
+static inline void add_dev_dram_bytes(int dev_id, uint64_t bytes) {
+    if (dev_id >= 0 && dev_id < 8) {
+        state().devs[dev_id].dram_alloc_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+}
+
+static inline void sub_dev_dram_bytes(int dev_id, uint64_t bytes) {
+    if (dev_id >= 0 && dev_id < 8) {
+        auto& a = state().devs[dev_id].dram_alloc_bytes;
+        uint64_t cur = a.load(std::memory_order_relaxed);
+        while (!a.compare_exchange_weak(cur, (cur >= bytes) ? (cur - bytes) : 0ULL, std::memory_order_relaxed)) {}
+    }
+}
+
+static inline void sub_dev_logical_bytes(int dev_id, uint64_t bytes) {
+    if (dev_id >= 0 && dev_id < 8) {
+        auto& a = state().devs[dev_id].logical_alloc_bytes;
+        uint64_t cur = a.load(std::memory_order_relaxed);
+        while (!a.compare_exchange_weak(cur, (cur >= bytes) ? (cur - bytes) : 0ULL, std::memory_order_relaxed)) {}
+    }
 }
 
 static inline TtDevBuf* find_buf_locked(const void* ptr, size_t& out_off) {
@@ -226,9 +267,10 @@ static inline TtDevBuf* find_buf_locked(const void* ptr, size_t& out_off) {
     return nullptr;
 }
 
-static inline uint64_t hash_weight_key(size_t off, int n, int k, uint32_t fmt, bool is_bfp4) {
+static inline uint64_t hash_weight_key(int dev_id, size_t off, int n, int k, uint32_t fmt, bool is_bfp4) {
     uint64_t h = 14695981039346656037ULL;
     auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+    mix(static_cast<uint64_t>(dev_id));
     mix(static_cast<uint64_t>(off));
     mix(static_cast<uint64_t>(n));
     mix(static_cast<uint64_t>(k));
@@ -246,19 +288,40 @@ static inline bool bh_active() {
 
 static inline std::shared_ptr<tt::tt_metal::distributed::MeshDevice> get_dev() {
     if (!bh_active()) return nullptr;
-    return rad_tt_shared_get_device(state().cur_dev);
+    return rad_tt_shared_get_device(cur_dev_clamped());
+}
+
+static inline std::shared_ptr<tt::tt_metal::distributed::MeshDevice> get_dev_id(int dev_id) {
+    if (!bh_active()) return nullptr;
+    int d = (dev_id >= 0 && dev_id < 8) ? dev_id : cur_dev_clamped();
+    return rad_tt_shared_get_device(d);
 }
 
 static inline std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> ensure_dummy_dram(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev) {
-    auto& st = state();
-    if (!st.dummy_dram) {
+    int d = cur_dev_clamped();
+    auto& ds = state().devs[d];
+    if (!ds.dummy_dram) {
         using namespace tt::tt_metal;
         distributed::DeviceLocalBufferConfig cfg{.page_size = BH_PAGE_BYTES, .buffer_type = BufferType::DRAM};
         distributed::ReplicatedBufferConfig rcfg{.size = BH_PAGE_BYTES};
-        st.dummy_dram = distributed::MeshBuffer::create(rcfg, cfg, dev.get());
+        ds.dummy_dram = distributed::MeshBuffer::create(rcfg, cfg, dev.get());
     }
-    return st.dummy_dram;
+    return ds.dummy_dram;
+}
+
+static inline void ensure_on_host_locked(TtDevBuf* b) {
+    if (!b || !b->dev_dirty || !b->dev_buf) return;
+    int d = (b->dev_buf_dev_id >= 0 && b->dev_buf_dev_id < 8) ? b->dev_buf_dev_id : cur_dev_clamped();
+    auto dev = rad_tt_shared_get_device(d);
+    if (!dev) return;
+    rad_tt_shared_wake_and_touch(d);
+    std::lock_guard<std::mutex> elk(rad_tt_shared_exec_mutex());
+    auto& cq = dev->mesh_command_queue(0);
+    std::vector<uint32_t> tmp(static_cast<size_t>(b->dev_buf_bytes >> 2));
+    tt::tt_metal::distributed::EnqueueReadMeshBuffer(cq, tmp, b->dev_buf, true);
+    std::memcpy(b->host_ptr, tmp.data(), b->size);
+    b->dev_dirty = false;
 }
 
 static inline void ensure_on_device_locked(
@@ -267,6 +330,20 @@ static inline void ensure_on_device_locked(
     bool need_valid_data) {
     using namespace tt::tt_metal;
     if (!b) return;
+    int target_dev = cur_dev_clamped();
+    if (b->dev_buf && b->dev_buf_dev_id != target_dev) {
+        if (b->dev_dirty) {
+            ensure_on_host_locked(b);
+        }
+        if (b->dev_buf_bytes > 0u) {
+            sub_dev_dram_bytes(b->dev_buf_dev_id, b->dev_buf_bytes);
+            rad_tt_shared_sub_dram_bytes(b->dev_buf_bytes);
+        }
+        b->dev_buf.reset();
+        b->dev_buf_bytes = 0;
+        b->dev_buf_dev_id = -1;
+        b->host_dirty = true;
+    }
     if (!b->dev_buf) {
         uint64_t sz = ((static_cast<uint64_t>(b->size) + BH_PAGE_BYTES - 1u) / BH_PAGE_BYTES) * BH_PAGE_BYTES;
         if (sz < BH_PAGE_BYTES) sz = BH_PAGE_BYTES;
@@ -274,6 +351,8 @@ static inline void ensure_on_device_locked(
         distributed::ReplicatedBufferConfig rcfg{.size = sz};
         b->dev_buf = distributed::MeshBuffer::create(rcfg, cfg, dev.get());
         b->dev_buf_bytes = sz;
+        b->dev_buf_dev_id = target_dev;
+        add_dev_dram_bytes(target_dev, sz);
         rad_tt_shared_add_dram_bytes(sz);
     }
     if (need_valid_data && b->host_dirty) {
@@ -289,19 +368,6 @@ static inline void ensure_on_device_locked(
         distributed::EnqueueWriteMeshBuffer(cq, b->dev_buf, tmp, true);
         b->host_dirty = false;
     }
-}
-
-static inline void ensure_on_host_locked(TtDevBuf* b) {
-    if (!b || !b->dev_dirty || !b->dev_buf) return;
-    auto dev = get_dev();
-    if (!dev) return;
-    rad_tt_shared_wake_and_touch(state().cur_dev);
-    std::lock_guard<std::mutex> elk(rad_tt_shared_exec_mutex());
-    auto& cq = dev->mesh_command_queue(0);
-    std::vector<uint32_t> tmp(static_cast<size_t>(b->dev_buf_bytes >> 2));
-    tt::tt_metal::distributed::EnqueueReadMeshBuffer(cq, tmp, b->dev_buf, true);
-    std::memcpy(b->host_ptr, tmp.data(), b->size);
-    b->dev_dirty = false;
 }
 
 static inline void sync_ptr_to_host(const void* ptr) {
@@ -323,7 +389,10 @@ static inline void mark_ptr_host_written(void* ptr) {
         b->version++;
         b->q8_alias.valid = false;
         if (!b->weight_cache.empty()) {
-            for (auto& kv : b->weight_cache) rad_tt_shared_sub_dram_bytes(kv.second.bytes);
+            for (auto& kv : b->weight_cache) {
+                sub_dev_dram_bytes(kv.second.dev_id, kv.second.bytes);
+                rad_tt_shared_sub_dram_bytes(kv.second.bytes);
+            }
             b->weight_cache.clear();
         }
     }
@@ -444,7 +513,8 @@ static inline WeightTileEntry* get_or_pack_weight_locked(
     if (wb && wb->dev_dirty) {
         ensure_on_host_locked(wb);
     }
-    uint64_t key = hash_weight_key(w_off, n_out, n_in, static_cast<uint32_t>(fmt), is_bfp4);
+    int dev_id = cur_dev_clamped();
+    uint64_t key = hash_weight_key(dev_id, w_off, n_out, n_in, static_cast<uint32_t>(fmt), is_bfp4);
     if (wb) {
         auto it = wb->weight_cache.find(key);
         if (it != wb->weight_cache.end()) {
@@ -464,8 +534,9 @@ static inline WeightTileEntry* get_or_pack_weight_locked(
         auto& cq = dev->mesh_command_queue(0);
         distributed::EnqueueWriteMeshBuffer(cq, mb, words, true);
     }
-    WeightTileEntry ent{std::move(mb), static_cast<uint32_t>(kt), static_cast<uint32_t>(nt), is_bfp4, n_bytes};
+    WeightTileEntry ent{std::move(mb), static_cast<uint32_t>(kt), static_cast<uint32_t>(nt), is_bfp4, n_bytes, dev_id};
     if (wb) {
+        add_dev_dram_bytes(dev_id, n_bytes);
         rad_tt_shared_add_dram_bytes(n_bytes);
         auto [it, _] = wb->weight_cache.emplace(key, std::move(ent));
         return &it->second;
@@ -485,14 +556,14 @@ static inline GemmPlan* get_gemm_plan_locked(
     uint32_t gx,
     uint32_t gy) {
     using namespace tt::tt_metal;
-    auto& st = state();
+    auto& ds = state().devs[cur_dev_clamped()];
     uint64_t key = (static_cast<uint64_t>(gx) << 24)
         | (static_cast<uint64_t>(gy) << 16)
         | (is_conv ? 4ULL : 0ULL)
         | (fuse_silu ? 2ULL : 0ULL)
         | (is_bfp4 ? 1ULL : 0ULL);
-    auto it = st.gemm_plans.find(key);
-    if (it != st.gemm_plans.end()) return it->second.get();
+    auto it = ds.gemm_plans.find(key);
+    if (it != ds.gemm_plans.end()) return it->second.get();
 
     auto plan = std::make_unique<GemmPlan>();
     plan->dev_range = distributed::MeshCoordinateRange(dev->shape());
@@ -625,7 +696,7 @@ static inline GemmPlan* get_gemm_plan_locked(
 
     plan->workload.add_program(plan->dev_range, std::move(prog));
     GemmPlan* ptr = plan.get();
-    st.gemm_plans[key] = std::move(plan);
+    ds.gemm_plans[key] = std::move(plan);
     return ptr;
 }
 
@@ -633,9 +704,9 @@ static inline Simple3KernelPlan* get_flash_attn_plan_locked(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev,
     uint32_t dh_tiles) {
     using namespace tt::tt_metal;
-    auto& st = state();
-    auto it = st.fa_plans.find(dh_tiles);
-    if (it != st.fa_plans.end()) return it->second.get();
+    auto& ds = state().devs[cur_dev_clamped()];
+    auto it = ds.fa_plans.find(dh_tiles);
+    if (it != ds.fa_plans.end()) return it->second.get();
 
     auto plan = std::make_unique<Simple3KernelPlan>();
     plan->dev_range = distributed::MeshCoordinateRange(dev->shape());
@@ -700,15 +771,15 @@ static inline Simple3KernelPlan* get_flash_attn_plan_locked(
     }
     plan->workload.add_program(plan->dev_range, std::move(prog));
     Simple3KernelPlan* ptr = plan.get();
-    st.fa_plans[dh_tiles] = std::move(plan);
+    ds.fa_plans[dh_tiles] = std::move(plan);
     return ptr;
 }
 
 static inline Simple3KernelPlan* get_norm_plan_locked(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev) {
     using namespace tt::tt_metal;
-    auto& st = state();
-    if (st.norm_plan) return st.norm_plan.get();
+    auto& ds = state().devs[cur_dev_clamped()];
+    if (ds.norm_plan) return ds.norm_plan.get();
 
     auto plan = std::make_unique<Simple3KernelPlan>();
     plan->dev_range = distributed::MeshCoordinateRange(dev->shape());
@@ -767,17 +838,17 @@ static inline Simple3KernelPlan* get_norm_plan_locked(
         }
     }
     plan->workload.add_program(plan->dev_range, std::move(prog));
-    st.norm_plan = std::move(plan);
-    return st.norm_plan.get();
+    ds.norm_plan = std::move(plan);
+    return ds.norm_plan.get();
 }
 
 static inline Simple3KernelPlan* get_qk_plan_locked(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev,
     uint32_t dh_tiles) {
     using namespace tt::tt_metal;
-    auto& st = state();
-    auto it = st.qk_plans.find(dh_tiles);
-    if (it != st.qk_plans.end()) return it->second.get();
+    auto& ds = state().devs[cur_dev_clamped()];
+    auto it = ds.qk_plans.find(dh_tiles);
+    if (it != ds.qk_plans.end()) return it->second.get();
 
     auto plan = std::make_unique<Simple3KernelPlan>();
     plan->dev_range = distributed::MeshCoordinateRange(dev->shape());
@@ -839,15 +910,15 @@ static inline Simple3KernelPlan* get_qk_plan_locked(
     }
     plan->workload.add_program(plan->dev_range, std::move(prog));
     Simple3KernelPlan* ptr = plan.get();
-    st.qk_plans[dh_tiles] = std::move(plan);
+    ds.qk_plans[dh_tiles] = std::move(plan);
     return ptr;
 }
 
 static inline Simple3KernelPlan* get_elt_plan_locked(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev) {
     using namespace tt::tt_metal;
-    auto& st = state();
-    if (st.elt_plan) return st.elt_plan.get();
+    auto& ds = state().devs[cur_dev_clamped()];
+    if (ds.elt_plan) return ds.elt_plan.get();
 
     auto plan = std::make_unique<Simple3KernelPlan>();
     plan->dev_range = distributed::MeshCoordinateRange(dev->shape());
@@ -898,15 +969,15 @@ static inline Simple3KernelPlan* get_elt_plan_locked(
         }
     }
     plan->workload.add_program(plan->dev_range, std::move(prog));
-    st.elt_plan = std::move(plan);
-    return st.elt_plan.get();
+    ds.elt_plan = std::move(plan);
+    return ds.elt_plan.get();
 }
 
 static inline Simple1KernelPlan* get_vae_norm_plan_locked(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev) {
     using namespace tt::tt_metal;
-    auto& st = state();
-    if (st.vae_norm_plan) return st.vae_norm_plan.get();
+    auto& ds = state().devs[cur_dev_clamped()];
+    if (ds.vae_norm_plan) return ds.vae_norm_plan.get();
 
     auto plan = std::make_unique<Simple1KernelPlan>();
     plan->dev_range = distributed::MeshCoordinateRange(dev->shape());
@@ -938,16 +1009,16 @@ static inline Simple1KernelPlan* get_vae_norm_plan_locked(
         }
     }
     plan->workload.add_program(plan->dev_range, std::move(prog));
-    st.vae_norm_plan = std::move(plan);
-    return st.vae_norm_plan.get();
+    ds.vae_norm_plan = std::move(plan);
+    return ds.vae_norm_plan.get();
 }
 
 static inline Simple1KernelPlan* get_vae_spatial_plan_locked(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev,
     bool single_core) {
     using namespace tt::tt_metal;
-    auto& st = state();
-    auto& slot = single_core ? st.vae_spatial_plan_single : st.vae_spatial_plan_multi;
+    auto& ds = state().devs[cur_dev_clamped()];
+    auto& slot = single_core ? ds.vae_spatial_plan_single : ds.vae_spatial_plan_multi;
     if (slot) return slot.get();
 
     auto plan = std::make_unique<Simple1KernelPlan>();
@@ -960,7 +1031,7 @@ static inline Simple1KernelPlan* get_vae_spatial_plan_locked(
 
     Program prog = CreateProgram(*dev);
     CreateCircularBuffer(prog, crs, CircularBufferConfig(4u * 2048u, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_0, 2048u));
-    CreateCircularBuffer(prog, crs, CircularBufferConfig(2048u, {{tt::CBIndex::c_1, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_1, 2048u));
+    CreateCircularBuffer(prog, crs, CircularBufferConfig(3u * 2048u, {{tt::CBIndex::c_1, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_1, 2048u));
 
     auto dummy = ensure_dummy_dram(dev);
     std::vector<uint32_t> ct;
@@ -1026,11 +1097,11 @@ static inline bool launch_spatial_op_locked(
     ca[15] = a4;
     ca[16] = a5;
 
-    rad_tt_shared_begin_op(state().cur_dev);
+    rad_tt_shared_begin_op(cur_dev_clamped());
     std::lock_guard<std::mutex> elk(rad_tt_shared_exec_mutex());
     auto& cq = dev->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, plan->workload, false);
-    rad_tt_shared_end_op(state().cur_dev);
+    rad_tt_shared_end_op(cur_dev_clamped());
     bdst->dev_dirty = true;
     bdst->host_dirty = false;
     bdst->version++;
@@ -1120,11 +1191,11 @@ static inline bool run_bh_gemm_dev(
     cp_ca[1] = static_cast<uint32_t>(k_in);
     cp_ca[2] = static_cast<uint32_t>(n_out);
 
-    rad_tt_shared_begin_op(state().cur_dev);
+    rad_tt_shared_begin_op(cur_dev_clamped());
     std::lock_guard<std::mutex> elk(rad_tt_shared_exec_mutex());
     auto& cq = dev->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, plan->workload, false);
-    rad_tt_shared_end_op(state().cur_dev);
+    rad_tt_shared_end_op(cur_dev_clamped());
     yb->dev_dirty = true;
     yb->host_dirty = false;
     yb->version++;
@@ -1219,11 +1290,11 @@ static inline bool run_bh_conv2d_dev(
     cp_ca[1] = k_raw;
     cp_ca[2] = static_cast<uint32_t>(cout);
 
-    rad_tt_shared_begin_op(state().cur_dev);
+    rad_tt_shared_begin_op(cur_dev_clamped());
     std::lock_guard<std::mutex> elk(rad_tt_shared_exec_mutex());
     auto& cq = dev->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, plan->workload, false);
-    rad_tt_shared_end_op(state().cur_dev);
+    rad_tt_shared_end_op(cur_dev_clamped());
     yb->dev_dirty = true;
     yb->host_dirty = false;
     yb->version++;
@@ -1297,11 +1368,11 @@ static inline bool run_bh_flash_attn_dev(
     wca[4] = static_cast<uint32_t>(dh);
     wca[5] = layout_mode;
 
-    rad_tt_shared_begin_op(state().cur_dev);
+    rad_tt_shared_begin_op(cur_dev_clamped());
     std::lock_guard<std::mutex> elk(rad_tt_shared_exec_mutex());
     auto& cq = dev->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, plan->workload, false);
-    rad_tt_shared_end_op(state().cur_dev);
+    rad_tt_shared_end_op(cur_dev_clamped());
     ob->dev_dirty = true;
     ob->host_dirty = false;
     ob->version++;
@@ -1361,11 +1432,11 @@ static inline bool run_bh_norm_adaln_dev(
     wca[2] = static_cast<uint32_t>(seq_len);
     wca[3] = static_cast<uint32_t>(dim);
 
-    rad_tt_shared_begin_op(state().cur_dev);
+    rad_tt_shared_begin_op(cur_dev_clamped());
     std::lock_guard<std::mutex> elk(rad_tt_shared_exec_mutex());
     auto& cq = dev->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, plan->workload, false);
-    rad_tt_shared_end_op(state().cur_dev);
+    rad_tt_shared_end_op(cur_dev_clamped());
     yb->dev_dirty = true;
     yb->host_dirty = false;
     yb->version++;
@@ -1451,11 +1522,11 @@ static inline bool run_bh_qk_norm_rope_dev(
     wca[11] = rope_mode;
     wca[12] = do_k;
 
-    rad_tt_shared_begin_op(state().cur_dev);
+    rad_tt_shared_begin_op(cur_dev_clamped());
     std::lock_guard<std::mutex> elk(rad_tt_shared_exec_mutex());
     auto& cq = dev->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, plan->workload, false);
-    rad_tt_shared_end_op(state().cur_dev);
+    rad_tt_shared_end_op(cur_dev_clamped());
     qb->dev_dirty = true;
     qb->host_dirty = false;
     qb->version++;
@@ -1514,11 +1585,11 @@ static inline bool run_bh_eltwise_dev(
     wca[3] = static_cast<uint32_t>(seq_len);
     wca[4] = op_mode;
 
-    rad_tt_shared_begin_op(state().cur_dev);
+    rad_tt_shared_begin_op(cur_dev_clamped());
     std::lock_guard<std::mutex> elk(rad_tt_shared_exec_mutex());
     auto& cq = dev->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, plan->workload, false);
-    rad_tt_shared_end_op(state().cur_dev);
+    rad_tt_shared_end_op(cur_dev_clamped());
     ob->dev_dirty = true;
     ob->host_dirty = false;
     ob->version++;
@@ -1568,11 +1639,11 @@ static inline bool run_bh_vae_norm_dev(
     ca[12] = static_cast<uint32_t>(do_silu != 0 ? 1 : 0);
     ca[13] = norm_kind;
 
-    rad_tt_shared_begin_op(state().cur_dev);
+    rad_tt_shared_begin_op(cur_dev_clamped());
     std::lock_guard<std::mutex> elk(rad_tt_shared_exec_mutex());
     auto& cq = dev->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, plan->workload, false);
-    rad_tt_shared_end_op(state().cur_dev);
+    rad_tt_shared_end_op(cur_dev_clamped());
     yb->dev_dirty = true;
     yb->host_dirty = false;
     yb->version++;

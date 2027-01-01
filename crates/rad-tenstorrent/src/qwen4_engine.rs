@@ -155,6 +155,30 @@ struct NativeQwen4Ops {
     dstreamer_draft_tree: Option<
         unsafe extern "C" fn(i64, i32, i32, i32, i32, i32, *mut i32, *mut i32, *mut i32, *mut u64) -> i32,
     >,
+    commit_and_draft_tree: Option<
+        unsafe extern "C" fn(i64, i32, *const i32, i32, i32, i32, i32, i32, i32, *mut i32, *mut i32, *mut i32, *mut u64) -> i32,
+    >,
+    step_decode_batch_spec: Option<
+        unsafe extern "C" fn(
+            i64,
+            *const i32,
+            *const i32,
+            *const i32,
+            *const i32,
+            *const u16,
+            i32,
+            i32,
+            *mut i32,
+            *mut i32,
+        ) -> i32,
+    >,
+    commit_batch_spec: Option<unsafe extern "C" fn(i64, *const i32, *const i32, i32) -> i32>,
+    dstreamer_draft_multi_k: Option<
+        unsafe extern "C" fn(i64, *const i32, *const i32, *const i32, *const i32, i32, *mut i32) -> i32,
+    >,
+    prefix_slot_count: Option<unsafe extern "C" fn(i64) -> i32>,
+    prefix_save: Option<unsafe extern "C" fn(i64, i32, i32, i32) -> i32>,
+    prefix_restore: Option<unsafe extern "C" fn(i64, i32, i32, *mut i32) -> i32>,
 }
 
 #[cfg(unix)]
@@ -200,6 +224,13 @@ fn load_qwen4_ops() -> Option<&'static NativeQwen4Ops> {
                     commit_tree: std::mem::transmute(sym(b"rad_tt_qwen4_commit_tree\0")?),
                     dstreamer_draft: std::mem::transmute(sym(b"rad_tt_qwen4_dstreamer_draft\0")?),
                     dstreamer_draft_tree: sym(b"rad_tt_qwen4_dstreamer_draft_tree\0").map(|p| std::mem::transmute(p)),
+                    commit_and_draft_tree: sym(b"rad_tt_qwen4_commit_and_draft_tree\0").map(|p| std::mem::transmute(p)),
+                    step_decode_batch_spec: sym(b"rad_tt_qwen4_step_decode_batch_spec\0").map(|p| std::mem::transmute(p)),
+                    commit_batch_spec: sym(b"rad_tt_qwen4_commit_batch_spec\0").map(|p| std::mem::transmute(p)),
+                    dstreamer_draft_multi_k: sym(b"rad_tt_qwen4_dstreamer_draft_multi_k\0").map(|p| std::mem::transmute(p)),
+                    prefix_slot_count: sym(b"rad_tt_qwen4_prefix_slot_count\0").map(|p| std::mem::transmute(p)),
+                    prefix_save: sym(b"rad_tt_qwen4_prefix_save\0").map(|p| std::mem::transmute(p)),
+                    prefix_restore: sym(b"rad_tt_qwen4_prefix_restore\0").map(|p| std::mem::transmute(p)),
                 })
             }
         })
@@ -811,12 +842,53 @@ impl TtQwen4Engine {
         }
     }
 
+    pub fn supports_batch_spec(&self) -> bool {
+        #[cfg(unix)]
+        {
+            load_qwen4_ops()
+                .map(|ops| ops.step_decode_batch_spec.is_some() && ops.commit_batch_spec.is_some())
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     pub fn supports_dstreamer_draft_multi(&self) -> bool {
         #[cfg(unix)]
         {
             self.has_dstreamer()
                 && load_qwen4_ops()
                     .map(|ops| ops.dstreamer_draft_multi.is_some())
+                    .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    pub fn supports_dstreamer_draft_multi_k(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.has_dstreamer()
+                && load_qwen4_ops()
+                    .map(|ops| ops.dstreamer_draft_multi_k.is_some())
+                    .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    pub fn supports_commit_and_draft_tree(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.has_dstreamer()
+                && load_qwen4_ops()
+                    .map(|ops| ops.commit_and_draft_tree.is_some())
                     .unwrap_or(false)
         }
         #[cfg(not(unix))]
@@ -1085,6 +1157,271 @@ impl TtQwen4Engine {
         #[cfg(not(unix))]
         {
             let _ = (seq_id, anchor_tok, pos0, tree_b, max_total);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_and_draft_tree(
+        &self,
+        seq_id: usize,
+        path: &[i32],
+        commit_pos0: usize,
+        anchor_tok: i32,
+        draft_pos0: usize,
+        tree_b: usize,
+        max_total: usize,
+    ) -> Result<Option<(Vec<i32>, Vec<i32>, Vec<i32>, Vec<u64>)>, String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.commit_and_draft_tree else {
+                return Ok(None);
+            };
+            let cap = max_total.max(tree_b).clamp(1, 32);
+            let mut toks = vec![0i32; cap];
+            let mut parents = vec![0i32; cap];
+            let mut depths = vec![0i32; cap];
+            let mut anc = vec![0u64; cap];
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    seq_id as i32,
+                    path.as_ptr(),
+                    path.len() as i32,
+                    commit_pos0 as i32,
+                    anchor_tok,
+                    draft_pos0 as i32,
+                    tree_b as i32,
+                    cap as i32,
+                    toks.as_mut_ptr(),
+                    parents.as_mut_ptr(),
+                    depths.as_mut_ptr(),
+                    anc.as_mut_ptr(),
+                )
+            };
+            if rc < 0 {
+                return Err(format!(
+                    "rad_tt_qwen4_commit_and_draft_tree failed rc={rc} seq={seq_id} n_acc={} tree_b={tree_b}",
+                    path.len()
+                ));
+            }
+            let n = (rc as usize).clamp(1, cap);
+            toks.truncate(n);
+            parents.truncate(n);
+            depths.truncate(n);
+            anc.truncate(n);
+            Ok(Some((toks, parents, depths, anc)))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_id, path, commit_pos0, anchor_tok, draft_pos0, tree_b, max_total);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_decode_batch_spec(
+        &self,
+        seq_ids: &[i32],
+        tok_ids: &[i32],
+        pos0s: &[i32],
+        k_lens: &[i32],
+        ple_emb_bf16: &[u16],
+        auto_commit: bool,
+    ) -> Result<(Vec<i32>, Vec<i32>), String> {
+        let n = seq_ids.len();
+        if n == 0 || n > 8 || pos0s.len() != n || k_lens.len() != n {
+            return Err(format!("invalid step_decode_batch_spec args n={n}"));
+        }
+        let mut total_m = 0usize;
+        for &ku in k_lens {
+            if !(1..=4).contains(&ku) {
+                return Err(format!("invalid step_decode_batch_spec k={ku}"));
+            }
+            total_m += ku as usize;
+        }
+        if total_m == 0 || total_m > 32 || tok_ids.len() != total_m {
+            return Err(format!("invalid step_decode_batch_spec total_m={total_m} tok_len={}", tok_ids.len()));
+        }
+        #[cfg(unix)]
+        {
+            self.ensure_finalized()?;
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.step_decode_batch_spec else {
+                return Err("rad_tt_qwen4_step_decode_batch_spec unavailable".to_string());
+            };
+            let ple_ptr = if ple_emb_bf16.is_empty() { std::ptr::null() } else { ple_emb_bf16.as_ptr() };
+            let mut preds = vec![0i32; total_m];
+            let mut acc_lens = vec![1i32; n];
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    seq_ids.as_ptr(),
+                    tok_ids.as_ptr(),
+                    pos0s.as_ptr(),
+                    k_lens.as_ptr(),
+                    ple_ptr,
+                    n as i32,
+                    if auto_commit { 1 } else { 0 },
+                    preds.as_mut_ptr(),
+                    acc_lens.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_step_decode_batch_spec failed rc={rc} n={n} m={total_m}"));
+            }
+            Ok((preds, acc_lens))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_ids, tok_ids, pos0s, k_lens, ple_emb_bf16, auto_commit);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn commit_batch_spec(&self, seq_ids: &[i32], acc_lens: &[i32]) -> Result<(), String> {
+        let n = seq_ids.len();
+        if n == 0 || n > 8 || acc_lens.len() != n {
+            return Err(format!("invalid commit_batch_spec args n={n}"));
+        }
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.commit_batch_spec else {
+                return Ok(());
+            };
+            let rc = unsafe { f(self.handle, seq_ids.as_ptr(), acc_lens.as_ptr(), n as i32) };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_commit_batch_spec failed rc={rc} n={n}"));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_ids, acc_lens);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn dstreamer_draft_multi_k(
+        &self,
+        seq_ids: &[i32],
+        anchor_toks: &[i32],
+        pos0s: &[i32],
+        k_lens: &[i32],
+    ) -> Result<Option<Vec<Vec<i32>>>, String> {
+        let n = seq_ids.len();
+        if n == 0 || n > 8 || anchor_toks.len() != n || pos0s.len() != n || k_lens.len() != n {
+            return Err(format!("invalid dstreamer_draft_multi_k args n={n}"));
+        }
+        #[cfg(unix)]
+        {
+            if !self.has_dstreamer() {
+                return Ok(None);
+            }
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.dstreamer_draft_multi_k else {
+                return Ok(None);
+            };
+            let mut raw = vec![0i32; n * 3];
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    seq_ids.as_ptr(),
+                    anchor_toks.as_ptr(),
+                    pos0s.as_ptr(),
+                    k_lens.as_ptr(),
+                    n as i32,
+                    raw.as_mut_ptr(),
+                )
+            };
+            if rc < 0 {
+                return Err(format!("rad_tt_qwen4_dstreamer_draft_multi_k failed rc={rc} n={n}"));
+            }
+            let mut chains = Vec::with_capacity(n);
+            for u in 0..n {
+                let ku = (k_lens[u] as usize).clamp(1, 4);
+                let mut ch = Vec::with_capacity(ku);
+                ch.push(anchor_toks[u]);
+                for s in 0..(ku - 1) {
+                    ch.push(raw[u * 3 + s]);
+                }
+                chains.push(ch);
+            }
+            Ok(Some(chains))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_ids, anchor_toks, pos0s, k_lens);
+            Ok(None)
+        }
+    }
+
+    pub fn prefix_slot_count(&self) -> usize {
+        #[cfg(unix)]
+        {
+            if !self.is_finalized() {
+                return 0;
+            }
+            let Some(ops) = load_qwen4_ops() else {
+                return 0;
+            };
+            let Some(f) = ops.prefix_slot_count else {
+                return 0;
+            };
+            let n = unsafe { f(self.handle) };
+            if n > 0 { n as usize } else { 0 }
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
+
+    pub fn prefix_save(&self, slot_id: usize, seq_id: usize, n_tok: usize) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.prefix_save else {
+                return Err("rad_tt_qwen4_prefix_save unavailable".to_string());
+            };
+            let rc = unsafe { f(self.handle, slot_id as i32, seq_id as i32, n_tok as i32) };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_prefix_save failed rc={rc} slot={slot_id} seq={seq_id} n={n_tok}"));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (slot_id, seq_id, n_tok);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn prefix_restore(&self, slot_id: usize, seq_id: usize) -> Result<usize, String> {
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.prefix_restore else {
+                return Err("rad_tt_qwen4_prefix_restore unavailable".to_string());
+            };
+            let mut out_n = 0i32;
+            let rc = unsafe { f(self.handle, slot_id as i32, seq_id as i32, &mut out_n) };
+            if rc != 0 || out_n <= 0 {
+                return Err(format!("rad_tt_qwen4_prefix_restore failed rc={rc} slot={slot_id} seq={seq_id}"));
+            }
+            Ok(out_n as usize)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (slot_id, seq_id);
             Err("rad_tt_qwen4 unsupported on this platform".to_string())
         }
     }

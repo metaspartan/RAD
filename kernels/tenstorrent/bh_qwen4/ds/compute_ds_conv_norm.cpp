@@ -45,11 +45,10 @@ static inline void dsc_sfpu_begin() {
 
 template <uint32_t TALL>
 static inline void dsc_add_pairs4() {
-    constexpr uint32_t G_GROUPS = (TALL == 16u) ? 4u : 2u;
+    constexpr uint32_t G_GROUPS = (TALL == 32u) ? 8u : ((TALL == 16u) ? 4u : 2u);
     dsc_sfpu_begin();
-#pragma GCC unroll 4
     for (uint32_t g = 0u; g < G_GROUPS; ++g) {
-        const uint32_t v = g << 1;
+        const uint32_t v = ((g & 4u) << 2) | ((g & 3u) << 1);
 #pragma GCC unroll 4
         for (uint32_t t = 0u; t < 4u; ++t) {
             const uint32_t a = (t << 5) + v;
@@ -74,11 +73,10 @@ static inline void dsc_add_pairs4() {
 
 template <uint32_t TALL>
 static inline void dsc_sum8_sq() {
-    constexpr uint32_t G_GROUPS = (TALL == 16u) ? 4u : 2u;
+    constexpr uint32_t G_GROUPS = (TALL == 32u) ? 8u : ((TALL == 16u) ? 4u : 2u);
     dsc_sfpu_begin();
-#pragma GCC unroll 4
     for (uint32_t g = 0u; g < G_GROUPS; ++g) {
-        const uint32_t v = g << 1;
+        const uint32_t v = ((g & 4u) << 2) | ((g & 3u) << 1);
         sfpi::vFloat sum = 0.0f;
 #pragma GCC unroll 8
         for (uint32_t t = 0u; t < 8u; ++t) {
@@ -101,11 +99,10 @@ static inline void dsc_sum8_sq() {
 template <uint32_t EPS_BITS, uint32_t TALL>
 static inline void dsc_finish_inv_rms() {
     constexpr float eps = __builtin_bit_cast(float, EPS_BITS);
-    constexpr uint32_t G_GROUPS = (TALL == 16u) ? 4u : 2u;
+    constexpr uint32_t G_GROUPS = (TALL == 32u) ? 8u : ((TALL == 16u) ? 4u : 2u);
     dsc_sfpu_begin();
-#pragma GCC unroll 4
     for (uint32_t g = 0u; g < G_GROUPS; ++g) {
-        const uint32_t v = g << 1;
+        const uint32_t v = ((g & 4u) << 2) | ((g & 3u) << 1);
         sfpi::vFloat sum = 0.0f;
 #pragma GCC unroll 8
         for (uint32_t t = 0u; t < 8u; ++t) {
@@ -188,7 +185,7 @@ void kernel_main() {
     constexpr uint32_t eps_bits = get_compile_time_arg_val(3);
     constexpr uint32_t group_size = get_compile_time_arg_val(4);
     constexpr uint32_t tall = get_compile_time_arg_val(5);
-    static_assert(tall == 8u || tall == 16u);
+    static_assert(tall == 8u || tall == 16u || tall == 32u);
     constexpr uint32_t out_w = (group_size == 16u) ? 2u : 1u;
     constexpr uint32_t slot_tiles = 4u * out_w;
 

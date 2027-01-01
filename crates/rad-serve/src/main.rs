@@ -121,6 +121,8 @@ pub(crate) struct CliOpts {
     pub(crate) image_port: Option<u16>,
     pub(crate) gpus: String,
     pub(crate) tp: usize,
+    pub(crate) tp_auto: bool,
+    pub(crate) ep: usize,
     pub(crate) use_spec: bool,
     pub(crate) use_vision: bool,
     pub(crate) thinking: bool,
@@ -282,7 +284,8 @@ pub(crate) fn print_usage() {
     println!("      --api-key <KEY[,KEY2]>     Optional Bearer/X-API-Key auth (env: RAD_API_KEY)");
     println!("      --metrics-auth             Require API key for GET /metrics");
     println!("      --gpus <LIST|auto>         GPU IDs for multi-GPU data-parallel serving [env: RAD_GPUS]");
-    println!("      --tp <N>                   Tensor-parallel degree [default: 1]");
+    println!("      --tp <1|2|auto>            Tensor-parallel degree (auto enables 2x p150a 800G TT-Fabric TP=2 when linked) [default: 1, env: RAD_TP]");
+    println!("      --ep <1|2>                 Expert-parallel degree for MoE across 2x p150a [default: 1, env: RAD_EP]");
     println!("      --no-spec                  Disable speculative decoding (DFlash 2 / DSpark)");
     println!("      --no-vision                Disable vision encoder loading");
     println!("      --thinking                 Enable thinking tokens for `rad run`");
@@ -430,7 +433,12 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
     let mut port: u16 = std::env::var("RAD_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(6733);
     let mut image_port: Option<u16> = std::env::var("RAD_IMAGE_PORT").ok().and_then(|s| s.parse().ok());
     let mut gpus = std::env::var("RAD_GPUS").unwrap_or_default();
-    let mut tp: usize = std::env::var("RAD_TP").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let (mut tp, mut tp_auto): (usize, bool) = match std::env::var("RAD_TP") {
+        Ok(raw) if raw.trim().eq_ignore_ascii_case("auto") => (1, true),
+        Ok(raw) => (raw.trim().parse().unwrap_or(1), false),
+        Err(_) => (1, false),
+    };
+    let mut ep: usize = std::env::var("RAD_EP").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(1);
     let mut use_spec = std::env::var("RAD_SPEC").map(|v| v != "0").unwrap_or(true);
     let mut use_vision = std::env::var("RAD_VISION").map(|v| v != "0").unwrap_or(true);
     let mut thinking = false;
@@ -764,7 +772,27 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
             }
             "--tp" => {
                 idx += 1;
-                tp = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --tp value"))?.parse()?;
+                let raw = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --tp value"))?;
+                if raw.trim().eq_ignore_ascii_case("auto") {
+                    tp_auto = true;
+                    tp = 1;
+                } else {
+                    tp_auto = false;
+                    let parsed: usize = raw.trim().parse()?;
+                    if parsed == 0 || parsed > 2 {
+                        anyhow::bail!("--tp must be 1, 2, or auto (got {raw})");
+                    }
+                    tp = parsed;
+                }
+            }
+            "--ep" => {
+                idx += 1;
+                let raw = args.get(idx).ok_or_else(|| anyhow::anyhow!("missing --ep value"))?;
+                let parsed: usize = raw.trim().parse()?;
+                if parsed == 0 || parsed > 2 {
+                    anyhow::bail!("--ep must be 1 or 2 (got {raw})");
+                }
+                ep = parsed;
             }
             "--prefill-chunk-size" => {
                 idx += 1;
@@ -1192,6 +1220,8 @@ pub(crate) fn parse_cli() -> anyhow::Result<CliOpts> {
         image_port,
         gpus,
         tp,
+        tp_auto,
+        ep,
         use_spec,
         use_vision,
         thinking,
@@ -2431,13 +2461,54 @@ async fn async_main() -> anyhow::Result<()> {
             .collect();
         return transformers_worker::serve_transformers(&opts.model, opts.trust_remote_code, api_keys, opts.port).await;
     }
-    let (gpu_ids, p2p_links) = resolve_gpu_ids(&opts.gpus)?;
-    if opts.tp > 1 {
-        anyhow::bail!(
-            "use data-parallel multi-GPU serving via `--gpus 0,1` or `--gpus auto` (detected {} GPU(s), p2p_links={})",
-            gpu_ids.len(),
-            p2p_links
-        );
+    let (mut gpu_ids, p2p_links) = resolve_gpu_ids(&opts.gpus)?;
+    let tt_devs = rad_tenstorrent::discover_devices();
+    let tt_800g_up = tt_devs.len() >= 2 && {
+        let board = tt_devs.first().map(|d| d.board).unwrap_or(rad_tenstorrent::BlackholeBoard::P150a);
+        let topo = rad_tenstorrent::probe_tp2_topology(0, 1, board);
+        topo.link.is_800g_fabric() && tt_devs.iter().any(|d| d.active_eth_channels() > 0)
+    };
+    let eff_tp: usize = if opts.tp_auto {
+        if tt_800g_up { 2 } else { 1 }
+    } else {
+        opts.tp
+    };
+    let eff_ep: usize = opts.ep.clamp(1, 2);
+    let mut tt_tp2_active = false;
+    if eff_tp > 1 || eff_ep > 1 {
+        std::env::set_var("RAD_TP", eff_tp.to_string());
+        std::env::set_var("RAD_EP", eff_ep.to_string());
+        if !tt_devs.is_empty() || rad_tenstorrent::resident::is_tt_backend_requested() {
+            if tt_devs.len() >= 2 {
+                let mesh_ok = rad_tenstorrent::resident::mesh_init_tp2(0, 1);
+                tt_tp2_active = mesh_ok || tt_800g_up || eff_tp == 2;
+                gpu_ids = vec![0];
+                eprintln!(
+                    "rad serve: Blackhole 2x p150a TP={} EP={} (1x2 mesh_init={}, 800G_fabric={})",
+                    eff_tp, eff_ep, mesh_ok, tt_800g_up
+                );
+            } else if std::env::var("RAD_TT_TP2_LOOPBACK").map(|v| v == "1").unwrap_or(false) {
+                tt_tp2_active = true;
+                gpu_ids = vec![0];
+                eprintln!("rad serve: Blackhole TP={} EP={} single-card loopback mode active", eff_tp, eff_ep);
+            } else {
+                eprintln!(
+                    "rad serve: --tp {} requested with {} Blackhole device(s); running with RAD_TP={} RAD_EP={}",
+                    eff_tp,
+                    tt_devs.len(),
+                    eff_tp,
+                    eff_ep
+                );
+            }
+        } else {
+            eprintln!(
+                "rad serve: TP={} EP={} requested on {} GPU(s) (p2p_links={})",
+                eff_tp,
+                eff_ep,
+                gpu_ids.len(),
+                p2p_links
+            );
+        }
     }
 
     let load_llm = opts.model_explicit || (opts.image_model.is_none() && opts.video_model.is_none() && opts.mesh3d_model.is_none() && opts.audio_model.is_none());
@@ -2636,7 +2707,9 @@ async fn async_main() -> anyhow::Result<()> {
                     (load_standard_with_adapters(&opts.model, opts.ctx, opts.prefer_q4, opts.lora.as_deref(), loop_opts.as_ref())?, None)
                 };
                 let ds_drafter = if opts.use_spec && loop_opts.is_none() {
-                    if let Some(ref dp) = opts.dstreamer {
+                    let tt_native = engine.tt_qwen4.is_some() || engine.tt_muse().is_some();
+                    let ds_path = opts.dstreamer.as_deref().or(if tt_native { opts.dflash2.as_deref() } else { None });
+                    if let Some(dp) = ds_path {
                         let ds = DStreamerDrafter::load(Path::new(dp), &engine, opts.prefer_q4)?;
                         ds.configure_target(&mut engine)?;
                         Some(ds)
@@ -2762,7 +2835,15 @@ async fn async_main() -> anyhow::Result<()> {
         }
     }
 
-    let parallel_mode = if tp_serve_active { "tp" } else if gpu_ids.len() > 1 { "data-parallel" } else { "single" };
+    let parallel_mode = if tt_tp2_active {
+        if eff_ep > 1 { "tt-tp2-ep2" } else { "tt-tp2" }
+    } else if tp_serve_active {
+        "tp"
+    } else if gpu_ids.len() > 1 {
+        "data-parallel"
+    } else {
+        "single"
+    };
     ui.push_log(
         "info",
         "server",

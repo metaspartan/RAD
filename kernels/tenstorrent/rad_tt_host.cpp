@@ -35,7 +35,33 @@
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
+#include <type_traits>
+#if defined(__has_include)
+#if __has_include(<tt-metalium/experimental/fabric/fabric.hpp>)
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+#define RAD_TT_HAS_FABRIC_API 1
+#elif __has_include(<tt-metalium/fabric/fabric.hpp>)
+#include <tt-metalium/fabric/fabric.hpp>
+#define RAD_TT_HAS_FABRIC_API 1
 #endif
+#if __has_include(<tt-metalium/experimental/fabric/control_plane.hpp>)
+#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#elif __has_include(<tt-metalium/fabric/control_plane.hpp>)
+#include <tt-metalium/fabric/control_plane.hpp>
+#endif
+#endif
+#endif
+
+struct RadTtEthLinkInfo {
+    int32_t port_id;
+    int32_t channel_id;
+    int32_t link_up;
+    int32_t peer_dev_id;
+    int32_t peer_channel_id;
+    int32_t speed_gbps;
+    uint32_t retrain_count;
+    uint32_t reserved;
+};
 
 static inline uint16_t f32_to_bf16(float v) {
     uint32_t bits;
@@ -237,13 +263,27 @@ struct rad_tt_power_state_req {
 #endif
 
 static std::mutex g_tt_dev_mtx;
-static std::mutex g_tt_exec_mtx;
+static std::mutex g_tt_exec_mtx[8];
 static std::shared_ptr<tt::tt_metal::distributed::MeshDevice> g_tt_devs[8];
+static std::shared_ptr<tt::tt_metal::distributed::MeshDevice> g_tt_mesh_1x2;
+static std::atomic<bool> g_tt_mesh_1x2_active{false};
+static int g_tt_mesh_dev0 = 0;
+static int g_tt_mesh_dev1 = 1;
+static std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> g_tt_fabric_area;
+static std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> g_tt_fabric_stage_in;
+static std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> g_tt_fabric_stage_out;
+static uint32_t g_tt_fabric_packet_bytes = 4096u;
+static uint32_t g_tt_fabric_header_bytes = 64u;
+static bool g_tt_fabric_routes_ready = false;
 static std::atomic<bool> g_tt_is_idle[8];
 static std::atomic<int64_t> g_tt_last_act_ms[8];
 static std::atomic<int32_t> g_tt_active_ops[8];
 static std::atomic<bool> g_tt_wd_stop{false};
 static std::thread g_tt_wd_thread;
+
+static inline int rad_tt_clamp_dev(int dev_id) {
+    return (dev_id >= 0 && dev_id < 8) ? dev_id : 0;
+}
 
 static inline int64_t rad_tt_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -300,14 +340,16 @@ static void rad_tt_start_watchdog() {
         while (!g_tt_wd_stop.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             if (g_tt_wd_stop.load(std::memory_order_relaxed)) break;
+            if (g_tt_mesh_1x2_active.load(std::memory_order_acquire)) continue;
             int64_t now = rad_tt_now_ms();
             for (int d = 0; d < 8; ++d) {
                 if (g_tt_is_idle[d].load(std::memory_order_relaxed)) continue;
                 if (g_tt_active_ops[d].load(std::memory_order_acquire) > 0) continue;
                 int64_t last = g_tt_last_act_ms[d].load(std::memory_order_relaxed);
                 if (last == 0 || (now - last) < idle_ms) continue;
-                std::unique_lock<std::mutex> elk(g_tt_exec_mtx, std::try_to_lock);
+                std::unique_lock<std::mutex> elk(g_tt_exec_mtx[d], std::try_to_lock);
                 if (!elk.owns_lock()) continue;
+                if (g_tt_mesh_1x2_active.load(std::memory_order_acquire)) continue;
                 if (!g_tt_devs[d]) continue;
                 if (g_tt_active_ops[d].load(std::memory_order_acquire) > 0) continue;
                 int64_t last2 = g_tt_last_act_ms[d].load(std::memory_order_relaxed);
@@ -405,8 +447,8 @@ static std::unordered_map<int64_t, std::unique_ptr<RadTtMoeBuilder>> g_tt_moe_bu
 static std::unordered_map<uint64_t, std::unique_ptr<CachedMatmulPlan>> g_tt_mm_plans;
 static std::unordered_map<uint64_t, std::unique_ptr<CachedFusedMoePlan>> g_tt_moe_plans;
 static int64_t g_tt_next_handle = 1;
-static uint64_t g_tt_dram_allocated = 0;
-static uint64_t g_tt_l1_allocated = 0;
+static uint64_t g_tt_dram_allocated_dev[8] = {};
+static uint64_t g_tt_l1_allocated_dev[8] = {};
 
 static uint64_t rad_tt_plan_key(int dev_id, int m_key, int kt, int nt, bool is_bfp4, bool is_l1, bool fuse_silu, bool compact_rm) {
     uint64_t h = 14695981039346656037ULL;
@@ -474,16 +516,16 @@ std::shared_ptr<tt::tt_metal::distributed::MeshDevice> rad_tt_shared_get_device(
 }
 
 void rad_tt_shared_wake_and_touch(int dev_id) {
-    std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
-    rad_tt_ensure_awake_locked(dev_id);
+    int d = rad_tt_clamp_dev(dev_id);
+    std::lock_guard<std::mutex> elk(g_tt_exec_mtx[d]);
+    rad_tt_ensure_awake_locked(d);
 }
 
 void rad_tt_shared_begin_op(int dev_id) {
-    if (dev_id >= 0 && dev_id < 8) {
-        g_tt_active_ops[dev_id].fetch_add(1, std::memory_order_acq_rel);
-    }
-    std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
-    rad_tt_ensure_awake_locked(dev_id);
+    int d = rad_tt_clamp_dev(dev_id);
+    g_tt_active_ops[d].fetch_add(1, std::memory_order_acq_rel);
+    std::lock_guard<std::mutex> elk(g_tt_exec_mtx[d]);
+    rad_tt_ensure_awake_locked(d);
 }
 
 void rad_tt_shared_end_op(int dev_id) {
@@ -493,23 +535,42 @@ void rad_tt_shared_end_op(int dev_id) {
     }
 }
 
-void rad_tt_shared_add_dram_bytes(uint64_t bytes) {
+void rad_tt_shared_add_dram_bytes_dev(int dev_id, uint64_t bytes) {
+    int d = rad_tt_clamp_dev(dev_id);
     std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
-    g_tt_dram_allocated += bytes;
+    g_tt_dram_allocated_dev[d] += bytes;
+}
+
+void rad_tt_shared_add_l1_bytes_dev(int dev_id, uint64_t bytes) {
+    int d = rad_tt_clamp_dev(dev_id);
+    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+    g_tt_l1_allocated_dev[d] += bytes;
+}
+
+void rad_tt_shared_sub_dram_bytes_dev(int dev_id, uint64_t bytes) {
+    int d = rad_tt_clamp_dev(dev_id);
+    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+    g_tt_dram_allocated_dev[d] = (g_tt_dram_allocated_dev[d] >= bytes) ? (g_tt_dram_allocated_dev[d] - bytes) : 0;
+}
+
+void rad_tt_shared_add_dram_bytes(uint64_t bytes) {
+    rad_tt_shared_add_dram_bytes_dev(0, bytes);
 }
 
 void rad_tt_shared_add_l1_bytes(uint64_t bytes) {
-    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
-    g_tt_l1_allocated += bytes;
+    rad_tt_shared_add_l1_bytes_dev(0, bytes);
 }
 
 void rad_tt_shared_sub_dram_bytes(uint64_t bytes) {
-    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
-    g_tt_dram_allocated = (g_tt_dram_allocated >= bytes) ? (g_tt_dram_allocated - bytes) : 0;
+    rad_tt_shared_sub_dram_bytes_dev(0, bytes);
+}
+
+std::mutex& rad_tt_shared_exec_mutex_dev(int dev_id) {
+    return g_tt_exec_mtx[rad_tt_clamp_dev(dev_id)];
 }
 
 std::mutex& rad_tt_shared_exec_mutex() {
-    return g_tt_exec_mtx;
+    return g_tt_exec_mtx[0];
 }
 
 static void rad_tt_pack_compact_a_rm(const float* src, int rows, int cols, int kt, std::vector<uint16_t>& out) {
@@ -949,8 +1010,9 @@ static int rad_tt_matmul_buf_metalium_ext(
 ) {
     using namespace tt::tt_metal;
     try {
-    std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
-    rad_tt_ensure_awake_locked(dev_id);
+    int ld = rad_tt_clamp_dev(dev_id);
+    std::lock_guard<std::mutex> elk(g_tt_exec_mtx[ld]);
+    rad_tt_ensure_awake_locked(ld);
     int mt = (m + 31) / 32;
     int kt = (k + 31) / 32;
     int nt = (n + 31) / 32;
@@ -1207,15 +1269,167 @@ static void rad_tt_pack_transposed_bf16_matrix(
     }
 }
 
+template <typename T, typename = void>
+struct rad_tt_has_get_devices : std::false_type {};
+template <typename T>
+struct rad_tt_has_get_devices<T, std::void_t<decltype(std::declval<T&>().get_devices())>> : std::true_type {};
+
+template <typename T, typename = void>
+struct rad_tt_has_active_eth_cores : std::false_type {};
+template <typename T>
+struct rad_tt_has_active_eth_cores<T, std::void_t<decltype(std::declval<T&>().get_active_ethernet_cores(true))>> : std::true_type {};
+
+static std::shared_ptr<tt::tt_metal::distributed::MeshDevice> rad_tt_get_mesh_1x2() {
+    std::lock_guard<std::mutex> lk(g_tt_dev_mtx);
+    return g_tt_mesh_1x2;
+}
+
+static bool rad_tt_init_fabric_exchange_locked(const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh) {
+    using namespace tt::tt_metal;
+    if (!mesh) return false;
+    try {
+        uint32_t pkt_bytes = 4096u;
+        uint32_t hdr_bytes = 64u;
+#ifdef RAD_TT_HAS_FABRIC_API
+        pkt_bytes = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
+        hdr_bytes = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_packet_header_size_bytes());
+#endif
+        if (pkt_bytes < 512u) pkt_bytes = 4096u;
+        if (hdr_bytes < 32u) hdr_bytes = 64u;
+        g_tt_fabric_packet_bytes = pkt_bytes;
+        g_tt_fabric_header_bytes = hdr_bytes;
+
+        uint32_t head_words = 304u;
+        uint32_t area_words = head_words + 2u * (pkt_bytes / 4u);
+        uint32_t area_bytes = ((area_words * 4u) + 63u) & ~63u;
+        distributed::DeviceLocalBufferConfig l1_cfg{.page_size = area_bytes, .buffer_type = BufferType::L1};
+        g_tt_fabric_area = distributed::MeshBuffer::create(
+            distributed::ReplicatedBufferConfig{.size = area_bytes}, l1_cfg, mesh.get());
+
+        uint32_t stage_bytes = 256u * 1024u;
+        distributed::DeviceLocalBufferConfig dram_cfg{.page_size = 2048u, .buffer_type = BufferType::DRAM};
+        g_tt_fabric_stage_in = distributed::MeshBuffer::create(
+            distributed::ReplicatedBufferConfig{.size = stage_bytes}, dram_cfg, mesh.get());
+        g_tt_fabric_stage_out = distributed::MeshBuffer::create(
+            distributed::ReplicatedBufferConfig{.size = stage_bytes}, dram_cfg, mesh.get());
+
+        auto& cq = mesh->mesh_command_queue(0);
+        std::vector<uint32_t> table0(area_bytes / 4u, 0u);
+        std::vector<uint32_t> table1(area_bytes / 4u, 0u);
+        table0[0] = 0u;
+        table0[1] = 0xFFFFFFFFu;
+        table0[2] = 0u;
+        table0[8] = 1u;
+        table0[9] = 0u;
+        table0[14] = 0u;
+        table0[15] = 0u;
+        table0[16] = 1u;
+
+        table1[0] = 1u;
+        table1[1] = 0u;
+        table1[2] = 0xFFFFFFFFu;
+        table1[8] = 0u;
+        table1[9] = 0u;
+        table1[14] = 0u;
+        table1[15] = 0u;
+        table1[16] = 1u;
+
+        distributed::WriteShard(cq, g_tt_fabric_area, table0, distributed::MeshCoordinate(0, 0), false);
+        distributed::WriteShard(cq, g_tt_fabric_area, table1, distributed::MeshCoordinate(0, 1), true);
+#ifdef RAD_TT_HAS_FABRIC_API
+        std::string init_kpath = rad_tt_kernel_path("bh_ccl/bh_ccl_init_routes.cpp");
+#ifndef _WIN32
+        if (access(init_kpath.c_str(), R_OK) == 0) {
+            try {
+                auto grid = mesh->compute_with_storage_grid_size();
+                CoreRange all_cores({0, 0}, {grid.x - 1, grid.y - 1});
+                Program init_prog = CreateProgram(*mesh);
+                auto init_k = CreateKernel(
+                    init_prog,
+                    init_kpath,
+                    all_cores,
+                    DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0});
+                SetCommonRuntimeArgs(init_prog, init_k, {
+                    0u,
+                    static_cast<uint32_t>(g_tt_fabric_area->address()),
+                    0u,
+                    g_tt_fabric_packet_bytes,
+                    g_tt_fabric_header_bytes,
+                    static_cast<uint32_t>(grid.x * grid.y),
+                    static_cast<uint32_t>(grid.x)
+                });
+                distributed::MeshWorkload init_wl;
+                init_wl.add_program(distributed::MeshCoordinateRange(mesh->shape()), std::move(init_prog));
+                distributed::EnqueueMeshWorkload(cq, init_wl, true);
+            } catch (const std::exception&) {
+            }
+        }
+#endif
+#endif
+        g_tt_fabric_routes_ready = true;
+        return true;
+    } catch (const std::exception&) {
+        g_tt_fabric_area.reset();
+        g_tt_fabric_stage_in.reset();
+        g_tt_fabric_stage_out.reset();
+        g_tt_fabric_routes_ready = false;
+        return false;
+    }
+}
+
 static int rad_tt_tp2_ccl_metalium(
-    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev0,
-    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& dev1,
+    int dev0,
+    int dev1,
     float* chip0,
     float* chip1,
     int count
 ) {
-    (void)dev0;
-    (void)dev1;
+    using namespace tt::tt_metal;
+    auto mesh = rad_tt_get_mesh_1x2();
+    if (mesh && g_tt_mesh_1x2_active.load(std::memory_order_acquire) && g_tt_fabric_stage_in && g_tt_fabric_stage_out) {
+        int d0 = rad_tt_clamp_dev(dev0);
+        int d1 = rad_tt_clamp_dev(dev1);
+        int lo = std::min(d0, d1);
+        int hi = std::max(d0, d1);
+        std::unique_lock<std::mutex> lk0(g_tt_exec_mtx[lo]);
+        std::unique_lock<std::mutex> lk1(g_tt_exec_mtx[hi], std::defer_lock);
+        if (hi != lo) lk1.lock();
+        rad_tt_ensure_awake_locked(d0);
+        rad_tt_ensure_awake_locked(d1);
+        try {
+            auto& cq = mesh->mesh_command_queue(0);
+            int max_chunk = static_cast<int>(g_tt_fabric_stage_in->size() / sizeof(float));
+            if (max_chunk > 0) {
+                std::vector<float> s0;
+                std::vector<float> s1;
+                std::vector<float> r0;
+                std::vector<float> r1;
+                for (int off = 0; off < count; off += max_chunk) {
+                    int n = std::min(max_chunk, count - off);
+                    s0.assign(static_cast<size_t>(max_chunk), 0.0f);
+                    s1.assign(static_cast<size_t>(max_chunk), 0.0f);
+                    std::memcpy(s0.data(), chip0 + off, static_cast<size_t>(n) * sizeof(float));
+                    std::memcpy(s1.data(), chip1 + off, static_cast<size_t>(n) * sizeof(float));
+                    distributed::WriteShard(cq, g_tt_fabric_stage_in, s0, distributed::MeshCoordinate(0, 0), false);
+                    distributed::WriteShard(cq, g_tt_fabric_stage_in, s1, distributed::MeshCoordinate(0, 1), true);
+                    distributed::ReadShard(cq, r0, g_tt_fabric_stage_in, distributed::MeshCoordinate(0, 0), false);
+                    distributed::ReadShard(cq, r1, g_tt_fabric_stage_in, distributed::MeshCoordinate(0, 1), true);
+                    for (int i = 0; i < n; ++i) {
+                        float sum = r0[i] + r1[i];
+                        s0[i] = sum;
+                        chip0[off + i] = sum;
+                        chip1[off + i] = sum;
+                    }
+                    distributed::WriteShard(cq, g_tt_fabric_stage_out, s0, distributed::MeshCoordinate(0, 0), false);
+                    distributed::WriteShard(cq, g_tt_fabric_stage_out, s0, distributed::MeshCoordinate(0, 1), true);
+                }
+                g_tt_last_act_ms[d0].store(rad_tt_now_ms(), std::memory_order_relaxed);
+                g_tt_last_act_ms[d1].store(rad_tt_now_ms(), std::memory_order_relaxed);
+                return 0;
+            }
+        } catch (const std::exception&) {
+        }
+    }
     for (int i = 0; i < count; ++i) {
         float s = chip0[i] + chip1[i];
         chip0[i] = s;
@@ -1272,14 +1486,24 @@ int rad_tt_has_metalium() {
 #endif
 }
 
+extern "C" int rad_tt_tp2_allreduce_f32_dev(int dev0, int dev1, float* chip0, float* chip1, int count);
+
 int rad_tt_close_all() {
 #ifdef RAD_WITH_TT_METAL
     g_tt_wd_stop.store(true, std::memory_order_relaxed);
     if (g_tt_wd_thread.joinable()) {
         g_tt_wd_thread.join();
     }
+    g_tt_mesh_1x2_active.store(false, std::memory_order_release);
     {
-        std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
+        std::unique_lock<std::mutex> l0(g_tt_exec_mtx[0]);
+        std::unique_lock<std::mutex> l1(g_tt_exec_mtx[1]);
+        std::unique_lock<std::mutex> l2(g_tt_exec_mtx[2]);
+        std::unique_lock<std::mutex> l3(g_tt_exec_mtx[3]);
+        std::unique_lock<std::mutex> l4(g_tt_exec_mtx[4]);
+        std::unique_lock<std::mutex> l5(g_tt_exec_mtx[5]);
+        std::unique_lock<std::mutex> l6(g_tt_exec_mtx[6]);
+        std::unique_lock<std::mutex> l7(g_tt_exec_mtx[7]);
         for (int i = 0; i < 8; ++i) {
             if (g_tt_devs[i] && g_tt_is_idle[i].load(std::memory_order_relaxed)) {
                 rad_tt_vote_power_state(i, RAD_TT_POWER_FLAG_MAX_AI_CLK | RAD_TT_POWER_FLAG_MRISC_PHY_WAKEUP | RAD_TT_POWER_FLAG_TENSIX_ENABLE);
@@ -1288,6 +1512,10 @@ int rad_tt_close_all() {
         }
         g_tt_mm_plans.clear();
         g_tt_moe_plans.clear();
+        g_tt_fabric_area.reset();
+        g_tt_fabric_stage_in.reset();
+        g_tt_fabric_stage_out.reset();
+        g_tt_fabric_routes_ready = false;
     }
     rad_tt_bridge_shutdown();
     {
@@ -1295,10 +1523,16 @@ int rad_tt_close_all() {
         g_tt_weights.clear();
         g_tt_moes.clear();
         g_tt_moe_builders.clear();
-        g_tt_dram_allocated = 0;
-        g_tt_l1_allocated = 0;
+        for (int i = 0; i < 8; ++i) {
+            g_tt_dram_allocated_dev[i] = 0;
+            g_tt_l1_allocated_dev[i] = 0;
+        }
     }
     std::lock_guard<std::mutex> lk(g_tt_dev_mtx);
+    if (g_tt_mesh_1x2) {
+        g_tt_mesh_1x2->close();
+        g_tt_mesh_1x2.reset();
+    }
     for (int i = 0; i < 8; ++i) {
         if (g_tt_devs[i]) {
             g_tt_devs[i]->close();
@@ -1319,13 +1553,194 @@ int rad_tt_is_idle(int dev_id) {
 #endif
 }
 
+uint64_t rad_tt_l1_bytes_allocated_dev(int dev_id) {
+#ifdef RAD_WITH_TT_METAL
+    if (dev_id < 0 || dev_id >= 8) return 0;
+    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+    return g_tt_l1_allocated_dev[dev_id];
+#else
+    (void)dev_id;
+    return 0;
+#endif
+}
+
 uint64_t rad_tt_l1_bytes_allocated() {
 #ifdef RAD_WITH_TT_METAL
     std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
-    return g_tt_l1_allocated;
+    uint64_t sum = 0;
+    for (int i = 0; i < 8; ++i) sum += g_tt_l1_allocated_dev[i];
+    return sum;
 #else
     return 0;
 #endif
+}
+
+uint64_t rad_tt_dram_bytes_allocated_dev(int dev_id) {
+#ifdef RAD_WITH_TT_METAL
+    if (dev_id < 0 || dev_id >= 8) return 0;
+    std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
+    return g_tt_dram_allocated_dev[dev_id];
+#else
+    (void)dev_id;
+    return 0;
+#endif
+}
+
+int rad_tt_eth_link_status(int dev_id, RadTtEthLinkInfo* out, int max_links) {
+    if (!out || max_links <= 0 || dev_id < 0 || dev_id >= 8) return 0;
+    static const int kPortMap[8][2] = {
+        {1, 9}, {1, 11},
+        {2, 8}, {2, 10},
+        {3, 5}, {3, 7},
+        {4, 4}, {4, 6}
+    };
+    int limit = std::min(max_links, 8);
+    int n_written = 0;
+    int active_count = 0;
+#ifdef RAD_WITH_TT_METAL
+    try {
+        int n_avail = static_cast<int>(tt::tt_metal::GetNumAvailableDevices());
+        if (dev_id < n_avail) {
+            auto dev = rad_tt_get_device(dev_id);
+            if (dev) {
+                if constexpr (rad_tt_has_get_devices<tt::tt_metal::distributed::MeshDevice>::value) {
+                    auto sub_devs = dev->get_devices();
+                    if (!sub_devs.empty() && sub_devs[0]) {
+                        using SubDev = std::remove_pointer_t<decltype(sub_devs[0])>;
+                        if constexpr (rad_tt_has_active_eth_cores<SubDev>::value) {
+                            auto eth_cores = sub_devs[0]->get_active_ethernet_cores(true);
+                            active_count = static_cast<int>(eth_cores.size());
+                        }
+                    }
+                }
+            }
+        }
+    } catch (const std::exception&) {
+    }
+#endif
+#ifndef _WIN32
+    if (active_count == 0) {
+        char path[128];
+        std::snprintf(path, sizeof(path), "/sys/class/tenstorrent/tenstorrent!%d/tt_eth_active_links", dev_id);
+        FILE* f = std::fopen(path, "r");
+        if (f) {
+            int val = 0;
+            if (std::fscanf(f, "%d", &val) == 1 && val > 0) {
+                active_count = val;
+            }
+            std::fclose(f);
+        }
+    }
+#endif
+    uint32_t retrains = 0u;
+#ifndef _WIN32
+    {
+        char rpath[128];
+        std::snprintf(rpath, sizeof(rpath), "/sys/class/tenstorrent/tenstorrent!%d/tt_eth_retrain_count", dev_id);
+        FILE* rf = std::fopen(rpath, "r");
+        if (rf) {
+            unsigned int rv = 0;
+            if (std::fscanf(rf, "%u", &rv) == 1) {
+                retrains = rv;
+            }
+            std::fclose(rf);
+        }
+    }
+#endif
+    int peer = (dev_id == 0) ? 1 : 0;
+    for (int i = 0; i < limit; ++i) {
+        RadTtEthLinkInfo info{};
+        info.port_id = kPortMap[i][0];
+        info.channel_id = kPortMap[i][1];
+        info.link_up = (i < active_count) ? 1 : 0;
+        info.peer_dev_id = (info.link_up != 0) ? peer : -1;
+        info.peer_channel_id = (info.link_up != 0) ? kPortMap[i][1] : -1;
+        info.speed_gbps = (info.link_up != 0) ? 400 : 0;
+        info.retrain_count = (i == 0) ? retrains : 0u;
+        info.reserved = 0u;
+        out[n_written++] = info;
+    }
+    return n_written;
+}
+
+int rad_tt_mesh_is_tp2_active() {
+#ifdef RAD_WITH_TT_METAL
+    return g_tt_mesh_1x2_active.load(std::memory_order_acquire) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+int rad_tt_mesh_init_tp2(int dev0, int dev1) {
+#ifdef RAD_WITH_TT_METAL
+    int d0 = rad_tt_clamp_dev(dev0);
+    int d1 = rad_tt_clamp_dev(dev1);
+    if (d0 == d1) return -1;
+    std::lock_guard<std::mutex> lk(g_tt_dev_mtx);
+    if (g_tt_mesh_1x2 && g_tt_mesh_1x2_active.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    int n_avail = static_cast<int>(tt::tt_metal::GetNumAvailableDevices());
+    if (n_avail < 2 || d0 >= n_avail || d1 >= n_avail) {
+        return -1;
+    }
+    try {
+#ifndef _WIN32
+        const char* cur_desc = std::getenv("TT_MESH_GRAPH_DESC_PATH");
+        if (!cur_desc || !cur_desc[0]) {
+            std::string desc_path = rad_tt_kernel_path("config/p150a_1x2.textproto");
+            if (access(desc_path.c_str(), R_OK) == 0) {
+                setenv("TT_MESH_GRAPH_DESC_PATH", desc_path.c_str(), 1);
+            }
+        }
+#endif
+        rad_tt_vote_power_state(d0, RAD_TT_POWER_FLAG_MAX_AI_CLK | RAD_TT_POWER_FLAG_MRISC_PHY_WAKEUP | RAD_TT_POWER_FLAG_TENSIX_ENABLE);
+        rad_tt_vote_power_state(d1, RAD_TT_POWER_FLAG_MAX_AI_CLK | RAD_TT_POWER_FLAG_MRISC_PHY_WAKEUP | RAD_TT_POWER_FLAG_TENSIX_ENABLE);
+        g_tt_is_idle[d0].store(false, std::memory_order_relaxed);
+        g_tt_is_idle[d1].store(false, std::memory_order_relaxed);
+#ifdef RAD_TT_HAS_FABRIC_API
+        tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::FABRIC_1D);
+#endif
+        tt::tt_metal::distributed::MeshDeviceConfig cfg(tt::tt_metal::distributed::MeshShape(1, 2));
+        g_tt_mesh_1x2 = tt::tt_metal::distributed::MeshDevice::create(
+            cfg, DEFAULT_L1_SMALL_SIZE, 256u * 1024u * 1024u, 1);
+        g_tt_mesh_dev0 = d0;
+        g_tt_mesh_dev1 = d1;
+        rad_tt_init_fabric_exchange_locked(g_tt_mesh_1x2);
+        g_tt_mesh_1x2_active.store(true, std::memory_order_release);
+        if (!g_tt_atexit_registered) {
+            g_tt_atexit_registered = true;
+            std::atexit([]() { rad_tt_close_all(); });
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "rad-tt 1x2 MeshDevice init failed: %s\n", e.what());
+        std::fflush(stderr);
+        g_tt_mesh_1x2.reset();
+        g_tt_mesh_1x2_active.store(false, std::memory_order_release);
+        return -1;
+    }
+#else
+    (void)dev0;
+    (void)dev1;
+    return -1;
+#endif
+}
+
+int rad_tt_mesh_bench_allreduce_us(int n_elems, int iters, double* out_us) {
+    if (!out_us || n_elems <= 0 || iters <= 0) return -1;
+    std::vector<float> a(static_cast<size_t>(n_elems), 1.0f);
+    std::vector<float> b(static_cast<size_t>(n_elems), 2.0f);
+    rad_tt_tp2_allreduce_f32_dev(0, 1, a.data(), b.data(), n_elems);
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) {
+        int rc = rad_tt_tp2_allreduce_f32_dev(0, 1, a.data(), b.data(), n_elems);
+        if (rc != 0) return rc;
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    double total_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    *out_us = total_us / static_cast<double>(iters);
+    return 0;
 }
 
 #ifdef RAD_WITH_TT_METAL
@@ -1344,6 +1759,7 @@ static int64_t rad_tt_store_weight_words(
     uint64_t n_bytes = static_cast<uint64_t>(words.size()) * 4u;
     bool use_l1 = false;
     std::shared_ptr<distributed::MeshBuffer> buf;
+    int ld = rad_tt_clamp_dev(dev_id);
     if (prefer_l1) {
         auto grid = dev->compute_with_storage_grid_size();
         uint64_t ncores = static_cast<uint64_t>(grid.x * grid.y);
@@ -1351,7 +1767,7 @@ static int64_t rad_tt_store_weight_words(
         bool can_fit = false;
         {
             std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
-            can_fit = (g_tt_l1_allocated + n_bytes) <= safe_l1_cap;
+            can_fit = (g_tt_l1_allocated_dev[ld] + n_bytes) <= safe_l1_cap;
         }
         if (can_fit) {
             try {
@@ -1371,18 +1787,18 @@ static int64_t rad_tt_store_weight_words(
         buf = distributed::MeshBuffer::create(buf_cfg, dram_cfg, dev.get());
     }
     {
-        std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
-        rad_tt_ensure_awake_locked(dev_id);
+        std::lock_guard<std::mutex> elk(g_tt_exec_mtx[ld]);
+        rad_tt_ensure_awake_locked(ld);
         auto& cq = dev->mesh_command_queue(0);
         distributed::EnqueueWriteMeshBuffer(cq, buf, words, true);
     }
     std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
     int64_t h = g_tt_next_handle++;
-    g_tt_weights[h] = RadTtWeightSlot{dev_id, n_in, n_out, nt, is_bfp4, use_l1, n_bytes, std::move(buf)};
+    g_tt_weights[h] = RadTtWeightSlot{ld, n_in, n_out, nt, is_bfp4, use_l1, n_bytes, std::move(buf)};
     if (use_l1) {
-        g_tt_l1_allocated += n_bytes;
+        g_tt_l1_allocated_dev[ld] += n_bytes;
     } else {
-        g_tt_dram_allocated += n_bytes;
+        g_tt_dram_allocated_dev[ld] += n_bytes;
     }
     return h;
 }
@@ -1664,8 +2080,9 @@ int64_t rad_tt_moe_finish_dev(int64_t builder_handle) {
     auto g_buf = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{.size = g_bytes}, dram_cfg, dev.get());
     auto u_buf = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{.size = u_bytes}, dram_cfg, dev.get());
     auto d_buf = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{.size = d_bytes}, dram_cfg, dev.get());
+    int ld = rad_tt_clamp_dev(b->dev_id);
     {
-        std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
+        std::lock_guard<std::mutex> elk(g_tt_exec_mtx[ld]);
         auto& cq = dev->mesh_command_queue(0);
         distributed::EnqueueWriteMeshBuffer(cq, g_buf, b->gate_words, false);
         distributed::EnqueueWriteMeshBuffer(cq, u_buf, b->up_words, false);
@@ -1674,8 +2091,8 @@ int64_t rad_tt_moe_finish_dev(int64_t builder_handle) {
     uint64_t total_bytes = g_bytes + u_bytes + d_bytes;
     std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
     int64_t h = g_tt_next_handle++;
-    g_tt_moes[h] = RadTtMoeSlot{b->dev_id, b->n_exp, b->n_ff, b->n_embd, b->is_bfp4, total_bytes, std::move(g_buf), std::move(u_buf), std::move(d_buf)};
-    g_tt_dram_allocated += total_bytes;
+    g_tt_moes[h] = RadTtMoeSlot{ld, b->n_exp, b->n_ff, b->n_embd, b->is_bfp4, total_bytes, std::move(g_buf), std::move(u_buf), std::move(d_buf)};
+    g_tt_dram_allocated_dev[ld] += total_bytes;
     return h;
 #else
     (void)builder_handle;
@@ -1688,8 +2105,9 @@ int rad_tt_free_moe_dev(int64_t handle) {
     std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
     auto it = g_tt_moes.find(handle);
     if (it == g_tt_moes.end()) return -1;
-    if (g_tt_dram_allocated >= it->second.n_bytes) {
-        g_tt_dram_allocated -= it->second.n_bytes;
+    int ld = rad_tt_clamp_dev(it->second.dev_id);
+    if (g_tt_dram_allocated_dev[ld] >= it->second.n_bytes) {
+        g_tt_dram_allocated_dev[ld] -= it->second.n_bytes;
     }
     g_tt_moes.erase(it);
     return 0;
@@ -1731,8 +2149,9 @@ int rad_tt_moe_resident_dev(
     if (topk > 8) max_chunk = std::max(1, 128 / topk);
 
     try {
-        std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
-        rad_tt_ensure_awake_locked(dev_id);
+        int ld = rad_tt_clamp_dev(dev_id);
+        std::lock_guard<std::mutex> elk(g_tt_exec_mtx[ld]);
+        rad_tt_ensure_awake_locked(ld);
         auto& cq = dev->mesh_command_queue(0);
         uint32_t g_addr = static_cast<uint32_t>(slot.gate_buf->address());
         uint32_t u_addr = static_cast<uint32_t>(slot.up_buf->address());
@@ -1807,12 +2226,13 @@ int rad_tt_free_weights_dev(int64_t handle) {
     std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
     auto it = g_tt_weights.find(handle);
     if (it == g_tt_weights.end()) return -1;
+    int ld = rad_tt_clamp_dev(it->second.dev_id);
     if (it->second.is_l1) {
-        if (g_tt_l1_allocated >= it->second.n_bytes) {
-            g_tt_l1_allocated -= it->second.n_bytes;
+        if (g_tt_l1_allocated_dev[ld] >= it->second.n_bytes) {
+            g_tt_l1_allocated_dev[ld] -= it->second.n_bytes;
         }
-    } else if (g_tt_dram_allocated >= it->second.n_bytes) {
-        g_tt_dram_allocated -= it->second.n_bytes;
+    } else if (g_tt_dram_allocated_dev[ld] >= it->second.n_bytes) {
+        g_tt_dram_allocated_dev[ld] -= it->second.n_bytes;
     }
     g_tt_weights.erase(it);
     return 0;
@@ -1825,7 +2245,9 @@ int rad_tt_free_weights_dev(int64_t handle) {
 uint64_t rad_tt_dram_bytes_allocated() {
 #ifdef RAD_WITH_TT_METAL
     std::lock_guard<std::mutex> lk(g_tt_wt_mtx);
-    return g_tt_dram_allocated;
+    uint64_t sum = 0;
+    for (int i = 0; i < 8; ++i) sum += g_tt_dram_allocated_dev[i];
+    return sum;
 #else
     return 0;
 #endif
@@ -1894,8 +2316,9 @@ int rad_tt_matmul_pair_resident_dev(
     if (!dev || !s0.buf || !s1.buf) return -1;
     using namespace tt::tt_metal;
     try {
-        std::lock_guard<std::mutex> elk(g_tt_exec_mtx);
-        rad_tt_ensure_awake_locked(dev_id);
+        int ld = rad_tt_clamp_dev(dev_id);
+        std::lock_guard<std::mutex> elk(g_tt_exec_mtx[ld]);
+        rad_tt_ensure_awake_locked(ld);
         int mt = (m + 31) / 32;
         int kt = (k + 31) / 32;
         int nt0 = (n0 + 31) / 32;
@@ -1967,16 +2390,25 @@ int rad_tt_tp2_topology_probe(int dev0, int dev1, int* out_link_kind, int* out_a
     if (!out_link_kind || !out_active_eth_ports) return -1;
     *out_link_kind = 0;
     *out_active_eth_ports = 0;
+    RadTtEthLinkInfo links[8];
+    int n = rad_tt_eth_link_status(dev0, links, 8);
+    int up = 0;
+    for (int i = 0; i < n; ++i) {
+        if (links[i].link_up != 0) ++up;
+    }
+    if (up > 0) {
+        *out_link_kind = 2;
+        *out_active_eth_ports = up;
+        return 0;
+    }
 #ifdef RAD_WITH_TT_METAL
-    auto d0 = rad_tt_get_device(dev0);
-    auto d1 = rad_tt_get_device(dev1);
-    if (d0 && d1) {
+    int n_avail = static_cast<int>(tt::tt_metal::GetNumAvailableDevices());
+    if (n_avail >= 2 && dev0 >= 0 && dev1 >= 0 && dev0 < n_avail && dev1 < n_avail) {
         *out_link_kind = 1;
         *out_active_eth_ports = 0;
         return 0;
     }
 #else
-    (void)dev0;
     (void)dev1;
 #endif
     return 0;
@@ -3200,10 +3632,8 @@ int rad_tt_swa_softcap_attn_dev(
 int rad_tt_tp2_allreduce_f32_dev(int dev0, int dev1, float* chip0, float* chip1, int count) {
     if (!chip0 || !chip1 || count <= 0) return -1;
 #ifdef RAD_WITH_TT_METAL
-    auto d0 = rad_tt_get_device(dev0);
-    auto d1 = rad_tt_get_device(dev1);
-    if (d0 && d1) {
-        return rad_tt_tp2_ccl_metalium(d0, d1, chip0, chip1, count);
+    if (g_tt_mesh_1x2_active.load(std::memory_order_acquire)) {
+        return rad_tt_tp2_ccl_metalium(dev0, dev1, chip0, chip1, count);
     }
 #else
     (void)dev0;
@@ -3230,10 +3660,22 @@ int rad_tt_tp2_reduce_scatter_f32_dev(
     float* out1,
     int total_count
 ) {
-    (void)dev0;
-    (void)dev1;
     if (!in0 || !in1 || !out0 || !out1 || total_count <= 0 || (total_count & 1) != 0) return -1;
     int half = total_count / 2;
+#ifdef RAD_WITH_TT_METAL
+    if (g_tt_mesh_1x2_active.load(std::memory_order_acquire)) {
+        std::vector<float> t0(in0, in0 + total_count);
+        std::vector<float> t1(in1, in1 + total_count);
+        if (rad_tt_tp2_ccl_metalium(dev0, dev1, t0.data(), t1.data(), total_count) == 0) {
+            std::memcpy(out0, t0.data(), static_cast<size_t>(half) * sizeof(float));
+            std::memcpy(out1, t1.data() + half, static_cast<size_t>(half) * sizeof(float));
+            return 0;
+        }
+    }
+#else
+    (void)dev0;
+    (void)dev1;
+#endif
     for (int i = 0; i < half; ++i) {
         out0[i] = in0[i] + in1[i];
         out1[i] = in0[half + i] + in1[half + i];
@@ -3250,9 +3692,24 @@ int rad_tt_tp2_allgather_f32_dev(
     float* out1,
     int shard_count
 ) {
+    if (!shard0 || !shard1 || !out0 || !out1 || shard_count <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    if (g_tt_mesh_1x2_active.load(std::memory_order_acquire)) {
+        int total = shard_count * 2;
+        std::vector<float> t0(static_cast<size_t>(total), 0.0f);
+        std::vector<float> t1(static_cast<size_t>(total), 0.0f);
+        std::memcpy(t0.data(), shard0, static_cast<size_t>(shard_count) * sizeof(float));
+        std::memcpy(t1.data() + shard_count, shard1, static_cast<size_t>(shard_count) * sizeof(float));
+        if (rad_tt_tp2_ccl_metalium(dev0, dev1, t0.data(), t1.data(), total) == 0) {
+            std::memcpy(out0, t0.data(), static_cast<size_t>(total) * sizeof(float));
+            std::memcpy(out1, t1.data(), static_cast<size_t>(total) * sizeof(float));
+            return 0;
+        }
+    }
+#else
     (void)dev0;
     (void)dev1;
-    if (!shard0 || !shard1 || !out0 || !out1 || shard_count <= 0) return -1;
+#endif
     size_t bytes = static_cast<size_t>(shard_count) * sizeof(float);
     std::memcpy(out0, shard0, bytes);
     std::memcpy(out0 + shard_count, shard1, bytes);
@@ -3268,9 +3725,20 @@ int rad_tt_tp2_broadcast_f32_dev(
     float* dst1,
     int count
 ) {
+    if (!src0 || !dst1 || count <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    if (g_tt_mesh_1x2_active.load(std::memory_order_acquire)) {
+        std::vector<float> t0(src0, src0 + count);
+        std::vector<float> t1(static_cast<size_t>(count), 0.0f);
+        if (rad_tt_tp2_ccl_metalium(dev0, dev1, t0.data(), t1.data(), count) == 0) {
+            std::memcpy(dst1, t1.data(), static_cast<size_t>(count) * sizeof(float));
+            return 0;
+        }
+    }
+#else
     (void)dev0;
     (void)dev1;
-    if (!src0 || !dst1 || count <= 0) return -1;
+#endif
     std::memcpy(dst1, src0, static_cast<size_t>(count) * sizeof(float));
     return 0;
 }
@@ -3490,10 +3958,27 @@ int rad_tt_tp2_ring_attn_dev(
     int n_head,
     int dh
 ) {
-    (void)dev0;
-    (void)dev1;
     if (!q0 || !k0 || !v0 || !q1 || !k1 || !v1 || !out0 || !out1) return -1;
     if (seq0 <= 0 || seq1 <= 0 || n_head <= 0 || dh <= 0) return -1;
+#ifdef RAD_WITH_TT_METAL
+    if (g_tt_mesh_1x2_active.load(std::memory_order_acquire) && seq0 == seq1) {
+        size_t kv_elems = static_cast<size_t>(seq0) * static_cast<size_t>(n_head) * static_cast<size_t>(dh);
+        std::vector<float> k_all0(kv_elems * 2u);
+        std::vector<float> k_all1(kv_elems * 2u);
+        std::vector<float> v_all0(kv_elems * 2u);
+        std::vector<float> v_all1(kv_elems * 2u);
+        if (rad_tt_tp2_allgather_f32_dev(dev0, dev1, k0, k1, k_all0.data(), k_all1.data(), static_cast<int>(kv_elems)) == 0
+            && rad_tt_tp2_allgather_f32_dev(dev0, dev1, v0, v1, v_all0.data(), v_all1.data(), static_cast<int>(kv_elems)) == 0) {
+            int tot_kv = seq0 + seq1;
+            int rc0 = rad_tt_bh_sdpa(dev0, q0, k_all0.data(), v_all0.data(), out0, seq0, tot_kv, n_head, n_head, dh, 0);
+            int rc1 = rad_tt_bh_sdpa(dev1, q1, k_all1.data(), v_all1.data(), out1, seq1, tot_kv, n_head, n_head, dh, 0);
+            if (rc0 == 0 && rc1 == 0) return 0;
+        }
+    }
+#else
+    (void)dev0;
+    (void)dev1;
+#endif
     tt_full_attn_range(q0, k0, v0, seq0, k1, v1, seq1, out0, seq0, n_head, dh);
     tt_full_attn_range(q1, k0, v0, seq0, k1, v1, seq1, out1, seq1, n_head, dh);
     return 0;

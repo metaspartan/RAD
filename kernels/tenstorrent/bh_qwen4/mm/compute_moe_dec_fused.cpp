@@ -19,9 +19,9 @@ constexpr uint32_t WIDE_CORES = 110u;
 
 template <uint32_t TALL>
 struct BhFusedRoute {
-    static constexpr uint32_t MAX_EXPS = (TALL == 16u) ? 128u : 64u;
-    static constexpr uint32_t ORDER_PAD = (TALL == 16u) ? 28u : 28u;
-    static constexpr uint32_t WT_OFF = (TALL == 16u) ? 320u : 192u;
+    static constexpr uint32_t MAX_EXPS = (TALL == 32u) ? 256u : ((TALL == 16u) ? 128u : 64u);
+    static constexpr uint32_t ORDER_PAD = 28u;
+    static constexpr uint32_t WT_OFF = (TALL == 32u) ? 576u : ((TALL == 16u) ? 320u : 192u);
     uint32_t n_exp;
     uint32_t m_tokens;
     uint16_t exp_id[MAX_EXPS];
@@ -34,6 +34,8 @@ static_assert(offsetof(BhFusedRoute<8u>, sh_gate_bf16) == 192u);
 static_assert(sizeof(BhFusedRoute<8u>) == 1232u);
 static_assert(offsetof(BhFusedRoute<16u>, sh_gate_bf16) == 320u);
 static_assert(sizeof(BhFusedRoute<16u>) == 4448u);
+static_assert(offsetof(BhFusedRoute<32u>, sh_gate_bf16) == 576u);
+static_assert(sizeof(BhFusedRoute<32u>) == 17024u);
 
 constexpr tt::CBIndex cb_x = tt::CBIndex::c_0;
 constexpr tt::CBIndex cb_w0 = tt::CBIndex::c_1;
@@ -204,7 +206,17 @@ inline void activate_gu(bool scale_h, const uint16_t* wt16) {
     TTI_SFPLOADI(7, sfpi::SFPLOADI_MOD0_FLOATB, 0x4000);
     for (uint32_t c = 0u; c < N_COLS; ++c) {
         begin_vectors(c);
-        if constexpr (TALL == 16u) {
+        if constexpr (TALL == 32u) {
+#pragma GCC unroll 8
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                TTI_REPLAY(0, length, 0, 0);
+                TTI_SFPSTORE(2, f32, ADDR_MOD_7, 0);
+                TTI_SFPSTORE(3, f32, ADDR_MOD_7, 2);
+                if (i < 15u) {
+                    sfpi::dst_reg += 2;
+                }
+            }
+        } else if constexpr (TALL == 16u) {
 #pragma GCC unroll 8
             for (uint32_t i = 0u; i < 8u; ++i) {
                 TTI_REPLAY(0, length, 0, 0);
@@ -245,7 +257,7 @@ inline void activate_gu(bool scale_h, const uint16_t* wt16) {
             ckernel::instrn_buffer[0] = TT_OP_SFPLOADI(3, sfpi::SFPLOADI_MOD0_FLOATB, bf16_half(wt16[r0 + 3u]));
             TTI_SFPTRANSP(0, 0, 0, 0);
             vFloat w = sfpi::l_reg[sfpi::LRegs::LReg0];
-            const uint32_t base = g << 1;
+            const uint32_t base = ((g & 4u) << 2) | ((g & 3u) << 1);
             f32_store(base + 0u, f32_load(base + 0u) * w);
             f32_store(base + 1u, f32_load(base + 1u) * w);
             f32_store(base + 8u, f32_load(base + 8u) * w);
@@ -260,7 +272,7 @@ inline void activate_gu(bool scale_h, const uint16_t* wt16) {
     } else {
         vFloat half = 0.5f;
         for (uint32_t g = 0u; g < GROUPS; ++g) {
-            const uint32_t base = g << 1;
+            const uint32_t base = ((g & 4u) << 2) | ((g & 3u) << 1);
             f32_store(base + 0u, f32_load(base + 0u) * half);
             f32_store(base + 1u, f32_load(base + 1u) * half);
             f32_store(base + 8u, f32_load(base + 8u) * half);
@@ -288,7 +300,7 @@ inline void scale_dst_rows(const uint16_t* wt16) {
         ckernel::instrn_buffer[0] = TT_OP_SFPLOADI(3, sfpi::SFPLOADI_MOD0_FLOATB, wt16[r0 + 3u]);
         TTI_SFPTRANSP(0, 0, 0, 0);
         vFloat w = sfpi::l_reg[sfpi::LRegs::LReg0];
-        const uint32_t base = g << 1;
+        const uint32_t base = ((g & 4u) << 2) | ((g & 3u) << 1);
         for (uint32_t t = 0u; t < N_TILES; ++t) {
             const uint32_t tb = (t << 5) + base;
             f32_store(tb + 0u, f32_load(tb + 0u) * w);
@@ -348,6 +360,9 @@ static inline void pile_parts_var(uint32_t count = MAX_CNT) {
 
 template <uint32_t TALL>
 static inline void layout_to_32x32() {
+    if constexpr (TALL == 32u) {
+        return;
+    }
     _llk_math_eltwise_sfpu_start_(0);
     if constexpr (TALL == 16u) {
 #pragma GCC unroll 16
@@ -409,7 +424,7 @@ static inline void unpack_parts_batch([[maybe_unused]] uint32_t first, [[maybe_u
     for (uint32_t t = 1u; t <= count; ++t) {
 #pragma GCC unroll 4
         for (uint32_t f = 0u; f < 4u; ++f) {
-            TT_ZEROACC(p_zeroacc::CLR_16, 1, 1, ADDR_MOD_3, math::get_dest_index_in_faces(t & 3u, f));
+            TT_ZEROACC(p_zeroacc::CLR_16, 1, 1, ADDR_MOD_3, math::get_dest_index_in_faces(t, f));
         }
     }
 #endif
@@ -648,7 +663,7 @@ template <
     uint32_t TALL
 >
 static inline void run_compute_moe_dec_fused() {
-    static_assert(TALL == 8u || TALL == 16u);
+    static_assert(TALL == 8u || TALL == 16u || TALL == 32u);
     constexpr uint32_t PART_BYTES = TALL * 32u * 4u;
     constexpr uint32_t MAX_HEAP_TILES = (WIDE_CORES * PART_BYTES + 4095u) >> 12;
     constexpr uint32_t MAX_FUSED_EXPS = BhFusedRoute<TALL>::MAX_EXPS;

@@ -619,6 +619,13 @@ impl StandardLlm {
         if tokens.is_empty() {
             anyhow::bail!("empty prompt");
         }
+        if self.tt_muse().is_some() || self.tt_qwen4.is_some() {
+            if !target_layer_ids.is_empty() {
+                anyhow::bail!("prefill_with_capture unsupported on native tt engine");
+            }
+            let tok = self.prefill(tokens)?;
+            return Ok((tok, Vec::new()));
+        }
         self.reset();
         let n_embd = self.cfg.n_embd;
         let n_cap = target_layer_ids.len();
@@ -681,6 +688,23 @@ impl StandardLlm {
         target_layer_ids: &[usize],
         sample_cfg: Option<(f32, i32, f32, f32, u64)>,
     ) -> Result<Vec<i32>> {
+        if let Some(tt) = self.tt_muse() {
+            if sample_cfg.map(|(t, ..)| t > 1e-5).unwrap_or(false) {
+                anyhow::bail!("tt_muse native verify_tree requires greedy sampling");
+            }
+            let b = tree_tokens.len();
+            if b == 0 || b > 32 {
+                anyhow::bail!("tt_muse verify_tree supports 1..=32 nodes, got {b}");
+            }
+            let pos0 = self.pos;
+            let preds = tt
+                .verify_tree(0, tree_tokens, tree_parents, tree_depths, tree_anc, pos0)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            self.tt_last_pos0 = pos0;
+            self.tt_last_tree_tokens.clear();
+            self.tt_last_tree_tokens.extend_from_slice(tree_tokens);
+            return Ok(preds);
+        }
         if let Some(tt) = self.tt_qwen4.clone() {
             if sample_cfg.map(|(t, ..)| t > 1e-5).unwrap_or(false) {
                 anyhow::bail!("tt_qwen4 native verify_tree requires greedy sampling");
@@ -2930,8 +2954,8 @@ impl StandardLlm {
         min_p: f32,
         seed: u64,
     ) -> Result<i32> {
-        if self.tt_qwen4.is_some() {
-            anyhow::bail!("sample_last_logits_gpu unsupported on tt_qwen4");
+        if self.tt_qwen4.is_some() || self.tt_muse().is_some() {
+            anyhow::bail!("sample_last_logits_gpu unsupported on native tt engine");
         }
         let s = self.stream;
         let mut fast_ok = false;

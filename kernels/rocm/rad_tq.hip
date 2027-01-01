@@ -899,7 +899,7 @@ int rad_llm_gqa_decode_tq(
 }
 
 template <int BITS>
-__launch_bounds__(128, 4)
+__launch_bounds__(128, 2)
 __global__ void rad_llm_gqa_batch_tq_wmma_dh128_k(
     const float* __restrict__ q,
     const uint32_t* __restrict__ k_tq,
@@ -946,9 +946,9 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh128_k(
         float of[16][128];
     } sm_kv;
     __shared__ uint32_t sm_vneed;
+    __shared__ __align__(16) _Float16 sm_q2[4][16][128];
 
     wmma_h8_v q1_reg[8];
-    wmma_h8_v q2_reg[8];
 
     for (int p = 0; p < 4; ++p) {
         int gp = g_grp + p;
@@ -980,10 +980,10 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh128_k(
                 _Float16 h2[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) h2[i] = (_Float16)q2[i];
-                *reinterpret_cast<uint2*>(&sm_kv.k2.kr[qi][lane * 4]) = *reinterpret_cast<const uint2*>(h2);
+                *reinterpret_cast<uint2*>(&sm_q2[p][qi][lane * 4]) = *reinterpret_cast<const uint2*>(h2);
             } else {
                 *reinterpret_cast<uint2*>(&sm_kv.k2.km[qi][lane * 4]) = make_uint2(0u, 0u);
-                *reinterpret_cast<uint2*>(&sm_kv.k2.kr[qi][lane * 4]) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(&sm_q2[p][qi][lane * 4]) = make_uint2(0u, 0u);
             }
         }
         __syncthreads();
@@ -992,9 +992,7 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh128_k(
             for (int db = 0; db < 8; ++db) {
                 int dbase = db * 16 + half * 8;
                 uint4 v1 = *reinterpret_cast<const uint4*>(&sm_kv.k2.km[col][dbase]);
-                uint4 v2 = *reinterpret_cast<const uint4*>(&sm_kv.k2.kr[col][dbase]);
                 q1_reg[db] = *reinterpret_cast<const wmma_h8_v*>(&v1);
-                q2_reg[db] = *reinterpret_cast<const wmma_h8_v*>(&v2);
             }
         }
         __syncthreads();
@@ -1011,7 +1009,7 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh128_k(
     for (int k_base = k_start; k_base < k_end; k_base += 16) {
         int n_kv = min(16, k_end - k_base);
         if (tid == 0) sm_vneed = 0u;
-#pragma unroll
+#pragma unroll 1
         for (int sub = 0; sub < 4; ++sub) {
             int tk = wid + sub * 4;
             if (tk < n_kv) {
@@ -1065,9 +1063,10 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh128_k(
         for (int db = 0; db < 8; ++db) {
             int dbase = db * 16 + half * 8;
             uint4 vm = *reinterpret_cast<const uint4*>(&sm_kv.k2.km[col][dbase]);
-            uint4 vr = *reinterpret_cast<const uint4*>(&sm_kv.k2.kr[col][dbase]);
             s_v = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&vm), q1_reg[db], s_v);
-            s_v = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&vr), q2_reg[db], s_v);
+            uint4 vr = *reinterpret_cast<const uint4*>(&sm_kv.k2.kr[col][dbase]);
+            uint4 vq2 = *reinterpret_cast<const uint4*>(&sm_q2[wid][col][dbase]);
+            s_v = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&vr), *reinterpret_cast<const wmma_h8_v*>(&vq2), s_v);
         }
 
         float local_max = -1e30f;
@@ -1260,9 +1259,9 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh256_k(
     } sm_kv;
     __shared__ float sm_s[2][2][16][18];
     __shared__ uint32_t sm_vneed;
+    __shared__ __align__(16) _Float16 sm_q2[2][16][256];
 
     wmma_h8_v q1_reg[8];
-    wmma_h8_v q2_reg[8];
     int d_off = dh_h * 128;
 
     for (int p = 0; p < 2; ++p) {
@@ -1295,10 +1294,10 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh256_k(
                 wmma_h8_v h2;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) h2[i] = (_Float16)q2[i];
-                *reinterpret_cast<uint4*>(&sm_kv.k2.kr[qi][lane * 8]) = *reinterpret_cast<const uint4*>(&h2);
+                *reinterpret_cast<uint4*>(&sm_q2[p][qi][lane * 8]) = *reinterpret_cast<const uint4*>(&h2);
             } else {
                 *reinterpret_cast<uint4*>(&sm_kv.k2.km[qi][lane * 8]) = make_uint4(0u, 0u, 0u, 0u);
-                *reinterpret_cast<uint4*>(&sm_kv.k2.kr[qi][lane * 8]) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&sm_q2[p][qi][lane * 8]) = make_uint4(0u, 0u, 0u, 0u);
             }
         }
         __syncthreads();
@@ -1307,9 +1306,7 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh256_k(
             for (int db = 0; db < 8; ++db) {
                 int dbase = d_off + db * 16 + half * 8;
                 uint4 v1 = *reinterpret_cast<const uint4*>(&sm_kv.k2.km[col][dbase]);
-                uint4 v2 = *reinterpret_cast<const uint4*>(&sm_kv.k2.kr[col][dbase]);
                 q1_reg[db] = *reinterpret_cast<const wmma_h8_v*>(&v1);
-                q2_reg[db] = *reinterpret_cast<const wmma_h8_v*>(&v2);
             }
         }
         __syncthreads();
@@ -1326,7 +1323,7 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh256_k(
     for (int k_base = k_start; k_base < k_end; k_base += 16) {
         int n_kv = min(16, k_end - k_base);
         if (tid == 0) sm_vneed = 0u;
-#pragma unroll
+#pragma unroll 1
         for (int sub = 0; sub < 4; ++sub) {
             int tk = wid + sub * 4;
             if (tk < n_kv) {
@@ -1382,9 +1379,10 @@ __global__ void rad_llm_gqa_batch_tq_wmma_dh256_k(
         for (int db = 0; db < 8; ++db) {
             int dbase = d_off + db * 16 + half * 8;
             uint4 vm = *reinterpret_cast<const uint4*>(&sm_kv.k2.km[col][dbase]);
-            uint4 vr = *reinterpret_cast<const uint4*>(&sm_kv.k2.kr[col][dbase]);
             s_v = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&vm), q1_reg[db], s_v);
-            s_v = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&vr), q2_reg[db], s_v);
+            uint4 vr = *reinterpret_cast<const uint4*>(&sm_kv.k2.kr[col][dbase]);
+            uint4 vq2 = *reinterpret_cast<const uint4*>(&sm_q2[pair][col][dbase]);
+            s_v = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&vr), *reinterpret_cast<const wmma_h8_v*>(&vq2), s_v);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) sm_s[pair][dh_h][col][half * 8 + i] = s_v[i];

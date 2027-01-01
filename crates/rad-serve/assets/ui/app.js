@@ -6,6 +6,20 @@
   const state = {
     apiKey: localStorage.getItem(KEY_STORAGE) || '',
     sessionToken: sessionStorage.getItem(SESSION_STORAGE) || '',
+    theme: localStorage.getItem('rad_ui_theme') || 'dark',
+    hudCollapsed: localStorage.getItem('rad_ui_hud_collapsed') === '1',
+    chatRailOpen: localStorage.getItem('rad_ui_chat_rail') !== '0',
+    chatFocus: false,
+    reqFilterKind: 'all',
+    reqQuery: '',
+    selectedReqId: null,
+    snipClientTab: 'openai',
+    chatTurnSpark: [],
+    lastChatMetrics: null,
+    benchBusy: false,
+    benchAbort: null,
+    benchHistory: [],
+    benchScore: { solo: null, prefix: null, conc: null },
     authRequired: false,
     uiPasswordSet: false,
     security: null,
@@ -245,7 +259,7 @@
     ctx.stroke();
     ctx.restore();
 
-    ctx.strokeStyle = '#1c2026';
+    ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--line').trim() || '#1c2026';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, Math.round(baseY) + 0.5);
@@ -254,7 +268,7 @@
 
     const lbl = maxY >= 1000 ? (maxY / 1000).toFixed(maxY >= 10000 ? 0 : 1) + 'k' : String(Math.round(maxY));
     ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillStyle = '#626c7a';
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--ink-3').trim() || '#626c7a';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'top';
     ctx.fillText(lbl, plotW, 2);
@@ -620,12 +634,219 @@
   function drawAllCharts(snap) {
     const hist = snap.history || [];
     const phase = (snap.summary && snap.summary.phase) || 'idle';
+    const isLight = state.theme === 'light';
+    const decIdle = isLight ? '#334155' : '#d8dee6';
+    const ppIdle = isLight ? '#475569' : '#7d8896';
+    const mintCol = isLight ? '#059669' : '#2ee6a6';
+    const slateCol = isLight ? '#2563eb' : '#6f94b8';
+    const ochreCol = isLight ? '#d97706' : '#e5a44d';
+    const roseCol = isLight ? '#dc2626' : '#e06c75';
     const decVals = hist.map((p) => p.decode_tps || 0);
     const ppVals = hist.map((p) => p.prefill_tps || 0);
-    drawSparkline('decChart', decVals, '#2ee6a6', '#d8dee6', 'rgba(46, 230, 166, 0.14)', phase === 'generating');
-    drawSparkline('ppChart', ppVals, '#6f94b8', '#7d8896', 'rgba(111, 148, 184, 0.16)', phase === 'prefilling');
+    const ttftVals = hist.map((p) => p.ttft_ms || 0);
+    const pwrVals = hist.map((p) => p.power_w || 0);
+    const tmpVals = hist.map((p) => p.temp_c || 0);
+    drawSparkline('decChart', decVals, mintCol, decIdle, 'rgba(46, 230, 166, 0.14)', phase === 'generating');
+    drawSparkline('ppChart', ppVals, slateCol, ppIdle, 'rgba(111, 148, 184, 0.16)', phase === 'prefilling');
+    drawSparkline('ttftSparkChart', ttftVals, slateCol, ppIdle, 'rgba(111, 148, 184, 0.14)', phase === 'prefilling');
+    drawSparkline('powerSparkChart', pwrVals, ochreCol, ochreCol, 'rgba(229, 164, 77, 0.14)', isGpuWorking(snap));
+    drawSparkline('hwPowerSpark', pwrVals, ochreCol, ochreCol, 'rgba(229, 164, 77, 0.16)', isGpuWorking(snap));
+    drawSparkline('hwTempSpark', tmpVals, roseCol, roseCol, 'rgba(224, 108, 117, 0.14)', isGpuWorking(snap));
+    const railPts = state.chatTurnSpark.length >= 2 ? state.chatTurnSpark : decVals.slice(-48);
+    drawSparkline('chatRailSpark', railPts, mintCol, decIdle, 'rgba(46, 230, 166, 0.15)', state.chatBusy || phase === 'generating');
     drawTopology(snap);
     drawTokenBars(snap.requests || []);
+  }
+
+  function detectSiliconBadge(hw) {
+    const backend = String((hw && hw.backend) || '').toLowerCase();
+    const gpus = (hw && hw.gpus) || [];
+    const g0 = gpus[0] || {};
+    const gName = String(g0.name || '').toLowerCase();
+    const gVen = String(g0.vendor || '').toLowerCase();
+    const cnt = gpus.length;
+    const prefix = cnt > 1 ? (cnt + 'x ') : '';
+    if (gVen === 'tenstorrent' || backend.includes('tenstorrent') || gName.includes('blackhole') || gName.includes('p150')) {
+      return { label: prefix + 'Tenstorrent Blackhole', cls: 'bk-tt' };
+    }
+    if (backend.includes('rocm') || backend.includes('hip') || gVen.includes('amd') || gName.includes('r9700') || gName.includes('radeon')) {
+      const tag = gName.includes('r9700') || gName.includes('9070') || gName.includes('gfx12') ? 'ROCm RDNA4' : 'AMD ROCm';
+      return { label: prefix + tag, cls: 'bk-rocm' };
+    }
+    if (backend.includes('cuda') || gVen.includes('nvidia') || gName.includes('rtx') || gName.includes('b200') || gName.includes('gb10')) {
+      const tag = (gName.includes('50') || gName.includes('b200') || gName.includes('gb10') || gName.includes('blackwell')) ? 'CUDA Blackwell' : 'NVIDIA CUDA';
+      return { label: prefix + tag, cls: 'bk-cuda' };
+    }
+    if (backend.includes('metal') || gVen.includes('apple') || gName.includes('apple')) {
+      return { label: 'Apple Metal', cls: 'bk-metal' };
+    }
+    return { label: (hw && hw.backend) || 'Native CPU', cls: '' };
+  }
+
+  function renderHudAndBadges(snap) {
+    const m = snap.model || {};
+    const sum = snap.summary || {};
+    const cnt = snap.counters || {};
+    const hw = snap.hardware || {};
+    const slots = snap.slots || [];
+    const gpus = hw.gpus || [];
+    const phase = sum.phase || 'idle';
+
+    const badge = detectSiliconBadge(hw);
+    if ($('backendBadge')) {
+      $('backendBadge').textContent = badge.label;
+      $('backendBadge').className = 'hw-backend-badge' + (badge.cls ? (' ' + badge.cls) : '');
+    }
+
+    const decDisp = phase === 'generating'
+      ? (sum.live_decode_tps || sum.live_avg_decode_tps || sum.display_decode_tps || 0)
+      : (sum.display_decode_tps || 0);
+    if ($('hudDec')) $('hudDec').textContent = decDisp.toFixed(1);
+    if ($('hudPp')) $('hudPp').textContent = Math.round(sum.last_prefill_tps || 0).toLocaleString();
+
+    const ttftP50 = sum.ttft_p50_ms || sum.last_prefill_ms || 0;
+    const ttftP99 = sum.ttft_p99_ms || ttftP50;
+    if ($('hudTtft')) {
+      $('hudTtft').textContent = ttftP50 > 0 ? (fmtMs(ttftP50) + ' / ' + fmtMs(ttftP99)) : '-- / --';
+    }
+    const liveItl = phase === 'generating' && decDisp > 0.1 ? (1000.0 / decDisp) : 0;
+    const itlP50 = sum.itl_p50_ms || liveItl;
+    const itlP99 = sum.itl_p99_ms || itlP50;
+    if ($('hudItl')) {
+      $('hudItl').textContent = itlP50 > 0 ? (itlP50.toFixed(1) + ' / ' + itlP99.toFixed(1) + 'ms') : '-- / --';
+    }
+
+    const specRatio = (phase === 'generating' && sum.live_spec_emit > 0) ? sum.live_spec_emit : (cnt.spec_avg_emit || 0);
+    const specLabel = (m.spec_mode || 'none').toUpperCase();
+    if ($('hudSpec')) {
+      $('hudSpec').textContent = specRatio > 0
+        ? (specRatio.toFixed(2) + 'x · ' + specLabel)
+        : (m.spec_enabled ? ('standby · ' + specLabel) : 'off');
+    }
+
+    const actSlots = slots.filter((s) => s.status !== 'idle').length || (cnt.requests_active || 0);
+    const maxSlots = slots.length || m.max_seqs || 1;
+    if ($('hudSlots')) $('hudSlots').textContent = actSlots + '/' + maxSlots;
+    if ($('hudSlotDots')) {
+      const shown = Math.min(maxSlots, 12);
+      let dots = '';
+      for (let i = 0; i < shown; i++) {
+        const s = slots[i];
+        const cls = s && s.status === 'generating' ? ' gen' : (s && s.status === 'prefilling' ? ' pre' : '');
+        dots += '<i class="hud-sdot' + cls + '" title="Slot ' + (i + 1) + ': ' + esc((s && s.status) || 'idle') + '"></i>';
+      }
+      $('hudSlotDots').innerHTML = dots;
+    }
+
+    const vramUsed = gpus.reduce((a, g) => a + (g.vram_used_bytes || 0), 0);
+    const vramTot = gpus.reduce((a, g) => a + (g.vram_total_bytes || 0), 0);
+    const l1Used = gpus.reduce((a, g) => a + (g.l1_used_bytes || 0), 0);
+    const l1Tot = gpus.reduce((a, g) => a + (g.l1_total_bytes || 0), 0);
+    const mf = snap.mflashkv || {};
+    const vramPct = vramTot > 0 ? Math.min(100, (vramUsed * 100) / vramTot) : 0;
+    const l1Pct = l1Tot > 0 ? Math.min(100 - vramPct, (l1Used * 100) / l1Tot * 0.2) : 0;
+    const pfPct = mf.enabled && mf.ram_budget_bytes > 0
+      ? Math.min(Math.max(0, 100 - vramPct - l1Pct), (mf.ram_used_bytes * 100) / mf.ram_budget_bytes * 0.15)
+      : ((sum.prefix_cache_tokens_held || 0) > 0 ? Math.min(Math.max(0, 100 - vramPct - l1Pct), 6) : 0);
+
+    if ($('hudMemLbl')) {
+      $('hudMemLbl').textContent = vramTot > 0
+        ? ((vramUsed / (1024 ** 3)).toFixed(1) + '/' + (vramTot / (1024 ** 3)).toFixed(1) + 'G')
+        : (fmtBytes(hw.ram_used_bytes) + '/' + fmtBytes(hw.ram_total_bytes));
+    }
+    if ($('hmVram')) $('hmVram').style.width = vramPct.toFixed(1) + '%';
+    if ($('hmL1')) $('hmL1').style.width = l1Pct.toFixed(1) + '%';
+    if ($('hmPrefix')) $('hmPrefix').style.width = pfPct.toFixed(1) + '%';
+    if ($('hudMemWrap')) {
+      const parts = ['VRAM: ' + fmtBytes(vramUsed) + ' / ' + fmtBytes(vramTot)];
+      if (l1Tot > 0) parts.push('L1 SRAM: ' + (l1Used / (1024 ** 2)).toFixed(1) + '/' + (l1Tot / (1024 ** 2)).toFixed(0) + ' MB');
+      parts.push('Prefix Pool: ' + fmtNum(sum.prefix_cache_tokens_held || 0) + ' tok');
+      parts.push('Host RAM: ' + fmtBytes(hw.ram_used_bytes) + ' / ' + fmtBytes(hw.ram_total_bytes));
+      $('hudMemWrap').title = parts.join(' · ');
+    }
+
+    const totPwr = gpus.reduce((a, g) => a + (g.power_w || 0), 0);
+    const maxTmp = gpus.reduce((mx, g) => (g.temp_c != null && (mx == null || g.temp_c > mx) ? g.temp_c : mx), null);
+    const clk = gpus.length && gpus[0].sclk_mhz != null ? gpus[0].sclk_mhz : null;
+    const pwrStr = totPwr > 0 ? Math.round(totPwr) + 'W' : '--W';
+    const tmpStr = maxTmp != null ? Math.round(maxTmp) + 'C' : '--C';
+    const clkStr = clk != null ? clk + 'MHz' : '--MHz';
+    if ($('hudHw')) $('hudHw').textContent = pwrStr + ' · ' + tmpStr + ' · ' + clkStr;
+    if ($('reqTtftP5099')) $('reqTtftP5099').textContent = ttftP50 > 0 ? ('p50 ' + fmtMs(ttftP50) + ' · p99 ' + fmtMs(ttftP99)) : '--';
+    if ($('reqPwrTemp')) $('reqPwrTemp').textContent = pwrStr + ' · ' + tmpStr;
+    if ($('reqSparkMeta')) $('reqSparkMeta').textContent = (ttftP50 > 0 ? fmtMs(ttftP50) : '-- ms') + ' · ' + pwrStr;
+    if ($('hwPowerNow')) $('hwPowerNow').textContent = pwrStr;
+    if ($('hwTempNow')) $('hwTempNow').textContent = tmpStr;
+    if ($('benchModelSub')) {
+      $('benchModelSub').textContent = 'Target: ' + (m.name || 'active LLM') + ' · ' + badge.label + ' · /v1/chat/completions';
+    }
+  }
+
+  function renderChatRail(snap) {
+    if (!$('chatTelRail')) return;
+    const sum = (snap && snap.summary) || {};
+    const m = (snap && snap.model) || {};
+    const cnt = (snap && snap.counters) || {};
+    const slots = (snap && snap.slots) || [];
+    const hw = (snap && snap.hardware) || {};
+    const gpus = hw.gpus || [];
+    const phase = sum.phase || 'idle';
+    const activeSlot = slots.find((s) => s.status !== 'idle') || slots[0] || null;
+
+    const pill = $('crPhase');
+    if (pill) {
+      if (state.chatBusy || phase === 'generating') {
+        pill.textContent = phase === 'prefilling' ? 'PREFILL' : 'DECODING';
+        pill.className = 'cr-pill ' + (phase === 'prefilling' ? 'live-pre' : 'live-gen');
+      } else if (phase === 'prefilling') {
+        pill.textContent = 'PREFILL';
+        pill.className = 'cr-pill live-pre';
+      } else {
+        pill.textContent = 'IDLE';
+        pill.className = 'cr-pill';
+      }
+    }
+
+    const lm = state.lastChatMetrics;
+    const liveDec = phase === 'generating'
+      ? (sum.live_decode_tps || sum.live_avg_decode_tps || 0)
+      : (lm && lm.decodeTps > 0 ? lm.decodeTps : (sum.display_decode_tps || 0));
+    if ($('crDecVal')) $('crDecVal').textContent = liveDec.toFixed(1);
+
+    const ttft = lm && lm.ttftMs > 0 ? lm.ttftMs : (sum.last_prefill_ms || 0);
+    const itl = liveDec > 0.1 ? (1000 / liveDec) : (lm && lm.itlMs > 0 ? lm.itlMs : (sum.itl_p50_ms || 0));
+    if ($('crTtft')) $('crTtft').textContent = ttft > 0 ? fmtMs(ttft) : '--';
+    if ($('crItl')) $('crItl').textContent = itl > 0 ? (itl.toFixed(1) + 'ms') : '--';
+    if ($('crPrefill')) $('crPrefill').textContent = (sum.last_prefill_tps || 0) > 0 ? (Math.round(sum.last_prefill_tps).toLocaleString() + ' t/s') : '--';
+
+    let cachePctTxt = '--';
+    if (lm && lm.promptTok > 0 && lm.cachedTok != null) {
+      cachePctTxt = Math.round((lm.cachedTok * 100) / lm.promptTok) + '%';
+    } else if (sum.last_prompt_tokens > 0) {
+      cachePctTxt = Math.round(((sum.last_cached_tokens || 0) * 100) / sum.last_prompt_tokens) + '%';
+    }
+    if ($('crCache')) $('crCache').textContent = cachePctTxt;
+
+    const specRatio = (phase === 'generating' && sum.live_spec_emit > 0) ? sum.live_spec_emit : (cnt.spec_avg_emit || 0);
+    if ($('crSpec')) $('crSpec').textContent = specRatio > 0 ? (specRatio.toFixed(2) + 'x') : ((m.spec_mode || 'off').toUpperCase());
+
+    const tokTxt = state.chatBusy
+      ? fmtNum(sum.live_tokens || (lm && lm.outTok) || 0)
+      : (lm ? (fmtNum(lm.outTok || 0) + ' out') : fmtNum(cnt.generated_tokens_total || 0));
+    if ($('crTokens')) $('crTokens').textContent = tokTxt;
+
+    if (activeSlot && activeSlot.ctx_limit > 0) {
+      const pct = Math.min(100, (activeSlot.ctx_used * 100) / activeSlot.ctx_limit);
+      if ($('crCtxBar')) $('crCtxBar').style.width = pct.toFixed(1) + '%';
+      if ($('crCtxLbl')) $('crCtxLbl').textContent = fmtNum(activeSlot.ctx_used) + ' / ' + fmtNum(activeSlot.ctx_limit) + ' (' + pct.toFixed(1) + '%)';
+      if ($('crSlotTag')) $('crSlotTag').textContent = 'Slot ' + (activeSlot.id + 1) + ' · ' + activeSlot.status;
+    }
+
+    const totPwr = gpus.reduce((a, g) => a + (g.power_w || 0), 0);
+    const maxTmp = gpus.reduce((mx, g) => (g.temp_c != null && (mx == null || g.temp_c > mx) ? g.temp_c : mx), null);
+    if ($('crHwThermal')) {
+      $('crHwThermal').textContent = (maxTmp != null ? Math.round(maxTmp) + 'C' : '--C') + ' · ' + (totPwr > 0 ? Math.round(totPwr) + 'W' : '--W');
+    }
   }
 
   function renderTopAndHero(snap) {
@@ -857,7 +1078,8 @@
         ? cl.combined_power_w
         : cl.nodes.reduce((a, n) => a + (n.power_w || 0), 0);
       const baseName = (cl.nodes[0] && cl.nodes[0].gpu_name) || (gpu0 && gpu0.name) || 'GPU';
-      $('gpuShortName').textContent = cl.nodes.length + 'x ' + baseName + ' · TP=' + (cl.world_size || cl.nodes.length);
+      const badgeTxt = cl.link_badge || cl.interconnect || ('TP=' + (cl.world_size || cl.nodes.length));
+      $('gpuShortName').textContent = cl.nodes.length + 'x ' + baseName + ' · ' + badgeTxt;
       $('vramSummary').textContent = (usedB / (1024 ** 3)).toFixed(1) + ' / ' + (totB / (1024 ** 3)).toFixed(1) + ' GB';
       $('vramSummary').title = cl.nodes.map((n) => 'Rank ' + n.rank + ': ' + ((n.vram_used_bytes || 0) / (1024 ** 3)).toFixed(1) + '/' + ((n.vram_total_bytes || 0) / (1024 ** 3)).toFixed(1) + ' GB').join(' · ');
       $('msGpu').textContent = Math.round(avgU || 0) + '%';
@@ -916,11 +1138,33 @@
     $('sbUp').textContent = fmtUptime(sum.uptime_secs);
   }
 
+  function filterRequestsList(reqs) {
+    const kindF = state.reqFilterKind || 'all';
+    const q = (state.reqQuery || '').trim().toLowerCase();
+    return (reqs || []).filter((r) => {
+      const k = String(r.kind || '').toLowerCase();
+      const isMedia = k === 'image' || k === 'video' || k === '3d' || k === 'audio';
+      if (kindF === 'chat' && (isMedia || k === 'responses' || k === 'messages')) return false;
+      if (kindF === 'responses' && k !== 'responses') return false;
+      if (kindF === 'messages' && k !== 'messages') return false;
+      if (kindF === 'media' && !isMedia) return false;
+      if (q) {
+        const hay = [r.id, r.kind, r.model, r.finish_reason, r.extra].filter(Boolean).join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
   function renderRequests(snap) {
-    const reqs = snap.requests || [];
+    const allReqs = snap.requests || [];
+    const reqs = filterRequestsList(allReqs);
     const tb = $('reqTbody');
     if (!reqs.length) {
-      tb.innerHTML = '<tr><td colspan="10" class="empty">No completed requests yet. Open Studio or send traffic to :' + esc(snap.api_port || 8088) + '.</td></tr>';
+      const msg = allReqs.length
+        ? 'No requests match the active filter.'
+        : ('No completed requests yet. Open Studio or send traffic to :' + esc(snap.api_port || 8088) + '.');
+      tb.innerHTML = '<tr><td colspan="12" class="empty">' + msg + '</td></tr>';
       return;
     }
     tb.innerHTML = reqs.map((r) => {
@@ -939,22 +1183,203 @@
         typeLabel = epShort + ' · tool';
         typeTitle = 'Tool call';
       }
-      const typeCls = r.kind === '3d' ? 'c-mint' : (isMedia || isTool ? 'c-ochre' : 'c-slate');
+      const typeCls = r.status === 'error' ? 'c-rose' : (r.kind === '3d' ? 'c-mint' : (isMedia || isTool ? 'c-ochre' : 'c-slate'));
       const cachePct = r.prompt_tokens > 0 ? Math.round((r.cached_tokens * 100) / r.prompt_tokens) + '%' : '--';
       const decTitle = r.spec_avg_emit > 0 ? ('Spec emit ' + r.spec_avg_emit.toFixed(2) + 'x') : '';
-      return '<tr>'
+      const slotTxt = typeof r.slot_id === 'number' ? ('S' + (r.slot_id + 1)) : '--';
+      const itlVal = r.itl_ms > 0
+        ? r.itl_ms
+        : (!isMedia && r.decode_tps > 0.1 ? (1000 / r.decode_tps) : 0);
+      const itlTxt = !isMedia && itlVal > 0 ? (itlVal.toFixed(1) + 'ms') : '--';
+      return '<tr data-req-id="' + esc(r.id) + '" title="Click to inspect request trace">'
         + '<td class="c-dim">' + esc(fmtTime(r.ts_unix)) + '</td>'
         + '<td class="c-ink">' + esc(r.id) + '</td>'
         + '<td class="' + typeCls + '" title="' + esc(typeTitle) + '">' + esc(typeLabel) + '</td>'
+        + '<td class="num c-dim">' + esc(slotTxt) + '</td>'
         + '<td class="num">' + (isMedia ? '--' : fmtNum(r.prompt_tokens)) + '</td>'
         + '<td class="num">' + (isMedia ? '--' : esc(cachePct)) + '</td>'
         + '<td class="num">' + (isMedia ? esc(r.extra || r.kind) : fmtNum(r.output_tokens)) + '</td>'
         + '<td class="num">' + esc(fmtMs(r.ttft_ms)) + '</td>'
+        + '<td class="num">' + esc(itlTxt) + '</td>'
         + '<td class="num c-slate">' + (isMedia ? '--' : Math.round(r.prefill_tps || 0).toLocaleString()) + '</td>'
         + '<td class="num c-mint" title="' + esc(decTitle) + '">' + (isMedia ? '--' : (r.decode_tps || 0).toFixed(1)) + '</td>'
         + '<td class="num">' + esc(fmtMs(r.duration_ms)) + '</td>'
         + '</tr>';
     }).join('');
+  }
+
+  function renderRequestDrawer(snap) {
+    const drawer = $('reqInspectorDrawer');
+    if (!drawer || drawer.classList.contains('hidden')) return;
+    const reqs = (snap && snap.requests) || [];
+    if ($('drawerReqCount')) $('drawerReqCount').textContent = reqs.length + ' traces';
+    const listEl = $('drawerReqList');
+    const detailEl = $('drawerReqDetail');
+    if (!reqs.length) {
+      if (listEl) listEl.innerHTML = '<div class="empty">No API requests recorded yet.</div>';
+      if (detailEl) detailEl.innerHTML = '<div class="empty">Send a chat or API request to populate live traces.</div>';
+      return;
+    }
+    let active = reqs.find((r) => r.id === state.selectedReqId) || reqs[0];
+    state.selectedReqId = active.id;
+    if (listEl) {
+      listEl.innerHTML = reqs.map((r) => {
+        const isAct = r.id === active.id;
+        const stCls = r.status === 'error' ? 'c-rose' : (r.status === 'cancelled' ? 'c-ochre' : 'c-mint');
+        const speed = r.decode_tps > 0 ? (r.decode_tps.toFixed(1) + ' t/s') : fmtMs(r.duration_ms);
+        return '<div class="dr-item' + (isAct ? ' active' : '') + '" data-req-id="' + esc(r.id) + '">'
+          + '<div class="dr-item-top"><strong class="c-ink">' + esc(r.id) + '</strong><span class="' + stCls + '">' + esc(r.kind || 'llm') + '</span></div>'
+          + '<div class="dr-item-sub"><span>' + esc(fmtTime(r.ts_unix)) + (typeof r.slot_id === 'number' ? (' · S' + (r.slot_id + 1)) : '') + '</span><span>' + esc(speed) + ' · ' + esc(fmtMs(r.ttft_ms)) + '</span></div>'
+          + '</div>';
+      }).join('');
+    }
+    if (detailEl && active) {
+      const dur = Math.max(0.1, active.duration_ms || 0);
+      const preMs = Math.min(dur, Math.max(0, active.ttft_ms || 0));
+      const decMs = Math.max(0, dur - preMs);
+      const prePct = Math.min(100, (preMs * 100) / dur);
+      const decPct = Math.max(0, 100 - prePct);
+      const cachePct = active.prompt_tokens > 0 ? ((active.cached_tokens * 100) / active.prompt_tokens).toFixed(1) + '%' : '--';
+      const newTok = Math.max(0, (active.prompt_tokens || 0) - (active.cached_tokens || 0));
+      const itl = active.itl_ms > 0 ? active.itl_ms : (active.decode_tps > 0.1 ? (1000 / active.decode_tps) : 0);
+      const stCls = active.status === 'error' ? 'sec-pill-locked' : 'sec-pill-open';
+      detailEl.innerHTML =
+        '<div class="sec-head">'
+        + '<span class="sec-title">' + esc(active.id) + ' · ' + esc((active.kind || 'llm').toUpperCase()) + '</span>'
+        + '<div class="inline-ctrls">'
+        + '<span class="sec-pill ' + stCls + '">' + esc((active.status || 'ok').toUpperCase()) + '</span>'
+        + '<button type="button" class="btn-line" id="btnCopyReqJson">Copy JSON</button>'
+        + '</div>'
+        + '</div>'
+        + '<div class="wf-wrap">'
+        + '<div class="wf-bar"><div class="wf-prefill" style="width:' + prePct.toFixed(1) + '%"></div><div class="wf-decode" style="width:' + decPct.toFixed(1) + '%"></div></div>'
+        + '<div class="wf-legend"><span><i class="sw sw-slate"></i> Prefill / TTFT ' + esc(fmtMs(preMs)) + ' (' + prePct.toFixed(0) + '%)</span><span><i class="sw sw-mint"></i> Decode ' + esc(fmtMs(decMs)) + ' (' + decPct.toFixed(0) + '%)</span></div>'
+        + '</div>'
+        + '<div class="kv-list">'
+        + '<div class="kv-row"><span>Model</span><strong>' + esc(active.model || '--') + '</strong></div>'
+        + '<div class="kv-row"><span>Slot / Finish</span><strong>' + (typeof active.slot_id === 'number' ? ('Slot ' + (active.slot_id + 1)) : 'N/A') + ' · ' + esc(active.finish_reason || 'stop') + '</strong></div>'
+        + '<div class="kv-row"><span>Prompt / New / Cached</span><strong>' + fmtNum(active.prompt_tokens) + ' / ' + fmtNum(newTok) + ' / ' + fmtNum(active.cached_tokens) + ' (' + esc(cachePct) + ')</strong></div>'
+        + '<div class="kv-row"><span>Output Tokens</span><strong class="c-mint">' + fmtNum(active.output_tokens) + '</strong></div>'
+        + '<div class="kv-row"><span>Decode Speed</span><strong class="c-mint">' + (active.decode_tps > 0 ? (active.decode_tps.toFixed(2) + ' tok/s') : '--') + '</strong></div>'
+        + '<div class="kv-row"><span>Prefill Speed</span><strong class="c-slate">' + (active.prefill_tps > 0 ? (Math.round(active.prefill_tps).toLocaleString() + ' tok/s') : '--') + '</strong></div>'
+        + '<div class="kv-row"><span>TTFT / ITL</span><strong>' + esc(fmtMs(active.ttft_ms)) + ' / ' + (itl > 0 ? (itl.toFixed(2) + ' ms/tok') : '--') + '</strong></div>'
+        + '<div class="kv-row"><span>Total Latency</span><strong>' + esc(fmtMs(active.duration_ms)) + '</strong></div>'
+        + '<div class="kv-row"><span>Speculative Emit</span><strong class="c-ochre">' + (active.spec_avg_emit > 0 ? (active.spec_avg_emit.toFixed(2) + 'x tok/step') : '--') + '</strong></div>'
+        + (active.extra ? ('<div class="kv-row"><span>Details / Tools</span><strong>' + esc(active.extra) + '</strong></div>') : '')
+        + '</div>';
+      const copyBtn = $('btnCopyReqJson');
+      if (copyBtn) {
+        copyBtn.onclick = () => {
+          if (navigator.clipboard) {
+            navigator.clipboard.writeText(JSON.stringify(active, null, 2));
+            showToast('Copied trace JSON for ' + active.id);
+          }
+        };
+      }
+    }
+  }
+
+  function openRequestDrawer(reqId) {
+    if (reqId) state.selectedReqId = reqId;
+    if ($('reqInspectorDrawer')) {
+      $('reqInspectorDrawer').classList.remove('hidden');
+      if (state.snap) renderRequestDrawer(state.snap);
+    }
+  }
+
+  function renderSnippetsModal() {
+    const snap = state.snap || {};
+    const m = snap.model || {};
+    const host = window.location.hostname || '127.0.0.1';
+    const port = snap.api_port || (state.bootstrap && state.bootstrap.api_port) || 8088;
+    const base = 'http://' + host + ':' + port;
+    const model = m.name || (state.bootstrap && state.bootstrap.model_name) || 'rad-model';
+    const needKey = (snap.security && typeof snap.security.require_api_key === 'boolean')
+      ? snap.security.require_api_key
+      : state.authRequired;
+    const keyVal = needKey ? 'YOUR_RAD_API_KEY' : 'rad-local';
+    if ($('snipLiveUrl')) $('snipLiveUrl').textContent = base + '/v1';
+    if ($('snipActiveModel')) $('snipActiveModel').textContent = model;
+    if ($('snipAuthMode')) $('snipAuthMode').textContent = needKey ? 'API Key Required' : 'Open Local-Net (any key accepted)';
+
+    const tab = state.snipClientTab || 'openai';
+    const blocks = [];
+    if (tab === 'openai') {
+      blocks.push({
+        title: 'Python (openai SDK)',
+        code: 'from openai import OpenAI\n\nclient = OpenAI(\n    base_url="' + base + '/v1",\n    api_key="' + keyVal + '",\n)\n\nstream = client.chat.completions.create(\n    model="' + model + '",\n    messages=[{"role": "user", "content": "Explain speculative decoding in 3 bullets."}],\n    stream=True,\n)\nfor chunk in stream:\n    print(chunk.choices[0].delta.content or "", end="", flush=True)',
+      });
+      blocks.push({
+        title: 'TypeScript / Node.js (openai SDK)',
+        code: 'import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: "' + base + '/v1",\n  apiKey: "' + keyVal + '",\n});\n\nconst res = await client.chat.completions.create({\n  model: "' + model + '",\n  messages: [{ role: "user", content: "Hello from RAD!" }],\n});\nconsole.log(res.choices[0].message.content);',
+      });
+    } else if (tab === 'anthropic') {
+      blocks.push({
+        title: 'Python (anthropic SDK)',
+        code: 'import anthropic\n\nclient = anthropic.Anthropic(\n    base_url="' + base + '",\n    api_key="' + keyVal + '",\n)\n\nmsg = client.messages.create(\n    model="' + model + '",\n    max_tokens=1024,\n    messages=[{"role": "user", "content": "Hello via Anthropic API on RAD!"}],\n)\nprint(msg.content[0].text)',
+      });
+      blocks.push({
+        title: 'TypeScript (@anthropic-ai/sdk)',
+        code: 'import Anthropic from "@anthropic-ai/sdk";\n\nconst client = new Anthropic({\n  baseURL: "' + base + '",\n  apiKey: "' + keyVal + '",\n});\n\nconst msg = await client.messages.create({\n  model: "' + model + '",\n  max_tokens: 1024,\n  messages: [{ role: "user", content: "Summarize RAD KV prefix caching." }],\n});\nconsole.log(msg.content);',
+      });
+    } else if (tab === 'cybara') {
+      blocks.push({
+        title: 'Cybara Provider Config (OpenAI-Compatible)',
+        code: JSON.stringify({
+          provider: 'rad-local',
+          protocol: 'openai',
+          baseUrl: base + '/v1',
+          apiKey: keyVal,
+          defaultModel: model,
+          streaming: true,
+          supportsTools: true,
+        }, null, 2),
+      });
+      blocks.push({
+        title: 'Cybara Anthropic / Realtime Endpoints',
+        code: JSON.stringify({
+          anthropicBaseUrl: base,
+          realtimeWsUrl: 'ws://' + host + ':' + port + '/v1/realtime',
+          decisionsUrl: base + '/v1/systemone',
+          model: model,
+        }, null, 2),
+      });
+    } else if (tab === 'ide') {
+      blocks.push({
+        title: 'Claude Code CLI (Shell Environment)',
+        code: 'export ANTHROPIC_BASE_URL="' + base + '"\nexport ANTHROPIC_AUTH_TOKEN="' + keyVal + '"\nexport ANTHROPIC_MODEL="' + model + '"\nclaude',
+      });
+      blocks.push({
+        title: 'Cursor / Cline / Roo Code (OpenAI-Compatible Settings)',
+        code: JSON.stringify({
+          'OpenAI Base URL': base + '/v1',
+          'API Key': keyVal,
+          'Model ID': model,
+        }, null, 2),
+      });
+    } else {
+      blocks.push({
+        title: 'cURL · /v1/chat/completions (Streaming)',
+        code: 'curl ' + base + '/v1/chat/completions \\\n  -H "Content-Type: application/json" \\\n' + (needKey ? '  -H "Authorization: Bearer $RAD_API_KEY" \\\n' : '') + '  -d \'{"model":"' + model + '","messages":[{"role":"user","content":"Hello RAD"}],"stream":true}\'',
+      });
+      blocks.push({
+        title: 'cURL · /v1/responses',
+        code: 'curl ' + base + '/v1/responses \\\n  -H "Content-Type: application/json" \\\n' + (needKey ? '  -H "Authorization: Bearer $RAD_API_KEY" \\\n' : '') + '  -d \'{"model":"' + model + '","input":"List 3 benefits of prefix KV caching."}\'',
+      });
+      blocks.push({
+        title: 'cURL · /v1/systemone (Calibrated Decisions)',
+        code: 'curl ' + base + '/v1/systemone \\\n  -H "Content-Type: application/json" \\\n  -d \'{"state":{"amount":4250,"po_matched":true},"questions":{"action":{"type":"choice","criteria":{"approve":"Valid PO","review":"Manual check"}}}}\'',
+      });
+    }
+
+    const body = $('snipModalBody');
+    if (!body) return;
+    body.innerHTML = blocks.map((b, idx) =>
+      '<div class="snip">'
+      + '<div class="snip-head"><span>' + esc(b.title) + '</span><button type="button" class="btn-line snip-modal-copy" data-sidx="' + idx + '">Copy</button></div>'
+      + '<pre id="snipModalCode' + idx + '">' + esc(b.code) + '</pre>'
+      + '</div>'
+    ).join('');
   }
 
   function segHtml(frac, cls) {
@@ -972,21 +1397,47 @@
     const cnt = snap.counters || {};
     const sum = snap.summary || {};
     const img = snap.image || {};
+    const hw = snap.hardware || {};
+    const gpus = hw.gpus || [];
+    const mf = snap.mflashkv || {};
+
+    const vramUsed = gpus.reduce((a, g) => a + (g.vram_used_bytes || 0), 0);
+    const vramTot = gpus.reduce((a, g) => a + (g.vram_total_bytes || 0), 0);
+    const l1Used = gpus.reduce((a, g) => a + (g.l1_used_bytes || 0), 0);
+    const l1Tot = gpus.reduce((a, g) => a + (g.l1_total_bytes || 0), 0);
+    const vPct = vramTot > 0 ? Math.min(100, (vramUsed * 100) / vramTot) : 0;
+    const l1Pct = l1Tot > 0 ? Math.min(Math.max(0, 100 - vPct), (l1Used * 100) / l1Tot * 0.25) : 0;
+    const mfPct = mf.enabled && mf.ram_budget_bytes > 0
+      ? Math.min(Math.max(0, 100 - vPct - l1Pct), (mf.ram_used_bytes * 100) / mf.ram_budget_bytes * 0.2)
+      : 0;
+    if ($('mtBarVram')) $('mtBarVram').style.width = vPct.toFixed(1) + '%';
+    if ($('mtBarL1')) $('mtBarL1').style.width = l1Pct.toFixed(1) + '%';
+    if ($('mtBarMflash')) $('mtBarMflash').style.width = mfPct.toFixed(1) + '%';
+    if ($('mtVramVal')) $('mtVramVal').textContent = vramTot > 0 ? (fmtBytes(vramUsed) + ' / ' + fmtBytes(vramTot) + ' (' + vPct.toFixed(0) + '%)') : '--';
+    if ($('mtL1Val')) $('mtL1Val').textContent = l1Tot > 0 ? ((l1Used / (1024 ** 2)).toFixed(1) + ' / ' + (l1Tot / (1024 ** 2)).toFixed(0) + ' MB') : 'N/A (GPU)';
+    if ($('mtPrefixVal')) $('mtPrefixVal').textContent = fmtNum(sum.prefix_cache_tokens_held || 0) + ' tok · ' + (sum.prefix_cache_entries || 0) + ' snap';
+    if ($('mtMflashVal')) $('mtMflashVal').textContent = mf.enabled ? (fmtBytes(mf.ram_used_bytes || 0) + ' RAM · ' + fmtBytes(mf.ssd_used_bytes || 0) + ' NVMe') : 'Disabled';
+    if ($('mtKvBlocksVal')) $('mtKvBlocksVal').textContent = fmtNum(cnt.kv_blocks_used || 0) + ' / ' + fmtNum(cnt.kv_blocks_total || 0) + ' (' + fmtNum(cnt.kv_blocks_shared || 0) + ' shared)';
+    if ($('mtHostVal')) $('mtHostVal').textContent = fmtBytes(hw.ram_used_bytes) + ' / ' + fmtBytes(hw.ram_total_bytes);
+    if ($('mtSummaryBadge')) $('mtSummaryBadge').textContent = (m.kv_cache_mode || 'f16').toUpperCase() + ' KV · ' + slots.length + ' slots · ' + fmtNum(cnt.prefix_cache_tokens_saved_total || 0) + ' tok saved';
 
     $('slotsGrid').innerHTML = slots.map((s) => {
       const busy = s.status !== 'idle';
+      const isPre = s.status === 'prefilling';
       const tps = busy ? (s.live_decode_tps || s.live_avg_tps) : s.last_decode_tps;
+      const itlMs = tps > 0.1 ? (1000 / tps) : 0;
       const ctxFrac = s.ctx_limit > 0 ? s.ctx_used / s.ctx_limit : 0;
       const cachePct = s.prompt_tokens > 0 ? Math.round((s.cached_tokens * 100) / s.prompt_tokens) : 0;
       const specAvg = s.spec_rounds > 0 ? (s.spec_accepted / s.spec_rounds) : 0;
       const specFrac = Math.min(1, specAvg / 4.0);
       const epTag = s.endpoint ? ' · ' + esc(s.endpoint) : '';
-      return '<div class="slot-row">'
+      const rowCls = isPre ? ' slot-prefill' : (busy ? ' slot-busy' : '');
+      return '<div class="slot-row' + rowCls + '">'
         + '<div class="slot-head">'
         + '<span class="slot-title">Slot ' + (s.id + 1) + '</span>'
         + '<span class="c-dim">·</span>'
         + '<span class="slot-state ' + (busy ? 'busy' : '') + '">' + esc(s.status) + '</span>'
-        + '<span class="c-dim">' + epTag + ' · ' + esc((m.kv_cache_mode || 'f16').toUpperCase()) + '</span>'
+        + '<span class="c-dim">' + epTag + ' · ' + esc((m.kv_cache_mode || 'f16').toUpperCase()) + (itlMs > 0 ? (' · ' + itlMs.toFixed(1) + 'ms ITL') : '') + '</span>'
         + '</div>'
         + '<div class="slot-cols">'
         + '<div class="scol">'
@@ -1026,7 +1477,6 @@
     $('pcHits').textContent = fmtNum(cnt.prefix_cache_hits_total || 0);
     $('pcSaved').textContent = fmtNum(cnt.prefix_cache_tokens_saved_total || 0) + ' tok';
     $('pfChunk').textContent = String(m.prefill_chunk_size || 512);
-    const mf = snap.mflashkv || {};
     if ($('mfBackend')) {
       $('mfBackend').textContent = mf.enabled ? ((mf.backend || 'ram-4k').toUpperCase() + ' · ' + (mf.entries || 0) + ' snap') : 'Disabled';
       $('mfPool').textContent = mf.enabled
@@ -1080,23 +1530,38 @@
           const cUsed = cl.combined_vram_used_bytes || cl.nodes.reduce((a, n) => a + (n.vram_used_bytes || 0), 0);
           const cTot = cl.combined_vram_total_bytes || cl.nodes.reduce((a, n) => a + (n.vram_total_bytes || 0), 0);
           const memSum = cTot > 0 ? (' · Combined ' + (cUsed / (1024 ** 3)).toFixed(1) + ' / ' + (cTot / (1024 ** 3)).toFixed(1) + ' GB') : '';
-          $('clusterTopology').textContent = (cl.topology || ('TP=' + cl.nodes.length)) + memSum + (cl.interconnect ? (' · ' + cl.interconnect) : '');
+          const l1Sum = cl.combined_l1_total_bytes > 0
+            ? (' · L1 ' + ((cl.combined_l1_used_bytes || 0) / (1024 ** 2)).toFixed(0) + '/' + (cl.combined_l1_total_bytes / (1024 ** 2)).toFixed(0) + ' MB')
+            : '';
+          const badge = cl.link_badge || cl.interconnect || '';
+          const chInfo = cl.active_channels > 0 ? (' (' + cl.active_channels + 'ch' + (cl.retrains > 0 ? (', ' + cl.retrains + ' retrains') : '') + ')') : '';
+          $('clusterTopology').textContent = (cl.topology || ('TP=' + cl.nodes.length)) + memSum + l1Sum + (badge ? (' · ' + badge + chInfo) : '');
         }
         $('clusterGrid').innerHTML = cl.nodes.map((n) => {
           const pct = n.vram_total_bytes > 0 ? (n.vram_used_bytes * 100) / n.vram_total_bytes : 0;
           const memTxt = n.vram_total_bytes > 0
             ? (fmtBytes(n.vram_used_bytes) + ' / ' + fmtBytes(n.vram_total_bytes) + ' (' + pct.toFixed(1) + '%)')
             : (n.ram_total_bytes > 0 ? (fmtBytes(n.ram_used_bytes) + ' / ' + fmtBytes(n.ram_total_bytes)) : 'Remote peer');
+          const l1Row = n.l1_total_bytes > 0
+            ? '<div class="scol-kv"><span>L1 SRAM</span><b>' + ((n.l1_used_bytes || 0) / (1024 ** 2)).toFixed(1) + ' / ' + (n.l1_total_bytes / (1024 ** 2)).toFixed(0) + ' MB</b></div>'
+            : '';
+          const linkTxt = (n.link_badge || n.link_speed || n.interconnect || '--')
+            + (n.eth_active_channels > 0 ? (' · ' + n.eth_active_channels + 'ch') : '')
+            + (n.eth_retrains > 0 ? (' · ' + n.eth_retrains + ' retr') : '');
+          const clkCell = n.sclk_mhz != null
+            ? '<div class="gstat"><span>AICLK</span><strong>' + n.sclk_mhz + ' MHz</strong></div>'
+            : '<div class="gstat"><span>Utilization</span><strong>' + Math.round(n.gpu_util_pct || 0) + '%</strong></div>';
           return '<div class="gpu-item">'
             + '<div class="gpu-top">'
             + '<span class="gpu-name">Rank ' + esc(n.rank) + ' · ' + esc(n.gpu_name || 'RAD Node') + '</span>'
             + '<span class="cluster-role">' + esc((n.role || 'node').toUpperCase()) + ' · ' + esc(n.status || 'online') + '</span>'
             + '</div>'
-            + '<div class="scol-kv"><span>Host / Link</span><b class="cluster-link">' + esc(n.host || 'local') + (n.interconnect ? (' · ' + esc(n.interconnect)) : '') + '</b></div>'
-            + '<div class="scol-kv"><span>Memory</span><b>' + esc(memTxt) + '</b></div>'
+            + '<div class="scol-kv"><span>Host / Link</span><b class="cluster-link">' + esc(n.host || 'local') + ' · ' + esc(linkTxt) + '</b></div>'
+            + '<div class="scol-kv"><span>GDDR6 / VRAM</span><b>' + esc(memTxt) + '</b></div>'
+            + l1Row
             + '<div class="hair-bar"><div class="hair-fill" style="width:' + Math.min(100, pct).toFixed(1) + '%"></div></div>'
             + '<div class="gpu-grid">'
-            + '<div class="gstat"><span>Utilization</span><strong>' + Math.round(n.gpu_util_pct || 0) + '%</strong></div>'
+            + clkCell
             + '<div class="gstat"><span>Temp</span><strong>' + (n.temp_c != null ? Number(n.temp_c).toFixed(1) + ' C' : '--') + '</strong></div>'
             + '<div class="gstat"><span>Power</span><strong>' + (n.power_w != null ? Number(n.power_w).toFixed(1) + ' W' : '--') + '</strong></div>'
             + '<div class="gstat"><span>Link</span><strong>' + esc(n.link_speed || n.interconnect || '--') + '</strong></div>'
@@ -1114,20 +1579,28 @@
     const gpus = hw.gpus || [];
     $('gpuGrid').innerHTML = gpus.length ? gpus.map((g) => {
       const pct = g.vram_total_bytes > 0 ? (g.vram_used_bytes * 100) / g.vram_total_bytes : 0;
+      const isTt = (g.vendor || '').toLowerCase() === 'tenstorrent';
+      const l1Row = g.l1_total_bytes > 0
+        ? '<div class="scol-kv"><span>L1 SRAM</span><b>' + ((g.l1_used_bytes || 0) / (1024 ** 2)).toFixed(1) + ' / ' + (g.l1_total_bytes / (1024 ** 2)).toFixed(0) + ' MB</b></div>'
+        : '';
+      const ethStat = isTt
+        ? '<div class="gstat"><span>800G Fabric</span><strong>' + (g.eth_active_channels > 0 ? (g.eth_active_channels + 'ch UP' + (g.eth_retrains > 0 ? (' · ' + g.eth_retrains + 'r') : '')) : 'Unlinked') + '</strong></div>'
+        : '<div class="gstat"><span>Mem clock</span><strong>' + (g.mclk_mhz != null ? g.mclk_mhz + ' MHz' : '--') + '</strong></div>';
       return '<div class="gpu-item">'
         + '<div class="gpu-top">'
         + '<span class="gpu-name">' + esc(g.name) + '</span>'
         + '<span class="sec-sub">' + esc(g.card) + ' · ' + esc(g.vendor) + '</span>'
         + '</div>'
-        + '<div class="scol-kv"><span>VRAM</span><b>' + fmtBytes(g.vram_used_bytes) + ' / ' + fmtBytes(g.vram_total_bytes) + ' (' + pct.toFixed(1) + '%)</b></div>'
+        + '<div class="scol-kv"><span>' + (isTt ? 'GDDR6' : 'VRAM') + '</span><b>' + fmtBytes(g.vram_used_bytes) + ' / ' + fmtBytes(g.vram_total_bytes) + ' (' + pct.toFixed(1) + '%)</b></div>'
+        + l1Row
         + '<div class="hair-bar"><div class="hair-fill" style="width:' + Math.min(100, pct).toFixed(1) + '%"></div></div>'
         + '<div class="gpu-grid">'
         + '<div class="gstat"><span>Utilization</span><strong>' + Math.round(g.gpu_util_pct || 0) + '%</strong></div>'
         + '<div class="gstat"><span>Edge temp</span><strong>' + (g.temp_c != null ? g.temp_c.toFixed(1) + ' C' : '--') + '</strong></div>'
         + '<div class="gstat"><span>Junction</span><strong>' + (g.junction_temp_c != null ? g.junction_temp_c.toFixed(1) + ' C' : '--') + '</strong></div>'
         + '<div class="gstat"><span>Power</span><strong>' + (g.power_w != null ? g.power_w.toFixed(1) + ' W' : '--') + '</strong></div>'
-        + '<div class="gstat"><span>Core clock</span><strong>' + (g.sclk_mhz != null ? g.sclk_mhz + ' MHz' : '--') + '</strong></div>'
-        + '<div class="gstat"><span>Mem clock</span><strong>' + (g.mclk_mhz != null ? g.mclk_mhz + ' MHz' : '--') + '</strong></div>'
+        + '<div class="gstat"><span>' + (isTt ? 'AICLK' : 'Core clock') + '</span><strong>' + (g.sclk_mhz != null ? g.sclk_mhz + ' MHz' : '--') + '</strong></div>'
+        + ethStat
         + '</div>'
         + '</div>';
     }).join('') : '<div class="empty">No GPU telemetry detected on this host.</div>';
@@ -2604,10 +3077,13 @@
   function applySnapshot(snap) {
     state.snap = snap;
     renderTopAndHero(snap);
+    renderHudAndBadges(snap);
     renderRequests(snap);
+    renderRequestDrawer(snap);
     renderSlots(snap);
     renderHardware(snap);
     renderSettings(snap);
+    renderChatRail(snap);
     if (snap.security) renderSecurity(snap.security);
     if (snap.fleet) renderFleet(snap.fleet);
     if (snap.update) renderUpdate(snap.update);
@@ -2790,25 +3266,34 @@
     aDiv.className = 'msg msg-assistant';
     const toolsWrap = document.createElement('div');
     toolsWrap.className = 'msg-tools';
+    const thinkDetails = document.createElement('details');
+    thinkDetails.className = 'msg-think-details hidden';
+    const thinkSummary = document.createElement('summary');
+    thinkSummary.className = 'msg-think-summary';
+    thinkSummary.textContent = 'Reasoning · streaming...';
     const thinkEl = document.createElement('div');
-    thinkEl.className = 'msg-think hidden';
+    thinkEl.className = 'msg-think';
+    thinkDetails.appendChild(thinkSummary);
+    thinkDetails.appendChild(thinkEl);
     const bodyEl = document.createElement('div');
     const metaEl = document.createElement('div');
     metaEl.className = 'msg-meta';
-    metaEl.textContent = 'prefilling...';
+    metaEl.innerHTML = '<span class="msg-perf-pill p-slate">prefilling...</span>';
     aDiv.appendChild(toolsWrap);
-    aDiv.appendChild(thinkEl);
+    aDiv.appendChild(thinkDetails);
     aDiv.appendChild(bodyEl);
     aDiv.appendChild(metaEl);
     feed.appendChild(aDiv);
     feed.scrollTop = feed.scrollHeight;
 
+    state.chatTurnSpark = [];
     const t0 = performance.now();
     let firstTokAt = 0;
     let tokCount = 0;
     let fullText = '';
     let fullThink = '';
     let lastUsage = null;
+    if (state.snap) renderChatRail(state.snap);
 
     try {
       await ensureSelectedModelLoaded('llm', 'llmModelSelect', 'llmAutoUnload', $('llmSwitchStatus'));
@@ -2868,7 +3353,8 @@
                   if (!firstTokAt) firstTokAt = performance.now();
                   tokCount += 1;
                   fullThink += d.reasoning_content;
-                  thinkEl.classList.remove('hidden');
+                  thinkDetails.classList.remove('hidden');
+                  thinkSummary.textContent = 'Reasoning · ' + fmtNum(fullThink.length) + ' chars (streaming)';
                   thinkEl.textContent = fullThink;
                 }
                 if (d.content) {
@@ -2895,9 +3381,24 @@
                 const liveTps = state.snap && state.snap.summary && state.snap.summary.phase === 'generating'
                   ? (state.snap.summary.live_decode_tps || state.snap.summary.live_avg_decode_tps || 0)
                   : 0;
-                metaEl.textContent = liveTps > 0
-                  ? (tokCount + ' chunks · ' + liveTps.toFixed(1) + ' tok/s')
-                  : (tokCount + ' chunks · ' + (tokCount / s).toFixed(1) + ' ch/s');
+                const effTps = liveTps > 0 ? liveTps : (tokCount / s);
+                state.chatTurnSpark.push(effTps);
+                if (state.chatTurnSpark.length > 64) state.chatTurnSpark.shift();
+                state.lastChatMetrics = {
+                  decodeTps: effTps,
+                  ttftMs: firstTokAt ? (firstTokAt - t0) : 0,
+                  itlMs: effTps > 0.1 ? (1000 / effTps) : 0,
+                  outTok: tokCount,
+                  promptTok: (lastUsage && lastUsage.prompt_tokens) || 0,
+                  cachedTok: (lastUsage && lastUsage.prompt_tokens_details && lastUsage.prompt_tokens_details.cached_tokens) || null,
+                };
+                if (state.snap) {
+                  renderChatRail(state.snap);
+                  drawAllCharts(state.snap);
+                }
+                metaEl.innerHTML = '<span class="msg-perf-pill p-mint">' + effTps.toFixed(1) + ' tok/s</span>'
+                  + (firstTokAt ? ('<span class="msg-perf-pill p-slate">' + Math.round(firstTokAt - t0) + ' ms TTFT</span>') : '')
+                  + '<span class="msg-perf-pill">' + tokCount + ' chunks</span>';
                 feed.scrollTop = feed.scrollHeight;
               }
             } catch (_) {}
@@ -2950,8 +3451,37 @@
       const totalMs = performance.now() - t0;
       const ttft = firstTokAt ? firstTokAt - t0 : totalMs;
       const outTok = (lastUsage && lastUsage.completion_tokens) || tokCount;
+      const promptTok = (lastUsage && lastUsage.prompt_tokens) || (state.snap && state.snap.summary && state.snap.summary.last_prompt_tokens) || 0;
+      const cachedTok = (lastUsage && lastUsage.prompt_tokens_details && typeof lastUsage.prompt_tokens_details.cached_tokens === 'number')
+        ? lastUsage.prompt_tokens_details.cached_tokens
+        : (state.snap && state.snap.summary && state.snap.summary.last_cached_tokens) || 0;
       const genS = Math.max(0.005, (performance.now() - (firstTokAt || t0)) / 1000);
-      metaEl.textContent = outTok + ' tok · ' + (outTok / genS).toFixed(1) + ' tok/s · ttft ' + Math.round(ttft) + 'ms';
+      const decTps = outTok / genS;
+      const itlMs = outTok > 1 ? ((genS * 1000) / (outTok - 1)) : 0;
+      const cachePct = promptTok > 0 ? Math.round((cachedTok * 100) / promptTok) : 0;
+      const specEmit = (state.snap && state.snap.counters && state.snap.counters.spec_avg_emit) || 0;
+      if (fullThink) {
+        thinkSummary.textContent = 'Reasoning · ' + fmtNum(fullThink.length) + ' chars';
+      }
+      state.lastChatMetrics = {
+        decodeTps: decTps,
+        ttftMs: ttft,
+        itlMs,
+        outTok,
+        promptTok,
+        cachedTok,
+      };
+      metaEl.innerHTML =
+        '<span class="msg-perf-pill p-mint">' + decTps.toFixed(1) + ' tok/s</span>'
+        + '<span class="msg-perf-pill p-slate">' + Math.round(ttft) + ' ms TTFT</span>'
+        + (itlMs > 0 ? ('<span class="msg-perf-pill">' + itlMs.toFixed(1) + ' ms ITL</span>') : '')
+        + (cachePct > 0 ? ('<span class="msg-perf-pill p-ochre">cached ' + cachePct + '%</span>') : '')
+        + (specEmit > 1.05 ? ('<span class="msg-perf-pill p-ochre">spec ' + specEmit.toFixed(2) + 'x</span>') : '')
+        + '<span class="msg-perf-pill">' + fmtNum(outTok) + ' tok</span>';
+      if (state.snap) {
+        renderChatRail(state.snap);
+        drawAllCharts(state.snap);
+      }
       state.chatHistory.push({ role: 'assistant', content: fullText });
     } catch (e) {
       if (e && e.name === 'AbortError') {
@@ -4931,8 +5461,471 @@
     }
     initRealtimeVoice();
     initDecisionsStudio();
+    initConsoleUpgrades();
+    initBenchmarkSuite();
     if ($('btnRefreshTrain')) {
       $('btnRefreshTrain').addEventListener('click', refreshTrainJobs);
+    }
+  }
+
+  function applyTheme(next) {
+    state.theme = next === 'light' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', state.theme);
+    localStorage.setItem('rad_ui_theme', state.theme);
+    if ($('btnToggleTheme')) {
+      $('btnToggleTheme').textContent = state.theme === 'light' ? 'Dark' : 'Light';
+    }
+    if (state.snap) drawAllCharts(state.snap);
+  }
+
+  function applyHudState() {
+    if ($('hudStrip')) $('hudStrip').classList.toggle('collapsed', !!state.hudCollapsed);
+    if ($('btnToggleHud')) $('btnToggleHud').classList.toggle('active', !state.hudCollapsed);
+  }
+
+  function applyChatLayoutState() {
+    if ($('chatStageSplit')) $('chatStageSplit').classList.toggle('rail-hidden', !state.chatRailOpen);
+    if ($('btnToggleChatRail')) $('btnToggleChatRail').classList.toggle('active', !!state.chatRailOpen);
+    if ($('studioSplit')) $('studioSplit').classList.toggle('chat-focused', !!state.chatFocus);
+    if ($('btnChatFocus')) $('btnChatFocus').classList.toggle('active', !!state.chatFocus);
+    if (state.snap) drawAllCharts(state.snap);
+  }
+
+  function initConsoleUpgrades() {
+    applyTheme(state.theme);
+    applyHudState();
+    applyChatLayoutState();
+
+    if ($('btnToggleTheme')) {
+      $('btnToggleTheme').addEventListener('click', () => {
+        applyTheme(state.theme === 'light' ? 'dark' : 'light');
+      });
+    }
+    if ($('btnToggleHud')) {
+      $('btnToggleHud').addEventListener('click', () => {
+        state.hudCollapsed = !state.hudCollapsed;
+        localStorage.setItem('rad_ui_hud_collapsed', state.hudCollapsed ? '1' : '0');
+        applyHudState();
+      });
+    }
+    if ($('btnToggleChatRail')) {
+      $('btnToggleChatRail').addEventListener('click', () => {
+        state.chatRailOpen = !state.chatRailOpen;
+        localStorage.setItem('rad_ui_chat_rail', state.chatRailOpen ? '1' : '0');
+        applyChatLayoutState();
+      });
+    }
+    if ($('btnChatFocus')) {
+      $('btnChatFocus').addEventListener('click', () => {
+        state.chatFocus = !state.chatFocus;
+        applyChatLayoutState();
+      });
+    }
+    if ($('btnHwOpenBench')) {
+      $('btnHwOpenBench').addEventListener('click', () => {
+        const bTab = document.querySelector('#tabBar .tab[data-tab="bench"]');
+        if (bTab) bTab.click();
+      });
+    }
+
+    if ($('reqFilterPills')) {
+      $('reqFilterPills').addEventListener('click', (e) => {
+        const btn = e.target.closest('.f-btn');
+        if (!btn) return;
+        state.reqFilterKind = btn.dataset.rkind || 'all';
+        document.querySelectorAll('#reqFilterPills .f-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        if (state.snap) renderRequests(state.snap);
+      });
+    }
+    if ($('reqSearch')) {
+      $('reqSearch').addEventListener('input', (e) => {
+        state.reqQuery = e.target.value;
+        if (state.snap) renderRequests(state.snap);
+      });
+    }
+    if ($('reqTbody')) {
+      $('reqTbody').addEventListener('click', (e) => {
+        const tr = e.target.closest('tr[data-req-id]');
+        if (tr) openRequestDrawer(tr.dataset.reqId);
+      });
+    }
+    if ($('btnOpenTrace')) {
+      $('btnOpenTrace').addEventListener('click', () => openRequestDrawer(null));
+    }
+    if ($('btnOpenReqDrawer')) {
+      $('btnOpenReqDrawer').addEventListener('click', () => openRequestDrawer(null));
+    }
+    if ($('btnCloseTrace')) {
+      $('btnCloseTrace').addEventListener('click', () => {
+        if ($('reqInspectorDrawer')) $('reqInspectorDrawer').classList.add('hidden');
+      });
+    }
+    if ($('reqInspectorDrawer')) {
+      $('reqInspectorDrawer').addEventListener('click', (e) => {
+        if (e.target === $('reqInspectorDrawer')) $('reqInspectorDrawer').classList.add('hidden');
+      });
+    }
+    if ($('drawerReqList')) {
+      $('drawerReqList').addEventListener('click', (e) => {
+        const item = e.target.closest('.dr-item[data-req-id]');
+        if (!item) return;
+        state.selectedReqId = item.dataset.reqId;
+        if (state.snap) renderRequestDrawer(state.snap);
+      });
+    }
+
+    const openSnippets = () => {
+      renderSnippetsModal();
+      if ($('snippetsModal')) $('snippetsModal').classList.remove('hidden');
+    };
+    if ($('btnOpenSnippets')) $('btnOpenSnippets').addEventListener('click', openSnippets);
+    if ($('btnSettingsOpenSnippets')) $('btnSettingsOpenSnippets').addEventListener('click', openSnippets);
+    if ($('btnCloseSnippets')) {
+      $('btnCloseSnippets').addEventListener('click', () => {
+        if ($('snippetsModal')) $('snippetsModal').classList.add('hidden');
+      });
+    }
+    if ($('snippetsModal')) {
+      $('snippetsModal').addEventListener('click', (e) => {
+        if (e.target === $('snippetsModal')) $('snippetsModal').classList.add('hidden');
+      });
+    }
+    if ($('snipClientTabs')) {
+      $('snipClientTabs').addEventListener('click', (e) => {
+        const btn = e.target.closest('.f-btn');
+        if (!btn) return;
+        state.snipClientTab = btn.dataset.sclient || 'openai';
+        document.querySelectorAll('#snipClientTabs .f-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        renderSnippetsModal();
+      });
+    }
+    if ($('snipModalBody')) {
+      $('snipModalBody').addEventListener('click', (e) => {
+        const btn = e.target.closest('.snip-modal-copy');
+        if (!btn) return;
+        const pre = $('snipModalCode' + btn.dataset.sidx);
+        if (pre && navigator.clipboard) {
+          navigator.clipboard.writeText(pre.textContent);
+          const prev = btn.textContent;
+          btn.textContent = 'Copied';
+          showToast('Snippet copied to clipboard');
+          setTimeout(() => { btn.textContent = prev; }, 1200);
+        }
+      });
+    }
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if ($('reqInspectorDrawer')) $('reqInspectorDrawer').classList.add('hidden');
+        if ($('snippetsModal')) $('snippetsModal').classList.add('hidden');
+      }
+    });
+  }
+
+  function initBenchmarkSuite() {
+    if (!$('btnBenchFull')) return;
+
+    function currentPowerW() {
+      const gpus = (state.snap && state.snap.hardware && state.snap.hardware.gpus) || [];
+      return gpus.reduce((a, g) => a + (g.power_w || 0), 0);
+    }
+
+    function currentSpecEmit() {
+      const cnt = (state.snap && state.snap.counters) || {};
+      const sum = (state.snap && state.snap.summary) || {};
+      return sum.live_spec_emit || cnt.spec_avg_emit || 0;
+    }
+
+    function buildSyntheticPrefix(approxTokens, salt) {
+      const sentence = 'RAD inference telemetry benchmark segment #' + salt + ': evaluating continuous batching, prefix KV cache reuse, speculative decoding, and paged attention throughput across high-bandwidth accelerators. ';
+      const targetChars = Math.max(1200, Math.round(approxTokens * 4));
+      let out = 'Reference corpus ID ' + salt + ':\n';
+      let i = 0;
+      while (out.length < targetChars) {
+        out += '[' + i + '] ' + sentence + '\n';
+        i++;
+      }
+      return out;
+    }
+
+    async function runStreamProbe(messages, maxTokens, signal) {
+      const model = (state.snap && state.snap.model && state.snap.model.name) || 'rad';
+      const t0 = performance.now();
+      let firstAt = 0;
+      let chunks = 0;
+      let usage = null;
+      let peakPwr = currentPowerW();
+      const res = await apiFetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal,
+        body: JSON.stringify({
+          model,
+          messages,
+          stream: true,
+          stream_options: { include_usage: true },
+          temperature: 0.0,
+          max_tokens: maxTokens,
+          chat_template_kwargs: { enable_thinking: false },
+        }),
+      });
+      if (!res.ok) throw new Error((await res.text()) || ('HTTP ' + res.status));
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const p = currentPowerW();
+        if (p > peakPwr) peakPwr = p;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const raw of lines) {
+          const line = raw.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (payload === '[DONE]') continue;
+          try {
+            const obj = JSON.parse(payload);
+            if (obj.usage) usage = obj.usage;
+            const d = obj.choices && obj.choices[0] && obj.choices[0].delta;
+            if (d && (d.content || d.reasoning_content)) {
+              if (!firstAt) firstAt = performance.now();
+              chunks += 1;
+            }
+          } catch (_) {}
+        }
+      }
+      const endAt = performance.now();
+      const totalMs = Math.max(1, endAt - t0);
+      const ttftMs = firstAt ? (firstAt - t0) : totalMs;
+      const genMs = Math.max(1, endAt - (firstAt || t0));
+      const outTok = (usage && usage.completion_tokens) || chunks;
+      const promptTok = (usage && usage.prompt_tokens) || 0;
+      const cachedTok = (usage && usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens) || 0;
+      const decodeTps = outTok / (genMs / 1000);
+      const itlMs = outTok > 1 ? (genMs / (outTok - 1)) : 0;
+      const prefillTps = promptTok > 0 && ttftMs > 0.5 ? (promptTok / (ttftMs / 1000)) : 0;
+      return {
+        model,
+        ttftMs,
+        itlMs,
+        decodeTps,
+        prefillTps,
+        totalMs,
+        outTok,
+        promptTok,
+        cachedTok,
+        peakPwr,
+        specEmit: currentSpecEmit(),
+      };
+    }
+
+    function setBenchUiBusy(busy, statusTxt, pct) {
+      state.benchBusy = busy;
+      ['btnBenchFull', 'btnBenchSolo', 'btnBenchPrefix', 'btnBenchConc'].forEach((id) => {
+        if ($(id)) $(id).disabled = busy;
+      });
+      if ($('btnBenchStop')) $('btnBenchStop').classList.toggle('hidden', !busy);
+      if (statusTxt != null && $('benchStatus')) $('benchStatus').textContent = statusTxt;
+      if (typeof pct === 'number' && $('benchProgressBar')) $('benchProgressBar').style.width = Math.min(100, Math.max(0, pct)) + '%';
+    }
+
+    function renderBenchHistory() {
+      const tb = $('benchHistTbody');
+      if (!tb) return;
+      if (!state.benchHistory.length) {
+        tb.innerHTML = '<tr><td colspan="9" class="empty">No benchmark runs yet in this session.</td></tr>';
+        return;
+      }
+      tb.innerHTML = state.benchHistory.map((h) =>
+        '<tr>'
+        + '<td class="c-dim">' + esc(h.time) + '</td>'
+        + '<td class="c-ink">' + esc(h.probe) + '</td>'
+        + '<td>' + esc(h.model) + '</td>'
+        + '<td class="num">' + esc(String(h.streams)) + '</td>'
+        + '<td class="num">' + esc(fmtMs(h.ttftMs)) + '</td>'
+        + '<td class="num">' + (h.itlMs > 0 ? (h.itlMs.toFixed(1) + 'ms') : '--') + '</td>'
+        + '<td class="num c-mint">' + h.decodeTps.toFixed(1) + ' t/s</td>'
+        + '<td class="num c-slate">' + esc(h.gainTxt) + '</td>'
+        + '<td class="num">' + (h.powerW > 0 ? (Math.round(h.powerW) + 'W') : '--') + '</td>'
+        + '</tr>'
+      ).join('');
+    }
+
+    function updatePowerAndSpecCards(tps, powerW, specEmit) {
+      const mode = ((state.snap && state.snap.model && state.snap.model.spec_mode) || 'spec').toUpperCase();
+      if ($('bsSpecGain')) $('bsSpecGain').textContent = specEmit > 0 ? (specEmit.toFixed(2) + 'x') : '--';
+      if ($('bsSpecSub')) $('bsSpecSub').textContent = specEmit > 0 ? (mode + ' avg tok/step') : (mode + ' inactive');
+      if ($('bsPowerEff')) {
+        $('bsPowerEff').textContent = powerW > 0 ? (Math.round(powerW) + ' W') : '--';
+      }
+      if ($('bsPowerSub')) {
+        $('bsPowerSub').textContent = powerW > 0 && tps > 0 ? ((tps / powerW).toFixed(2) + ' tok/s/W') : 'telemetry unavailable';
+      }
+    }
+
+    async function runSolo(signal, pctBase, pctSpan) {
+      const maxTok = Math.max(32, Math.min(1024, parseInt($('benchMaxTok').value, 10) || 128));
+      setBenchUiBusy(true, 'Running Solo Decode probe (' + maxTok + ' tok)...', pctBase);
+      const r = await runStreamProbe([{ role: 'user', content: 'Write a concise technical overview of modern transformer KV cache quantization and speculative decoding.' }], maxTok, signal);
+      state.benchScore.solo = r;
+      if ($('bsSoloDec')) $('bsSoloDec').textContent = r.decodeTps.toFixed(1) + ' t/s';
+      if ($('bsSoloSub')) $('bsSoloSub').textContent = r.outTok + ' tok in ' + fmtMs(r.totalMs);
+      if ($('bsSoloTtft')) $('bsSoloTtft').textContent = fmtMs(r.ttftMs);
+      if ($('bsSoloItl')) $('bsSoloItl').textContent = 'ITL ' + (r.itlMs > 0 ? (r.itlMs.toFixed(1) + ' ms/tok') : '--');
+      updatePowerAndSpecCards(r.decodeTps, r.peakPwr, r.specEmit);
+      state.benchHistory.unshift({
+        time: new Date().toTimeString().slice(0, 8),
+        probe: 'Solo Decode',
+        model: r.model,
+        streams: 1,
+        ttftMs: r.ttftMs,
+        itlMs: r.itlMs,
+        decodeTps: r.decodeTps,
+        gainTxt: r.prefillTps > 0 ? (Math.round(r.prefillTps).toLocaleString() + ' pp') : '--',
+        powerW: r.peakPwr,
+      });
+      renderBenchHistory();
+      setBenchUiBusy(true, 'Solo Decode complete: ' + r.decodeTps.toFixed(1) + ' tok/s', pctBase + pctSpan);
+    }
+
+    async function runPrefix(signal, pctBase, pctSpan) {
+      const prefixTok = parseInt($('benchPrefixTok').value, 10) || 1536;
+      const salt = String(Date.now()).slice(-6);
+      const corpus = buildSyntheticPrefix(prefixTok, salt);
+      setBenchUiBusy(true, 'Running Cold Prefix pass (~' + prefixTok + ' tok)...', pctBase);
+      const cold = await runStreamProbe([
+        { role: 'system', content: corpus },
+        { role: 'user', content: 'State the reference corpus ID and summarize its focus in one sentence.' },
+      ], 48, signal);
+      setBenchUiBusy(true, 'Running Warm Prefix pass (cache hit check)...', pctBase + pctSpan * 0.5);
+      const warm = await runStreamProbe([
+        { role: 'system', content: corpus },
+        { role: 'user', content: 'List two key hardware metrics mentioned in the reference corpus.' },
+      ], 48, signal);
+      const speedup = warm.ttftMs > 0.5 ? (cold.ttftMs / warm.ttftMs) : 1.0;
+      const cachedPct = warm.promptTok > 0 ? Math.round((warm.cachedTok * 100) / warm.promptTok) : 0;
+      state.benchScore.prefix = { cold, warm, speedup, cachedPct };
+      if ($('bsPrefixGain')) $('bsPrefixGain').textContent = speedup.toFixed(2) + 'x';
+      if ($('bsPrefixSub')) $('bsPrefixSub').textContent = fmtMs(cold.ttftMs) + ' -> ' + fmtMs(warm.ttftMs) + (cachedPct > 0 ? (' · ' + cachedPct + '% hit') : '');
+      updatePowerAndSpecCards(warm.decodeTps, Math.max(cold.peakPwr, warm.peakPwr), warm.specEmit);
+      state.benchHistory.unshift({
+        time: new Date().toTimeString().slice(0, 8),
+        probe: 'Prefix Cold->Warm',
+        model: warm.model,
+        streams: 1,
+        ttftMs: warm.ttftMs,
+        itlMs: warm.itlMs,
+        decodeTps: warm.decodeTps,
+        gainTxt: speedup.toFixed(2) + 'x (' + fmtMs(cold.ttftMs) + '->' + fmtMs(warm.ttftMs) + ')',
+        powerW: Math.max(cold.peakPwr, warm.peakPwr),
+      });
+      renderBenchHistory();
+      setBenchUiBusy(true, 'Prefix speedup: ' + speedup.toFixed(2) + 'x (' + fmtMs(cold.ttftMs) + ' -> ' + fmtMs(warm.ttftMs) + ')', pctBase + pctSpan);
+    }
+
+    async function runConc(signal, pctBase, pctSpan) {
+      const n = Math.max(2, Math.min(8, parseInt($('benchConcN').value, 10) || 4));
+      const maxTok = Math.max(32, Math.min(512, parseInt($('benchMaxTok').value, 10) || 128));
+      setBenchUiBusy(true, 'Running ' + n + 'x Concurrent Streams probe...', pctBase);
+      const tStart = performance.now();
+      const jobs = [];
+      for (let i = 0; i < n; i++) {
+        jobs.push(runStreamProbe([
+          { role: 'user', content: 'Stream #' + (i + 1) + ': Briefly explain how memory bandwidth affects LLM token generation latency.' },
+        ], maxTok, signal));
+      }
+      const results = await Promise.all(jobs);
+      const wallS = Math.max(0.01, (performance.now() - tStart) / 1000);
+      const totOut = results.reduce((a, r) => a + (r.outTok || 0), 0);
+      const aggTps = totOut / wallS;
+      const avgPerStream = results.reduce((a, r) => a + r.decodeTps, 0) / results.length;
+      const avgTtft = results.reduce((a, r) => a + r.ttftMs, 0) / results.length;
+      const avgItl = results.reduce((a, r) => a + r.itlMs, 0) / results.length;
+      const peakPwr = results.reduce((m, r) => Math.max(m, r.peakPwr || 0), 0);
+      const specEmit = results[results.length - 1].specEmit || currentSpecEmit();
+      state.benchScore.conc = { n, aggTps, avgPerStream, avgTtft, avgItl, peakPwr };
+      if ($('bsConcAgg')) $('bsConcAgg').textContent = aggTps.toFixed(1) + ' t/s';
+      if ($('bsConcSub')) $('bsConcSub').textContent = n + 'x · ' + avgPerStream.toFixed(1) + ' t/s/stream · ' + fmtMs(avgTtft) + ' TTFT';
+      updatePowerAndSpecCards(aggTps, peakPwr, specEmit);
+      state.benchHistory.unshift({
+        time: new Date().toTimeString().slice(0, 8),
+        probe: 'Concurrency ' + n + 'x',
+        model: results[0].model,
+        streams: n,
+        ttftMs: avgTtft,
+        itlMs: avgItl,
+        decodeTps: aggTps,
+        gainTxt: avgPerStream.toFixed(1) + ' t/s/ea',
+        powerW: peakPwr,
+      });
+      renderBenchHistory();
+      setBenchUiBusy(true, n + 'x Concurrency: ' + aggTps.toFixed(1) + ' agg tok/s', pctBase + pctSpan);
+    }
+
+    async function launchBench(kind) {
+      if (state.benchBusy) return;
+      state.benchAbort = new AbortController();
+      const sig = state.benchAbort.signal;
+      const t0 = performance.now();
+      try {
+        if (kind === 'solo') await runSolo(sig, 10, 90);
+        else if (kind === 'prefix') await runPrefix(sig, 10, 90);
+        else if (kind === 'conc') await runConc(sig, 10, 90);
+        else {
+          await runSolo(sig, 5, 30);
+          await runPrefix(sig, 35, 35);
+          await runConc(sig, 70, 30);
+        }
+        const dt = ((performance.now() - t0) / 1000).toFixed(1);
+        if ($('benchClock')) $('benchClock').textContent = 'Completed in ' + dt + 's';
+        setBenchUiBusy(false, 'Benchmark finished in ' + dt + 's.', 100);
+        showToast('Benchmark complete (' + dt + 's)');
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          setBenchUiBusy(false, 'Benchmark aborted by user.', 0);
+          showToast('Benchmark stopped', 'warn');
+        } else {
+          setBenchUiBusy(false, 'Benchmark error: ' + err.message, 0);
+          showToast('Benchmark error: ' + err.message, 'err');
+        }
+      } finally {
+        state.benchAbort = null;
+      }
+    }
+
+    $('btnBenchFull').addEventListener('click', () => launchBench('full'));
+    $('btnBenchSolo').addEventListener('click', () => launchBench('solo'));
+    $('btnBenchPrefix').addEventListener('click', () => launchBench('prefix'));
+    $('btnBenchConc').addEventListener('click', () => launchBench('conc'));
+    $('btnBenchStop').addEventListener('click', () => {
+      if (state.benchAbort) state.benchAbort.abort();
+    });
+    if ($('btnBenchClear')) {
+      $('btnBenchClear').addEventListener('click', () => {
+        state.benchHistory = [];
+        renderBenchHistory();
+        showToast('Benchmark history cleared');
+      });
+    }
+    if ($('btnBenchCopyMd')) {
+      $('btnBenchCopyMd').addEventListener('click', () => {
+        if (!state.benchHistory.length) {
+          showToast('Run a benchmark first', 'warn');
+          return;
+        }
+        const rows = [
+          '| Time | Probe | Model | Streams | TTFT | ITL | Decode | Prefill / Gain | Power |',
+          '|---|---|---|---|---|---|---|---|---|',
+        ].concat(state.benchHistory.map((h) =>
+          '| ' + h.time + ' | ' + h.probe + ' | ' + h.model + ' | ' + h.streams + ' | ' + fmtMs(h.ttftMs) + ' | ' + (h.itlMs > 0 ? (h.itlMs.toFixed(1) + 'ms') : '--') + ' | ' + h.decodeTps.toFixed(1) + ' t/s | ' + h.gainTxt + ' | ' + (h.powerW > 0 ? (Math.round(h.powerW) + 'W') : '--') + ' |'
+        ));
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(rows.join('\n'));
+          showToast('Copied Markdown scorecard');
+        }
+      });
     }
   }
 

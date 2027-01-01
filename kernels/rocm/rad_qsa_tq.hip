@@ -254,12 +254,13 @@ __global__ void rad_qsa_gqa_tq_union8_dh256_k(
     __shared__ int sm_tpos[16];
     __shared__ uint8_t sm_tmask[16];
     __shared__ uint32_t sm_vneed;
+    __shared__ __align__(16) _Float16 sm_q2[4][16][256];
 
-    wmma_h8_v q1_reg[8], q2_reg[8];
+    wmma_h8_v q1_reg[8];
 #pragma unroll
     for (int db = 0; db < 8; ++db) {
 #pragma unroll
-        for (int j = 0; j < 8; ++j) { q1_reg[db][j] = (_Float16)0.0f; q2_reg[db][j] = (_Float16)0.0f; }
+        for (int j = 0; j < 8; ++j) { q1_reg[db][j] = (_Float16)0.0f; }
     }
 
     for (int qb = 0; qb < 4; ++qb) {
@@ -285,10 +286,10 @@ __global__ void rad_qsa_gqa_tq_union8_dh256_k(
                 }
                 qsatq_fwht_warp8(q2, lane, inv_sqrt_d);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) sm_u.k2.kr[c][lane * 8 + i] = (_Float16)q2[i];
+                for (int i = 0; i < 8; ++i) sm_q2[qb][c][lane * 8 + i] = (_Float16)q2[i];
             } else {
                 *reinterpret_cast<uint4*>(&sm_u.k2.km[c][lane * 8]) = make_uint4(0u, 0u, 0u, 0u);
-                *reinterpret_cast<uint4*>(&sm_u.k2.kr[c][lane * 8]) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&sm_q2[qb][c][lane * 8]) = make_uint4(0u, 0u, 0u, 0u);
             }
         }
         __syncthreads();
@@ -297,9 +298,7 @@ __global__ void rad_qsa_gqa_tq_union8_dh256_k(
             for (int db = 0; db < 8; ++db) {
                 int dbase = d_off + db * 16 + half * 8;
                 uint4 u1 = *reinterpret_cast<const uint4*>(&sm_u.k2.km[col][dbase]);
-                uint4 u2 = *reinterpret_cast<const uint4*>(&sm_u.k2.kr[col][dbase]);
                 q1_reg[db] = *reinterpret_cast<const wmma_h8_v*>(&u1);
-                q2_reg[db] = *reinterpret_cast<const wmma_h8_v*>(&u2);
             }
         }
         __syncthreads();
@@ -334,9 +333,10 @@ __global__ void rad_qsa_gqa_tq_union8_dh256_k(
             for (int db = 0; db < 8; ++db) {
                 int dbase = d_off + db * 16 + half * 8;
                 uint4 u1 = *reinterpret_cast<const uint4*>(&sm_u.k2.km[col][dbase]);
-                uint4 u2 = *reinterpret_cast<const uint4*>(&sm_u.k2.kr[col][dbase]);
                 s_v = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&u1), q1_reg[db], s_v);
-                s_v = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&u2), q2_reg[db], s_v);
+                uint4 u2 = *reinterpret_cast<const uint4*>(&sm_u.k2.kr[col][dbase]);
+                uint4 vq2 = *reinterpret_cast<const uint4*>(&sm_q2[qw][col][dbase]);
+                s_v = rad_wmma_f32_16x16x16_f16(*reinterpret_cast<const wmma_h8_v*>(&u2), *reinterpret_cast<const wmma_h8_v*>(&vq2), s_v);
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) sm_s[qw][dw][col][half * 8 + i] = s_v[i];
@@ -393,6 +393,7 @@ __global__ void rad_qsa_gqa_tq_union8_dh256_k(
         uint32_t vneed = sm_vneed;
         if (vneed == 0u) return;
 
+#pragma unroll 1
         for (int sub = 0; sub < 2; ++sub) {
             int tk = wid + sub * 8;
             int ks = (tk < n_kv) ? sm_tpos[tk] : -1;
@@ -1343,6 +1344,7 @@ __global__ void rad_qsa_gqa_tq_qg4_dh256_k(
         uint32_t vneed = (sm_vw[0] | sm_vw[1] | sm_vw[2] | sm_vw[3]) | (sm_vw[4] | sm_vw[5] | sm_vw[6] | sm_vw[7]);
         if (vneed == 0u) return;
 
+#pragma unroll 1
         for (int sub = 0; sub < 2; ++sub) {
             int tk = wid + sub * 8;
             int ks = (tk < n_kv) ? sm_tpos[tk] : -1;

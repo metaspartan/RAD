@@ -56,19 +56,23 @@ static inline void scan_block_top1(
     uint32_t vocab_unpadded,
     uint32_t r_start,
     uint32_t r_end,
+    uint32_t skip_anchor4,
     BhTop16Entry* top
 ) {
     if (block_base_col >= vocab_unpadded || r_start >= r_end) {
         return;
     }
-    constexpr uint32_t TILE_SHIFT = (TALL == 16u) ? 10u : 9u;
-    constexpr uint32_t FACE1_U16 = (TALL == 16u) ? 256u : 128u;
+    constexpr uint32_t TILE_SHIFT = (TALL == 32u) ? 11u : ((TALL == 16u) ? 10u : 9u);
+    constexpr uint32_t FACE1_U16 = (TALL == 8u) ? 128u : 256u;
     for (uint32_t r = r_start; r < r_end; ++r) {
+        if (skip_anchor4 != 0u && (r & 3u) == 0u) {
+            continue;
+        }
         BhTop16Entry* best = top + r;
         int32_t bk = best->key;
         uint32_t bid = best->id;
         uint16_t bv = best->val_bf16;
-        const uint32_t row_off0 = r << 4;
+        const uint32_t row_off0 = (TALL == 32u && r >= 16u) ? (512u + ((r - 16u) << 4)) : (r << 4);
         const uint32_t row_off1 = FACE1_U16 + row_off0;
 
         for (uint32_t wi = 0u; wi < cur_w; ++wi) {
@@ -153,17 +157,21 @@ static inline void scan_block_top16(
     uint32_t vocab_unpadded,
     uint32_t r_start,
     uint32_t r_end,
+    uint32_t skip_anchor4,
     BhTop16Entry* top
 ) {
     if (block_base_col >= vocab_unpadded || r_start >= r_end) {
         return;
     }
-    constexpr uint32_t TILE_SHIFT = (TALL == 16u) ? 10u : 9u;
-    constexpr uint32_t FACE1_U16 = (TALL == 16u) ? 256u : 128u;
+    constexpr uint32_t TILE_SHIFT = (TALL == 32u) ? 11u : ((TALL == 16u) ? 10u : 9u);
+    constexpr uint32_t FACE1_U16 = (TALL == 8u) ? 128u : 256u;
     for (uint32_t r = r_start; r < r_end; ++r) {
+        if (skip_anchor4 != 0u && (r & 3u) == 0u) {
+            continue;
+        }
         BhTop16Entry* row = top + (r << 4);
         int32_t thresh = row[15].key;
-        const uint32_t row_off0 = r << 4;
+        const uint32_t row_off0 = (TALL == 32u && r >= 16u) ? (512u + ((r - 16u) << 4)) : (r << 4);
         const uint32_t row_off1 = FACE1_U16 + row_off0;
 
         for (uint32_t wi = 0u; wi < cur_w; ++wi) {
@@ -233,7 +241,7 @@ static inline void scan_block_top16(
 
 template <uint32_t TOP1_ONLY, uint32_t TALL>
 static inline void run_writer_lm_head8() {
-    static_assert(TALL == 8u || TALL == 16u);
+    static_assert(TALL == 8u || TALL == 16u || TALL == 32u);
     constexpr uint32_t W_TABLE_OFF = 15u;
 
     const uint32_t b_addr = get_common_arg_val<uint32_t>(0);
@@ -268,7 +276,8 @@ static inline void run_writer_lm_head8() {
     const uint32_t bank_start_n = (b_start_pk >> ((bank_id & 1u) << 4)) & 0xFFFFu;
     const uint32_t start_n = bank_start_n + local_t;
 
-    uint32_t r_start = m_rows >> 16;
+    const uint32_t skip_anchor4 = m_rows >> 31;
+    uint32_t r_start = (m_rows >> 16) & 0x7FFFu;
     uint32_t r_end = m_rows & 0xFFFFu;
     if (r_end > TALL) {
         r_end = TALL;
@@ -289,7 +298,7 @@ static inline void run_writer_lm_head8() {
 
     constexpr uint32_t n_init = (TOP1_ONLY != 0u) ? TALL : (TALL * 16u);
     constexpr uint32_t send_bytes = n_init * static_cast<uint32_t>(sizeof(BhTop16Entry));
-    constexpr uint32_t slot_stride = (TOP1_ONLY != 0u) ? ((TALL == 16u) ? 256u : 128u) : ((TALL == 16u) ? 3072u : 1536u);
+    constexpr uint32_t slot_stride = (TOP1_ONLY != 0u) ? ((TALL == 32u) ? 512u : ((TALL == 16u) ? 256u : 128u)) : ((TALL == 32u) ? 6144u : ((TALL == 16u) ? 3072u : 1536u));
 
     const uint32_t top_l1 = get_write_ptr(cb_top);
     const uint32_t gather_l1 = get_write_ptr(cb_gather);
@@ -326,9 +335,9 @@ static inline void run_writer_lm_head8() {
         uint32_t b_cur_w = (b_ni + sub_w <= n_tiles) ? sub_w : (n_tiles - b_ni);
         uint32_t b_base_col = (start_n + b_ni) << 5;
         if constexpr (TOP1_ONLY != 0u) {
-            scan_block_top1<TALL>(l1_read, b_cur_w, b_base_col, vocab_unpadded, r_start, r_end, top);
+            scan_block_top1<TALL>(l1_read, b_cur_w, b_base_col, vocab_unpadded, r_start, r_end, skip_anchor4, top);
         } else {
-            scan_block_top16<TALL>(l1_read, b_cur_w, b_base_col, vocab_unpadded, r_start, r_end, top);
+            scan_block_top16<TALL>(l1_read, b_cur_w, b_base_col, vocab_unpadded, r_start, r_end, skip_anchor4, top);
         }
         cb_pop_front(cb_out, sub_w);
         ++out_scanned;
@@ -417,6 +426,9 @@ static inline void run_writer_lm_head8() {
             }
             const BhTop16Entry* src = reinterpret_cast<const BhTop16Entry*>(gather_l1 + ci * slot_stride);
             for (uint32_t r = r_start; r < r_end; ++r) {
+                if (skip_anchor4 != 0u && (r & 3u) == 0u) {
+                    continue;
+                }
                 if (src[r].id != 0xFFFFFFFFu && entry_better_lm(src[r], top[r])) {
                     top[r] = src[r];
                 }
@@ -440,6 +452,9 @@ static inline void run_writer_lm_head8() {
             }
             const BhTop16Entry* src = reinterpret_cast<const BhTop16Entry*>(gather_l1 + ci * slot_stride);
             for (uint32_t r = r_start; r < r_end; ++r) {
+                if (skip_anchor4 != 0u && (r & 3u) == 0u) {
+                    continue;
+                }
                 BhTop16Entry* dst_row = top + (r << 4);
                 const BhTop16Entry* src_row = src + (r << 4);
                 for (uint32_t j = 0u; j < 16u; ++j) {

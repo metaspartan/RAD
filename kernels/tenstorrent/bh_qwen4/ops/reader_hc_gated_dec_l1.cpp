@@ -125,7 +125,9 @@ FORCE_INLINE void bh_mcast_write(uint32_t src, uint64_t dst, uint32_t bytes, uin
 
 template <uint32_t TALL>
 FORCE_INLINE void read_bf16_32_to_tall(uint64_t src_noc, uint32_t dst) {
-    if constexpr (TALL == 16u) {
+    if constexpr (TALL == 32u) {
+        noc_async_read_one_packet(src_noc, dst, 2048u);
+    } else if constexpr (TALL == 16u) {
         noc_async_read_one_packet(src_noc, dst, 1024u);
     } else {
         noc_async_read_one_packet(src_noc, dst, 256u);
@@ -150,15 +152,17 @@ FORCE_INLINE uint16_t bfp8_elem_to_bf16(uint8_t exp_val, uint8_t m_val) {
 
 template <uint32_t TALL>
 static inline void unpack_bfp8_32_to_bf16_tall(uint32_t src_1088, uint32_t dst) {
-    constexpr uint32_t FACE_U16_SHIFT = (TALL == 16u) ? 8u : 7u;
-    constexpr uint32_t DST_BYTES = (TALL == 16u) ? 1024u : 512u;
+    constexpr uint32_t N_FACES = (TALL == 32u) ? 4u : 2u;
+    constexpr uint32_t ROWS_PER_FACE = (TALL == 32u) ? 16u : TALL;
+    constexpr uint32_t FACE_U16_SHIFT = (TALL == 8u) ? 7u : 8u;
+    constexpr uint32_t DST_BYTES = TALL * 64u;
     const uint8_t* s = reinterpret_cast<const uint8_t*>(src_1088);
     uint16_t* d = reinterpret_cast<uint16_t*>(dst);
-    for (uint32_t f = 0u; f < 2u; ++f) {
+    for (uint32_t f = 0u; f < N_FACES; ++f) {
         const uint8_t* exp_p = s + (f << 4);
         const uint8_t* man_p = s + 64u + (f << 8);
         uint16_t* d_face = d + (f << FACE_U16_SHIFT);
-        for (uint32_t r = 0u; r < TALL; ++r) {
+        for (uint32_t r = 0u; r < ROWS_PER_FACE; ++r) {
             const uint8_t ev = exp_p[r];
             const uint8_t* mr = man_p + (r << 4);
             uint16_t* dr = d_face + (r << 4);
@@ -189,15 +193,15 @@ void kernel_main() {
     constexpr uint32_t write_take_dram = get_compile_time_arg_val(13);
     constexpr uint32_t sum_row8 = get_compile_time_arg_val(14);
     constexpr uint32_t tall = get_compile_time_arg_val(15);
-    static_assert(tall == 8u || tall == 16u);
+    static_assert(tall == 8u || tall == 16u || tall == 32u);
 
-    constexpr uint32_t BF16_SHIFT = (tall == 16u) ? 10u : 9u;
-    constexpr uint32_t FP32_SHIFT = (tall == 16u) ? 11u : 10u;
+    constexpr uint32_t BF16_SHIFT = (tall == 32u) ? 11u : ((tall == 16u) ? 10u : 9u);
+    constexpr uint32_t FP32_SHIFT = (tall == 32u) ? 12u : ((tall == 16u) ? 11u : 10u);
     constexpr uint32_t BF16_TB = 1u << BF16_SHIFT;
     constexpr uint32_t FP32_TB = 1u << FP32_SHIFT;
     constexpr uint32_t STATE_STREAMS_BYTES = STREAMS * FP32_TB;
     constexpr uint32_t STATE_TAKE_BYTES = FP32_TB;
-    constexpr uint32_t STATE_TAKE_L1_BYTES = FP32_TB >> 1;
+    constexpr uint32_t STATE_TAKE_L1_BYTES = (tall == 32u) ? FP32_TB : (FP32_TB >> 1);
     constexpr uint32_t SQ_SHIFT = FP32_SHIFT - 2u;
     constexpr uint32_t SQ_BYTES = FP32_TB >> 2;
     constexpr uint32_t FAC_DATA_BYTES = FP32_TB >> 1;
@@ -304,7 +308,7 @@ void kernel_main() {
                     read_bf16_32_to_tall<tall>(s_h.get_noc_addr(s * PARTS + td), l_h + (s << BF16_SHIFT));
                 }
             } else {
-                noc_async_read_one_packet(get_noc_addr(state_l1_addr), l_h, STATE_STREAMS_BYTES);
+                noc_async_read(get_noc_addr(state_l1_addr), l_h, STATE_STREAMS_BYTES);
             }
         }
         if constexpr (adds) {

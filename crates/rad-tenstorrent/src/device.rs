@@ -17,6 +17,17 @@ pub enum BlackholeBoard {
     BlackholeGeneric,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EthLinkInfo {
+    pub port_id: u8,
+    pub channel_id: u8,
+    pub link_up: bool,
+    pub peer_dev_id: Option<i32>,
+    pub peer_channel_id: Option<u8>,
+    pub speed_gbps: u32,
+    pub retrain_count: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlackholeSpec {
     pub board: BlackholeBoard,
@@ -24,6 +35,7 @@ pub struct BlackholeSpec {
     pub asic_count: usize,
     pub tensix_cores_per_asic: usize,
     pub total_tensix_cores: usize,
+    pub worker_tensix_cores: u32,
     pub grid_x: usize,
     pub grid_y: usize,
     pub big_riscv_cores: usize,
@@ -34,6 +46,7 @@ pub struct BlackholeSpec {
     pub sram_bytes: u64,
     pub tdp_watts: u32,
     pub eth_ports: usize,
+    pub eth_links: Vec<EthLinkInfo>,
     pub supports_bfp8: bool,
     pub supports_bfp4: bool,
     pub supports_fp8: bool,
@@ -49,6 +62,7 @@ impl BlackholeBoard {
                 asic_count: 1,
                 tensix_cores_per_asic: 140,
                 total_tensix_cores: 140,
+                worker_tensix_cores: 110,
                 grid_x: 14,
                 grid_y: 10,
                 big_riscv_cores: 16,
@@ -59,6 +73,7 @@ impl BlackholeBoard {
                 sram_bytes: 140 * BLACKHOLE_L1_BYTES_PER_CORE,
                 tdp_watts: 300,
                 eth_ports: 4,
+                eth_links: Vec::new(),
                 supports_bfp8: true,
                 supports_bfp4: true,
                 supports_fp8: true,
@@ -70,6 +85,7 @@ impl BlackholeBoard {
                 asic_count: 1,
                 tensix_cores_per_asic: 140,
                 total_tensix_cores: 140,
+                worker_tensix_cores: 110,
                 grid_x: 14,
                 grid_y: 10,
                 big_riscv_cores: 16,
@@ -80,6 +96,7 @@ impl BlackholeBoard {
                 sram_bytes: 140 * BLACKHOLE_L1_BYTES_PER_CORE,
                 tdp_watts: 300,
                 eth_ports: 4,
+                eth_links: Vec::new(),
                 supports_bfp8: true,
                 supports_bfp4: true,
                 supports_fp8: true,
@@ -91,6 +108,7 @@ impl BlackholeBoard {
                 asic_count: 1,
                 tensix_cores_per_asic: 140,
                 total_tensix_cores: 140,
+                worker_tensix_cores: 110,
                 grid_x: 14,
                 grid_y: 10,
                 big_riscv_cores: 16,
@@ -101,6 +119,7 @@ impl BlackholeBoard {
                 sram_bytes: 140 * BLACKHOLE_L1_BYTES_PER_CORE,
                 tdp_watts: 300,
                 eth_ports: 4,
+                eth_links: Vec::new(),
                 supports_bfp8: true,
                 supports_bfp4: true,
                 supports_fp8: true,
@@ -112,6 +131,7 @@ impl BlackholeBoard {
                 asic_count: 2,
                 tensix_cores_per_asic: 120,
                 total_tensix_cores: 240,
+                worker_tensix_cores: 220,
                 grid_x: 12,
                 grid_y: 10,
                 big_riscv_cores: 32,
@@ -122,6 +142,7 @@ impl BlackholeBoard {
                 sram_bytes: 240 * BLACKHOLE_L1_BYTES_PER_CORE,
                 tdp_watts: 300,
                 eth_ports: 8,
+                eth_links: Vec::new(),
                 supports_bfp8: true,
                 supports_bfp4: true,
                 supports_fp8: true,
@@ -133,6 +154,7 @@ impl BlackholeBoard {
                 asic_count: 2,
                 tensix_cores_per_asic: 120,
                 total_tensix_cores: 240,
+                worker_tensix_cores: 220,
                 grid_x: 12,
                 grid_y: 10,
                 big_riscv_cores: 32,
@@ -143,6 +165,7 @@ impl BlackholeBoard {
                 sram_bytes: 240 * BLACKHOLE_L1_BYTES_PER_CORE,
                 tdp_watts: 300,
                 eth_ports: 8,
+                eth_links: Vec::new(),
                 supports_bfp8: true,
                 supports_bfp4: true,
                 supports_fp8: true,
@@ -154,6 +177,7 @@ impl BlackholeBoard {
                 asic_count: 2,
                 tensix_cores_per_asic: 120,
                 total_tensix_cores: 240,
+                worker_tensix_cores: 220,
                 grid_x: 12,
                 grid_y: 10,
                 big_riscv_cores: 32,
@@ -164,6 +188,7 @@ impl BlackholeBoard {
                 sram_bytes: 240 * BLACKHOLE_L1_BYTES_PER_CORE,
                 tdp_watts: 350,
                 eth_ports: 8,
+                eth_links: Vec::new(),
                 supports_bfp8: true,
                 supports_bfp4: true,
                 supports_fp8: true,
@@ -175,6 +200,7 @@ impl BlackholeBoard {
                 asic_count: 1,
                 tensix_cores_per_asic: 120,
                 total_tensix_cores: 120,
+                worker_tensix_cores: 110,
                 grid_x: 12,
                 grid_y: 10,
                 big_riscv_cores: 16,
@@ -185,6 +211,7 @@ impl BlackholeBoard {
                 sram_bytes: 120 * BLACKHOLE_L1_BYTES_PER_CORE,
                 tdp_watts: 300,
                 eth_ports: 4,
+                eth_links: Vec::new(),
                 supports_bfp8: true,
                 supports_bfp4: true,
                 supports_fp8: true,
@@ -229,6 +256,82 @@ pub struct TenstorrentDeviceInfo {
     pub fw_version: Option<String>,
     pub is_idle: bool,
     pub metalium_available: bool,
+}
+
+impl TenstorrentDeviceInfo {
+    pub fn worker_tensix_cores(&self) -> u32 {
+        self.spec.worker_tensix_cores
+    }
+
+    pub fn eth_links(&self) -> &[EthLinkInfo] {
+        &self.spec.eth_links
+    }
+
+    pub fn active_eth_channels(&self) -> usize {
+        self.spec.eth_links.iter().filter(|l| l.link_up).count()
+    }
+
+    pub fn eth_retrains(&self) -> u32 {
+        self.spec.eth_links.iter().map(|l| l.retrain_count).sum()
+    }
+}
+
+pub fn parse_sysfs_dev_num(dev_name: &str) -> String {
+    let tail = dev_name.rsplit('!').next().unwrap_or(dev_name);
+    let stripped = tail.strip_prefix("tenstorrent").unwrap_or(tail);
+    let digits: String = stripped.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        "0".to_string()
+    } else {
+        digits
+    }
+}
+
+pub fn probe_device_eth_links(dev_id: i32) -> Vec<EthLinkInfo> {
+    let native = crate::ops::resident::eth_link_status(dev_id);
+    if !native.is_empty() {
+        return native
+            .into_iter()
+            .map(|r| EthLinkInfo {
+                port_id: r.port_id.max(0) as u8,
+                channel_id: r.channel_id.max(0) as u8,
+                link_up: r.link_up != 0,
+                peer_dev_id: if r.peer_dev_id >= 0 { Some(r.peer_dev_id) } else { None },
+                peer_channel_id: if r.peer_channel_id >= 0 { Some(r.peer_channel_id as u8) } else { None },
+                speed_gbps: r.speed_gbps.max(0) as u32,
+                retrain_count: r.retrain_count,
+            })
+            .collect();
+    }
+    let port_map: [(u8, u8); 8] = [
+        (1, 9), (1, 11),
+        (2, 8), (2, 10),
+        (3, 5), (3, 7),
+        (4, 4), (4, 6),
+    ];
+    let sys_dir = format!("/sys/class/tenstorrent/tenstorrent!{dev_id}");
+    let active_links = read_sys_u32(Path::new(&sys_dir).join("tt_eth_active_links").as_path()).unwrap_or(0) as usize;
+    let retrains = read_sys_u32(Path::new(&sys_dir).join("tt_eth_retrain_count").as_path()).unwrap_or(0);
+    if active_links == 0 && retrains == 0 {
+        return Vec::new();
+    }
+    let peer = if dev_id == 0 { 1 } else { 0 };
+    port_map
+        .iter()
+        .enumerate()
+        .map(|(i, &(port_id, channel_id))| {
+            let up = i < active_links;
+            EthLinkInfo {
+                port_id,
+                channel_id,
+                link_up: up,
+                peer_dev_id: if up { Some(peer) } else { None },
+                peer_channel_id: if up { Some(channel_id) } else { None },
+                speed_gbps: if up { 400 } else { 0 },
+                retrain_count: if i == 0 { retrains } else { 0 },
+            }
+        })
+        .collect()
 }
 
 fn read_sys_str(path: &Path) -> Option<String> {
@@ -332,7 +435,11 @@ pub fn discover_devices() -> Vec<TenstorrentDeviceInfo> {
                 .or_else(|| read_sys_str(&dir.join("device/subsystem_device")))
                 .unwrap_or_else(|| "p150a".to_string());
             let board = BlackholeBoard::from_card_type(&card_type);
-            let spec = board.spec();
+            let mut spec = board.spec();
+            let dev_name = ent.file_name().to_string_lossy().into_owned();
+            let dev_num = parse_sysfs_dev_num(&dev_name);
+            let dev_id_i32 = dev_num.parse::<i32>().unwrap_or(idx as i32);
+            spec.eth_links = probe_device_eth_links(dev_id_i32);
             let aiclk_mhz = read_sys_u32(&dir.join("tt_aiclk"));
             let mut hwmon_temp = None;
             let mut hwmon_power = None;
@@ -354,27 +461,13 @@ pub fn discover_devices() -> Vec<TenstorrentDeviceInfo> {
             let asic_temp_c = read_sys_f32(&dir.join("tt_asic_temp")).or(hwmon_temp);
             let power_w = read_sys_f32(&dir.join("tt_board_power")).or(hwmon_power);
             let fw_version = read_sys_str(&dir.join("tt_fw_bundle_ver"));
-            let dram_used_bytes = if idx == 0 {
-                crate::ops::resident::dram_bytes_allocated()
-            } else {
-                0
-            };
-            let l1_used_bytes = if idx == 0 {
-                crate::ops::resident::l1_bytes_allocated()
-            } else {
-                0
-            };
-            let is_idle = crate::ops::resident::is_device_idle(idx as i32);
+            let dram_used_bytes = crate::ops::resident::dram_bytes_allocated_dev(dev_id_i32);
+            let l1_used_bytes = crate::ops::resident::l1_bytes_allocated_dev(dev_id_i32);
+            let is_idle = crate::ops::resident::is_device_idle(dev_id_i32);
             let pci_bdf = fs::read_link(dir.join("device"))
                 .ok()
                 .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
                 .unwrap_or_else(|| format!("tt:{idx}"));
-            let dev_name = ent.file_name().to_string_lossy().into_owned();
-            let dev_num = dev_name
-                .rsplit('!')
-                .next()
-                .and_then(|s| s.strip_prefix("tenstorrent"))
-                .unwrap_or("0");
             out.push(TenstorrentDeviceInfo {
                 index: idx,
                 dev_path: format!("/dev/tenstorrent/{dev_num}"),
@@ -419,17 +512,18 @@ pub fn discover_devices() -> Vec<TenstorrentDeviceInfo> {
             } else {
                 BlackholeBoard::BlackholeGeneric
             };
-            let spec = board.spec();
+            let mut spec = board.spec();
+            spec.eth_links = probe_device_eth_links(idx as i32);
             out.push(TenstorrentDeviceInfo {
                 index: idx,
                 dev_path: format!("/dev/tenstorrent/{idx}"),
                 pci_bdf: ent.file_name().to_string_lossy().into_owned(),
                 board,
-                dram_used_bytes: 0,
+                dram_used_bytes: crate::ops::resident::dram_bytes_allocated_dev(idx as i32),
                 dram_total_bytes: spec.total_gddr6_bytes,
-                l1_used_bytes: 0,
+                l1_used_bytes: crate::ops::resident::l1_bytes_allocated_dev(idx as i32),
                 fw_version: None,
-                is_idle: false,
+                is_idle: crate::ops::resident::is_device_idle(idx as i32),
                 spec,
                 aiclk_mhz: None,
                 asic_temp_c: None,
@@ -440,4 +534,28 @@ pub fn discover_devices() -> Vec<TenstorrentDeviceInfo> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sysfs_dev_num_parsing_handles_bang_and_plain_names() {
+        assert_eq!(parse_sysfs_dev_num("tenstorrent!0"), "0");
+        assert_eq!(parse_sysfs_dev_num("tenstorrent!1"), "1");
+        assert_eq!(parse_sysfs_dev_num("tenstorrent!12"), "12");
+        assert_eq!(parse_sysfs_dev_num("tenstorrent0"), "0");
+        assert_eq!(parse_sysfs_dev_num("tenstorrent1"), "1");
+        assert_eq!(format!("/dev/tenstorrent/{}", parse_sysfs_dev_num("tenstorrent!1")), "/dev/tenstorrent/1");
+    }
+
+    #[test]
+    fn p150a_worker_and_die_tensix_core_counts() {
+        let spec = BlackholeBoard::P150a.spec();
+        assert_eq!(spec.total_tensix_cores, 140);
+        assert_eq!(spec.worker_tensix_cores, 110);
+        assert_eq!(spec.eth_ports, 4);
+        assert!(spec.eth_links.is_empty());
+    }
 }

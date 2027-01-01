@@ -230,9 +230,28 @@ static __attribute__((noinline)) void gdw_weigh_block_8x32(uint32_t n_blk, uint3
                 v_endif;
             } else if (mask_mode == 2u) {
                 const sfpi::vInt col2 = sfpi::vConstTileId & 14;
-                sfpi::dst_reg[tb + 8u] = -1e10f;
-                sfpi::dst_reg[tb + 9u] = -1e10f;
-                if constexpr (PAIR_MODE != 0u) {
+                if constexpr (PAIR_MODE == 2u) {
+                    const int32_t lo = static_cast<int32_t>(mask_val >> 8);
+                    const int32_t hi = static_cast<int32_t>(mask_val & 0xFFu);
+                    v_if (col2 < lo || col2 > hi) {
+                        sfpi::dst_reg[tb + 0u] = -1e10f;
+                    }
+                    v_endif;
+                    v_if (col2 + 1 < lo || col2 + 1 > hi) {
+                        sfpi::dst_reg[tb + 1u] = -1e10f;
+                    }
+                    v_endif;
+                    v_if (col2 + 16 < lo || col2 + 16 > hi) {
+                        sfpi::dst_reg[tb + 8u] = -1e10f;
+                    }
+                    v_endif;
+                    v_if (col2 + 17 < lo || col2 + 17 > hi) {
+                        sfpi::dst_reg[tb + 9u] = -1e10f;
+                    }
+                    v_endif;
+                } else if constexpr (PAIR_MODE == 1u) {
+                    sfpi::dst_reg[tb + 8u] = -1e10f;
+                    sfpi::dst_reg[tb + 9u] = -1e10f;
                     const int32_t keep_c = static_cast<int32_t>(mask_val & 0xFEu);
                     v_if (col2 == keep_c) {
                     } v_else {
@@ -244,6 +263,8 @@ static __attribute__((noinline)) void gdw_weigh_block_8x32(uint32_t n_blk, uint3
                         sfpi::dst_reg[tb + 1u] = -1e10f;
                     }
                 } else {
+                    sfpi::dst_reg[tb + 8u] = -1e10f;
+                    sfpi::dst_reg[tb + 9u] = -1e10f;
                     v_if (col2 >= 8) {
                         sfpi::dst_reg[tb + 0u] = -1e10f;
                         sfpi::dst_reg[tb + 1u] = -1e10f;
@@ -818,9 +839,11 @@ static __attribute__((noinline)) void flash_batch_8x32(
         const uint32_t mval = (mask_mode == 1u)
             ? rem_past
             : ((mask_mode == 2u)
-                ? ((PAIR_MODE != 0u)
-                    ? ((KV_MODE == 3u) ? (r & 1u) : r)
-                    : row_masks[r])
+                ? ((PAIR_MODE == 2u)
+                    ? ((KV_MODE == 3u) ? (r - r_lo) : ((r_lo << 8) | r))
+                    : ((PAIR_MODE == 1u)
+                        ? ((KV_MODE == 3u) ? (r & 1u) : r)
+                        : row_masks[r]))
                 : 0u);
 
         reconfig_full_operand(cb_k, cb_q);
@@ -1083,7 +1106,7 @@ void kernel_main() {
     asm volatile("fence" ::: "memory");
     const uint32_t m_tokens = sp[1];
     const uint32_t is_multi_seq = (PAIR_MODE != 0u) ? 1u : sp[2];
-    const uint32_t n_units = (PAIR_MODE != 0u) ? (m_tokens >> 1) : m_tokens;
+    const uint32_t n_units = (PAIR_MODE == 2u) ? sp[2] : ((PAIR_MODE == 1u) ? (m_tokens >> 1) : m_tokens);
     const uint32_t my_any_work = sp[4];
     const uint32_t my_blks = sp[5];
     const uint32_t my_rem = sp[6];
@@ -1093,9 +1116,29 @@ void kernel_main() {
     const uint32_t my_sub = sp7 & 0xFFFFu;
     uint32_t row_masks[8];
     uint32_t row_n_act[8];
+    uint32_t unit_off[8];
+    uint32_t unit_k[8];
+    uint32_t row_unit[32];
     if constexpr (PAIR_MODE == 0u) {
         for (uint32_t r = 0u; r < m_tokens; ++r) {
             row_masks[r] = sp[8u + r];
+        }
+    } else if constexpr (PAIR_MODE == 2u) {
+        for (uint32_t u = 0u; u < n_units; ++u) {
+            uint32_t pk = sp[8u + u];
+            unit_off[u] = (pk >> 8) & 0xFFu;
+            unit_k[u] = pk & 0xFFu;
+            for (uint32_t st = 0u; st < unit_k[u]; ++st) {
+                uint32_t rr = unit_off[u] + st;
+                if (rr < 32u) {
+                    row_unit[rr] = u;
+                }
+            }
+        }
+    } else {
+        for (uint32_t u = 0u; u < n_units; ++u) {
+            unit_off[u] = u << 1;
+            unit_k[u] = 2u;
         }
     }
     if (is_multi_seq != 0u) {
@@ -1148,7 +1191,7 @@ void kernel_main() {
         }
     }
 
-    const uint32_t n_prep_chunks = (PAIR_MODE != 0u && m_tokens > 8u) ? 2u : 1u;
+    const uint32_t n_prep_chunks = (PAIR_MODE != 0u) ? ((m_tokens + 7u) >> 3) : 1u;
     if (s < 8u) {
         for (uint32_t ck = 0u; ck < n_prep_chunks; ++ck) {
             if constexpr (KV_MODE == 0u) {
@@ -1212,8 +1255,8 @@ void kernel_main() {
             }
         }
         if (is_multi_seq != 0u) {
-            const uint32_t r_lo = (PAIR_MODE != 0u) ? (my_r << 1) : my_r;
-            const uint32_t r_hi = r_lo + ((PAIR_MODE != 0u) ? 2u : 1u);
+            const uint32_t r_lo = (PAIR_MODE == 2u) ? unit_off[my_r] : ((PAIR_MODE == 1u) ? (my_r << 1) : my_r);
+            const uint32_t r_hi = r_lo + ((PAIR_MODE == 2u) ? unit_k[my_r] : ((PAIR_MODE == 1u) ? 2u : 1u));
             uint32_t first_blk = 1u;
             if (my_sub == 0u) {
                 if (my_rem != 0u) {
@@ -1257,7 +1300,7 @@ void kernel_main() {
         const uint32_t red_stride = (max_n_act <= 1u) ? 1u : ((max_n_act <= 2u) ? 2u : ((max_n_act <= 4u) ? 4u : 8u));
         cb_wait_front(cb_gate, m_tokens);
         for (uint32_t r = 0u; r < m_tokens; ++r) {
-            const uint32_t n_act = (is_multi_seq == 0u) ? single_n_act : row_n_act[(PAIR_MODE != 0u) ? (r >> 1) : r];
+            const uint32_t n_act = (is_multi_seq == 0u) ? single_n_act : row_n_act[(PAIR_MODE == 2u) ? row_unit[r] : ((PAIR_MODE == 1u) ? (r >> 1) : r)];
             if (n_act == 1u) {
                 cb_wait_front(cb_red_o, red_stride);
                 cb_wait_front(cb_red_w, 1u);

@@ -9,7 +9,7 @@
 
 void kernel_main() {
     constexpr uint32_t tall = get_compile_time_arg_val(0);
-    static_assert(tall == 8u || tall == 16u);
+    static_assert(tall == 8u || tall == 16u || tall == 32u);
     (void)tall;
 
     uint32_t kt = get_arg_val<uint32_t>(0);

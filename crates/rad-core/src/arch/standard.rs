@@ -82,6 +82,7 @@ pub(super) struct StdKvLayer {
 impl Drop for StdKvLayer {
     fn drop(&mut self) {
         StandardLlm::unregister_kv_ring(self.k.ptr);
+        StandardLlm::unregister_tt_muse(self.k.ptr);
     }
 }
 
@@ -105,6 +106,9 @@ unsafe impl Send for GpuInPlaceSnap {}
 
 pub static AUTO_SKIP_LAST_TAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static GPU_IN_PLACE_SNAP: std::sync::Mutex<Option<GpuInPlaceSnap>> = std::sync::Mutex::new(None);
+static TT_MUSE_ENGINES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<rad_tenstorrent::muse_engine::TtMuseEngine>>>,
+> = std::sync::OnceLock::new();
 
 pub struct StandardLlm {
     pub cfg: LlmConfig,
@@ -373,8 +377,305 @@ impl StandardLlm {
             && cfg.n_embd == 2048
             && cfg.n_layer == 40
             && cfg.hc_mult == 4
-            && cfg.n_expert == 256
+            && cfg.n_expert > 0
+            && cfg.n_expert <= 256
+            && (cfg.n_expert % 32) == 0
             && rad_tenstorrent::qwen4_engine::TtQwen4Engine::available()
+    }
+
+    fn should_use_tt_muse(cfg: &LlmConfig, load_lm_head: bool) -> bool {
+        if !load_lm_head {
+            return false;
+        }
+        let env_on = match std::env::var("RAD_TT_MUSE_NATIVE") {
+            Ok(v) => {
+                let s = v.trim().to_ascii_lowercase();
+                !(s == "0" || s == "false" || s == "no")
+            }
+            Err(_) => true,
+        };
+        env_on
+            && rad_tenstorrent::resident::tt_resident_active()
+            && cfg.arch == crate::arch::config::ArchKind::MuseGlimmer
+            && cfg.n_expert == 0
+            && cfg.n_head == 32
+            && cfg.n_head_kv == 2
+            && cfg.head_dim == 128
+            && (cfg.n_embd % 32) == 0
+            && (cfg.n_ff % 32) == 0
+            && rad_tenstorrent::muse_engine::TtMuseEngine::available()
+    }
+
+    fn register_tt_muse(
+        key_ptr: *mut core::ffi::c_void,
+        eng: std::sync::Arc<rad_tenstorrent::muse_engine::TtMuseEngine>,
+    ) {
+        if key_ptr.is_null() {
+            return;
+        }
+        let map = TT_MUSE_ENGINES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut g) = map.lock() {
+            g.insert(key_ptr as usize, eng);
+        }
+    }
+
+    fn unregister_tt_muse(key_ptr: *mut core::ffi::c_void) {
+        if key_ptr.is_null() {
+            return;
+        }
+        if let Some(map) = TT_MUSE_ENGINES.get() {
+            if let Ok(mut g) = map.lock() {
+                g.remove(&(key_ptr as usize));
+            }
+        }
+    }
+
+    pub fn tt_muse(&self) -> Option<std::sync::Arc<rad_tenstorrent::muse_engine::TtMuseEngine>> {
+        let key_ptr = self.kv.first()?.k.ptr;
+        if key_ptr.is_null() {
+            return None;
+        }
+        let map = TT_MUSE_ENGINES.get()?;
+        map.lock().ok()?.get(&(key_ptr as usize)).cloned()
+    }
+
+    pub fn tt_muse_verify_tree(
+        &self,
+        seq_id: usize,
+        tok_ids: &[i32],
+        parents: &[i32],
+        depths: &[i32],
+        anc_masks: &[u64],
+        pos0: usize,
+    ) -> Result<Option<Vec<i32>>> {
+        let Some(tt) = self.tt_muse() else {
+            return Ok(None);
+        };
+        let preds = tt
+            .verify_tree(seq_id, tok_ids, parents, depths, anc_masks, pos0)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(Some(preds))
+    }
+
+    pub fn tt_muse_commit_tree(&self, seq_id: usize, path: &[i32], pos0: usize) -> Result<bool> {
+        let Some(tt) = self.tt_muse() else {
+            return Ok(false);
+        };
+        tt.commit_tree(seq_id, path, pos0)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(true)
+    }
+
+    pub fn tt_muse_step_decode_batch(
+        &self,
+        seq_ids: &[i32],
+        tok_ids: &[i32],
+        poss: &[i32],
+    ) -> Result<Option<Vec<i32>>> {
+        let Some(tt) = self.tt_muse() else {
+            return Ok(None);
+        };
+        let next = tt
+            .step_decode_batch(seq_ids, tok_ids, poss)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(Some(next))
+    }
+
+    pub fn tt_muse_dstreamer_draft(
+        &self,
+        seq_id: usize,
+        anchor_tok: i32,
+        pos0: usize,
+        k_len: usize,
+    ) -> Result<Option<Vec<i32>>> {
+        let Some(tt) = self.tt_muse() else {
+            return Ok(None);
+        };
+        if !tt.has_dstreamer() {
+            return Ok(None);
+        }
+        let toks = tt
+            .dstreamer_draft(seq_id, anchor_tok, pos0, k_len)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(Some(toks))
+    }
+
+    fn tt_muse_upload_dense(
+        tt: &rad_tenstorrent::muse_engine::TtMuseEngine,
+        src: &WeightSource,
+        layer_idx: i32,
+        slot: rad_tenstorrent::muse_engine::MuseDenseSlot,
+        name: &str,
+        fmt_bfp8: bool,
+    ) -> Result<()> {
+        let (bf16, n_out, n_in) = Self::tt_load_bf16_matrix(src, name)?;
+        tt.upload_dense_bf16(layer_idx, slot, &bf16, n_out, n_in, fmt_bfp8, false)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    fn tt_muse_upload_vec(
+        tt: &rad_tenstorrent::muse_engine::TtMuseEngine,
+        src: &WeightSource,
+        layer_idx: i32,
+        slot: rad_tenstorrent::muse_engine::MuseVecSlot,
+        name: &str,
+        add_val: f32,
+    ) -> Result<()> {
+        let mut vals = src.load_f32(name)?;
+        if add_val != 0.0 {
+            for v in &mut vals {
+                *v += add_val;
+            }
+        }
+        tt.upload_vec(layer_idx, slot, &vals)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    fn upload_muse_to_tt(
+        src: &WeightSource,
+        cfg: &LlmConfig,
+        tt: &rad_tenstorrent::muse_engine::TtMuseEngine,
+    ) -> Result<()> {
+        use rad_tenstorrent::muse_engine::{MuseDenseSlot, MuseVecSlot};
+        let is_gguf = src.is_gguf();
+        let lp = &cfg.layer_prefix;
+        let wp = &cfg.weight_prefix;
+        let hf_norm_add = if is_gguf { 0.0f32 } else { 1.0f32 };
+        let emb_pref = format!("{wp}embed_tokens.weight");
+        let emb_name = src
+            .first_existing(&[
+                "token_embd.weight",
+                &emb_pref,
+                "model.embed_tokens.weight",
+                "embed_tokens.weight",
+                "tok_embeddings.weight",
+            ])
+            .ok_or_else(|| anyhow::anyhow!("missing token embedding weight"))?;
+        let (emb_bf16, emb_vocab, emb_dim) = Self::tt_load_bf16_matrix(src, emb_name)?;
+        tt.upload_tok_embd(&emb_bf16, emb_vocab, emb_dim)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let wp_norm = format!("{wp}norm.weight");
+        if let Some(out_norm_name) = src.first_existing(&[
+            "output_norm.weight",
+            &wp_norm,
+            "model.norm.weight",
+            "norm.weight",
+        ]) {
+            let out_norm_add = if is_gguf { cfg.norm_weight_offset } else { hf_norm_add };
+            Self::tt_muse_upload_vec(tt, src, 0, MuseVecSlot::OutNorm, out_norm_name, out_norm_add)?;
+        } else {
+            let ones = vec![1.0f32; cfg.n_embd];
+            tt.upload_vec(0, MuseVecSlot::OutNorm, &ones)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+
+        let lm_bfp8 = std::env::var("RAD_TT_LMHEAD_BFP8").map(|v| v == "1").unwrap_or(false);
+        let dense_bfp8 = std::env::var("RAD_TT_DENSE_BFP8").map(|v| v == "1").unwrap_or(false);
+        let ds_shortlist_en = std::env::var("RAD_TT_DS_SHORTLIST").map(|v| v != "0").unwrap_or(true);
+        let ds_lm_bfp8 = std::env::var("RAD_TT_DS_LMHEAD_BFP8").map(|v| v == "1").unwrap_or(false);
+        let upload_shortlist = |mat_bf16: &[u16], v_out: usize, v_in: usize| -> Result<()> {
+            if !ds_shortlist_en || v_out < 65_536 {
+                return Ok(());
+            }
+            let lim = 32_768usize.min(v_out);
+            let ids: Vec<i32> = (0..lim).map(|tid| tid as i32).collect();
+            let mut sub_bf16 = Vec::with_capacity(lim * v_in);
+            for &tid in &ids {
+                let row = tid as usize;
+                sub_bf16.extend_from_slice(&mat_bf16[row * v_in..(row + 1) * v_in]);
+            }
+            tt.upload_ds_lm_head(&sub_bf16, &ids, lim, v_in, ds_lm_bfp8)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(())
+        };
+
+        if let Some(hn) = src.first_existing(&["output.weight", "lm_head.weight", "language_model.lm_head.weight"]) {
+            drop(emb_bf16);
+            let (lm_bf16, lm_out, lm_in) = Self::tt_load_bf16_matrix(src, hn)?;
+            tt.upload_dense_bf16(0, MuseDenseSlot::LmHead, &lm_bf16, lm_out, lm_in, lm_bfp8, false)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            upload_shortlist(&lm_bf16, lm_out, lm_in)?;
+        } else {
+            tt.upload_dense_bf16(0, MuseDenseSlot::LmHead, &emb_bf16, emb_vocab, emb_dim, lm_bfp8, false)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            upload_shortlist(&emb_bf16, emb_vocab, emb_dim)?;
+            drop(emb_bf16);
+        }
+
+        let qk_scale = if cfg.qk_scale_factor > 1.001 { cfg.qk_scale_factor } else { 3.87f32 };
+        for i in 0..cfg.n_layer {
+            let li = i as i32;
+            if is_gguf {
+                let p = format!("blk.{i}");
+                let g_add = cfg.norm_weight_offset;
+                Self::tt_muse_upload_vec(tt, src, li, MuseVecSlot::AttnNorm, &format!("{p}.attn_norm.weight"), g_add)?;
+                if src.has_tensor(&format!("{p}.post_attention_norm.weight")) {
+                    Self::tt_muse_upload_vec(tt, src, li, MuseVecSlot::PostAttnNorm, &format!("{p}.post_attention_norm.weight"), g_add)?;
+                }
+                Self::tt_muse_upload_vec(tt, src, li, MuseVecSlot::FfnNorm, &format!("{p}.ffn_norm.weight"), g_add)?;
+                if src.has_tensor(&format!("{p}.post_ffw_norm.weight")) {
+                    Self::tt_muse_upload_vec(tt, src, li, MuseVecSlot::PostFfnNorm, &format!("{p}.post_ffw_norm.weight"), g_add)?;
+                }
+                if src.has_tensor(&format!("{p}.attn_q_norm.weight")) {
+                    Self::tt_muse_upload_vec(tt, src, li, MuseVecSlot::QNorm, &format!("{p}.attn_q_norm.weight"), 0.0)?;
+                } else {
+                    tt.upload_vec(li, MuseVecSlot::QNorm, &vec![qk_scale; cfg.head_dim])
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
+                if src.has_tensor(&format!("{p}.attn_k_norm.weight")) {
+                    Self::tt_muse_upload_vec(tt, src, li, MuseVecSlot::KNorm, &format!("{p}.attn_k_norm.weight"), 0.0)?;
+                } else {
+                    tt.upload_vec(li, MuseVecSlot::KNorm, &vec![1.0f32; cfg.head_dim])
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::AttnQ, &format!("{p}.attn_q.weight"), dense_bfp8)?;
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::AttnGate, &format!("{p}.attn_gate.weight"), dense_bfp8)?;
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::AttnK, &format!("{p}.attn_k.weight"), dense_bfp8)?;
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::AttnV, &format!("{p}.attn_v.weight"), dense_bfp8)?;
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::AttnO, &format!("{p}.attn_output.weight"), dense_bfp8)?;
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::FfnGate, &format!("{p}.ffn_gate.weight"), dense_bfp8)?;
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::FfnUp, &format!("{p}.ffn_up.weight"), dense_bfp8)?;
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::FfnDown, &format!("{p}.ffn_down.weight"), dense_bfp8)?;
+            } else {
+                let p = format!("{lp}{i}");
+                Self::tt_muse_upload_vec(tt, src, li, MuseVecSlot::AttnNorm, &format!("{p}.input_layernorm.weight"), hf_norm_add)?;
+                if src.has_tensor(&format!("{p}.post_attention_layernorm.weight")) {
+                    Self::tt_muse_upload_vec(tt, src, li, MuseVecSlot::PostAttnNorm, &format!("{p}.post_attention_layernorm.weight"), hf_norm_add)?;
+                }
+                if src.has_tensor(&format!("{p}.pre_feedforward_layernorm.weight")) {
+                    Self::tt_muse_upload_vec(tt, src, li, MuseVecSlot::FfnNorm, &format!("{p}.pre_feedforward_layernorm.weight"), hf_norm_add)?;
+                } else {
+                    Self::tt_muse_upload_vec(tt, src, li, MuseVecSlot::FfnNorm, &format!("{p}.post_attention_layernorm.weight"), hf_norm_add)?;
+                }
+                if src.has_tensor(&format!("{p}.post_feedforward_layernorm.weight")) {
+                    Self::tt_muse_upload_vec(tt, src, li, MuseVecSlot::PostFfnNorm, &format!("{p}.post_feedforward_layernorm.weight"), hf_norm_add)?;
+                } else if src.has_tensor(&format!("{p}.post_ffn_norm.weight")) {
+                    Self::tt_muse_upload_vec(tt, src, li, MuseVecSlot::PostFfnNorm, &format!("{p}.post_ffn_norm.weight"), hf_norm_add)?;
+                }
+                if src.has_tensor(&format!("{p}.self_attn.q_norm.weight")) {
+                    Self::tt_muse_upload_vec(tt, src, li, MuseVecSlot::QNorm, &format!("{p}.self_attn.q_norm.weight"), 0.0)?;
+                } else {
+                    tt.upload_vec(li, MuseVecSlot::QNorm, &vec![qk_scale; cfg.head_dim])
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
+                if src.has_tensor(&format!("{p}.self_attn.k_norm.weight")) {
+                    Self::tt_muse_upload_vec(tt, src, li, MuseVecSlot::KNorm, &format!("{p}.self_attn.k_norm.weight"), 0.0)?;
+                } else {
+                    tt.upload_vec(li, MuseVecSlot::KNorm, &vec![1.0f32; cfg.head_dim])
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::AttnQ, &format!("{p}.self_attn.q_proj.weight"), dense_bfp8)?;
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::AttnGate, &format!("{p}.self_attn.gate_proj.weight"), dense_bfp8)?;
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::AttnK, &format!("{p}.self_attn.k_proj.weight"), dense_bfp8)?;
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::AttnV, &format!("{p}.self_attn.v_proj.weight"), dense_bfp8)?;
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::AttnO, &format!("{p}.self_attn.o_proj.weight"), dense_bfp8)?;
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::FfnGate, &format!("{p}.mlp.gate_proj.weight"), dense_bfp8)?;
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::FfnUp, &format!("{p}.mlp.up_proj.weight"), dense_bfp8)?;
+                Self::tt_muse_upload_dense(tt, src, li, MuseDenseSlot::FfnDown, &format!("{p}.mlp.down_proj.weight"), dense_bfp8)?;
+            }
+        }
+        Ok(())
     }
 
     fn tt_f32_to_bf16(v: f32) -> u16 {
@@ -399,26 +700,31 @@ impl StandardLlm {
             let (blk_elems, blk_bytes) = rad_gguf::ggml_type_block(t.ggml_type);
             let row_bytes = (n_in / blk_elems as usize) * blk_bytes as usize;
             let mut out = vec![0u16; n_out * n_in];
-            let chunk_rows = 4096usize.min(n_out.max(1));
-            let mut r0 = 0usize;
-            let mut row_f32 = vec![0.0f32; n_in];
-            while r0 < n_out {
-                let r1 = (r0 + chunk_rows).min(n_out);
-                for r in r0..r1 {
-                    let vals = crate::weights::dequant::dequant_gguf_to_f32(
-                        t.ggml_type,
-                        &bytes[r * row_bytes..(r + 1) * row_bytes],
-                        n_in,
-                    );
-                    let len = vals.len().min(n_in);
-                    row_f32[..len].copy_from_slice(&vals[..len]);
-                    let dst = &mut out[r * n_in..(r + 1) * n_in];
-                    for (d, &v) in dst.iter_mut().zip(row_f32.iter()) {
-                        *d = Self::tt_f32_to_bf16(v);
-                    }
+            let ggml_type = t.ggml_type;
+            let n_thr = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8)
+                .clamp(1, 16)
+                .min(n_out.max(1));
+            let rows_per = (n_out + n_thr - 1) / n_thr;
+            std::thread::scope(|sc| {
+                for (ti, chunk) in out.chunks_mut(rows_per * n_in).enumerate() {
+                    let r_start = ti * rows_per;
+                    sc.spawn(move || {
+                        for (lr, dst) in chunk.chunks_exact_mut(n_in).enumerate() {
+                            let r = r_start + lr;
+                            let vals = crate::weights::dequant::dequant_gguf_to_f32(
+                                ggml_type,
+                                &bytes[r * row_bytes..(r + 1) * row_bytes],
+                                n_in,
+                            );
+                            for (d, &v) in dst.iter_mut().zip(vals.iter()) {
+                                *d = Self::tt_f32_to_bf16(v);
+                            }
+                        }
+                    });
                 }
-                r0 = r1;
-            }
+            });
             return Ok((out, n_out, n_in));
         }
         let sh = src.tensor_shape(name)?;
@@ -525,7 +831,7 @@ impl StandardLlm {
             }
         }
         let ds_shortlist_en = std::env::var("RAD_TT_DS_SHORTLIST").map(|v| v != "0").unwrap_or(true);
-        let ds_lm_bfp8 = std::env::var("RAD_TT_DS_LMHEAD_BFP8").map(|v| v != "0").unwrap_or(true);
+        let ds_lm_bfp8 = std::env::var("RAD_TT_DS_LMHEAD_BFP8").map(|v| v == "1").unwrap_or(false);
         let upload_shortlist = |mat_bf16: &[u16], v_out: usize, v_in: usize| -> Result<()> {
             if !ds_shortlist_en || v_out < 65_536 {
                 return Ok(());
@@ -907,6 +1213,201 @@ impl StandardLlm {
         let mut cfg = LlmConfig::detect(&src)?;
         if let Some(lim) = layer_limit {
             cfg.n_layer = cfg.n_layer.min(lim);
+        }
+        if Self::should_use_tt_muse(&cfg, load_lm_head) {
+            let mut kv_tq_bits = Self::detect_kv_tq_bits(cfg.head_dim, load_lm_head);
+            if kv_tq_bits == 0 && max_ctx > 32768 {
+                kv_tq_bits = 4;
+            }
+            let swa_flags: Vec<u8> = (0..cfg.n_layer)
+                .map(|li| {
+                    let v = cfg.layer_is_swa.get(li).copied().unwrap_or((li % 4) != 3);
+                    if v { 1u8 } else { 0u8 }
+                })
+                .collect();
+            let ilv_bit: u8 = if cfg.rope_neox { 0u8 } else { 2u8 };
+            let no_rope_flags: Vec<u8> = (0..cfg.n_layer)
+                .map(|li| {
+                    let v = cfg.layer_no_rope.get(li).copied().unwrap_or((li % 4) == 3);
+                    (if v { 1u8 } else { 0u8 }) | ilv_bit
+                })
+                .collect();
+            let swa_win = if cfg.swa_window > 0 { cfg.swa_window } else { 2048 };
+            let qk_scale = if cfg.qk_scale_factor > 1.001 { cfg.qk_scale_factor } else { 3.87f32 };
+            let out_mult = if (cfg.logit_scale - 1.0).abs() > 1e-6 {
+                cfg.logit_scale
+            } else {
+                0.19611613513818404f32
+            };
+            let softcap = if cfg.final_logit_softcap > 0.0 { cfg.final_logit_softcap } else { 20.0f32 };
+            if let Some(tt_raw) = rad_tenstorrent::muse_engine::TtMuseEngine::try_create(
+                0,
+                cfg.n_layer as i32,
+                cfg.n_embd as i32,
+                cfg.n_ff as i32,
+                cfg.n_head as i32,
+                cfg.n_head_kv as i32,
+                cfg.head_dim as i32,
+                cfg.vocab_size as i32,
+                max_ctx as i32,
+                swa_win as i32,
+                cfg.rope_theta,
+                cfg.rms_eps,
+                cfg.post_norm_eps,
+                qk_scale,
+                out_mult,
+                softcap,
+                &swa_flags,
+                &no_rope_flags,
+            ) {
+                let _ = tt_raw.set_kv_tq_bits(kv_tq_bits);
+                struct TtMuseSuppressGuard;
+                impl Drop for TtMuseSuppressGuard {
+                    fn drop(&mut self) {
+                        rad_tenstorrent::resident::set_tt_suppress_legacy_upload(false);
+                    }
+                }
+                rad_tenstorrent::resident::set_tt_suppress_legacy_upload(true);
+                let _sup_guard = TtMuseSuppressGuard;
+                Self::upload_muse_to_tt(&src, &cfg, &tt_raw)?;
+                let tt_arc = std::sync::Arc::new(tt_raw);
+                let dummy_lin = |n_out: usize, n_in: usize| -> Result<GpuLinear> {
+                    Ok(GpuLinear {
+                        w: dev_alloc(16)?,
+                        bias: None,
+                        fmt: LinearFormat::F32,
+                        n_out,
+                        n_in,
+                        lora: Vec::new(),
+                    })
+                };
+                let mut layers = Vec::with_capacity(cfg.n_layer);
+                let mut kv = Vec::with_capacity(cfg.n_layer);
+                let mut conv_states = Vec::with_capacity(cfg.n_layer);
+                let mut gdn_ssm_states = Vec::with_capacity(cfg.n_layer);
+                for _ in 0..cfg.n_layer {
+                    layers.push(StdLayer {
+                        attn_norm: dev_alloc(16)?,
+                        attn: StdAttn::Gqa(GqaAttn {
+                            wq: dummy_lin(cfg.n_head * cfg.head_dim, cfg.n_embd)?,
+                            wk: dummy_lin(cfg.n_head_kv * cfg.head_dim, cfg.n_embd)?,
+                            wv: dummy_lin(cfg.n_head_kv * cfg.head_dim, cfg.n_embd)?,
+                            wo: dummy_lin(cfg.n_embd, cfg.n_head * cfg.head_dim)?,
+                            attn_gate: Some(dummy_lin(cfg.n_head * cfg.head_dim, cfg.n_embd)?),
+                            q_has_gate: false,
+                            rot_in: false,
+                            rot_o: false,
+                        }),
+                        q_norm: None,
+                        k_norm: None,
+                        post_attn_norm: None,
+                        ffn_norm: dev_alloc(16)?,
+                        post_ffn_norm: None,
+                        ffn: StdFfn::Dense(DenseMlp {
+                            w_gate: dummy_lin(cfg.n_ff, cfg.n_embd)?,
+                            w_up: dummy_lin(cfg.n_ff, cfg.n_embd)?,
+                            w_down: dummy_lin(cfg.n_embd, cfg.n_ff)?,
+                            rot_in: false,
+                            rot_down: false,
+                        }),
+                    });
+                    kv.push(StdKvLayer { k: dev_alloc(16)?, v: dev_alloc(16)? });
+                    conv_states.push(None);
+                    gdn_ssm_states.push(None);
+                }
+                if let Some(first_kv) = kv.first() {
+                    Self::register_tt_muse(first_kv.k.ptr, tt_arc);
+                }
+                let mut stream: HipStream = std::ptr::null_mut();
+                unsafe {
+                    let rc = rad_hip::hipStreamCreate(&mut stream);
+                    if rc != rad_hip::HIP_SUCCESS {
+                        anyhow::bail!("hipStreamCreate failed rc={rc}");
+                    }
+                }
+                eprintln!("rad-tt-muse: native on-device Blackhole Muse-Glimmer-1.5-30B engine READY");
+                return Ok(Self {
+                    cfg,
+                    max_ctx,
+                    pos: 0,
+                    kv_tq_bits,
+                    layer_offset: 0,
+                    has_lm_head: true,
+                    ar_host_buf: Vec::new(),
+                    tok_embd: dev_alloc(16)?,
+                    tok_embd_fmt: 0,
+                    embed_norm_ones: None,
+                    out_norm: dev_alloc(16)?,
+                    lm_head: None,
+                    hadamard: None,
+                    hc: None,
+                    ple: None,
+                    qsa: None,
+                    dsv41_mhc: None,
+                    dsv41_engram: None,
+                    host_embd: None,
+                    inv_embd: false,
+                    rot_lm_head: false,
+                    layers,
+                    kv,
+                    conv_states,
+                    gdn_ssm_states,
+                    cur: dev_alloc(16)?,
+                    norm_buf: dev_alloc(16)?,
+                    rot_buf: dev_alloc(16)?,
+                    q_buf: dev_alloc(16)?,
+                    q_full_buf: dev_alloc(16)?,
+                    k_buf: dev_alloc(16)?,
+                    v_buf: dev_alloc(16)?,
+                    bcx_buf: dev_alloc(16)?,
+                    gdn_qkv_conv_buf: dev_alloc(16)?,
+                    gdn_z_buf: dev_alloc(16)?,
+                    gdn_alpha_buf: dev_alloc(16)?,
+                    gdn_beta_buf: dev_alloc(16)?,
+                    head_gate_buf: dev_alloc(16)?,
+                    attn_out: dev_alloc(16)?,
+                    proj_out: dev_alloc(16)?,
+                    moe_accum: dev_alloc(16)?,
+                    router_logits: dev_alloc(16)?,
+                    gate_buf: dev_alloc(16)?,
+                    up_buf: dev_alloc(16)?,
+                    act_buf: dev_alloc(16)?,
+                    xq_buf: dev_alloc(16)?,
+                    logits_buf: dev_alloc(16)?,
+                    logits_screened: false,
+                    decode_graph_screened: false,
+                    last_head_idx: 0,
+                    d_anchor_h: dev_alloc(16)?,
+                    anchor_tap_layers: Vec::new(),
+                    d_anchor_taps: None,
+                    d_toks: dev_alloc(16)?,
+                    d_pos: dev_alloc(16)?,
+                    d_kv_pos: dev_alloc(16)?,
+                    d_mask: dev_alloc(16)?,
+                    d_arg: dev_alloc(16)?,
+                    max_batch: 2048,
+                    stream,
+                    decode_graph: None,
+                    graph_state: 3,
+                    graph_capturing: false,
+                    #[cfg(target_os = "macos")]
+                    ane_prewarmed: false,
+                    multi: None,
+                    tree_state: None,
+                    stacked_moe_scratch: None,
+                    looped: None,
+                    prefill_cap: None,
+                    tp_world: 1,
+                    tp_ar: std::sync::Mutex::new(None),
+                    pending_embed_patches: Vec::new(),
+                    skip_last_layer_tail: 0,
+                    seq0_clean: true,
+                    tt_qwen4: None,
+                    ple_prev_toks: Vec::new(),
+                    tt_last_tree_tokens: Vec::new(),
+                    tt_last_pos0: 0,
+                });
+            }
         }
         if Self::should_use_tt_qwen4(&cfg, load_lm_head) {
             let n_k_heads = cfg.ssm_n_group.max(1);
@@ -2080,6 +2581,12 @@ impl StandardLlm {
     }
 
     pub fn reset(&mut self) {
+        if let Some(tt) = self.tt_muse() {
+            let _ = tt.reset_seq(0);
+            self.pos = 0;
+            self.seq0_clean = true;
+            return;
+        }
         if let Some(ref tt) = self.tt_qwen4 {
             let _ = tt.reset_seq(0);
             self.tt_reset_ple_prev(0);
@@ -2122,7 +2629,7 @@ impl StandardLlm {
     }
 
     pub fn gpu_in_place_supported(&self) -> bool {
-        self.tt_qwen4.is_none() && self.looped.is_none() && self.tp_world <= 1
+        self.tt_qwen4.is_none() && self.tt_muse().is_none() && self.looped.is_none() && self.tp_world <= 1
     }
 
     pub fn clear_gpu_in_place_snap(&mut self) {
@@ -2233,8 +2740,8 @@ impl StandardLlm {
     }
 
     pub fn restore_gpu_in_place_snap(&mut self, exact: bool) -> Result<(usize, i32)> {
-        if self.tt_qwen4.is_some() {
-            anyhow::bail!("gpu in-place snapshot unsupported on tt_qwen4");
+        if self.tt_qwen4.is_some() || self.tt_muse().is_some() {
+            anyhow::bail!("gpu in-place snapshot unsupported on native tt engine");
         }
         self.flush_pending_multi_gdn_commit();
         self.seq0_clean = false;
@@ -2468,6 +2975,18 @@ impl StandardLlm {
             for v in &mut self.ple_prev_toks[seq] {
                 *v = eos;
             }
+        }
+    }
+
+    pub(super) fn tt_ple_dim(&self) -> usize {
+        self.ple.as_ref().map(|p| p.ple_dim()).unwrap_or(0)
+    }
+
+    pub(super) fn tt_gather_ple_seq_into(&self, seq: usize, tokens: &[i32], out: &mut [u16]) {
+        if let Some(ref ple) = self.ple {
+            let empty: [i32; 0] = [];
+            let prev = self.ple_prev_toks.get(seq).map(|v| v.as_slice()).unwrap_or(&empty);
+            ple.gather_host_bf16_into(tokens, prev, out);
         }
     }
 
@@ -4627,6 +5146,12 @@ impl StandardLlm {
     }
     pub fn prefill(&mut self, tokens: &[i32]) -> Result<i32> {
         if tokens.is_empty() { anyhow::bail!("empty prompt"); }
+        if let Some(tt) = self.tt_muse() {
+            let _ = tt.reset_seq(0);
+            let tok = tt.prefill(0, tokens, 0).map_err(|e| anyhow::anyhow!("{e}"))?;
+            self.pos = tokens.len();
+            return Ok(tok);
+        }
         if let Some(tt) = self.tt_qwen4.clone() {
             let _ = tt.reset_seq(0);
             self.tt_reset_ple_prev(0);
@@ -4717,6 +5242,9 @@ impl StandardLlm {
 
     pub fn prefill_with_embeds(&mut self, tokens: &[i32], img_spans: &[(usize, &[f32])]) -> Result<i32> {
         if tokens.is_empty() { anyhow::bail!("empty prompt"); }
+        if img_spans.is_empty() && (self.tt_muse().is_some() || self.tt_qwen4.is_some()) {
+            return self.prefill(tokens);
+        }
         self.reset();
         let mut off = 0usize;
         let mut last_chunk_len = 1usize;
@@ -4740,6 +5268,9 @@ impl StandardLlm {
         mut dr: Option<&mut crate::ubtree::UBTreeDrafter>,
     ) -> Result<i32> {
         if tokens.is_empty() { anyhow::bail!("empty prompt"); }
+        if img_spans.is_empty() && dr.is_none() && (self.tt_muse().is_some() || self.tt_qwen4.is_some()) {
+            return self.prefill_seq(seq, tokens);
+        }
         if seq != 0 {
             self.swap_slot_with_zero(seq);
         }
@@ -4819,6 +5350,12 @@ impl StandardLlm {
         res
     }
     pub fn step(&mut self, tok: i32) -> Result<i32> {
+        if let Some(tt) = self.tt_muse() {
+            let pos = self.pos;
+            let next = tt.step_decode(0, tok, pos).map_err(|e| anyhow::anyhow!("{e}"))?;
+            self.pos = pos + 1;
+            return Ok(next);
+        }
         if let Some(tt) = self.tt_qwen4.clone() {
             let pos = self.pos;
             let ple_emb = self.tt_gather_ple_seq(0, &[tok]);
@@ -4864,8 +5401,8 @@ impl StandardLlm {
         Ok((h, tok))
     }
     pub fn copy_logits(&mut self) -> Result<Vec<f32>> {
-        if self.tt_qwen4.is_some() {
-            anyhow::bail!("copy_logits unsupported on tt_qwen4");
+        if self.tt_qwen4.is_some() || self.tt_muse().is_some() {
+            anyhow::bail!("copy_logits unsupported on native tt engine");
         }
         self.materialize_logits_if_screened()?;
         let mut out = vec![0.0f32; self.cfg.vocab_size];

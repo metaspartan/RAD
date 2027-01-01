@@ -155,21 +155,63 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    if st.gpu_ids.len() > 1 || !peer_list.is_empty() {
+    let tt_devs = rad_tenstorrent::discover_devices();
+    let tt_multi = tt_devs.len() >= 2;
+    let tt_mesh_active = rad_tenstorrent::resident::mesh_is_tp2_active();
+    let tt_active_channels: usize = tt_devs.iter().map(|d| d.active_eth_channels()).max().unwrap_or(0);
+    let tt_retrains: u32 = tt_devs.iter().map(|d| d.eth_retrains()).sum();
+    let tt_fabric_up = tt_mesh_active || tt_active_channels > 0;
+    let tt_link_badge = if tt_multi {
+        if tt_fabric_up {
+            "800G QSFP-DD TT-Fabric"
+        } else if st.parallel_mode == "data-parallel" {
+            "DP=2"
+        } else {
+            "800G Unlinked"
+        }
+    } else if st.parallel_mode == "data-parallel" && st.gpu_ids.len() > 1 {
+        "DP=2"
+    } else {
+        "Local P2P / Multi-GPU"
+    };
+    if st.gpu_ids.len() > 1 || !peer_list.is_empty() || tt_multi {
         let mut nodes = Vec::new();
         for (i, g) in hw.gpus.iter().enumerate() {
+            let is_tt = g.vendor.eq_ignore_ascii_case("Tenstorrent");
+            let node_link_speed = if is_tt && tt_multi {
+                if tt_fabric_up {
+                    let ch = g.eth_active_channels.unwrap_or(tt_active_channels).max(2);
+                    format!("800G ({}x400G)", ch)
+                } else if st.parallel_mode == "data-parallel" {
+                    "DP=2".to_string()
+                } else {
+                    "800G Unlinked".to_string()
+                }
+            } else {
+                st.parallel_mode.to_string()
+            };
             nodes.push(json!({
                 "rank": i,
-                "role": if i == 0 { "master" } else { "local_gpu" },
+                "role": if i == 0 { "master" } else if is_tt { "tt_mesh_peer" } else { "local_gpu" },
                 "host": "local",
+                "card": g.card,
                 "gpu_name": g.name,
+                "vendor": g.vendor,
                 "vram_used_bytes": g.vram_used_bytes,
                 "vram_total_bytes": g.vram_total_bytes,
+                "l1_used_bytes": g.l1_used_bytes,
+                "l1_total_bytes": g.l1_total_bytes,
+                "worker_tensix_cores": g.worker_tensix_cores,
                 "gpu_util_pct": g.gpu_util_pct,
                 "temp_c": g.temp_c,
                 "power_w": g.power_w,
+                "sclk_mhz": g.sclk_mhz,
+                "eth_active_channels": g.eth_active_channels,
+                "eth_retrains": g.eth_retrains,
                 "status": "online",
-                "interconnect": st.parallel_mode,
+                "interconnect": if is_tt && tt_multi { tt_link_badge } else { st.parallel_mode },
+                "link_speed": node_link_speed,
+                "link_badge": if is_tt && tt_multi { tt_link_badge } else { st.parallel_mode },
             }));
         }
         for (pi, peer) in peer_list.iter().enumerate() {
@@ -187,14 +229,42 @@ fn build_snapshot_json(st: &AppState, do_tick: bool) -> serde_json::Value {
                 "interconnect": "RAD Cluster",
             }));
         }
+        let combined_vram_used: u64 = hw.gpus.iter().map(|g| g.vram_used_bytes).sum();
+        let combined_vram_total: u64 = hw.gpus.iter().map(|g| g.vram_total_bytes).sum();
+        let combined_l1_used: u64 = hw.gpus.iter().filter_map(|g| g.l1_used_bytes).sum();
+        let combined_l1_total: u64 = hw.gpus.iter().filter_map(|g| g.l1_total_bytes).sum();
+        let topology_str = if tt_multi {
+            if tt_fabric_up {
+                format!("1x2 Blackhole Mesh TP=2 ({} devices)", nodes.len())
+            } else if st.parallel_mode == "data-parallel" {
+                format!("2x Blackhole DP=2 ({} devices)", nodes.len())
+            } else {
+                format!("2x Blackhole ({} devices · 800G Unlinked)", nodes.len())
+            }
+        } else {
+            format!("{} ({} devices)", st.parallel_mode, nodes.len())
+        };
+        let interconnect_str = if !peer_list.is_empty() {
+            "RAD Cluster Network"
+        } else {
+            tt_link_badge
+        };
         if let Some(obj) = hw_val.as_object_mut() {
             obj.insert(
                 "cluster".to_string(),
                 json!({
                     "enabled": true,
                     "world_size": nodes.len(),
-                    "topology": format!("{} ({} devices)", st.parallel_mode, nodes.len()),
-                    "interconnect": if !peer_list.is_empty() { "RAD Cluster Network" } else { "Local P2P / Multi-GPU" },
+                    "topology": topology_str,
+                    "interconnect": interconnect_str,
+                    "link_badge": tt_link_badge,
+                    "active_channels": tt_active_channels,
+                    "retrains": tt_retrains,
+                    "fabric_active": tt_fabric_up,
+                    "combined_vram_used_bytes": combined_vram_used,
+                    "combined_vram_total_bytes": combined_vram_total,
+                    "combined_l1_used_bytes": combined_l1_used,
+                    "combined_l1_total_bytes": combined_l1_total,
                     "nodes": nodes,
                 }),
             );

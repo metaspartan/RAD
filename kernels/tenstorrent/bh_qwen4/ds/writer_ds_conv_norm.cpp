@@ -24,7 +24,12 @@ template <uint32_t TALL>
 FORCE_INLINE void expand_bf16_tall_to_32_prezero_dsc(uint32_t src, uint32_t dst_2048) {
     const uint32_t* s = reinterpret_cast<const uint32_t*>(src);
     uint32_t* d = reinterpret_cast<uint32_t*>(dst_2048);
-    if constexpr (TALL == 16u) {
+    if constexpr (TALL == 32u) {
+        for (uint32_t i = 0u; i < 512u; ++i) {
+            d[i] = s[i];
+        }
+        l1_fence_dsc_w(dst_2048 + 2044u);
+    } else if constexpr (TALL == 16u) {
         for (uint32_t i = 0u; i < 256u; ++i) {
             d[i] = s[i];
         }
@@ -65,53 +70,95 @@ FORCE_INLINE void copy_u32_dsc(uint32_t src, uint32_t dst, uint32_t n_words) {
 
 template <uint32_t TALL>
 FORCE_INLINE uint32_t tile_elem_off_dsc_w(uint32_t r, uint32_t c) {
-    constexpr uint32_t FACE_SHIFT = (TALL == 16u) ? 8u : 7u;
-    return ((c >> 4) << FACE_SHIFT) + (r << 4) + (c & 15u);
+    if constexpr (TALL == 32u) {
+        uint32_t face = ((r >> 4) << 1) | (c >> 4);
+        return (face << 8) + ((r & 15u) << 4) + (c & 15u);
+    } else {
+        constexpr uint32_t FACE_SHIFT = (TALL == 16u) ? 8u : 7u;
+        return ((c >> 4) << FACE_SHIFT) + (r << 4) + (c & 15u);
+    }
 }
 
 template <uint32_t TALL>
 FORCE_INLINE void zero_tile_row_dsc_w(uint32_t tile_base, uint32_t r) {
-    constexpr uint32_t FACE1_U32 = (TALL == 16u) ? 128u : 64u;
-    uint32_t* d0 = reinterpret_cast<uint32_t*>(tile_base) + (r << 3);
-    uint32_t* d1 = d0 + FACE1_U32;
-    for (uint32_t c = 0u; c < 8u; ++c) {
-        d0[c] = 0u;
-        d1[c] = 0u;
+    if constexpr (TALL == 32u) {
+        uint32_t rf = (r >> 4) << 1;
+        uint32_t rr = r & 15u;
+        uint32_t* d0 = reinterpret_cast<uint32_t*>(tile_base) + (rf << 7) + (rr << 3);
+        uint32_t* d1 = d0 + 128u;
+        for (uint32_t c = 0u; c < 8u; ++c) {
+            d0[c] = 0u;
+            d1[c] = 0u;
+        }
+    } else {
+        constexpr uint32_t FACE1_U32 = (TALL == 16u) ? 128u : 64u;
+        uint32_t* d0 = reinterpret_cast<uint32_t*>(tile_base) + (r << 3);
+        uint32_t* d1 = d0 + FACE1_U32;
+        for (uint32_t c = 0u; c < 8u; ++c) {
+            d0[c] = 0u;
+            d1[c] = 0u;
+        }
     }
 }
 
 template <uint32_t TALL>
 FORCE_INLINE void copy_tile_row_dsc_w(uint32_t src_base, uint32_t sr, uint32_t dst_base, uint32_t dr) {
-    constexpr uint32_t FACE1_U32 = (TALL == 16u) ? 128u : 64u;
-    const uint32_t* s0 = reinterpret_cast<const uint32_t*>(src_base) + (sr << 3);
-    const uint32_t* s1 = s0 + FACE1_U32;
-    uint32_t* d0 = reinterpret_cast<uint32_t*>(dst_base) + (dr << 3);
-    uint32_t* d1 = d0 + FACE1_U32;
-    for (uint32_t c = 0u; c < 8u; ++c) {
-        d0[c] = s0[c];
-        d1[c] = s1[c];
+    if constexpr (TALL == 32u) {
+        uint32_t sf = (sr >> 4) << 1;
+        uint32_t srr = sr & 15u;
+        uint32_t df = (dr >> 4) << 1;
+        uint32_t drr = dr & 15u;
+        const uint32_t* s0 = reinterpret_cast<const uint32_t*>(src_base) + (sf << 7) + (srr << 3);
+        const uint32_t* s1 = s0 + 128u;
+        uint32_t* d0 = reinterpret_cast<uint32_t*>(dst_base) + (df << 7) + (drr << 3);
+        uint32_t* d1 = d0 + 128u;
+        for (uint32_t c = 0u; c < 8u; ++c) {
+            d0[c] = s0[c];
+            d1[c] = s1[c];
+        }
+    } else {
+        constexpr uint32_t FACE1_U32 = (TALL == 16u) ? 128u : 64u;
+        const uint32_t* s0 = reinterpret_cast<const uint32_t*>(src_base) + (sr << 3);
+        const uint32_t* s1 = s0 + FACE1_U32;
+        uint32_t* d0 = reinterpret_cast<uint32_t*>(dst_base) + (dr << 3);
+        uint32_t* d1 = d0 + FACE1_U32;
+        for (uint32_t c = 0u; c < 8u; ++c) {
+            d0[c] = s0[c];
+            d1[c] = s1[c];
+        }
     }
 }
 
 template <uint32_t TALL>
 FORCE_INLINE void bcast_tile_row_dsc_w(uint32_t tile_base, uint32_t r, uint16_t val_lo, uint16_t val_hi) {
-    constexpr uint32_t FACE1_U32 = (TALL == 16u) ? 128u : 64u;
     uint32_t v0_32 = (static_cast<uint32_t>(val_lo) << 16) | val_lo;
     uint32_t v1_32 = (static_cast<uint32_t>(val_hi) << 16) | val_hi;
-    uint32_t* d0 = reinterpret_cast<uint32_t*>(tile_base) + (r << 3);
-    uint32_t* d1 = d0 + FACE1_U32;
-    for (uint32_t c = 0u; c < 8u; ++c) {
-        d0[c] = v0_32;
-        d1[c] = v1_32;
+    if constexpr (TALL == 32u) {
+        uint32_t rf = (r >> 4) << 1;
+        uint32_t rr = r & 15u;
+        uint32_t* d0 = reinterpret_cast<uint32_t*>(tile_base) + (rf << 7) + (rr << 3);
+        uint32_t* d1 = d0 + 128u;
+        for (uint32_t c = 0u; c < 8u; ++c) {
+            d0[c] = v0_32;
+            d1[c] = v1_32;
+        }
+    } else {
+        constexpr uint32_t FACE1_U32 = (TALL == 16u) ? 128u : 64u;
+        uint32_t* d0 = reinterpret_cast<uint32_t*>(tile_base) + (r << 3);
+        uint32_t* d1 = d0 + FACE1_U32;
+        for (uint32_t c = 0u; c < 8u; ++c) {
+            d0[c] = v0_32;
+            d1[c] = v1_32;
+        }
     }
 }
 
 template <uint32_t WRITE_X_OUT, uint32_t HAS_CONV_PRE, uint32_t CONV_PROJ_L1, uint32_t GROUP_SIZE, uint32_t TALL, uint32_t PAIR_MODE>
 static inline void run_writer_ds_conv_norm() {
-    static_assert(TALL == 8u || TALL == 16u);
+    static_assert(TALL == 8u || TALL == 16u || TALL == 32u);
     constexpr uint32_t OUT_W = (GROUP_SIZE == 16u) ? 2u : 1u;
     constexpr uint32_t DYN_NT = 8u * OUT_W;
-    constexpr uint32_t TILE_SHIFT = (TALL == 16u) ? 10u : 9u;
+    constexpr uint32_t TILE_SHIFT = (TALL == 32u) ? 11u : ((TALL == 16u) ? 10u : 9u);
     constexpr uint32_t TILE_BYTES = 1u << TILE_SHIFT;
     constexpr uint32_t TILE_U32 = TILE_BYTES >> 2;
 
@@ -437,7 +484,10 @@ static inline void run_writer_ds_conv_norm() {
                 zero_tile_row_dsc_w<TALL>(t_d0, r);
                 zero_tile_row_dsc_w<TALL>(t_d1, r);
             } else {
-                if (r == 0u || (PAIR_MODE != 0u && (r & 1u) == 0u)) {
+                bool is_seq_start = (r == 0u) ||
+                    ((PAIR_MODE == 1u || PAIR_MODE == 2u) && ((r & 1u) == 0u)) ||
+                    (PAIR_MODE == 3u && ((r & 3u) == 0u));
+                if (is_seq_start) {
                     zero_tile_row_dsc_w<TALL>(t_h1, r);
                 } else {
                     copy_tile_row_dsc_w<TALL>(t_h0, r - 1u, t_h1, r);

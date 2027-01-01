@@ -15,24 +15,24 @@ constexpr uint32_t CB_FRESH = tt::CBIndex::c_24;
 void kernel_main() {
     constexpr uint32_t parts = get_compile_time_arg_val(0);
     constexpr uint32_t rank = get_compile_time_arg_val(1);
-    constexpr uint32_t tall = get_compile_time_arg_val(2);
-    constexpr uint32_t wide = get_compile_time_arg_val(3);
-    constexpr uint32_t high = get_compile_time_arg_val(4);
-    constexpr uint32_t stores = get_compile_time_arg_val(5);
-    constexpr uint32_t reads = get_compile_time_arg_val(6);
-    constexpr uint32_t takes = get_compile_time_arg_val(7);
-    constexpr uint32_t late = get_compile_time_arg_val(8);
+    constexpr uint32_t wide = get_compile_time_arg_val(2);
+    constexpr uint32_t stores = get_compile_time_arg_val(3);
+    constexpr uint32_t reads = get_compile_time_arg_val(4);
+    constexpr uint32_t takes = get_compile_time_arg_val(5);
+    constexpr uint32_t late = get_compile_time_arg_val(6);
     constexpr uint32_t sums = rank + takes;
 
-    constexpr auto s_st_args = TensorAccessorArgs<9>();
+    constexpr auto s_st_args = TensorAccessorArgs<7>();
     constexpr auto s_take_args = TensorAccessorArgs<s_st_args.next_compile_time_args_offset()>();
     constexpr auto s_x_args = TensorAccessorArgs<s_take_args.next_compile_time_args_offset()>();
 
     const uint32_t line = get_arg_val<uint32_t>(0);
     const uint32_t column = get_arg_val<uint32_t>(1);
-    const uint32_t st_out_addr = get_arg_val<uint32_t>(2);
-    const uint32_t take_out_addr = get_arg_val<uint32_t>(3);
-    const uint32_t x_out_addr = get_arg_val<uint32_t>(4);
+    const uint32_t tall = get_arg_val<uint32_t>(2);
+    const uint32_t high = get_arg_val<uint32_t>(3);
+    const uint32_t st_out_addr = get_arg_val<uint32_t>(4);
+    const uint32_t take_out_addr = get_arg_val<uint32_t>(5);
+    const uint32_t x_out_addr = get_arg_val<uint32_t>(6);
 
     const uint32_t first = (column * parts) / wide;
     const uint32_t places = ((column + 1u) * parts) / wide - first;

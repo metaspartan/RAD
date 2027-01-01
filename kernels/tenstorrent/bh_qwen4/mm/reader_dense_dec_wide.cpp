@@ -33,7 +33,9 @@ FORCE_INLINE void read_bf16_32_to_16_dw(uint64_t src_noc, uint32_t dst_1024) {
 
 template <uint32_t TALL>
 FORCE_INLINE void read_bf16_32_to_tall_dw(uint64_t src_noc, uint32_t dst) {
-    if constexpr (TALL == 16u) {
+    if constexpr (TALL == 32u) {
+        noc_async_read_one_packet(src_noc, dst, 2048u);
+    } else if constexpr (TALL == 16u) {
         read_bf16_32_to_16_dw(src_noc, dst);
     } else {
         read_bf16_32_to_8_dw(src_noc, dst);
@@ -51,9 +53,9 @@ FORCE_INLINE void issue_dram_read_dw(uint64_t src_noc, uint32_t dst, uint32_t by
 template <uint32_t A_MCAST, uint32_t CB_W_SLOTS, uint32_t TALL>
 static inline void run_reader_dense_dec_wide() {
     static_assert(CB_W_SLOTS >= 2u && CB_W_SLOTS <= 8u && ((CB_W_SLOTS & (CB_W_SLOTS - 1u)) == 0u));
-    static_assert(TALL == 8u || TALL == 16u);
+    static_assert(TALL == 8u || TALL == 16u || TALL == 32u);
     constexpr uint32_t SLOT_MASK = CB_W_SLOTS - 1u;
-    constexpr uint32_t X_SHIFT = (TALL == 16u) ? 10u : 9u;
+    constexpr uint32_t X_SHIFT = (TALL == 32u) ? 11u : ((TALL == 16u) ? 10u : 9u);
     constexpr uint32_t R_TABLE_OFF = (A_MCAST != 0u) ? 11u : 6u;
 
     uint32_t a_addr = get_common_arg_val<uint32_t>(0);

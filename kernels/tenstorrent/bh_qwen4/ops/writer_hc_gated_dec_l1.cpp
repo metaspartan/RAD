@@ -53,7 +53,9 @@ FORCE_INLINE uint64_t core_noc_addr_w(uint32_t xy, uint32_t l1_addr) {
 
 template <uint32_t TALL>
 FORCE_INLINE void write_bf16_tall_to_32_direct_w(uint32_t src, uint64_t dst_noc) {
-    if constexpr (TALL == 16u) {
+    if constexpr (TALL == 32u) {
+        noc_async_write_one_packet(src, dst_noc, 2048u);
+    } else if constexpr (TALL == 16u) {
         noc_async_write_one_packet(src, dst_noc, 1024u);
     } else {
         noc_async_write_one_packet(src, dst_noc, 256u);
@@ -65,7 +67,12 @@ template <uint32_t TALL>
 FORCE_INLINE void expand_bf16_tall_to_32_prezero(uint32_t src, uint32_t dst_2048) {
     const uint32_t* s = reinterpret_cast<const uint32_t*>(src);
     uint32_t* d = reinterpret_cast<uint32_t*>(dst_2048);
-    if constexpr (TALL == 16u) {
+    if constexpr (TALL == 32u) {
+        for (uint32_t i = 0u; i < 512u; ++i) {
+            d[i] = s[i];
+        }
+        l1_fence_w(dst_2048 + 2044u);
+    } else if constexpr (TALL == 16u) {
         for (uint32_t i = 0u; i < 256u; ++i) {
             d[i] = s[i];
         }
@@ -94,15 +101,15 @@ void kernel_main() {
     constexpr uint32_t pace3 = get_compile_time_arg_val(9);
     constexpr uint32_t sum_row8 = get_compile_time_arg_val(10);
     constexpr uint32_t tall = get_compile_time_arg_val(11);
-    static_assert(tall == 8u || tall == 16u);
+    static_assert(tall == 8u || tall == 16u || tall == 32u);
     (void)sum_row8;
 
-    constexpr uint32_t BF16_SHIFT = (tall == 16u) ? 10u : 9u;
-    constexpr uint32_t FP32_SHIFT = (tall == 16u) ? 11u : 10u;
+    constexpr uint32_t BF16_SHIFT = (tall == 32u) ? 11u : ((tall == 16u) ? 10u : 9u);
+    constexpr uint32_t FP32_SHIFT = (tall == 32u) ? 12u : ((tall == 16u) ? 11u : 10u);
     constexpr uint32_t FP32_TB = 1u << FP32_SHIFT;
     constexpr uint32_t STATE_STREAMS_BYTES = STREAMS * FP32_TB;
-    constexpr uint32_t INJ_SHIFT = FP32_SHIFT - 1u;
-    constexpr uint32_t INJ_BYTES = FP32_TB >> 1;
+    constexpr uint32_t INJ_SHIFT = (tall == 32u) ? FP32_SHIFT : (FP32_SHIFT - 1u);
+    constexpr uint32_t INJ_BYTES = (tall == 32u) ? FP32_TB : (FP32_TB >> 1);
 
     const uint32_t lx = get_absolute_logical_x();
     const uint32_t ly = get_absolute_logical_y();
@@ -142,7 +149,7 @@ void kernel_main() {
         }
         cb_wait_front(CB_NEW, STREAMS);
         if constexpr (stores_l1 != 0u) {
-            noc_async_write_one_packet(get_read_ptr(CB_NEW), get_noc_addr(state_l1_addr), STATE_STREAMS_BYTES);
+            noc_async_write(get_read_ptr(CB_NEW), get_noc_addr(state_l1_addr), STATE_STREAMS_BYTES);
         }
         if constexpr (export_bf16 != 0u) {
             const auto s_st_exp = TensorAccessor(s_st_exp_args, st_exp_addr, 2048u);
@@ -222,7 +229,8 @@ void kernel_main() {
             const uint32_t dst = flip_dn ? (l_dn0 + dn_page) : l_dn0;
             noc_async_read_one_packet(s_down.get_noc_addr(td * STREAMS + s_idx), dst, dn_page);
         } else if (idx == 1u) {
-            noc_async_read_one_packet(s_scale.get_noc_addr(td), l_sc, 512u);
+            const uint32_t sc_dst = (tall == 32u) ? (l_sc + 1024u) : l_sc;
+            noc_async_read_one_packet(s_scale.get_noc_addr(td), sc_dst, 512u);
         } else if (idx == 2u) {
             const uint32_t s_idx = flip_dn ? 0u : 1u;
             const uint32_t dst = flip_dn ? l_dn0 : (l_dn0 + dn_page);
@@ -298,6 +306,21 @@ void kernel_main() {
                 }
             }
             if (!sc_pushed && (done_mask & 2u) != 0u) {
+                if constexpr (tall == 32u) {
+                    invalidate_l1_cache();
+                    const uint32_t* s32 = reinterpret_cast<const uint32_t*>(l_sc + 1024u);
+                    uint32_t* d32 = reinterpret_cast<uint32_t*>(l_sc);
+                    for (uint32_t i = 0u; i < 64u; ++i) {
+                        d32[i] = s32[i];
+                        d32[64u + i] = 0u;
+                        d32[128u + i] = s32[64u + i];
+                        d32[192u + i] = 0u;
+                    }
+                    for (uint32_t i = 256u; i < 512u; ++i) {
+                        d32[i] = 0u;
+                    }
+                    l1_fence_w(l_sc + 2044u);
+                }
                 cb_push_back(CB_SCALE, 1u);
                 sc_pushed = true;
             }
@@ -369,7 +392,7 @@ void kernel_main() {
 
         if constexpr (stores_l1 != 0u) {
             if (!l1_saved && !l1_inflight && !parts1_inflight && !inj_part_inflight && cb_pages_available_at_front(CB_FRESH, 1u)) {
-                noc_async_write_one_packet(get_read_ptr(CB_NEW), get_noc_addr(state_l1_addr), STATE_STREAMS_BYTES);
+                noc_async_write(get_read_ptr(CB_NEW), get_noc_addr(state_l1_addr), STATE_STREAMS_BYTES);
                 l1_inflight = true;
             }
             if (l1_inflight && ncrisc_noc_nonposted_writes_flushed(noc_index)) {

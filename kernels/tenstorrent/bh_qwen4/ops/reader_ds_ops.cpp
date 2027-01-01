@@ -597,6 +597,25 @@ static inline void run_ds_reader() {
         }
         uint32_t ring_cap = ring_tiles << 5;
         uint32_t pos0 = hdr->kv_len;
+        uint32_t sink_end = 0u;
+        uint32_t tail_step0 = 0u;
+        bool use_skip_window = false;
+        if (use_prev_path == 0u && ring_cap > 4u) {
+            uint32_t chunk_end = pos0 + count;
+            uint32_t final_end = ((hdr->pad2 & 8u) != 0u && hdr->pad1 >= chunk_end) ? hdr->pad1 : chunk_end;
+            if (final_end > ring_cap) {
+                use_skip_window = true;
+                sink_end = (pos0 < 4u) ? ((count < (4u - pos0)) ? count : (4u - pos0)) : 0u;
+                uint32_t tail_start_abs = final_end - (ring_cap - 4u);
+                tail_step0 = (tail_start_abs > pos0) ? (tail_start_abs - pos0) : 0u;
+                if (tail_step0 < sink_end) {
+                    tail_step0 = sink_end;
+                }
+                if (sink_end == 0u && tail_step0 >= count) {
+                    return;
+                }
+            }
+        }
         uint32_t t0 = (tap_idx == 0xFFFFFFFFu) ? 0u : tap_idx;
         uint32_t t1 = (tap_idx == 0xFFFFFFFFu) ? n_taps : (tap_idx + 1u);
         uint32_t src_tap_stride = src_mt * n_tiles;
@@ -607,7 +626,7 @@ static inline void run_ds_reader() {
             uint32_t src_t_base = (tap_idx == 0xFFFFFFFFu) ? (ti * src_tap_stride) : src_tile_off;
             uint32_t dst_t_base = ti * dst_tap_stride;
             for (uint32_t td = start_td; td < end_td && td < n_tiles; ++td) {
-                if (use_prev_path == 0u && (pos0 & 31u) == 0u && (ring_cap == 0u || (pos0 + count) <= ring_cap)) {
+                if (use_prev_path == 0u && !use_skip_window && (pos0 & 31u) == 0u && (ring_cap == 0u || (pos0 + count) <= ring_cap)) {
                     uint32_t full_blks = count >> 5;
                     uint32_t rem = count & 31u;
                     for (uint32_t blk = 0u; blk < full_blks; ++blk) {
@@ -635,38 +654,62 @@ static inline void run_ds_reader() {
                 }
                 uint32_t cached_stm = 0xFFFFFFFFu;
                 uint32_t open_dpage = 0xFFFFFFFFu;
-                for (uint32_t step = 0; step < count; ++step) {
-                    uint32_t src_tok = use_prev_path ? (static_cast<uint32_t>(hdr->prev_path[step]) & 31u) : step;
-                    uint32_t s_tm = src_tok >> 5;
-                    uint32_t s_r = src_tok & 31u;
-                    uint32_t abs_s = pos0 + step;
-                    uint32_t slot = ds_ring_slot(abs_s, ring_cap);
-                    uint32_t d_blk = slot >> 5;
-                    uint32_t d_r = slot & 31u;
-                    uint32_t d_page = dst_t_base + d_blk * n_tiles + td;
-                    bool need_src = (s_tm != cached_stm);
-                    bool need_dst = (d_page != open_dpage);
-                    bool need_dst_read = need_dst && (d_r != 0u || (ring_cap > 0u && abs_s >= ring_cap));
-                    if (need_dst && open_dpage != 0xFFFFFFFFu) {
-                        noc_async_write_page(open_dpage, s_dst, l1_dst);
-                        noc_async_write_barrier();
+                uint32_t seg_beg[2];
+                uint32_t seg_end[2];
+                uint32_t n_segs = 0u;
+                if (use_skip_window) {
+                    if (sink_end > 0u) {
+                        seg_beg[n_segs] = 0u;
+                        seg_end[n_segs] = sink_end;
+                        ++n_segs;
                     }
-                    if (need_src) {
-                        cached_stm = s_tm;
-                        noc_async_read_page(src_t_base + s_tm * n_tiles + td, s_src, l1_tile);
+                    if (tail_step0 < count) {
+                        seg_beg[n_segs] = tail_step0;
+                        seg_end[n_segs] = count;
+                        ++n_segs;
                     }
-                    if (need_dst) {
-                        open_dpage = d_page;
-                        if (need_dst_read) {
-                            noc_async_read_page(d_page, s_dst, l1_dst);
-                        } else {
-                            zero_tile(l1_dst);
+                } else {
+                    seg_beg[0] = 0u;
+                    seg_end[0] = count;
+                    n_segs = 1u;
+                }
+                for (uint32_t sg = 0u; sg < n_segs; ++sg) {
+                    const uint32_t s_end = seg_end[sg];
+                    for (uint32_t step = seg_beg[sg]; step < s_end; ++step) {
+                        uint32_t src_tok = use_prev_path ? (static_cast<uint32_t>(hdr->prev_path[step]) & 31u) : step;
+                        uint32_t s_tm = src_tok >> 5;
+                        uint32_t s_r = src_tok & 31u;
+                        uint32_t abs_s = pos0 + step;
+                        uint32_t slot = ds_ring_slot(abs_s, ring_cap);
+                        uint32_t d_blk = slot >> 5;
+                        uint32_t d_r = slot & 31u;
+                        uint32_t d_page = dst_t_base + d_blk * n_tiles + td;
+                        bool need_src = (s_tm != cached_stm);
+                        bool need_dst = (d_page != open_dpage);
+                        bool full_overwrite = (use_prev_path == 0u && d_r == 0u && d_blk > 0u && (step + 32u <= s_end) && (slot + 32u <= ring_cap));
+                        bool need_dst_read = need_dst && !full_overwrite && (d_r != 0u || (ring_cap > 0u && abs_s >= ring_cap));
+                        if (need_dst && open_dpage != 0xFFFFFFFFu) {
+                            noc_async_write_page(open_dpage, s_dst, l1_dst);
+                            noc_async_write_barrier();
                         }
+                        if (need_src) {
+                            cached_stm = s_tm;
+                            noc_async_read_page(src_t_base + s_tm * n_tiles + td, s_src, l1_tile);
+                        }
+                        if (need_dst) {
+                            open_dpage = d_page;
+                            if (need_dst_read) {
+                                noc_async_read_page(d_page, s_dst, l1_dst);
+                            } else if (!full_overwrite) {
+                                zero_tile(l1_dst);
+                            }
+                        }
+                        if (need_src || need_dst_read) {
+                            noc_async_read_barrier();
+                            invalidate_l1_cache();
+                        }
+                        copy_tile_row(reinterpret_cast<const uint16_t*>(l1_tile), s_r, reinterpret_cast<uint16_t*>(l1_dst), d_r);
                     }
-                    if (need_src || need_dst_read) {
-                        noc_async_read_barrier();
-                    }
-                    copy_tile_row(reinterpret_cast<const uint16_t*>(l1_tile), s_r, reinterpret_cast<uint16_t*>(l1_dst), d_r);
                 }
                 if (open_dpage != 0xFFFFFFFFu) {
                     noc_async_write_page(open_dpage, s_dst, l1_dst);

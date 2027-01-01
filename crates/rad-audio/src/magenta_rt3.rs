@@ -2,7 +2,7 @@ use crate::config::AudioConfig;
 use anyhow::{anyhow, Result};
 use rad_core::arch::ops_ext;
 use rad_core::ops;
-use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
+use rad_core::weights::{dev_alloc, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
 
@@ -360,6 +360,7 @@ pub struct MagentaRealtime3Engine {
     pub cfg: AudioConfig,
     stream: HipStream,
     embed_table: Vec<f32>,
+    d_embed_table: Option<DevBuf>,
     embed_dim: usize,
     vocab_size: usize,
     style_proj: Option<GpuLinear>,
@@ -514,11 +515,18 @@ impl MagentaRealtime3Engine {
         let d_act = dev_alloc(max_ff * 4)?;
         let d_xq = dev_alloc(((max_ff.max(embed_dim) + 31) / 32) * 40)?;
         let d_logits = dev_alloc(vocab_size.max(cfg.codebook_size) * 4)?;
+        let d_embed_table = if lm_head.is_none() && embed_table.len() >= cfg.codebook_size.min(vocab_size) * embed_dim {
+            let n_rows = cfg.codebook_size.min(vocab_size);
+            rad_core::weights::upload_f32(&embed_table[..n_rows * embed_dim]).ok()
+        } else {
+            None
+        };
 
         Ok(Self {
             cfg,
             stream,
             embed_table,
+            d_embed_table,
             embed_dim,
             vocab_size,
             style_proj,
@@ -564,13 +572,18 @@ impl MagentaRealtime3Engine {
     fn step_depth_gpu(&self, h: &mut [f32]) -> Result<Vec<f32>> {
         let s = self.stream;
         let dim = self.embed_dim;
-        let mut tmp_x = dev_alloc(dim * 4)?;
-        let raw = unsafe { std::slice::from_raw_parts(h.as_ptr() as *const u8, dim * 4) };
-        dev_copy_from(&mut tmp_x, raw, Some(s))?;
-        let _ = &self.d_x;
         let _ = &self.style_proj;
         let _ = &self.depth_in_proj;
-        let mut x_ptr = tmp_x.ptr as *mut f32;
+        let x_ptr = self.d_x.ptr as *mut f32;
+        unsafe {
+            rad_hip::hipMemcpyAsync(
+                self.d_x.ptr,
+                h.as_ptr() as *const core::ffi::c_void,
+                dim * 4,
+                rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
+                s,
+            );
+        }
         for layer in &self.depth_layers {
             unsafe {
                 ops_ext::rad_llm_rmsnorm(s, x_ptr, layer.attn_norm.ptr as *const f32, self.d_norm.ptr as *mut f32, dim as i32, 1, self.cfg.rms_eps, 0.0);
@@ -597,7 +610,6 @@ impl MagentaRealtime3Engine {
             unsafe {
                 ops_ext::rad_llm_res_add_batch(s, x_ptr, self.d_proj.ptr as *const f32, dim as i32, 1);
             }
-            x_ptr = tmp_x.ptr as *mut f32;
         }
         unsafe {
             ops_ext::rad_llm_rmsnorm(s, x_ptr, self.depth_norm.ptr as *const f32, self.d_norm.ptr as *mut f32, dim as i32, 1, self.cfg.rms_eps, 0.0);
@@ -613,11 +625,28 @@ impl MagentaRealtime3Engine {
             for i in 0..logits.len().min(full.len()) {
                 logits[i] = full[i];
             }
+        } else if let Some(ref d_emb) = self.d_embed_table {
+            let n_rows = self.cfg.codebook_size.min(self.vocab_size);
+            unsafe {
+                ops::rad_gemv_f32(
+                    s,
+                    d_emb.ptr as *const f32,
+                    self.d_norm.ptr as *const f32,
+                    self.d_logits.ptr as *mut f32,
+                    n_rows as i32,
+                    dim as i32,
+                );
+                rad_hip::hipStreamSynchronize(s);
+            }
+            let raw_o = unsafe { std::slice::from_raw_parts_mut(logits.as_mut_ptr() as *mut u8, n_rows * 4) };
+            dev_copy_to_host(&self.d_logits, raw_o)?;
+            for c in n_rows..logits.len() {
+                logits[c] = logits[c % n_rows.max(1)];
+            }
         } else {
             unsafe { rad_hip::hipStreamSynchronize(s); }
             let raw_h = unsafe { std::slice::from_raw_parts_mut(h.as_mut_ptr() as *mut u8, dim * 4) };
             dev_copy_to_host(&self.d_norm, raw_h)?;
-            let _ = &ops::rad_gemv_f32;
             for c in 0..logits.len() {
                 let row = (c % self.vocab_size) * dim;
                 if row + dim <= self.embed_table.len() {

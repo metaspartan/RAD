@@ -166,11 +166,49 @@ static inline uint32_t jangt_words_for_k(int k, int bits_x2) {
     return ((off + 12u + 31u) / 32u) + 1u;
 }
 
+#ifdef RAD_WITH_TT_METAL
+struct BhScopedBuf {
+    void* ptr = nullptr;
+    explicit BhScopedBuf(size_t bytes) {
+        if (bytes > 0u && hipMalloc(&ptr, bytes) != 0) ptr = nullptr;
+    }
+    ~BhScopedBuf() {
+        if (ptr) hipFree(ptr);
+    }
+    BhScopedBuf(const BhScopedBuf&) = delete;
+    BhScopedBuf& operator=(const BhScopedBuf&) = delete;
+};
+#endif
+
 }
 
 extern "C" {
 
 RAD_TT_API int rad_llm_embed_lookup(void*, const uint8_t* embd, const int* d_toks, float* out, int n_embd, int b, int fmt, float scale) {
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active() && embd && d_toks && out && n_embd > 0 && b > 0) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t eo = 0, to = 0, oo = 0;
+        auto* eb = bh_dit::find_buf_locked(embd, eo);
+        auto* tb = bh_dit::find_buf_locked(d_toks, to);
+        auto* ob = bh_dit::find_buf_locked(out, oo);
+        if (eb && tb && ob && (eo & 3u) == 0u && (to & 3u) == 0u && (oo & 3u) == 0u) {
+            bool o_partial = (oo != 0u) || (static_cast<size_t>(b) * n_embd * 4u < ob->size);
+            bool single = (((oo >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(n_embd) & 15u) != 0u);
+            if (bh_dit::launch_spatial_op_locked(
+                bh_dit::get_dev(), 25u,
+                eb, static_cast<uint32_t>(eo >> 2),
+                tb, static_cast<uint32_t>(to >> 2),
+                nullptr, 0u, nullptr, 0u,
+                ob, static_cast<uint32_t>(oo >> 2),
+                o_partial, single,
+                static_cast<uint32_t>(n_embd), static_cast<uint32_t>(b),
+                static_cast<uint32_t>(fmt), bh_dit::f32_bits(scale), 0u, 0u)) {
+                return 0;
+            }
+        }
+    }
+#endif
     bh_dit::sync_read(embd);
     bh_dit::sync_read(d_toks);
     for (int t = 0; t < b; ++t) {
@@ -216,6 +254,79 @@ RAD_TT_API int rad_llm_embed_lookup(void*, const uint8_t* embd, const int* d_tok
 }
 
 RAD_TT_API int rad_llm_qk_norm_rope_kv(void*, float* q, float* k, const float* v, const float* q_norm_w, const float* k_norm_w, uint16_t* kc, uint16_t* vc, const int* d_pos, const int* d_kv_pos, int b, int n_head, int n_head_kv, int dh, int rope_dim, int max_ctx, float rope_theta, float eps, int neox, float norm_offset, int store_kv) {
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active() && q && k && d_pos && b > 0 && n_head > 0 && n_head_kv > 0 && dh > 0 && dh <= 256 && (dh & 1) == 0) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t qo = 0, ko = 0, vo = 0, qno = 0, kno = 0, kco = 0, vco = 0, po = 0, kpo = 0;
+        auto* qb = bh_dit::find_buf_locked(q, qo);
+        auto* kb = bh_dit::find_buf_locked(k, ko);
+        auto* pb = bh_dit::find_buf_locked(d_pos, po);
+        auto* qnb = q_norm_w ? bh_dit::find_buf_locked(q_norm_w, qno) : nullptr;
+        auto* knb = k_norm_w ? bh_dit::find_buf_locked(k_norm_w, kno) : nullptr;
+        auto* kpb = d_kv_pos ? bh_dit::find_buf_locked(d_kv_pos, kpo) : pb;
+        auto* vb = (store_kv && v) ? bh_dit::find_buf_locked(v, vo) : nullptr;
+        auto* kcb = (store_kv && kc) ? bh_dit::find_buf_locked(kc, kco) : nullptr;
+        auto* vcb = (store_kv && vc) ? bh_dit::find_buf_locked(vc, vco) : nullptr;
+        bool kv_ok = !store_kv || (!kc && !vc) || (vb && kcb && vcb && kpb && (kco & 3u) == 0u && (vco & 3u) == 0u);
+        if (qb && kb && pb && (!q_norm_w || qnb) && (!k_norm_w || knb) && kv_ok) {
+            auto dev = bh_dit::get_dev();
+            float log_theta = (rope_theta > 0.0f) ? std::log(rope_theta) : 0.0f;
+            uint32_t rdim_u = static_cast<uint32_t>(rope_dim > 0 ? rope_dim : 0);
+            uint32_t a1_q = (static_cast<uint32_t>(n_head) & 0xFFFFu) | (static_cast<uint32_t>(dh) << 16);
+            uint32_t a2_q = (rdim_u & 0xFFFFu) | ((qnb ? 1u : 0u) << 16) | ((neox ? 1u : 0u) << 17);
+            bool sq = (((qo >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(dh) & 15u) != 0u);
+            bool ok = bh_dit::launch_spatial_op_locked(
+                dev, 28u,
+                qnb, qnb ? static_cast<uint32_t>(qno >> 2) : 0u,
+                pb, static_cast<uint32_t>(po >> 2),
+                nullptr, 0u, nullptr, 0u,
+                qb, static_cast<uint32_t>(qo >> 2),
+                true, sq,
+                static_cast<uint32_t>(b), a1_q, a2_q,
+                bh_dit::f32_bits(eps), bh_dit::f32_bits(log_theta), bh_dit::f32_bits(norm_offset));
+            if (ok) {
+                uint32_t a1_k = (static_cast<uint32_t>(n_head_kv) & 0xFFFFu) | (static_cast<uint32_t>(dh) << 16);
+                uint32_t a2_k = (rdim_u & 0xFFFFu) | ((knb ? 1u : 0u) << 16) | ((neox ? 1u : 0u) << 17);
+                bool sk = (((ko >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(dh) & 15u) != 0u);
+                ok = bh_dit::launch_spatial_op_locked(
+                    dev, 28u,
+                    knb, knb ? static_cast<uint32_t>(kno >> 2) : 0u,
+                    pb, static_cast<uint32_t>(po >> 2),
+                    nullptr, 0u, nullptr, 0u,
+                    kb, static_cast<uint32_t>(ko >> 2),
+                    true, sk,
+                    static_cast<uint32_t>(b), a1_k, a2_k,
+                    bh_dit::f32_bits(eps), bh_dit::f32_bits(log_theta), bh_dit::f32_bits(norm_offset));
+            }
+            if (ok && store_kv && kcb && vcb && vb) {
+                uint32_t kpo_w = d_kv_pos ? static_cast<uint32_t>(kpo >> 2) : static_cast<uint32_t>(po >> 2);
+                bool skc = (((kco >> 2) & 15u) != 0u) || (((static_cast<uint32_t>(dh) >> 1) & 15u) != 0u);
+                bool svc = (((vco >> 2) & 15u) != 0u) || (((static_cast<uint32_t>(dh) >> 1) & 15u) != 0u);
+                ok = bh_dit::launch_spatial_op_locked(
+                    dev, 29u,
+                    kb, static_cast<uint32_t>(ko >> 2),
+                    kpb, kpo_w,
+                    nullptr, 0u, nullptr, 0u,
+                    kcb, static_cast<uint32_t>(kco >> 2),
+                    true, skc,
+                    static_cast<uint32_t>(b), static_cast<uint32_t>(n_head_kv),
+                    static_cast<uint32_t>(dh), static_cast<uint32_t>(max_ctx), 0u, 0u);
+                if (ok) {
+                    ok = bh_dit::launch_spatial_op_locked(
+                        dev, 29u,
+                        vb, static_cast<uint32_t>(vo >> 2),
+                        kpb, kpo_w,
+                        nullptr, 0u, nullptr, 0u,
+                        vcb, static_cast<uint32_t>(vco >> 2),
+                        true, svc,
+                        static_cast<uint32_t>(b), static_cast<uint32_t>(n_head_kv),
+                        static_cast<uint32_t>(dh), static_cast<uint32_t>(max_ctx), 0u, 0u);
+                }
+            }
+            if (ok) return 0;
+        }
+    }
+#endif
     bh_dit::sync_read(q);
     bh_dit::sync_read(k);
     bh_dit::sync_read(v);
@@ -260,6 +371,43 @@ RAD_TT_API int rad_llm_qk_norm_rope_kv(void*, float* q, float* k, const float* v
 }
 
 RAD_TT_API int rad_llm_gqa_decode(void*, const float* q, const uint16_t* kc, const uint16_t* vc, float* out, int seq_len, int n_head, int n_head_kv, int dh, int max_ctx, int swa_window, float softcap) {
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active() && q && kc && vc && out && seq_len > 0 && n_head > 0 && dh > 0) {
+        if (softcap <= 0.0f) {
+            if (bh_dit::run_bh_flash_attn_dev(q, kc, vc, out, 1, seq_len, n_head, n_head_kv, dh, 1, 2u, seq_len - 1, max_ctx, swa_window)) {
+                return 0;
+            }
+        }
+        if (dh <= 256) {
+            std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+            size_t qo = 0, ko = 0, vo = 0, oo = 0;
+            auto* qb = bh_dit::find_buf_locked(q, qo);
+            auto* kb = bh_dit::find_buf_locked(kc, ko);
+            auto* vb = bh_dit::find_buf_locked(vc, vo);
+            auto* ob = bh_dit::find_buf_locked(out, oo);
+            if (qb && kb && vb && ob && (ko & 3u) == 0u && (vo & 3u) == 0u) {
+                bool o_partial = (oo != 0u) || (static_cast<size_t>(n_head) * dh * 4u < ob->size);
+                bool single = (((oo >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(dh) & 15u) != 0u);
+                uint32_t nkv_u = static_cast<uint32_t>(n_head_kv > 0 ? n_head_kv : n_head);
+                uint32_t a1 = (static_cast<uint32_t>(n_head) & 0xFFFFu) | (nkv_u << 16);
+                if (bh_dit::launch_spatial_op_locked(
+                    bh_dit::get_dev(), 30u,
+                    qb, static_cast<uint32_t>(qo >> 2),
+                    kb, static_cast<uint32_t>(ko >> 2),
+                    vb, static_cast<uint32_t>(vo >> 2),
+                    nullptr, 0u,
+                    ob, static_cast<uint32_t>(oo >> 2),
+                    o_partial, single,
+                    static_cast<uint32_t>(seq_len), a1,
+                    static_cast<uint32_t>(dh), static_cast<uint32_t>(max_ctx),
+                    static_cast<uint32_t>(swa_window > 0 ? swa_window : 0),
+                    bh_dit::f32_bits(softcap))) {
+                    return 0;
+                }
+            }
+        }
+    }
+#endif
     bh_dit::sync_read(q);
     bh_dit::sync_read(kc);
     bh_dit::sync_read(vc);
@@ -337,6 +485,48 @@ RAD_TT_API int rad_llm_gemv_f16_pair_b4(void* s, const float* wa, const float* w
 }
 
 RAD_TT_API int rad_llm_head_gate_mul(void* s, float* attn_out, const float* gate_logits, void* out_q8, int n_head, int dh, int b, int write_q8) {
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active() && attn_out && gate_logits && n_head > 0 && dh > 0 && b > 0) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t ao = 0, go = 0;
+        auto* ab = bh_dit::find_buf_locked(attn_out, ao);
+        auto* gb = bh_dit::find_buf_locked(gate_logits, go);
+        if (ab && gb) {
+            bool ok = false;
+            if ((write_q8 == 2 || write_q8 == 3) && out_q8) {
+                uint32_t tot = static_cast<uint32_t>(static_cast<size_t>(b) * n_head * dh);
+                bool single = (((ao >> 2) & 15u) != 0u);
+                ok = bh_dit::launch_spatial_op_locked(
+                    bh_dit::get_dev(), 15u,
+                    ab, static_cast<uint32_t>(ao >> 2),
+                    gb, static_cast<uint32_t>(go >> 2),
+                    nullptr, 0u, nullptr, 0u,
+                    ab, static_cast<uint32_t>(ao >> 2),
+                    true, single,
+                    tot, 0u, 0u, 0u, 0u, 0u);
+                if (ok) {
+                    rad_quantize_q8_1(s, attn_out, out_q8, n_head * dh, b);
+                    return 0;
+                }
+            } else {
+                bool single = (((ao >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(dh) & 15u) != 0u);
+                ok = bh_dit::launch_spatial_op_locked(
+                    bh_dit::get_dev(), 15u,
+                    nullptr, 0u,
+                    gb, static_cast<uint32_t>(go >> 2),
+                    nullptr, 0u, nullptr, 0u,
+                    ab, static_cast<uint32_t>(ao >> 2),
+                    true, single,
+                    static_cast<uint32_t>(n_head), 2u,
+                    static_cast<uint32_t>(dh), static_cast<uint32_t>(b), 0u, 0u);
+                if (ok) {
+                    if (write_q8 && out_q8) rad_quantize_q8_1(s, attn_out, out_q8, n_head * dh, b);
+                    return 0;
+                }
+            }
+        }
+    }
+#endif
     bh_dit::sync_read(attn_out);
     bh_dit::sync_read(gate_logits);
     if ((write_q8 == 2 || write_q8 == 3) && out_q8) {
@@ -359,6 +549,41 @@ RAD_TT_API int rad_llm_head_gate_mul(void* s, float* attn_out, const float* gate
 }
 
 RAD_TT_API int rad_llm_q_gate_split(void*, const float* q_full, float* q_out, float* gate_out, int n_head, int dh, int b) {
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active() && q_full && q_out && n_head > 0 && dh > 0 && b > 0) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t qfo = 0, qo = 0, go = 0;
+        auto* qfb = bh_dit::find_buf_locked(q_full, qfo);
+        auto* qb = bh_dit::find_buf_locked(q_out, qo);
+        auto* gb = gate_out ? bh_dit::find_buf_locked(gate_out, go) : nullptr;
+        if (qfb && qb && (!gate_out || gb)) {
+            auto dev = bh_dit::get_dev();
+            uint32_t total_h = static_cast<uint32_t>(b * n_head);
+            size_t out_bytes = static_cast<size_t>(total_h) * dh * 4u;
+            bool q_partial = (qo != 0u) || (out_bytes < qb->size);
+            bool sq = (((qo >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(dh) & 15u) != 0u);
+            bool ok = bh_dit::launch_spatial_op_locked(
+                dev, 27u,
+                qfb, static_cast<uint32_t>(qfo >> 2),
+                nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                qb, static_cast<uint32_t>(qo >> 2),
+                q_partial, sq,
+                total_h, static_cast<uint32_t>(dh), static_cast<uint32_t>(2 * dh), 0u, 0u, 0u);
+            if (ok && gb) {
+                bool g_partial = (go != 0u) || (out_bytes < gb->size);
+                bool sg = (((go >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(dh) & 15u) != 0u);
+                ok = bh_dit::launch_spatial_op_locked(
+                    dev, 27u,
+                    qfb, static_cast<uint32_t>(qfo >> 2),
+                    nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                    gb, static_cast<uint32_t>(go >> 2),
+                    g_partial, sg,
+                    total_h, static_cast<uint32_t>(dh), static_cast<uint32_t>(2 * dh), static_cast<uint32_t>(dh), 0u, 0u);
+            }
+            if (ok) return 0;
+        }
+    }
+#endif
     bh_dit::sync_read(q_full);
     for (int t = 0; t < b; ++t) {
         for (int h = 0; h < n_head; ++h) {
@@ -374,6 +599,28 @@ RAD_TT_API int rad_llm_q_gate_split(void*, const float* q_full, float* q_out, fl
 
 RAD_TT_API int rad_llm_elem_gate_mul(void*, float* attn_out, const float* gate, int n, int b) {
     if (n < 0) return 1;
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active() && attn_out && gate && n > 0 && b > 0) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t ao = 0, go = 0;
+        auto* ab = bh_dit::find_buf_locked(attn_out, ao);
+        auto* gb = bh_dit::find_buf_locked(gate, go);
+        if (ab && gb) {
+            uint32_t tot = static_cast<uint32_t>(static_cast<size_t>(n) * static_cast<size_t>(b));
+            bool single = (((ao >> 2) & 15u) != 0u);
+            if (bh_dit::launch_spatial_op_locked(
+                bh_dit::get_dev(), 15u,
+                ab, static_cast<uint32_t>(ao >> 2),
+                gb, static_cast<uint32_t>(go >> 2),
+                nullptr, 0u, nullptr, 0u,
+                ab, static_cast<uint32_t>(ao >> 2),
+                true, single,
+                tot, 0u, 0u, 0u, 0u, 0u)) {
+                return 0;
+            }
+        }
+    }
+#endif
     bh_dit::sync_read(attn_out);
     bh_dit::sync_read(gate);
     size_t tot = static_cast<size_t>(n) * static_cast<size_t>(b);
@@ -393,6 +640,29 @@ RAD_TT_API int rad_llm_elem_gate_mul_q8(void* s, const float* attn_in, const flo
 }
 
 RAD_TT_API int rad_llm_situ_mul(void*, const float* gate, const float* up, float* out, int n, float beta) {
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active() && gate && up && out && n > 0) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t go = 0, uo = 0, oo = 0;
+        auto* gb = bh_dit::find_buf_locked(gate, go);
+        auto* ub = bh_dit::find_buf_locked(up, uo);
+        auto* ob = bh_dit::find_buf_locked(out, oo);
+        if (gb && ub && ob) {
+            bool o_partial = (ob == gb) || (ob == ub) || (oo != 0u) || (static_cast<size_t>(n) * 4u < ob->size);
+            bool single = (((oo >> 2) & 15u) != 0u);
+            if (bh_dit::launch_spatial_op_locked(
+                bh_dit::get_dev(), 15u,
+                gb, static_cast<uint32_t>(go >> 2),
+                ub, static_cast<uint32_t>(uo >> 2),
+                nullptr, 0u, nullptr, 0u,
+                ob, static_cast<uint32_t>(oo >> 2),
+                o_partial, single,
+                static_cast<uint32_t>(n), 1u, bh_dit::f32_bits(beta), 0u, 0u, 0u)) {
+                return 0;
+            }
+        }
+    }
+#endif
     bh_dit::sync_read(gate);
     bh_dit::sync_read(up);
     for (int i = 0; i < n; ++i) {
@@ -540,6 +810,40 @@ RAD_TT_API int rad_logits_topk64_batch(void*, const float* logits, int vocab_pad
 }
 
 RAD_TT_API int rad_softcap_argmax(void*, float* logits, float cap, int n_unpadded, int* out_tok) {
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active() && logits && n_unpadded > 0) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t lo = 0, oo = 0;
+        auto* lb = bh_dit::find_buf_locked(logits, lo);
+        auto* ob = out_tok ? bh_dit::find_buf_locked(out_tok, oo) : nullptr;
+        if (lb && (!out_tok || ob)) {
+            auto dev = bh_dit::get_dev();
+            bool ok = true;
+            if (cap > 0.0f) {
+                bool single = (((lo >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(n_unpadded) & 15u) != 0u);
+                ok = bh_dit::launch_spatial_op_locked(
+                    dev, 26u,
+                    nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                    lb, static_cast<uint32_t>(lo >> 2),
+                    true, single,
+                    static_cast<uint32_t>(n_unpadded), static_cast<uint32_t>(n_unpadded),
+                    bh_dit::f32_bits(cap), 1u, 1u, 0u);
+            }
+            if (ok && ob) {
+                bool o_partial = (oo != 0u) || (4u < ob->size);
+                ok = bh_dit::launch_spatial_op_locked(
+                    dev, 26u,
+                    lb, static_cast<uint32_t>(lo >> 2),
+                    nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                    ob, static_cast<uint32_t>(oo >> 2),
+                    o_partial, true,
+                    static_cast<uint32_t>(n_unpadded), static_cast<uint32_t>(n_unpadded),
+                    bh_dit::f32_bits(cap), 1u, 0u, 0u);
+            }
+            if (ok) return 0;
+        }
+    }
+#endif
     bh_dit::sync_read(logits);
     int best = 0;
     float bv = -1e30f;
@@ -563,6 +867,40 @@ RAD_TT_API int rad_softcap_argmax(void*, float* logits, float cap, int n_unpadde
 }
 
 RAD_TT_API int rad_softcap_argmax_batch(void* s, float* logits, float cap, int vocab_padded, int n_unpadded, int* out_toks, int b) {
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active() && logits && vocab_padded > 0 && n_unpadded > 0 && b > 0) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t lo = 0, oo = 0;
+        auto* lb = bh_dit::find_buf_locked(logits, lo);
+        auto* ob = out_toks ? bh_dit::find_buf_locked(out_toks, oo) : nullptr;
+        if (lb && (!out_toks || ob)) {
+            auto dev = bh_dit::get_dev();
+            bool ok = true;
+            if (cap > 0.0f) {
+                bool single = (((lo >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(vocab_padded) & 15u) != 0u) || ((static_cast<uint32_t>(n_unpadded) & 15u) != 0u);
+                ok = bh_dit::launch_spatial_op_locked(
+                    dev, 26u,
+                    nullptr, 0u, nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                    lb, static_cast<uint32_t>(lo >> 2),
+                    true, single,
+                    static_cast<uint32_t>(vocab_padded), static_cast<uint32_t>(n_unpadded),
+                    bh_dit::f32_bits(cap), static_cast<uint32_t>(b), 1u, 0u);
+            }
+            if (ok && ob) {
+                bool o_partial = (oo != 0u) || (static_cast<size_t>(b) * 4u < ob->size);
+                ok = bh_dit::launch_spatial_op_locked(
+                    dev, 26u,
+                    lb, static_cast<uint32_t>(lo >> 2),
+                    nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                    ob, static_cast<uint32_t>(oo >> 2),
+                    o_partial, true,
+                    static_cast<uint32_t>(vocab_padded), static_cast<uint32_t>(n_unpadded),
+                    bh_dit::f32_bits(cap), static_cast<uint32_t>(b), 0u, 0u);
+            }
+            if (ok) return 0;
+        }
+    }
+#endif
     for (int t = 0; t < b; ++t) {
         rad_softcap_argmax(s, logits + static_cast<size_t>(t) * static_cast<size_t>(vocab_padded), cap, n_unpadded, out_toks ? (out_toks + t) : nullptr);
     }
@@ -618,6 +956,29 @@ RAD_TT_API int rad_llm_sample_topk_topp(void*, const float* logits, int* d_out_t
 }
 
 RAD_TT_API int rad_ls_res_add_f32(void*, float* x, const float* delta, const float* ls_w, int n, int rows) {
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active() && x && delta && ls_w && n > 0 && rows > 0) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t xo = 0, dlo = 0, wo = 0;
+        auto* xb = bh_dit::find_buf_locked(x, xo);
+        auto* dlb = bh_dit::find_buf_locked(delta, dlo);
+        auto* wb = bh_dit::find_buf_locked(ls_w, wo);
+        if (xb && dlb && wb) {
+            bool single = (((xo >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(n) & 15u) != 0u);
+            if (bh_dit::launch_spatial_op_locked(
+                bh_dit::get_dev(), 10u,
+                dlb, static_cast<uint32_t>(dlo >> 2),
+                nullptr, 0u,
+                wb, static_cast<uint32_t>(wo >> 2),
+                nullptr, 0u,
+                xb, static_cast<uint32_t>(xo >> 2),
+                true, single,
+                static_cast<uint32_t>(n), static_cast<uint32_t>(rows), 0u, 0u, 0u, 0u)) {
+                return 0;
+            }
+        }
+    }
+#endif
     bh_dit::sync_read(x);
     bh_dit::sync_read(delta);
     bh_dit::sync_read(ls_w);
@@ -719,6 +1080,30 @@ RAD_TT_API int rad_vit_merge_2x2(void*, const float* x, float* y, int grid_h, in
 
 RAD_TT_API int rad_3d_gelu(void*, const float* x, float* y, int n, int approx) {
     if (!x || !y || n <= 0) return 0;
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::run_bh_eltwise_dev(x, nullptr, y, n, 1, 4u)) {
+        return 0;
+    }
+    if (bh_dit::bh_active()) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t xo = 0, yo = 0;
+        auto* xb = bh_dit::find_buf_locked(x, xo);
+        auto* yb = bh_dit::find_buf_locked(y, yo);
+        if (xb && yb) {
+            bool y_partial = (yb == xb) || (yo != 0u) || (static_cast<size_t>(n) * 4u < yb->size);
+            bool single = (((yo >> 2) & 15u) != 0u);
+            if (bh_dit::launch_spatial_op_locked(
+                bh_dit::get_dev(), 14u,
+                xb, static_cast<uint32_t>(xo >> 2),
+                nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                yb, static_cast<uint32_t>(yo >> 2),
+                y_partial, single,
+                static_cast<uint32_t>(n), 1u, 0u, 0u, 0u, 0u)) {
+                return 0;
+            }
+        }
+    }
+#endif
     bh_dit::sync_read(x);
     for (int i = 0; i < n; ++i) {
         float v = x[i];
@@ -736,6 +1121,59 @@ RAD_TT_API int rad_3d_gelu(void*, const float* x, float* y, int n, int approx) {
 
 RAD_TT_API int rad_3d_layernorm_adaln(void*, const float* x, const float* gamma, const float* beta, const float* shift, const float* scale, float* y, int n_tokens, int dim, float eps, int per_token_mod) {
     if (!x || !y || n_tokens <= 0 || dim <= 0) return 0;
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active()) {
+        bool ln_ok = bh_dit::run_bh_norm_adaln_dev(x, gamma, beta, y, n_tokens, dim, eps, 5u, 0.0f);
+        if (ln_ok) {
+            if (!shift || !scale) return 0;
+            std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+            size_t yo = 0, sho = 0, sco = 0;
+            auto* yb = bh_dit::find_buf_locked(y, yo);
+            auto* shb = bh_dit::find_buf_locked(shift, sho);
+            auto* scb = bh_dit::find_buf_locked(scale, sco);
+            if (yb && shb && scb) {
+                bool single = (((yo >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(dim) & 15u) != 0u);
+                if (bh_dit::launch_spatial_op_locked(
+                    bh_dit::get_dev(), 16u,
+                    shb, static_cast<uint32_t>(sho >> 2),
+                    scb, static_cast<uint32_t>(sco >> 2),
+                    nullptr, 0u, nullptr, 0u,
+                    yb, static_cast<uint32_t>(yo >> 2),
+                    true, single,
+                    static_cast<uint32_t>(n_tokens), static_cast<uint32_t>(dim),
+                    bh_dit::f32_bits(eps), static_cast<uint32_t>(per_token_mod), 0u, 0u)) {
+                    return 0;
+                }
+            }
+        } else if (!beta) {
+            std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+            size_t xo = 0, go = 0, sho = 0, sco = 0, yo = 0;
+            auto* xb = bh_dit::find_buf_locked(x, xo);
+            auto* yb = bh_dit::find_buf_locked(y, yo);
+            auto* gb = gamma ? bh_dit::find_buf_locked(gamma, go) : nullptr;
+            auto* shb = shift ? bh_dit::find_buf_locked(shift, sho) : nullptr;
+            auto* scb = scale ? bh_dit::find_buf_locked(scale, sco) : nullptr;
+            bool has_mod = (shift != nullptr && scale != nullptr);
+            if (xb && yb && (!gamma || gb) && (!has_mod || (shb && scb))) {
+                bool y_partial = (yb == xb) || (yo != 0u) || (static_cast<size_t>(n_tokens) * dim * 4u < yb->size);
+                bool single = (((yo >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(dim) & 15u) != 0u);
+                uint32_t flags = 1u | (gb ? 2u : 0u) | (has_mod ? 8u : 0u);
+                if (bh_dit::launch_spatial_op_locked(
+                    bh_dit::get_dev(), 16u,
+                    xb, static_cast<uint32_t>(xo >> 2),
+                    gb, gb ? static_cast<uint32_t>(go >> 2) : 0u,
+                    has_mod ? shb : nullptr, has_mod ? static_cast<uint32_t>(sho >> 2) : 0u,
+                    has_mod ? scb : nullptr, has_mod ? static_cast<uint32_t>(sco >> 2) : 0u,
+                    yb, static_cast<uint32_t>(yo >> 2),
+                    y_partial, single,
+                    static_cast<uint32_t>(n_tokens), static_cast<uint32_t>(dim),
+                    bh_dit::f32_bits(eps), static_cast<uint32_t>(per_token_mod), flags, 0u)) {
+                    return 0;
+                }
+            }
+        }
+    }
+#endif
     bh_dit::sync_read(x);
     bh_dit::sync_read(gamma);
     bh_dit::sync_read(beta);
@@ -767,6 +1205,47 @@ RAD_TT_API int rad_3d_layernorm_adaln(void*, const float* x, const float* gamma,
 
 RAD_TT_API int rad_3d_qk_rmsnorm_rope3d(void*, float* q, float* k, const float* q_gamma, const float* k_gamma, const int* coords, int n_tokens, int n_heads, int dh, float eps, float rope_base, int order_norm_first, int per_head_gamma) {
     if (!q || n_tokens <= 0 || n_heads <= 0 || dh <= 0) return 0;
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active() && dh <= 256) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t qo = 0, ko = 0, qgo = 0, kgo = 0, co = 0;
+        auto* qb = bh_dit::find_buf_locked(q, qo);
+        auto* kb = k ? bh_dit::find_buf_locked(k, ko) : nullptr;
+        auto* qgb = q_gamma ? bh_dit::find_buf_locked(q_gamma, qgo) : nullptr;
+        auto* kgb = k_gamma ? bh_dit::find_buf_locked(k_gamma, kgo) : nullptr;
+        auto* cb = coords ? bh_dit::find_buf_locked(coords, co) : nullptr;
+        if (qb && (!k || kb) && (!q_gamma || qgb) && (!k_gamma || kgb) && (!coords || cb)) {
+            auto dev = bh_dit::get_dev();
+            float log_base = (rope_base > 0.0f) ? std::log(rope_base) : 0.0f;
+            uint32_t a1 = (static_cast<uint32_t>(n_heads) & 0xFFFFu) | (static_cast<uint32_t>(dh) << 16);
+            uint32_t fq = (qgb ? 1u : 0u) | (cb ? 2u : 0u) | (order_norm_first ? 4u : 0u) | (per_head_gamma ? 8u : 0u);
+            bool sq = (((qo >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(dh) & 15u) != 0u);
+            bool ok = bh_dit::launch_spatial_op_locked(
+                dev, 17u,
+                qgb, qgb ? static_cast<uint32_t>(qgo >> 2) : 0u,
+                cb, cb ? static_cast<uint32_t>(co >> 2) : 0u,
+                nullptr, 0u, nullptr, 0u,
+                qb, static_cast<uint32_t>(qo >> 2),
+                true, sq,
+                static_cast<uint32_t>(n_tokens), a1,
+                bh_dit::f32_bits(eps), bh_dit::f32_bits(log_base), fq, 0u);
+            if (ok && kb) {
+                uint32_t fk = (kgb ? 1u : 0u) | (cb ? 2u : 0u) | (order_norm_first ? 4u : 0u) | (per_head_gamma ? 8u : 0u);
+                bool sk = (((ko >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(dh) & 15u) != 0u);
+                ok = bh_dit::launch_spatial_op_locked(
+                    dev, 17u,
+                    kgb, kgb ? static_cast<uint32_t>(kgo >> 2) : 0u,
+                    cb, cb ? static_cast<uint32_t>(co >> 2) : 0u,
+                    nullptr, 0u, nullptr, 0u,
+                    kb, static_cast<uint32_t>(ko >> 2),
+                    true, sk,
+                    static_cast<uint32_t>(n_tokens), a1,
+                    bh_dit::f32_bits(eps), bh_dit::f32_bits(log_base), fk, 0u);
+            }
+            if (ok) return 0;
+        }
+    }
+#endif
     bh_dit::sync_read(q);
     bh_dit::sync_read(k);
     bh_dit::sync_read(q_gamma);
@@ -817,6 +1296,44 @@ RAD_TT_API int rad_3d_qk_rmsnorm_rope3d(void*, float* q, float* k, const float* 
 
 RAD_TT_API int rad_3d_rope2d(void*, float* q, float* k, const float* cos_tbl, const float* sin_tbl, int n_tokens, int n_prefix, int n_heads, int dh) {
     if (!q || !k || !cos_tbl || !sin_tbl || n_tokens <= n_prefix) return 0;
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active() && n_heads > 0 && dh > 0 && dh <= 256) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t qo = 0, ko = 0, co = 0, so = 0;
+        auto* qb = bh_dit::find_buf_locked(q, qo);
+        auto* kb = bh_dit::find_buf_locked(k, ko);
+        auto* cb = bh_dit::find_buf_locked(cos_tbl, co);
+        auto* sb = bh_dit::find_buf_locked(sin_tbl, so);
+        if (qb && kb && cb && sb) {
+            auto dev = bh_dit::get_dev();
+            uint32_t n_apply = static_cast<uint32_t>(n_tokens - n_prefix);
+            uint32_t pref_elems = static_cast<uint32_t>(static_cast<size_t>(n_prefix) * n_heads * dh);
+            uint32_t q_start = static_cast<uint32_t>(qo >> 2) + pref_elems;
+            uint32_t k_start = static_cast<uint32_t>(ko >> 2) + pref_elems;
+            bool sq = ((q_start & 15u) != 0u) || ((static_cast<uint32_t>(dh) & 15u) != 0u);
+            bool sk = ((k_start & 15u) != 0u) || ((static_cast<uint32_t>(dh) & 15u) != 0u);
+            bool ok = bh_dit::launch_spatial_op_locked(
+                dev, 18u,
+                cb, static_cast<uint32_t>(co >> 2),
+                sb, static_cast<uint32_t>(so >> 2),
+                nullptr, 0u, nullptr, 0u,
+                qb, q_start,
+                true, sq,
+                n_apply, static_cast<uint32_t>(n_heads), static_cast<uint32_t>(dh), static_cast<uint32_t>(dh), 0u, 0u);
+            if (ok) {
+                ok = bh_dit::launch_spatial_op_locked(
+                    dev, 18u,
+                    cb, static_cast<uint32_t>(co >> 2),
+                    sb, static_cast<uint32_t>(so >> 2),
+                    nullptr, 0u, nullptr, 0u,
+                    kb, k_start,
+                    true, sk,
+                    n_apply, static_cast<uint32_t>(n_heads), static_cast<uint32_t>(dh), static_cast<uint32_t>(dh), 0u, 0u);
+            }
+            if (ok) return 0;
+        }
+    }
+#endif
     bh_dit::sync_read(q);
     bh_dit::sync_read(k);
     bh_dit::sync_read(cos_tbl);
@@ -845,6 +1362,30 @@ RAD_TT_API int rad_3d_rope2d(void*, float* q, float* k, const float* cos_tbl, co
 
 RAD_TT_API int rad_3d_sparse_gather(void*, const float* x, const int* nbr_idx, float* out, int n_vox, int c_in, int k_tap) {
     if (!x || !nbr_idx || !out || n_vox <= 0 || c_in <= 0) return 0;
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active()) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t xo = 0, no = 0, oo = 0;
+        auto* xb = bh_dit::find_buf_locked(x, xo);
+        auto* nb = bh_dit::find_buf_locked(nbr_idx, no);
+        auto* ob = bh_dit::find_buf_locked(out, oo);
+        if (xb && nb && ob) {
+            bool o_partial = (oo != 0u) || (static_cast<size_t>(n_vox) * c_in * 4u < ob->size);
+            bool single = (((oo >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(c_in) & 15u) != 0u);
+            if (bh_dit::launch_spatial_op_locked(
+                bh_dit::get_dev(), 22u,
+                xb, static_cast<uint32_t>(xo >> 2),
+                nb, static_cast<uint32_t>(no >> 2),
+                nullptr, 0u, nullptr, 0u,
+                ob, static_cast<uint32_t>(oo >> 2),
+                o_partial, single,
+                static_cast<uint32_t>(n_vox), static_cast<uint32_t>(c_in),
+                static_cast<uint32_t>(k_tap), 1u, 0u, 0u)) {
+                return 0;
+            }
+        }
+    }
+#endif
     bh_dit::sync_read(x);
     bh_dit::sync_read(nbr_idx);
     for (int n = 0; n < n_vox; ++n) {
@@ -859,6 +1400,51 @@ RAD_TT_API int rad_3d_sparse_gather(void*, const float* x, const int* nbr_idx, f
 
 RAD_TT_API int rad_3d_sparse_conv3d(void*, const float* x, const float* w, const float* bias, const int* nbr_idx, float* y, int n_vox, int c_in, int c_out) {
     if (!x || !w || !nbr_idx || !y || n_vox <= 0 || c_in <= 0 || c_out <= 0) return 0;
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active()) {
+        int k_dim = 27 * c_in;
+        size_t row_bytes = static_cast<size_t>(k_dim) * 4u;
+        int chunk_vox = static_cast<int>(std::max<size_t>(32u, (32u << 20) / std::max<size_t>(row_bytes, 4u)));
+        if (chunk_vox > n_vox) chunk_vox = n_vox;
+        bh_dit_ext::BhScopedBuf col_buf(static_cast<size_t>(chunk_vox) * row_bytes);
+        if (col_buf.ptr) {
+            bool all_ok = true;
+            for (int v0 = 0; v0 < n_vox && all_ok; v0 += chunk_vox) {
+                int cur = std::min(chunk_vox, n_vox - v0);
+                {
+                    std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+                    size_t xo = 0, no = 0, co = 0;
+                    auto* xb = bh_dit::find_buf_locked(x, xo);
+                    auto* nb = bh_dit::find_buf_locked(nbr_idx, no);
+                    auto* cb = bh_dit::find_buf_locked(col_buf.ptr, co);
+                    if (!xb || !nb || !cb) {
+                        all_ok = false;
+                        break;
+                    }
+                    bool single = ((static_cast<uint32_t>(c_in) & 15u) != 0u);
+                    all_ok = bh_dit::launch_spatial_op_locked(
+                        bh_dit::get_dev(), 22u,
+                        xb, static_cast<uint32_t>(xo >> 2),
+                        nb, static_cast<uint32_t>(no >> 2),
+                        nullptr, 0u, nullptr, 0u,
+                        cb, static_cast<uint32_t>(co >> 2),
+                        false, single,
+                        static_cast<uint32_t>(cur), static_cast<uint32_t>(c_in),
+                        0u, 27u, static_cast<uint32_t>(v0), 0u);
+                }
+                if (all_ok) {
+                    all_ok = bh_dit::run_bh_gemm_dev(
+                        w, bh_dit::WFMT_F32,
+                        static_cast<const float*>(col_buf.ptr),
+                        bias,
+                        y + static_cast<size_t>(v0) * c_out,
+                        c_out, k_dim, cur, false, false);
+                }
+            }
+            if (all_ok) return 0;
+        }
+    }
+#endif
     bh_dit::sync_read(x);
     bh_dit::sync_read(w);
     bh_dit::sync_read(bias);
@@ -886,6 +1472,95 @@ RAD_TT_API int rad_3d_sparse_conv3d(void*, const float* x, const float* w, const
 
 RAD_TT_API int rad_3d_varlen_attn(void*, const float* q, const float* k, const float* v, float* out, const int* fwd_idx, const int*, const int* cu_seqlens, int n_windows, int n_tokens, int n_heads, int dh, int head_offset, int head_count) {
     if (!q || !k || !v || !out || !fwd_idx || !cu_seqlens || n_windows <= 0 || n_tokens <= 0) return 0;
+#ifdef RAD_WITH_TT_METAL
+    uint32_t dh_tiles = (static_cast<uint32_t>(dh) + 31u) >> 5;
+    bool fa_dh_ok = (dh > 0 && dh <= 512 && (dh & 15) == 0 && (dh_tiles == 2u || dh_tiles == 4u || dh_tiles == 8u || dh_tiles == 16u));
+    if (bh_dit::bh_active() && fa_dh_ok && head_count > 0) {
+        bh_dit::sync_read(cu_seqlens);
+        size_t pack_bytes = static_cast<size_t>(n_tokens) * head_count * dh * 4u;
+        bh_dit_ext::BhScopedBuf qp_buf(pack_bytes);
+        bh_dit_ext::BhScopedBuf kp_buf(pack_bytes);
+        bh_dit_ext::BhScopedBuf vp_buf(pack_bytes);
+        bh_dit_ext::BhScopedBuf op_buf(pack_bytes);
+        if (qp_buf.ptr && kp_buf.ptr && vp_buf.ptr && op_buf.ptr) {
+            bool ok = true;
+            {
+                std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+                size_t qo = 0, ko = 0, vo = 0, fo = 0, qpo = 0, kpo = 0, vpo = 0;
+                auto* qb = bh_dit::find_buf_locked(q, qo);
+                auto* kb = bh_dit::find_buf_locked(k, ko);
+                auto* vb = bh_dit::find_buf_locked(v, vo);
+                auto* fb = bh_dit::find_buf_locked(fwd_idx, fo);
+                auto* qpb = bh_dit::find_buf_locked(qp_buf.ptr, qpo);
+                auto* kpb = bh_dit::find_buf_locked(kp_buf.ptr, kpo);
+                auto* vpb = bh_dit::find_buf_locked(vp_buf.ptr, vpo);
+                if (!qb || !kb || !vb || !fb || !qpb || !kpb || !vpb) {
+                    ok = false;
+                } else {
+                    auto dev = bh_dit::get_dev();
+                    bool single = ((static_cast<uint32_t>(head_count * dh) & 15u) != 0u);
+                    ok = bh_dit::launch_spatial_op_locked(
+                        dev, 24u, qb, static_cast<uint32_t>(qo >> 2), fb, static_cast<uint32_t>(fo >> 2),
+                        nullptr, 0u, nullptr, 0u, qpb, static_cast<uint32_t>(qpo >> 2), false, single,
+                        static_cast<uint32_t>(n_tokens), static_cast<uint32_t>(n_heads), static_cast<uint32_t>(dh),
+                        static_cast<uint32_t>(head_offset), static_cast<uint32_t>(head_count), 0u);
+                    if (ok) ok = bh_dit::launch_spatial_op_locked(
+                        dev, 24u, kb, static_cast<uint32_t>(ko >> 2), fb, static_cast<uint32_t>(fo >> 2),
+                        nullptr, 0u, nullptr, 0u, kpb, static_cast<uint32_t>(kpo >> 2), false, single,
+                        static_cast<uint32_t>(n_tokens), static_cast<uint32_t>(n_heads), static_cast<uint32_t>(dh),
+                        static_cast<uint32_t>(head_offset), static_cast<uint32_t>(head_count), 0u);
+                    if (ok) ok = bh_dit::launch_spatial_op_locked(
+                        dev, 24u, vb, static_cast<uint32_t>(vo >> 2), fb, static_cast<uint32_t>(fo >> 2),
+                        nullptr, 0u, nullptr, 0u, vpb, static_cast<uint32_t>(vpo >> 2), false, single,
+                        static_cast<uint32_t>(n_tokens), static_cast<uint32_t>(n_heads), static_cast<uint32_t>(dh),
+                        static_cast<uint32_t>(head_offset), static_cast<uint32_t>(head_count), 0u);
+                }
+            }
+            if (ok) {
+                float* qp = static_cast<float*>(qp_buf.ptr);
+                float* kp = static_cast<float*>(kp_buf.ptr);
+                float* vp = static_cast<float*>(vp_buf.ptr);
+                float* op = static_cast<float*>(op_buf.ptr);
+                size_t tok_stride = static_cast<size_t>(head_count) * dh;
+                for (int wi = 0; wi < n_windows && ok; ++wi) {
+                    int s0 = cu_seqlens[wi];
+                    int s1 = cu_seqlens[wi + 1];
+                    int wlen = s1 - s0;
+                    if (wlen <= 0) continue;
+                    size_t off = static_cast<size_t>(s0) * tok_stride;
+                    ok = bh_dit::run_bh_flash_attn_dev(
+                        qp + off, kp + off, vp + off, op + off,
+                        wlen, wlen, head_count, head_count, dh, 0, 0u, 0, wlen, 0);
+                }
+            }
+            if (ok) {
+                std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+                size_t opo = 0, fo = 0, oo = 0;
+                auto* opb = bh_dit::find_buf_locked(op_buf.ptr, opo);
+                auto* fb = bh_dit::find_buf_locked(fwd_idx, fo);
+                auto* ob = bh_dit::find_buf_locked(out, oo);
+                if (opb && fb && ob) {
+                    bool single = (((oo >> 2) & 15u) != 0u)
+                        || ((static_cast<uint32_t>(head_count * dh) & 15u) != 0u)
+                        || ((static_cast<uint32_t>(n_heads * dh) & 15u) != 0u)
+                        || ((static_cast<uint32_t>(head_offset * dh) & 15u) != 0u);
+                    ok = bh_dit::launch_spatial_op_locked(
+                        bh_dit::get_dev(), 24u,
+                        opb, static_cast<uint32_t>(opo >> 2),
+                        fb, static_cast<uint32_t>(fo >> 2),
+                        nullptr, 0u, nullptr, 0u,
+                        ob, static_cast<uint32_t>(oo >> 2),
+                        true, single,
+                        static_cast<uint32_t>(n_tokens), static_cast<uint32_t>(n_heads), static_cast<uint32_t>(dh),
+                        static_cast<uint32_t>(head_offset), static_cast<uint32_t>(head_count), 1u);
+                } else {
+                    ok = false;
+                }
+            }
+            if (ok) return 0;
+        }
+    }
+#endif
     bh_dit::sync_read(q);
     bh_dit::sync_read(k);
     bh_dit::sync_read(v);
@@ -932,6 +1607,71 @@ RAD_TT_API int rad_3d_varlen_attn(void*, const float* q, const float* k, const f
 
 RAD_TT_API int rad_3d_conv3d_dense(void*, const float* x, const float* w, const float* bias, float* y, int c_in, int c_out, int d, int h, int w_sp) {
     if (!x || !w || !y || c_in <= 0 || c_out <= 0 || d <= 0 || h <= 0 || w_sp <= 0) return 0;
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active() && d < 1024 && h < 1024 && w_sp < 1024) {
+        int dhw = d * h * w_sp;
+        int k_dim = c_in * 27;
+        size_t col_row_b = static_cast<size_t>(k_dim) * 4u;
+        int chunk_p = static_cast<int>(std::max<size_t>(16u, ((32u << 20) / std::max<size_t>(col_row_b, 4u)) & ~static_cast<size_t>(15u)));
+        if (chunk_p > dhw) chunk_p = dhw;
+        bh_dit_ext::BhScopedBuf col_buf(static_cast<size_t>(chunk_p) * col_row_b);
+        bh_dit_ext::BhScopedBuf tmp_y_buf(static_cast<size_t>(chunk_p) * c_out * 4u);
+        if (col_buf.ptr && tmp_y_buf.ptr) {
+            uint32_t dhw_pack = (static_cast<uint32_t>(d) & 0x3FFu)
+                | ((static_cast<uint32_t>(h) & 0x3FFu) << 10)
+                | ((static_cast<uint32_t>(w_sp) & 0x3FFu) << 20);
+            bool all_ok = true;
+            for (int p0 = 0; p0 < dhw && all_ok; p0 += chunk_p) {
+                int cur = std::min(chunk_p, dhw - p0);
+                {
+                    std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+                    size_t xo = 0, co = 0;
+                    auto* xb = bh_dit::find_buf_locked(x, xo);
+                    auto* cb = bh_dit::find_buf_locked(col_buf.ptr, co);
+                    if (!xb || !cb) { all_ok = false; break; }
+                    bool single = ((static_cast<uint32_t>(k_dim) & 15u) != 0u);
+                    all_ok = bh_dit::launch_spatial_op_locked(
+                        bh_dit::get_dev(), 23u,
+                        xb, static_cast<uint32_t>(xo >> 2),
+                        nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                        cb, static_cast<uint32_t>(co >> 2),
+                        false, single,
+                        static_cast<uint32_t>(c_in), dhw_pack,
+                        static_cast<uint32_t>(p0), static_cast<uint32_t>(cur), 0u, 0u);
+                }
+                if (all_ok) {
+                    all_ok = bh_dit::run_bh_gemm_dev(
+                        w, bh_dit::WFMT_F32,
+                        static_cast<const float*>(col_buf.ptr),
+                        bias,
+                        static_cast<float*>(tmp_y_buf.ptr),
+                        c_out, k_dim, cur, false, false);
+                }
+                if (all_ok) {
+                    std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+                    size_t to = 0, yo = 0;
+                    auto* tb = bh_dit::find_buf_locked(tmp_y_buf.ptr, to);
+                    auto* yb = bh_dit::find_buf_locked(y, yo);
+                    if (!tb || !yb) { all_ok = false; break; }
+                    bool y_partial = (p0 != 0) || (cur < dhw) || (yo != 0u) || (static_cast<size_t>(c_out) * dhw * 4u < yb->size);
+                    bool single = (((yo >> 2) & 15u) != 0u)
+                        || ((static_cast<uint32_t>(dhw) & 15u) != 0u)
+                        || ((static_cast<uint32_t>(p0) & 15u) != 0u)
+                        || ((static_cast<uint32_t>(cur) & 15u) != 0u);
+                    all_ok = bh_dit::launch_spatial_op_locked(
+                        bh_dit::get_dev(), 23u,
+                        tb, static_cast<uint32_t>(to >> 2),
+                        nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                        yb, static_cast<uint32_t>(yo >> 2),
+                        y_partial, single,
+                        static_cast<uint32_t>(c_out), static_cast<uint32_t>(dhw),
+                        static_cast<uint32_t>(p0), static_cast<uint32_t>(cur), 0u, 1u);
+                }
+            }
+            if (all_ok) return 0;
+        }
+    }
+#endif
     bh_dit::sync_read(x);
     bh_dit::sync_read(w);
     bh_dit::sync_read(bias);
@@ -974,6 +1714,33 @@ RAD_TT_API int rad_3d_conv3d_dense(void*, const float* x, const float* w, const 
 
 RAD_TT_API int rad_3d_channel_ln_silu(void*, const float* x, const float* gamma, const float* beta, float* y, int c, int spatial, float eps, int do_silu) {
     if (!x || !y || c <= 0 || spatial <= 0) return 0;
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active()) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t xo = 0, go = 0, bo = 0, yo = 0;
+        auto* xb = bh_dit::find_buf_locked(x, xo);
+        auto* yb = bh_dit::find_buf_locked(y, yo);
+        auto* gb = gamma ? bh_dit::find_buf_locked(gamma, go) : nullptr;
+        auto* bb = beta ? bh_dit::find_buf_locked(beta, bo) : nullptr;
+        if (xb && yb && (!gamma || gb) && (!beta || bb)) {
+            bool y_partial = (yb == xb) || (yo != 0u) || (static_cast<size_t>(c) * spatial * 4u < yb->size);
+            bool single = (((yo >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(spatial) & 15u) != 0u);
+            uint32_t flags = (gb ? 1u : 0u) | (bb ? 2u : 0u) | (do_silu ? 4u : 0u);
+            if (bh_dit::launch_spatial_op_locked(
+                bh_dit::get_dev(), 20u,
+                xb, static_cast<uint32_t>(xo >> 2),
+                gb, gb ? static_cast<uint32_t>(go >> 2) : 0u,
+                bb, bb ? static_cast<uint32_t>(bo >> 2) : 0u,
+                nullptr, 0u,
+                yb, static_cast<uint32_t>(yo >> 2),
+                y_partial, single,
+                static_cast<uint32_t>(c), static_cast<uint32_t>(spatial),
+                bh_dit::f32_bits(eps), flags, 0u, 0u)) {
+                return 0;
+            }
+        }
+    }
+#endif
     bh_dit::sync_read(x);
     bh_dit::sync_read(gamma);
     bh_dit::sync_read(beta);
@@ -1000,6 +1767,29 @@ RAD_TT_API int rad_3d_channel_ln_silu(void*, const float* x, const float* gamma,
 
 RAD_TT_API int rad_3d_pixel_shuffle3d(void*, const float* x, float* y, int c_out, int d, int h, int w_sp) {
     if (!x || !y || c_out <= 0 || d <= 0 || h <= 0 || w_sp <= 0) return 0;
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active()) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t xo = 0, yo = 0;
+        auto* xb = bh_dit::find_buf_locked(x, xo);
+        auto* yb = bh_dit::find_buf_locked(y, yo);
+        if (xb && yb) {
+            size_t out_bytes = static_cast<size_t>(c_out) * (d * 2) * (h * 2) * (w_sp * 2) * 4u;
+            bool y_partial = (yo != 0u) || (out_bytes < yb->size);
+            bool single = (((yo >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(w_sp * 2) & 15u) != 0u);
+            if (bh_dit::launch_spatial_op_locked(
+                bh_dit::get_dev(), 21u,
+                xb, static_cast<uint32_t>(xo >> 2),
+                nullptr, 0u, nullptr, 0u, nullptr, 0u,
+                yb, static_cast<uint32_t>(yo >> 2),
+                y_partial, single,
+                static_cast<uint32_t>(c_out), static_cast<uint32_t>(d),
+                static_cast<uint32_t>(h), static_cast<uint32_t>(w_sp), 0u, 0u)) {
+                return 0;
+            }
+        }
+    }
+#endif
     bh_dit::sync_read(x);
     int d2 = d * 2, h2 = h * 2, w2 = w_sp * 2;
     size_t in_sp = static_cast<size_t>(d) * h * w_sp;
@@ -1023,6 +1813,29 @@ RAD_TT_API int rad_3d_pixel_shuffle3d(void*, const float* x, float* y, int c_out
 
 RAD_TT_API int rad_3d_strided_gated_add(void*, float* h, const float* u, const float* gate_buf, int n_rows, int dim, int gate_stride, int gate_offset) {
     if (!h || !u || !gate_buf || n_rows <= 0 || dim <= 0) return 0;
+#ifdef RAD_WITH_TT_METAL
+    if (bh_dit::bh_active()) {
+        std::lock_guard<std::recursive_mutex> lk(bh_dit::state().mtx);
+        size_t ho = 0, uo = 0, go = 0;
+        auto* hb = bh_dit::find_buf_locked(h, ho);
+        auto* ub = bh_dit::find_buf_locked(u, uo);
+        auto* gb = bh_dit::find_buf_locked(gate_buf, go);
+        if (hb && ub && gb) {
+            bool single = (((ho >> 2) & 15u) != 0u) || ((static_cast<uint32_t>(dim) & 15u) != 0u);
+            if (bh_dit::launch_spatial_op_locked(
+                bh_dit::get_dev(), 19u,
+                ub, static_cast<uint32_t>(uo >> 2),
+                gb, static_cast<uint32_t>(go >> 2) + static_cast<uint32_t>(gate_offset),
+                nullptr, 0u, nullptr, 0u,
+                hb, static_cast<uint32_t>(ho >> 2),
+                true, single,
+                static_cast<uint32_t>(n_rows), static_cast<uint32_t>(dim),
+                static_cast<uint32_t>(gate_stride), 0u, 0u, 0u)) {
+                return 0;
+            }
+        }
+    }
+#endif
     bh_dit::sync_read(h);
     bh_dit::sync_read(u);
     bh_dit::sync_read(gate_buf);

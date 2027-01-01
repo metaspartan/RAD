@@ -740,10 +740,16 @@ extern "C" __global__ void rad_llm_gdn_recur_norm_gate_b1_128_k(
     float v_arr[8] = {vh0.x, vh0.y, vh0.z, vh0.w, vh1.x, vh1.y, vh1.z, vh1.w};
     size_t h_off = (size_t)hv * 16384u;
     float yv[8];
+    float4 sr_cur = state_f16 ? ubt_load4_f16(ssm_state, h_off + (size_t)row0 * 128u, lane) : reinterpret_cast<float4*>(ssm_state + h_off + (size_t)row0 * 128u)[lane];
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         size_t e_off = h_off + (size_t)(row0 + i) * 128u;
-        float4 sr = state_f16 ? ubt_load4_f16(ssm_state, e_off, lane) : reinterpret_cast<float4*>(ssm_state + e_off)[lane];
+        float4 sr_nxt = sr_cur;
+        if (i + 1 < 8) {
+            size_t n_off = h_off + (size_t)(row0 + i + 1) * 128u;
+            sr_nxt = state_f16 ? ubt_load4_f16(ssm_state, n_off, lane) : reinterpret_cast<float4*>(ssm_state + n_off)[lane];
+        }
+        float4 sr = sr_cur;
         sr.x *= decay; sr.y *= decay; sr.z *= decay; sr.w *= decay;
         float km = ubt_warp_sum(sr.x * kv.x + sr.y * kv.y + sr.z * kv.z + sr.w * kv.w);
         float di = (v_arr[i] - km) * bv;
@@ -754,6 +760,7 @@ extern "C" __global__ void rad_llm_gdn_recur_norm_gate_b1_128_k(
         if (state_f16) ubt_store4_f16(ssm_state, e_off, lane, sr);
         else reinterpret_cast<float4*>(ssm_state + e_off)[lane] = sr;
         yv[i] = ubt_warp_sum(sr.x * qv.x + sr.y * qv.y + sr.z * qv.z + sr.w * qv.w);
+        sr_cur = sr_nxt;
     }
     if (lane == 0) {
         reinterpret_cast<float4*>(sm_y + row0)[0] = make_float4(yv[0], yv[1], yv[2], yv[3]);
@@ -768,10 +775,10 @@ extern "C" __global__ void rad_llm_gdn_recur_norm_gate_b1_128_k(
         float inv = rsqrtf(ss * (1.0f / 128.0f) + aeps);
         float4 zv = reinterpret_cast<const float4*>(z + base)[lane];
         float4 wv = reinterpret_cast<const float4*>(ssm_norm)[lane];
-        float gx = use_sig ? (1.0f / (1.0f + expf(-zv.x))) : (zv.x / (1.0f + expf(-zv.x)));
-        float gy = use_sig ? (1.0f / (1.0f + expf(-zv.y))) : (zv.y / (1.0f + expf(-zv.y)));
-        float gz = use_sig ? (1.0f / (1.0f + expf(-zv.z))) : (zv.z / (1.0f + expf(-zv.z)));
-        float gw = use_sig ? (1.0f / (1.0f + expf(-zv.w))) : (zv.w / (1.0f + expf(-zv.w)));
+        float gx = use_sig ? (1.0f / (1.0f + __expf(-zv.x))) : (zv.x / (1.0f + __expf(-zv.x)));
+        float gy = use_sig ? (1.0f / (1.0f + __expf(-zv.y))) : (zv.y / (1.0f + __expf(-zv.y)));
+        float gz = use_sig ? (1.0f / (1.0f + __expf(-zv.z))) : (zv.z / (1.0f + __expf(-zv.z)));
+        float gw = use_sig ? (1.0f / (1.0f + __expf(-zv.w))) : (zv.w / (1.0f + __expf(-zv.w)));
         reinterpret_cast<float4*>(out + base)[lane] = make_float4(
             yo.x * inv * wv.x * gx,
             yo.y * inv * wv.y * gy,
@@ -843,10 +850,16 @@ extern "C" __global__ void rad_llm_gdn_recur_norm_gate_multi_128_k(
     float* ssm_state = ssm_ptrs.p[u];
     size_t h_off = (size_t)hv * 16384u;
     float yv[8];
+    float4 sr_cur = state_f16 ? ubt_load4_f16(ssm_state, h_off + (size_t)row0 * 128u, lane) : reinterpret_cast<float4*>(ssm_state + h_off + (size_t)row0 * 128u)[lane];
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         size_t e_off = h_off + (size_t)(row0 + i) * 128u;
-        float4 sr = state_f16 ? ubt_load4_f16(ssm_state, e_off, lane) : reinterpret_cast<float4*>(ssm_state + e_off)[lane];
+        float4 sr_nxt = sr_cur;
+        if (i + 1 < 8) {
+            size_t n_off = h_off + (size_t)(row0 + i + 1) * 128u;
+            sr_nxt = state_f16 ? ubt_load4_f16(ssm_state, n_off, lane) : reinterpret_cast<float4*>(ssm_state + n_off)[lane];
+        }
+        float4 sr = sr_cur;
         sr.x *= decay; sr.y *= decay; sr.z *= decay; sr.w *= decay;
         float km = ubt_warp_sum(sr.x * kv.x + sr.y * kv.y + sr.z * kv.z + sr.w * kv.w);
         float di = (v_arr[i] - km) * bv;
@@ -857,6 +870,7 @@ extern "C" __global__ void rad_llm_gdn_recur_norm_gate_multi_128_k(
         if (state_f16) ubt_store4_f16(ssm_state, e_off, lane, sr);
         else reinterpret_cast<float4*>(ssm_state + e_off)[lane] = sr;
         yv[i] = ubt_warp_sum(sr.x * qv.x + sr.y * qv.y + sr.z * qv.z + sr.w * qv.w);
+        sr_cur = sr_nxt;
     }
     if (lane == 0) {
         reinterpret_cast<float4*>(sm_y + row0)[0] = make_float4(yv[0], yv[1], yv[2], yv[3]);
@@ -871,10 +885,10 @@ extern "C" __global__ void rad_llm_gdn_recur_norm_gate_multi_128_k(
         float inv = rsqrtf(ss * (1.0f / 128.0f) + aeps);
         float4 zv = reinterpret_cast<const float4*>(z + base)[lane];
         float4 wv = reinterpret_cast<const float4*>(ssm_norm)[lane];
-        float gx = use_sig ? (1.0f / (1.0f + expf(-zv.x))) : (zv.x / (1.0f + expf(-zv.x)));
-        float gy = use_sig ? (1.0f / (1.0f + expf(-zv.y))) : (zv.y / (1.0f + expf(-zv.y)));
-        float gz = use_sig ? (1.0f / (1.0f + expf(-zv.z))) : (zv.z / (1.0f + expf(-zv.z)));
-        float gw = use_sig ? (1.0f / (1.0f + expf(-zv.w))) : (zv.w / (1.0f + expf(-zv.w)));
+        float gx = use_sig ? (1.0f / (1.0f + __expf(-zv.x))) : (zv.x / (1.0f + __expf(-zv.x)));
+        float gy = use_sig ? (1.0f / (1.0f + __expf(-zv.y))) : (zv.y / (1.0f + __expf(-zv.y)));
+        float gz = use_sig ? (1.0f / (1.0f + __expf(-zv.z))) : (zv.z / (1.0f + __expf(-zv.z)));
+        float gw = use_sig ? (1.0f / (1.0f + __expf(-zv.w))) : (zv.w / (1.0f + __expf(-zv.w)));
         reinterpret_cast<float4*>(out + base)[lane] = make_float4(
             yo.x * inv * wv.x * gx,
             yo.y * inv * wv.y * gy,
@@ -2436,7 +2450,7 @@ int rad_llm_gdn_recur_tree_roll(
     bool want_q8 = (head_dim == -128);
     int hd = want_q8 ? 128 : head_dim;
     if (hd != 128 || d_conv != 4 || b <= 0 || b > 64 || !out) return 1;
-    if (want_q8) rad_rocm_invalidate_xi8(out);
+    rad_rocm_invalidate_xi8(out);
     int sf16 = rocm_gdn_state_f16_enabled();
     if ((conv_dim & 3) == 0) {
         int cd4 = conv_dim >> 2;
@@ -2503,6 +2517,7 @@ int rad_llm_gdn_recur_tree(
         return 0;
     }
     if (head_dim == 128) {
+        if (out) rad_rocm_invalidate_xi8(out);
         int sf16 = rocm_gdn_state_f16_enabled();
         rad_llm_gdn_recur_norm_gate_tree_128_k<<<dim3(n_v_heads), dim3(512), 0, s>>>(
             qkv_conv, z, alpha, beta, ssm_a, ssm_dt, ssm_norm, ssm_state, tree_ssm, d_tree_parent,

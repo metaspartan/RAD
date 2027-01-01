@@ -46,9 +46,9 @@ FORCE_INLINE void issue_dram_read_dgu_w(uint64_t src_noc, uint32_t dst, uint32_t
 template <uint32_t CB_W_SLOTS, uint32_t TALL>
 static inline void run_writer_ds_gu8() {
     static_assert(CB_W_SLOTS >= 2u && CB_W_SLOTS <= 8u && ((CB_W_SLOTS & (CB_W_SLOTS - 1u)) == 0u));
-    static_assert(TALL == 8u || TALL == 16u);
+    static_assert(TALL == 8u || TALL == 16u || TALL == 32u);
     constexpr uint32_t SLOT_MASK = CB_W_SLOTS - 1u;
-    constexpr uint32_t OUT_TILE_BYTES = (TALL == 16u) ? 1024u : 512u;
+    constexpr uint32_t OUT_TILE_BYTES = (TALL == 32u) ? 2048u : ((TALL == 16u) ? 1024u : 512u);
 
     uint32_t b_addr = get_arg_val<uint32_t>(0);
     uint32_t bank_id = get_arg_val<uint32_t>(1);
@@ -71,7 +71,9 @@ static inline void run_writer_ds_gu8() {
     constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
 
     const uint32_t scr_base = get_write_ptr(cb_scr);
-    zero_scratch_slots_dgu(scr_base, 2u);
+    if constexpr (TALL != 32u) {
+        zero_scratch_slots_dgu(scr_base, 2u);
+    }
 
     const uint32_t b_tile_bytes = get_tile_size(cb_w1);
     const uint32_t slot_tiles = block_k << 2;
@@ -87,13 +89,18 @@ static inline void run_writer_ds_gu8() {
     uint32_t out_drained = 0u;
 
     auto drain_one_out = [&]() {
-        invalidate_l1_cache();
         uint32_t l1_read = get_read_ptr(cb_out);
         uint32_t g0 = start_n + (out_drained << 1);
-        expand_bf16_tall_to_32_prezero_dgu<TALL>(l1_read, scr_base);
-        noc_async_write_page(g0, o_acc, scr_base);
-        expand_bf16_tall_to_32_prezero_dgu<TALL>(l1_read + OUT_TILE_BYTES, scr_base + 2048u);
-        noc_async_write_page(g0 + 1u, o_acc, scr_base + 2048u);
+        if constexpr (TALL == 32u) {
+            noc_async_write_page(g0, o_acc, l1_read);
+            noc_async_write_page(g0 + 1u, o_acc, l1_read + 2048u);
+        } else {
+            invalidate_l1_cache();
+            expand_bf16_tall_to_32_prezero_dgu<TALL>(l1_read, scr_base);
+            noc_async_write_page(g0, o_acc, scr_base);
+            expand_bf16_tall_to_32_prezero_dgu<TALL>(l1_read + OUT_TILE_BYTES, scr_base + 2048u);
+            noc_async_write_page(g0 + 1u, o_acc, scr_base + 2048u);
+        }
         noc_async_writes_flushed();
         cb_pop_front(cb_out, 2u);
         ++out_drained;

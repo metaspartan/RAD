@@ -17,20 +17,28 @@
 
 namespace {
 
-static inline uint32_t qw_read_meta_word(tt::CBIndex cb_meta) {
-    uint32_t w = 0u;
+static inline void qw_read_meta_pair(tt::CBIndex cb_meta, uint32_t& w0, uint32_t& w1) {
     cb_wait_front(cb_meta, 1u);
     const uint32_t meta_addr = get_tile_address(cb_meta, 0u);
     UNPACK(({
         ckernel::invalidate_data_cache();
-        w = *reinterpret_cast<const volatile uint32_t*>(meta_addr);
-        mailbox_write(ckernel::ThreadId::MathThreadId, w);
-        mailbox_write(ckernel::ThreadId::PackThreadId, w);
+        const volatile uint32_t* p = reinterpret_cast<const volatile uint32_t*>(meta_addr);
+        w0 = p[0];
+        w1 = p[1];
+        mailbox_write(ckernel::ThreadId::MathThreadId, w0);
+        mailbox_write(ckernel::ThreadId::MathThreadId, w1);
+        mailbox_write(ckernel::ThreadId::PackThreadId, w0);
+        mailbox_write(ckernel::ThreadId::PackThreadId, w1);
     }));
-    MATH((w = mailbox_read(ckernel::ThreadId::UnpackThreadId)));
-    PACK((w = mailbox_read(ckernel::ThreadId::UnpackThreadId)));
+    MATH(({
+        w0 = mailbox_read(ckernel::ThreadId::UnpackThreadId);
+        w1 = mailbox_read(ckernel::ThreadId::UnpackThreadId);
+    }));
+    PACK(({
+        w0 = mailbox_read(ckernel::ThreadId::UnpackThreadId);
+        w1 = mailbox_read(ckernel::ThreadId::UnpackThreadId);
+    }));
     cb_pop_front(cb_meta, 1u);
-    return w;
 }
 
 static __attribute__((noinline)) void qw_combine_rope(
@@ -206,7 +214,9 @@ void kernel_main() {
 
         bool have_cs = false;
         for (uint32_t it = 0u; it < job_cnt; ++it) {
-            const uint32_t new_cs = qw_read_meta_word(cb_meta);
+            uint32_t new_cs = 0u;
+            uint32_t dummy_w = 0u;
+            qw_read_meta_pair(cb_meta, new_cs, dummy_w);
             if (new_cs != 0u) {
                 if (have_cs) {
                     cb_pop_front(cb_cs_comb, 2u);
@@ -230,58 +240,69 @@ void kernel_main() {
         constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
         constexpr tt::CBIndex cb_s = tt::CBIndex::c_24;
 
+        const uint32_t mt_rt = get_common_arg_val<uint32_t>(0);
         compute_kernel_hw_startup<SrcOrder::Reverse>(cb_iq, cb_ik, cb_s);
-        const uint32_t ib_cnt = qw_read_meta_word(cb_meta_c);
-        if (ib_cnt == 0u) {
-            return;
-        }
+        bool have_ones = false;
 
-        cb_wait_front(cb_ones, 1u);
-        cb_wait_front(cb_iq, 16u);
-
-        for (uint32_t it = 0u; it < ib_cnt; ++it) {
-            cb_wait_front(cb_ik, 4u);
-            reconfig_data_format<SrcOrder::Reverse>(cb_iq, cb_ik);
-            matmul_init(cb_iq, cb_ik, 1u);
-            tile_regs_acquire();
-            for (uint32_t ih = 0u; ih < 4u; ++ih) {
-                uint32_t base = ih << 2;
-                for (uint32_t d = 0u; d < 4u; ++d) {
-                    matmul_tiles(cb_iq, cb_ik, base + d, d, ih);
-                }
+        for (uint32_t tm = 0u; tm < mt_rt; ++tm) {
+            uint32_t ib_cnt = 0u;
+            uint32_t has_iq = 0u;
+            qw_read_meta_pair(cb_meta_c, ib_cnt, has_iq);
+            if (has_iq == 0u) {
+                continue;
             }
-            relu_tile_init();
-            relu_tile(0u);
-            relu_tile(1u);
-            relu_tile(2u);
-            relu_tile(3u);
-            add_binary_tile_init();
-            add_binary_tile(0u, 1u, 0u);
-            add_binary_tile(2u, 3u, 2u);
-            add_binary_tile(0u, 2u, 0u);
-            tile_regs_commit();
-            tile_regs_wait();
-            cb_pop_front(cb_ik, 4u);
-            cb_reserve_back(cb_s, 1u);
-            pack_tile(0u, cb_s);
-            cb_push_back(cb_s, 1u);
-            tile_regs_release();
+            if (!have_ones) {
+                cb_wait_front(cb_ones, 1u);
+                have_ones = true;
+            }
+            cb_wait_front(cb_iq, 16u);
 
-            cb_wait_front(cb_s, 1u);
-            reconfig_data_format<SrcOrder::Regular>(cb_s, cb_ones);
-            reduce_init<PoolType::MAX, ReduceDim::REDUCE_COL>(cb_s, cb_ones, cb_out);
-            tile_regs_acquire();
-            reduce_tile<PoolType::MAX, ReduceDim::REDUCE_COL>(cb_s, cb_ones, 0u, 0u, 0u);
-            tile_regs_commit();
-            tile_regs_wait();
-            cb_pop_front(cb_s, 1u);
-            cb_reserve_back(cb_out, 1u);
-            pack_tile(0u, cb_out);
-            cb_push_back(cb_out, 1u);
-            tile_regs_release();
-            reduce_uninit();
+            for (uint32_t it = 0u; it < ib_cnt; ++it) {
+                cb_wait_front(cb_ik, 4u);
+                reconfig_data_format<SrcOrder::Reverse>(cb_iq, cb_ik);
+                matmul_init(cb_iq, cb_ik, 1u);
+                tile_regs_acquire();
+                for (uint32_t ih = 0u; ih < 4u; ++ih) {
+                    uint32_t base = ih << 2;
+                    for (uint32_t d = 0u; d < 4u; ++d) {
+                        matmul_tiles(cb_iq, cb_ik, base + d, d, ih);
+                    }
+                }
+                relu_tile_init();
+                relu_tile(0u);
+                relu_tile(1u);
+                relu_tile(2u);
+                relu_tile(3u);
+                add_binary_tile_init();
+                add_binary_tile(0u, 1u, 0u);
+                add_binary_tile(2u, 3u, 2u);
+                add_binary_tile(0u, 2u, 0u);
+                tile_regs_commit();
+                tile_regs_wait();
+                cb_pop_front(cb_ik, 4u);
+                cb_reserve_back(cb_s, 1u);
+                pack_tile(0u, cb_s);
+                cb_push_back(cb_s, 1u);
+                tile_regs_release();
+
+                cb_wait_front(cb_s, 1u);
+                reconfig_data_format<SrcOrder::Regular>(cb_s, cb_ones);
+                reduce_init<PoolType::MAX, ReduceDim::REDUCE_COL>(cb_s, cb_ones, cb_out);
+                tile_regs_acquire();
+                reduce_tile<PoolType::MAX, ReduceDim::REDUCE_COL>(cb_s, cb_ones, 0u, 0u, 0u);
+                tile_regs_commit();
+                tile_regs_wait();
+                cb_pop_front(cb_s, 1u);
+                cb_reserve_back(cb_out, 1u);
+                pack_tile(0u, cb_out);
+                cb_push_back(cb_out, 1u);
+                tile_regs_release();
+                reduce_uninit();
+            }
+            cb_pop_front(cb_iq, 16u);
         }
-        cb_pop_front(cb_iq, 16u);
-        cb_pop_front(cb_ones, 1u);
+        if (have_ones) {
+            cb_pop_front(cb_ones, 1u);
+        }
     }
 }

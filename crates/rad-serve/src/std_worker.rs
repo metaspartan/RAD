@@ -13,6 +13,121 @@ use crate::tp_serve::{tp_exec, tp_exec_unit, tp_snap_key, TpCmd, TpCoordinator};
 use crate::types::{ChatMessage, GenEvent, GenJob};
 use crate::ui_state::UiTelemetry;
 
+struct TtPrefixEntry {
+    slot_id: usize,
+    salt: u64,
+    tokens: Vec<i32>,
+    first_tok: Option<i32>,
+    last_used: u64,
+}
+
+struct TtPrefixCache {
+    max_slots: usize,
+    clock: u64,
+    entries: Vec<TtPrefixEntry>,
+}
+
+impl TtPrefixCache {
+    fn new(max_slots: usize) -> Self {
+        Self {
+            max_slots,
+            clock: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn ensure_max_slots(&mut self, max_slots: usize) {
+        if self.max_slots != max_slots {
+            self.max_slots = max_slots;
+            self.entries.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn find_best(&mut self, salt: u64, prompt: &[i32], allow_exact: bool) -> Option<(usize, usize, Option<i32>)> {
+        if self.max_slots == 0 || prompt.is_empty() {
+            return None;
+        }
+        if allow_exact {
+            if let Some(idx) = self.entries.iter().position(|e| {
+                e.salt == salt
+                    && e.tokens.len() == prompt.len()
+                    && e.first_tok.is_some()
+                    && e.tokens.as_slice() == prompt
+            }) {
+                self.clock = self.clock.wrapping_add(1);
+                self.entries[idx].last_used = self.clock;
+                return Some((self.entries[idx].slot_id, prompt.len(), self.entries[idx].first_tok));
+            }
+        }
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.salt == salt && e.tokens.len() > best_len && e.tokens.len() < prompt.len() && prompt.starts_with(&e.tokens) {
+                best_len = e.tokens.len();
+                best_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = best_idx {
+            self.clock = self.clock.wrapping_add(1);
+            self.entries[idx].last_used = self.clock;
+            return Some((self.entries[idx].slot_id, best_len, None));
+        }
+        None
+    }
+
+    fn alloc_for_save(&mut self, salt: u64, tokens: &[i32], first_tok: Option<i32>) -> Option<usize> {
+        if self.max_slots == 0 || tokens.is_empty() {
+            return None;
+        }
+        if let Some(idx) = self.entries.iter().position(|e| e.salt == salt && e.tokens.as_slice() == tokens) {
+            self.clock = self.clock.wrapping_add(1);
+            self.entries[idx].last_used = self.clock;
+            if first_tok.is_some() {
+                self.entries[idx].first_tok = first_tok;
+            }
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        if self.entries.len() < self.max_slots {
+            let used: Vec<bool> = (0..self.max_slots)
+                .map(|s| self.entries.iter().any(|e| e.slot_id == s))
+                .collect();
+            let slot_id = used.iter().position(|&u| !u)?;
+            self.entries.push(TtPrefixEntry {
+                slot_id,
+                salt,
+                tokens: tokens.to_vec(),
+                first_tok,
+                last_used: self.clock,
+            });
+            return Some(slot_id);
+        }
+        let evict_idx = self
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(i, _)| i)?;
+        let slot_id = self.entries[evict_idx].slot_id;
+        self.entries[evict_idx] = TtPrefixEntry {
+            slot_id,
+            salt,
+            tokens: tokens.to_vec(),
+            first_tok,
+            last_used: self.clock,
+        };
+        Some(slot_id)
+    }
+
+    fn remove_slot(&mut self, slot_id: usize) {
+        self.entries.retain(|e| e.slot_id != slot_id);
+    }
+}
+
 pub(crate) fn format_prompt_for_arch(
     arch: ArchKind,
     messages: &[ChatMessage],
@@ -1021,6 +1136,10 @@ pub(crate) fn run_standard_worker(
     let mut last_snap: Option<PrefixEntry> = None;
     let mut last_ds_ring_snap: Option<(u64, Vec<i32>, rad_core::dstreamer::DStreamerRingSnap)> = None;
     let mut sys_ds_snaps: Vec<(u64, StdPrefixSnap, rad_core::dstreamer::DStreamerRingSnap)> = Vec::new();
+    let mut tt_prefix_cache = TtPrefixCache::new(
+        loaded.as_ref().map(|b| b.engine.tt_prefix_slot_count()).unwrap_or(0),
+    );
+    let mut pending_tt_commit: Option<(u64, usize, Vec<i32>)> = None;
     let mut ds_ext_req_uid: u64 = 0;
     let mut ds_ext_cooldown: u32 = 0;
     let mflash = if tp_ref.is_some() {
@@ -1051,6 +1170,7 @@ pub(crate) fn run_standard_worker(
             last_snap = None;
             last_ds_ring_snap = None;
             sys_ds_snaps.clear();
+            tt_prefix_cache.clear();
             if let Some(ref mf) = mflash {
                 mf.clear();
                 crate::mflash_hook::mflash_sync_telemetry(Some(mf), &metrics, &ui);
@@ -1123,6 +1243,7 @@ pub(crate) fn run_standard_worker(
                         last_snap = None;
             last_ds_ring_snap = None;
             sys_ds_snaps.clear();
+            tt_prefix_cache.clear();
                         if let Some(ref mut b) = loaded {
                             b.engine.clear_gpu_in_place_snap();
                         }
@@ -1245,8 +1366,35 @@ pub(crate) fn run_standard_worker(
         let suffix_enabled = le.suffix_enabled;
 
         let rt_cfg = ui.get_settings();
-        let prefix_cache_enabled = rt_cfg.prefix_cache_enabled && engine.tt_qwen4.is_none();
+        let prefix_cache_enabled = rt_cfg.prefix_cache_enabled && engine.tt_qwen4.is_none() && engine.tt_muse().is_none();
+        tt_prefix_cache.ensure_max_slots(engine.tt_prefix_slot_count());
+        let tt_prefix_enabled = rt_cfg.prefix_cache_enabled
+            && engine.tt_qwen4.is_some()
+            && engine.tt_prefix_slot_count() > 0
+            && std::env::var("RAD_TT_PREFIX_CACHE").map(|v| v != "0").unwrap_or(true);
+        let tt_min_prefix = std::env::var("RAD_TT_PREFIX_MIN_TOKS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64usize);
         let runtime_spec_enabled = rt_cfg.spec_enabled;
+        if let Some((uid, _, _)) = pending_tt_commit {
+            let keep_solo_ds = active.len() == 1
+                && active[0].seq == 0
+                && active[0].job.req_uid == uid
+                && pending.is_empty()
+                && prefilling.is_empty()
+                && dstreamer.is_some()
+                && runtime_spec_enabled
+                && active[0].grammar.is_none()
+                && (active[0].greedy || (active[0].job.sampling.repetition_penalty - 1.0).abs() < 1e-4);
+            if !keep_solo_ds {
+                if let Some((_, _, p)) = pending_tt_commit.take() {
+                    if active.iter().any(|s| s.seq == 0 && s.job.req_uid == uid) {
+                        let _ = engine.commit_ubtree_async(&p);
+                    }
+                }
+            }
+        }
         if prefix_cache_enabled && !pending.is_empty() {
             crate::mflash_hook::mflash_prefetch_pending(
                 mflash.as_ref(),
@@ -1264,7 +1412,7 @@ pub(crate) fn run_standard_worker(
         if active.len() >= 2 || pending.len() >= 2 {
             last_multi_at = Some(Instant::now());
         }
-        let tt_batch_prefill = engine.tt_qwen4.is_some();
+        let tt_batch_prefill = engine.tt_qwen4.is_some() || engine.tt_muse().is_some();
         if prefilling.is_empty() && !pending.is_empty() && free_seqs.len() >= 2 && (engine.supports_multi_spec() || tt_batch_prefill) {
             let recent_multi = last_multi_at.map(|t| t.elapsed() < std::time::Duration::from_secs(2)).unwrap_or(false);
             if active.is_empty() && (pending.len() >= 2 || recent_multi) && pending[0].prompt_ids.len() <= 2048 && !pending[0].echo_logprobs && !pending[0].json_grammar {
@@ -1329,7 +1477,11 @@ pub(crate) fn run_standard_worker(
                                 gpu_reqs.push((idx, job.sampling.temperature, job.sampling.top_k as i32, job.sampling.top_p, job.sampling.min_p, sd));
                             }
                         }
-                        let gpu_toks = engine.sample_multi_logits_gpu_batch(&gpu_reqs).ok();
+                        let gpu_toks = if gpu_reqs.is_empty() {
+                            None
+                        } else {
+                            engine.sample_multi_logits_gpu_batch(&gpu_reqs).ok()
+                        };
                         let mut gpu_pos = 0usize;
                         for (idx, (mut job, t_arg)) in jobs.into_iter().zip(first_toks.into_iter()).enumerate() {
                             let seq = seqs[idx];
@@ -2012,7 +2164,24 @@ pub(crate) fn run_standard_worker(
             } else if dstreamer.as_ref().map(|d| d.has_tap_ring()).unwrap_or(false) && tp_ref.is_none() {
                 let ds = dstreamer.as_mut().unwrap();
                 let mut ds_cached_tok: Option<i32> = None;
-                if seq == 0 && active.is_empty() && prefix_cache_enabled && engine.gpu_in_place_supported() {
+                let mut ds_start_pos = 0usize;
+                if tt_prefix_enabled {
+                    let allow_exact = greedy && grammar.is_none();
+                    if let Some((slot_id, hit_n, hit_tok)) = tt_prefix_cache.find_best(job.cache_salt, &job.prompt_ids, allow_exact) {
+                        if let Ok(restored_n) = engine.tt_prefix_restore(slot_id, seq, &job.prompt_ids[..hit_n]) {
+                            if restored_n == hit_n {
+                                cached_n = restored_n;
+                                metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                                metrics.prefix_cache_tokens_saved_total.fetch_add(restored_n as u64, Ordering::Relaxed);
+                                if let Some(t_hit) = hit_tok {
+                                    ds_cached_tok = Some(t_hit);
+                                } else {
+                                    ds_start_pos = restored_n;
+                                }
+                            }
+                        }
+                    }
+                } else if seq == 0 && active.is_empty() && prefix_cache_enabled && engine.gpu_in_place_supported() {
                     if let Some((rsalt, ref rtoks, ref rsnap)) = last_ds_ring_snap {
                         if rsalt == job.cache_salt
                             && rtoks.len() == prompt_n
@@ -2037,7 +2206,6 @@ pub(crate) fn run_standard_worker(
                         engine.clear_gpu_in_place_snap();
                         last_ds_ring_snap = None;
                     }
-                    let mut ds_start_pos = 0usize;
                     if seq == 0 && active.is_empty() && prefix_cache_enabled {
                         let best_sys = sys_ds_snaps
                             .iter()
@@ -2088,7 +2256,7 @@ pub(crate) fn run_standard_worker(
                         } else {
                             t_arg
                         };
-                        if eng.tt_qwen4.is_some() {
+                        if eng.tt_qwen4.is_some() || eng.tt_muse().is_some() {
                             while let Ok(j) = rx.try_recv() {
                                 pending.push(j);
                             }
@@ -2138,6 +2306,13 @@ pub(crate) fn run_standard_worker(
                                 if engine.save_gpu_in_place_snap(job.cache_salt, &job.prompt_ids, ds_early_t_arg, false).is_ok() {
                                     if let Some(rsnap) = ds.save_ring_snapshot(0) {
                                         last_ds_ring_snap = Some((job.cache_salt, job.prompt_ids.clone(), rsnap));
+                                    }
+                                }
+                            }
+                            if tt_prefix_enabled && prompt_n >= tt_min_prefix && prompt_n <= 262144 {
+                                if let Some(slot_id) = tt_prefix_cache.alloc_for_save(job.cache_salt, &job.prompt_ids, Some(ds_early_t_arg)) {
+                                    if engine.tt_prefix_save(slot_id, seq, prompt_n).is_err() {
+                                        tt_prefix_cache.remove_slot(slot_id);
                                     }
                                 }
                             }
@@ -2312,6 +2487,24 @@ pub(crate) fn run_standard_worker(
                         }
                     }
                 }
+                let mut tt_exact_tok: Option<i32> = None;
+                if tt_prefix_enabled {
+                    let allow_exact = greedy && grammar.is_none();
+                    if let Some((slot_id, hit_n, hit_tok)) = tt_prefix_cache.find_best(job.cache_salt, &job.prompt_ids, allow_exact) {
+                        if let Ok(restored_n) = engine.tt_prefix_restore(slot_id, seq, &job.prompt_ids[..hit_n]) {
+                            if restored_n == hit_n {
+                                cached_n = restored_n;
+                                metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                                metrics.prefix_cache_tokens_saved_total.fetch_add(restored_n as u64, Ordering::Relaxed);
+                                if let Some(t_hit) = hit_tok {
+                                    tt_exact_tok = Some(t_hit);
+                                } else {
+                                    start_pos = restored_n;
+                                }
+                            }
+                        }
+                    }
+                }
                 if prefix_cache_enabled {
                     let best_mem = pick_prefix_entry(&sys_snaps, &last_snap, &job.prompt_ids, false, want_ubt_seq, job.cache_salt, false)
                         .map(|h| h.target.tokens.len())
@@ -2384,7 +2577,9 @@ pub(crate) fn run_standard_worker(
                     });
                     continue;
                 }
-                let res = if can_ubt_seq {
+                let res = if let Some(t_hit) = tt_exact_tok {
+                    Ok(t_hit)
+                } else if can_ubt_seq {
                     let dr = ubtree.as_mut().unwrap();
                     let mut last_t = Ok(0i32);
                     let mut off = start_pos;
@@ -2452,6 +2647,7 @@ pub(crate) fn run_standard_worker(
                     }
                 }
             };
+            let tt_raw_first_tok = cur_tok;
             if !greedy && !mtp_synced && !ubtree_synced && !first_already_emitted {
                 if grammar.is_none() && (job.sampling.repetition_penalty - 1.0).abs() < 1e-4 && seq == 0 {
                     let sd = job.sampling.seed;
@@ -2477,6 +2673,13 @@ pub(crate) fn run_standard_worker(
             let pp_ms = pp_s * 1000.0;
             if early_prefill_s.is_none() {
                 let _ = job.tx.send(GenEvent::Prefill { prompt_n, cached_n, pp_ms });
+                if tt_prefix_enabled && cached_n < prompt_n && prompt_n >= tt_min_prefix && prompt_n <= 262144 {
+                    if let Some(slot_id) = tt_prefix_cache.alloc_for_save(job.cache_salt, &job.prompt_ids, Some(tt_raw_first_tok)) {
+                        if engine.tt_prefix_save(slot_id, seq, prompt_n).is_err() {
+                            tt_prefix_cache.remove_slot(slot_id);
+                        }
+                    }
+                }
             }
             metrics.requests_prefilling.store(0, Ordering::Relaxed);
             metrics.prompt_tokens_total.fetch_add(prompt_n as u64, Ordering::Relaxed);
@@ -2547,7 +2750,7 @@ pub(crate) fn run_standard_worker(
                 loop_checked_len: 0,
             });
             metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
-            if engine.tt_qwen4.is_some() {
+            if engine.tt_qwen4.is_some() || engine.tt_muse().is_some() {
                 while let Ok(job) = rx.try_recv() {
                     pending.push(job);
                 }
@@ -2681,6 +2884,9 @@ pub(crate) fn run_standard_worker(
                     metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                     ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "stop");
                     let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "stop", pred_n: slot.emitted, dec_ms });
+                    if slot.seq == 0 {
+                        pending_tt_commit = None;
+                    }
                     tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                     free_seqs.push(slot.seq);
                     continue;
@@ -2690,6 +2896,9 @@ pub(crate) fn run_standard_worker(
                     metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                     ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                     let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
+                    if slot.seq == 0 {
+                        pending_tt_commit = None;
+                    }
                     tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                     free_seqs.push(slot.seq);
                     continue;
@@ -2701,12 +2910,20 @@ pub(crate) fn run_standard_worker(
             match slot.check_loop(think_close_id.is_some()) {
                 rad_http::LoopAction::Continue => {}
                 rad_http::LoopAction::CloseThinking => {
+                    if slot.seq == 0 {
+                        if let Some((_, _, p)) = pending_tt_commit.take() {
+                            let _ = engine.commit_ubtree_async(&p);
+                        }
+                    }
                     if let Some(close_id) = think_close_id {
                         if slot.job.tx.send(GenEvent::Token(close_id as u32)).is_err() {
                             let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                             metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                             ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                             let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
+                            if slot.seq == 0 {
+                                pending_tt_commit = None;
+                            }
                             tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                             free_seqs.push(slot.seq);
                             continue;
@@ -2728,14 +2945,25 @@ pub(crate) fn run_standard_worker(
                     metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                     ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "stop");
                     let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "stop", pred_n: slot.emitted, dec_ms });
+                    if slot.seq == 0 {
+                        pending_tt_commit = None;
+                    }
                     tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                     free_seqs.push(slot.seq);
                     continue;
                 }
             }
+            let cur_seq_pos = if slot.seq == 0 {
+                pending_tt_commit
+                    .as_ref()
+                    .map(|(_, p0, p)| p0 + p.len())
+                    .unwrap_or_else(|| engine.seq_pos(0))
+            } else {
+                engine.seq_pos(slot.seq)
+            };
             if slot.emitted % 2 == 0 || slot.emitted == 1 {
                 let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
-                ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 0, 0);
+                ui.on_slot_decode_progress(slot.seq, slot.emitted, cur_seq_pos, dec_ms, 0, 0);
             }
             if slot.grammar.as_ref().map(|g| g.is_complete()).unwrap_or(false) {
                 if let Some(ref mut c) = suffix_corpus {
@@ -2747,11 +2975,14 @@ pub(crate) fn run_standard_worker(
                 metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                 ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "stop");
                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "stop", pred_n: slot.emitted, dec_ms });
+                if slot.seq == 0 {
+                    pending_tt_commit = None;
+                }
                 tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                 free_seqs.push(slot.seq);
                 continue;
             }
-            if slot.emitted >= slot.job.max_tokens || engine.seq_pos(slot.seq) >= engine.slot_max_ctx(slot.seq) - 1 {
+            if slot.emitted >= slot.job.max_tokens || cur_seq_pos >= engine.slot_max_ctx(slot.seq) - 1 {
                 if let Some(ref mut c) = suffix_corpus {
                     if slot.recent.len() >= 4 {
                         c.ingest_document(&slot.job.prompt_ids, &slot.recent);
@@ -2761,6 +2992,9 @@ pub(crate) fn run_standard_worker(
                 metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                 ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "length");
                 let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "length", pred_n: slot.emitted, dec_ms });
+                if slot.seq == 0 {
+                    pending_tt_commit = None;
+                }
                 tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                 free_seqs.push(slot.seq);
                 continue;
@@ -3123,7 +3357,11 @@ pub(crate) fn run_standard_worker(
             } else {
                 (base_k, ds.cfg.n_mask)
             };
-            let avail_ctx = engine.max_ctx.saturating_sub(engine.pos + 2);
+            let cur_pos = pending_tt_commit
+                .as_ref()
+                .map(|(_, p0, p)| p0 + p.len())
+                .unwrap_or(engine.pos);
+            let avail_ctx = engine.max_ctx.saturating_sub(cur_pos + 2);
             let rem_tok = slot.job.max_tokens.saturating_sub(slot.emitted);
             if avail_ctx >= 2 && rem_tok >= 2 {
                 let eff_k = adapt_k.min(max_k_cap).min(avail_ctx).max(2);
@@ -3143,15 +3381,23 @@ pub(crate) fn run_standard_worker(
                 let step_res = (|| -> anyhow::Result<(Vec<i32>, i32, bool)> {
                     let mut used_suffix = false;
                     let is_gdn = engine.has_gdn();
+                    let is_tt = engine.tt_qwen4.is_some() || engine.tt_muse().is_some();
                     let suf_default = if is_gdn { 6 } else if use_dense_adapt { 8 } else { 12 };
                     let suf_max = std::env::var("RAD_SUFFIX_CAP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(suf_default);
-                    let suf_cap = eff_k
+                    let mut suf_cap = eff_k
                         .max(suf_max)
                         .min(avail_ctx)
                         .min(rem_tok.max(2))
                         .saturating_sub(1);
+                    if is_tt {
+                        suf_cap = suf_cap.min(15);
+                    }
                     let g_def = if is_gdn { 6 } else if use_dense_adapt { 8 } else { 24 };
-                    let graft_max = std::env::var("RAD_SINGLE_GRAFT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(g_def);
+                    let mut graft_max = std::env::var("RAD_SINGLE_GRAFT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(g_def);
+                    if is_tt {
+                        let tt_gcap = if slot.spec_acc_ema >= 4.0f32 { 16 } else { 8 };
+                        graft_max = graft_max.min(tt_gcap);
+                    }
                     let gpu_direct_on = std::env::var("RAD_DSTREAMER_GPU_DIRECT").map(|v| v != "0").unwrap_or(true);
                     let ext_on = std::env::var("RAD_DSTREAMER_EXT").map(|v| v == "1").unwrap_or(false);
                     let ext_lp = std::env::var("RAD_DSTREAMER_EXT_LP").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(-0.50f32);
@@ -3167,10 +3413,11 @@ pub(crate) fn run_standard_worker(
                     } else {
                         true
                     };
-                    let pos0 = engine.pos;
+                    let pos0 = cur_pos;
                     let want_ext = ext_on
                         && ext_ready
                         && is_gdn
+                        && !is_tt
                         && tp_ref.is_none()
                         && eff_k == ds.cfg.n_mask
                         && ds.cfg.n_mask == 8
@@ -3189,9 +3436,12 @@ pub(crate) fn run_standard_worker(
                     } else {
                         None
                     } {
+                        if let Some((_, _, pend_p)) = pending_tt_commit.take() {
+                            engine.commit_ubtree_async(&pend_p)?;
+                        }
                         used_suffix = true;
                         let rlen = sp.tokens.len();
-                        if rlen > 16 && rlen <= 64 {
+                        if !is_tt && rlen > 16 && rlen <= 64 {
                             let blen = if rlen > 32 { 64 } else { 32 };
                             if blen > rlen {
                                 let mut cur_d = sp.depths[rlen - 1];
@@ -3224,6 +3474,7 @@ pub(crate) fn run_standard_worker(
                         let pr = engine.verify_ubtree_sampled(&dp.tokens, &dp.parents, &dp.depths, &dp.anc, &[], sample_cfg)?;
                         (dp, pr, rlen)
                     } else if gpu_direct_on
+                        && !is_tt
                         && tp_ref.is_none()
                         && !engine.has_ple()
                         && (graft_max <= eff_k || (!is_gdn && !slot.spec_wide))
@@ -3246,10 +3497,12 @@ pub(crate) fn run_standard_worker(
                             (dp, pr, rlen)
                         }
                     } else {
-                        let mut dp = ds.draft_tree_seq(0, slot.cur_tok, &mut engine, Some(eff_k))?;
-                        if engine.tt_qwen4.is_none() {
-                            ds.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
-                        }
+                        let mut dp = if let Some((_, _, pend_p)) = pending_tt_commit.take() {
+                            ds.commit_and_draft_tree_seq(0, &pend_p, slot.cur_tok, &mut engine, Some(eff_k))?
+                        } else {
+                            ds.draft_tree_seq(0, slot.cur_tok, &mut engine, Some(eff_k))?
+                        };
+                        ds.try_graft_suffix(&mut dp, suffix_corpus.as_ref(), &suffix_stats, avail_ctx, graft_max);
                         let rlen = dp.tokens.len();
                         let pr = tp_exec(
                             tp_ref,
@@ -3308,8 +3561,20 @@ pub(crate) fn run_standard_worker(
                         let p2_acc = path.len().saturating_sub(8);
                         ds_ext_cooldown = if p2_acc >= 2 { 0 } else if p2_acc == 1 { 2 } else { 6 };
                     }
-                    tp_exec(tp_ref, || TpCmd::CommitUbtree { path: path.clone() }, || engine.commit_ubtree_async(&path))?;
-                    ds.inject_ring_accepted_dev(0, &engine, &path, pos0)?;
+                    let defer_tt_commit = is_tt
+                        && engine.tt_supports_commit_and_draft_tree()
+                        && tp_ref.is_none()
+                        && !cancelled_early
+                        && (slot.job.ignore_eos || !engine.is_eos(last_pred))
+                        && slot.emitted + extra.len() + 1 < slot.job.max_tokens
+                        && pos0 + path.len() + 2 < engine.max_ctx
+                        && pending.is_empty();
+                    if defer_tt_commit {
+                        pending_tt_commit = Some((slot.job.req_uid, pos0, path));
+                    } else {
+                        tp_exec(tp_ref, || TpCmd::CommitUbtree { path: path.clone() }, || engine.commit_ubtree_async(&path))?;
+                        ds.inject_ring_accepted_dev(0, &engine, &path, pos0)?;
+                    }
                     if used_suffix {
                         ds.observe_suffix_verdict(&mut suffix_stats, extra.len());
                     }
@@ -3355,11 +3620,16 @@ pub(crate) fn run_standard_worker(
                             metrics.decode_us_total.fetch_add((dec_ms * 1000.0) as u64, Ordering::Relaxed);
                             ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "cancelled");
                             let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "cancelled", pred_n: slot.emitted, dec_ms });
+                            pending_tt_commit = None;
                             tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                             free_seqs.push(slot.seq);
                             active.clear();
                         } else {
-                            ui.on_slot_decode_progress(slot.seq, slot.emitted, engine.seq_pos(slot.seq), dec_ms, 1, round_acc);
+                            let disp_pos = pending_tt_commit
+                                .as_ref()
+                                .map(|(_, p0, p)| p0 + p.len())
+                                .unwrap_or_else(|| engine.seq_pos(slot.seq));
+                            ui.on_slot_decode_progress(slot.seq, slot.emitted, disp_pos, dec_ms, 1, round_acc);
                             let sent_last = (slot.job.ignore_eos || !engine.is_eos(last_pred)) && slot.emitted < slot.job.max_tokens;
                             if sent_last {
                                 slot.record_token(last_pred, think_open_id, think_close_id);
@@ -3375,12 +3645,15 @@ pub(crate) fn run_standard_worker(
                         let dec_ms = slot.started_at.elapsed().as_secs_f64() * 1000.0;
                         ui.on_slot_finish(slot.seq, slot.job.req_uid, slot.job.endpoint, &model_name, slot.prompt_n, slot.cached_n, slot.emitted, slot.pp_ms, dec_ms, "error");
                         let _ = slot.job.tx.send(GenEvent::Done { finish_reason: "error", pred_n: slot.emitted, dec_ms });
+                        pending_tt_commit = None;
                         tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq: slot.seq }, || engine.reset_seq(slot.seq));
                         free_seqs.push(slot.seq);
                         active.clear();
                     }
                 }
                 continue;
+            } else if let Some((_, _, pend_p)) = pending_tt_commit.take() {
+                let _ = engine.commit_ubtree_async(&pend_p);
             }
         }
 
@@ -3879,8 +4152,17 @@ pub(crate) fn run_standard_worker(
                 base_k
             };
             let is_tt_q4 = engine.tt_qwen4.is_some();
+            let tt_spec_ok = is_tt_q4 && engine.tt_supports_batch_spec();
             let max_k = if is_tt_q4 {
-                2usize
+                if tt_spec_ok {
+                    std::env::var("RAD_TT_MULTI_SPEC_K")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(if n_u <= 8 { 4usize } else { 2usize })
+                        .clamp(2, 4)
+                } else {
+                    2usize
+                }
             } else {
                 env_mk.unwrap_or(default_mk).min(ds.cfg.n_mask).max(2)
             };
@@ -3908,30 +4190,41 @@ pub(crate) fn run_standard_worker(
             let mres = (|| -> anyhow::Result<(Vec<Vec<i32>>, Vec<i32>, Vec<usize>)> {
                 let hetero_on = std::env::var("RAD_HETERO_K").map(|v| v != "0").unwrap_or(true);
                 let env_hmk = std::env::var("RAD_HETERO_MAX_K").ok().and_then(|v| v.parse::<usize>().ok());
-                let def_hmk = match n_u { 8 => 5, 7 => 6, _ => 8 };
-                let hetero_max_k = env_hmk.unwrap_or(def_hmk).clamp(4, 16).min(ds.cfg.n_mask);
-                let hetero_b_c8 = std::env::var("RAD_HETERO_B_C8").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).clamp(16, 64);
-                let hetero_b_c7 = std::env::var("RAD_HETERO_B_C7").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).clamp(14, 56);
+                let def_hmk = if is_tt_q4 { 4usize } else { match n_u { 8 => 5, 7 => 6, _ => 8 } };
+                let hetero_max_k = if is_tt_q4 {
+                    env_hmk.unwrap_or(def_hmk).clamp(2, 4)
+                } else {
+                    env_hmk.unwrap_or(def_hmk).clamp(4, 16).min(ds.cfg.n_mask)
+                };
+                let hetero_b_c8 = std::env::var("RAD_HETERO_B_C8").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).clamp(16, if is_tt_q4 { 32 } else { 64 });
+                let hetero_b_c7 = std::env::var("RAD_HETERO_B_C7").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if is_tt_q4 { 28 } else { 32 }).clamp(14, if is_tt_q4 { 28 } else { 56 });
                 let hetero_init_k = std::env::var("RAD_HETERO_INIT_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 4);
-                let want_hetero = !is_tt_q4
+                let want_hetero = (!is_tt_q4 || tt_spec_ok)
                     && hetero_on
-                    && ds.has_tap_ring()
-                    && ds.has_df2_selector()
+                    && (is_tt_q4 || (ds.has_tap_ring() && ds.has_df2_selector()))
                     && env_mk.is_none()
                     && tp_ref.is_none()
                     && n_u >= 2
                     && n_u <= 8
                     && active.iter().any(|s| s.spec_rounds >= 1);
                 let hetero_lens: Option<Vec<usize>> = if want_hetero {
-                    let b_target = match n_u {
-                        8 => hetero_b_c8,
-                        7 => hetero_b_c7,
-                        6 => 32usize,
-                        5 => 28usize,
-                        4 => 24usize,
-                        3 => 18usize,
-                        2 => 14usize,
-                        _ => n_u * max_k,
+                    let b_target = if is_tt_q4 {
+                        match n_u {
+                            8 => hetero_b_c8.min(32),
+                            7 => hetero_b_c7.min(28),
+                            _ => (n_u * 4).min(32),
+                        }
+                    } else {
+                        match n_u {
+                            8 => hetero_b_c8,
+                            7 => hetero_b_c7,
+                            6 => 32usize,
+                            5 => 28usize,
+                            4 => 24usize,
+                            3 => 18usize,
+                            2 => 14usize,
+                            _ => n_u * max_k,
+                        }
                     };
                     let straggler_boost = std::env::var("RAD_STRAGGLER_BOOST").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(if n_u >= 2 && n_u <= 7 && pending.is_empty() && !free_seqs.is_empty() { 2.5 } else { 0.0 });
                     let mut caps = Vec::with_capacity(n_u);
@@ -3982,7 +4275,8 @@ pub(crate) fn run_standard_worker(
                     }
                     let max_ku = *k_vec.iter().max().unwrap_or(&2);
                     let all_ctx_ok = (0..n_u).all(|u| engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2) >= k_vec[u]);
-                    if all_ctx_ok && max_ku >= 2 && sum_k <= 64 {
+                    let b_lim = if is_tt_q4 { 32 } else { 64 };
+                    if all_ctx_ok && max_ku >= 2 && sum_k <= b_lim {
                         Some(k_vec)
                     } else {
                         None
@@ -3996,7 +4290,32 @@ pub(crate) fn run_standard_worker(
                     && !engine.has_ple()
                     && ds.has_df2_selector()
                     && std::env::var("RAD_MULTI_CHAIN_DEV").map(|v| v != "0").unwrap_or(true);
+                let multi_suf_on = std::env::var("RAD_MULTI_SUFFIX_GRAFT")
+                    .map(|v| v != "0")
+                    .unwrap_or(is_tt_q4);
                 let (chains, offsets, preds) = if let Some(ref k_vec) = hetero_lens {
+                    if is_tt_q4 {
+                        let mut chains = engine.tt_draft_multi_k(&seqs, &anchor_toks, k_vec, None)?;
+                        let mut offsets = Vec::with_capacity(n_u);
+                        let mut cur_off = 0usize;
+                        for u in 0..n_u {
+                            let ku = chains[u].len();
+                            if multi_suf_on && ku >= 3 {
+                                if let Some(ref mut si) = active[u].suffix {
+                                    if let Some(sp) = si.propose_adaptive(suffix_corpus.as_ref(), &suffix_stats, ku - 1, 3, 0.15, 0.0) {
+                                        let take = sp.tokens.len().min(ku - 1);
+                                        if take >= 2 {
+                                            chains[u][1..1 + take].copy_from_slice(&sp.tokens[..take]);
+                                        }
+                                    }
+                                }
+                            }
+                            offsets.push(cur_off);
+                            cur_off += ku;
+                        }
+                        let preds = engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs)?;
+                        (chains, offsets, preds)
+                    } else {
                     let draft_k = (*k_vec.iter().max().unwrap_or(&4)).clamp(2, ds.cfg.n_mask);
                     if can_chain_dev {
                         let packed_on = std::env::var("RAD_PACKED_DRAFT").map(|v| v != "0").unwrap_or(true);
@@ -4044,6 +4363,7 @@ pub(crate) fn run_standard_worker(
                         let preds = tp_exec(tp_ref, || TpCmd::VerifyMulti { seqs: seqs.clone(), chains: chains.clone() }, || engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs))?;
                         (chains, offsets, preds)
                     }
+                    }
                 } else if can_chain_dev && (0..n_u).all(|u| engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2) >= max_k) {
                     if let Some((d_toks, bs)) = ds.draft_multi_enqueue(&seqs, &anchor_toks, &mut engine, max_k)? {
                         let (ch, pr) = engine.verify_multi_chains_dev_toks(&seqs, bs, d_toks, std::ptr::null_mut(), &[], &sample_cfgs)?;
@@ -4071,6 +4391,16 @@ pub(crate) fn run_standard_worker(
                         let avail = engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2).max(1);
                         let lim = avail.min(chains[u].len()).max(1);
                         chains[u].truncate(lim);
+                        if multi_suf_on && lim >= 3 {
+                            if let Some(ref mut si) = active[u].suffix {
+                                if let Some(sp) = si.propose_adaptive(suffix_corpus.as_ref(), &suffix_stats, lim - 1, 3, 0.15, 0.0) {
+                                    let take = sp.tokens.len().min(lim - 1);
+                                    if take >= 2 {
+                                        chains[u][1..1 + take].copy_from_slice(&sp.tokens[..take]);
+                                    }
+                                }
+                            }
+                        }
                         offsets.push(cur_off);
                         cur_off += chains[u].len();
                     }
@@ -4159,6 +4489,10 @@ pub(crate) fn run_standard_worker(
                         slot.spec_rounds += 1;
                         metrics.spec_rounds_total.fetch_add(1, Ordering::Relaxed);
                         metrics.spec_accepted_tokens_total.fetch_add(round_acc, Ordering::Relaxed);
+                        if let Some(ref mut si) = slot.suffix {
+                            si.extend(&ex);
+                            si.push(last_pred);
+                        }
                         let mut cancelled = false;
                         for tok in ex {
                             if slot.job.tx.send(GenEvent::Token(tok as u32)).is_err() {
@@ -4672,7 +5006,11 @@ pub(crate) fn run_standard_worker(
                                 gpu_reqs.push((idx, slot.job.sampling.temperature, slot.job.sampling.top_k as i32, slot.job.sampling.top_p, slot.job.sampling.min_p, sd));
                             }
                         }
-                        let gpu_toks = engine.sample_multi_logits_gpu_batch(&gpu_reqs).ok();
+                        let gpu_toks = if gpu_reqs.is_empty() {
+                            None
+                        } else {
+                            engine.sample_multi_logits_gpu_batch(&gpu_reqs).ok()
+                        };
                         let mut gpu_pos = 0usize;
                         for (idx, (slot, t)) in active.iter_mut().zip(next_toks.into_iter()).enumerate() {
                             if slot.greedy {

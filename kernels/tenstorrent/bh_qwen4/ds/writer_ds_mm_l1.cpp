@@ -21,7 +21,12 @@ template <uint32_t TALL>
 FORCE_INLINE void expand_bf16_tall_to_32_prezero_dml(uint32_t src, uint32_t dst_2048) {
     const uint32_t* s = reinterpret_cast<const uint32_t*>(src);
     uint32_t* d = reinterpret_cast<uint32_t*>(dst_2048);
-    if constexpr (TALL == 16u) {
+    if constexpr (TALL == 32u) {
+        for (uint32_t i = 0u; i < 512u; ++i) {
+            d[i] = s[i];
+        }
+        l1_fence_dml_w(dst_2048 + 2044u);
+    } else if constexpr (TALL == 16u) {
         for (uint32_t i = 0u; i < 256u; ++i) {
             d[i] = s[i];
         }
@@ -37,7 +42,9 @@ FORCE_INLINE void expand_bf16_tall_to_32_prezero_dml(uint32_t src, uint32_t dst_
 
 template <uint32_t TALL>
 FORCE_INLINE void write_bf16_tall_to_32_direct_dml(uint32_t src, uint64_t dst_noc) {
-    if constexpr (TALL == 16u) {
+    if constexpr (TALL == 32u) {
+        noc_async_write_one_packet(src, dst_noc, 2048u);
+    } else if constexpr (TALL == 16u) {
         noc_async_write_one_packet(src, dst_noc, 1024u);
     } else {
         noc_async_write_one_packet(src, dst_noc, 256u);
@@ -102,9 +109,9 @@ static inline void run_writer_core_dml(
     uint32_t cut1,
     uint32_t cut2) {
     static_assert(CB_W_SLOTS >= 2u && CB_W_SLOTS <= 8u && ((CB_W_SLOTS & (CB_W_SLOTS - 1u)) == 0u));
-    static_assert(TALL == 8u || TALL == 16u);
+    static_assert(TALL == 8u || TALL == 16u || TALL == 32u);
     constexpr uint32_t SLOT_MASK = CB_W_SLOTS - 1u;
-    constexpr uint32_t OUT_TILE_BYTES = (TALL == 16u) ? 1024u : 512u;
+    constexpr uint32_t OUT_TILE_BYTES = (TALL == 32u) ? 2048u : ((TALL == 16u) ? 1024u : 512u);
 
     if (n_tiles == 0u || kt == 0u) {
         return;
