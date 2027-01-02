@@ -58,6 +58,21 @@ pub struct Tp2Topology {
     pub estimated_draft_sync_us: f64,
 }
 
+pub fn active_lanes_from_env() -> usize {
+    if let Ok(raw) = std::env::var("RAD_TT_CCL_LANES") {
+        if let Ok(v) = raw.trim().parse::<usize>() {
+            return if v >= 8 { 8 } else if v >= 4 { 4 } else if v >= 2 { 2 } else { 4 };
+        }
+    }
+    4
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tp2Top16Candidate {
+    pub logit: f32,
+    pub token_id: i32,
+}
+
 impl Tp2Topology {
     pub fn p150a_dual_800g(active_channels: usize, port_mask: u8) -> Self {
         let spec: BlackholeSpec = BlackholeBoard::P150a.spec();
@@ -78,6 +93,14 @@ impl Tp2Topology {
             fabric_edm_enabled: true,
             estimated_draft_sync_us: sync_us,
         }
+    }
+
+    pub fn p150a_dual_800g_4lane() -> Self {
+        Self::p150a_dual_800g(4, 0x03)
+    }
+
+    pub fn p150a_dual_800g_8lane() -> Self {
+        Self::p150a_dual_800g(8, 0x0F)
     }
 
     pub fn p150a_dual_eth(active_ports: usize) -> Self {
@@ -156,10 +179,13 @@ pub fn probe_tp2_topology(dev0: i32, dev1: i32, board: BlackholeBoard) -> Tp2Top
     } else if Path::new(&dev0_path).exists() && Path::new(&dev1_path).exists() {
         Tp2LinkKind::PcieGen5P2p { link_gbps: 512.0 }
     } else {
+        let lanes = active_lanes_from_env();
+        let ports = lanes.div_ceil(2).min(4);
+        let mask = ((1u16 << ports) - 1) as u8;
         Tp2LinkKind::Ethernet800GbE {
-            active_channels: 2,
+            active_channels: lanes,
             channel_gbps: 400.0,
-            port_mask: 0x01,
+            port_mask: mask,
         }
     };
     let fabric_edm_enabled = matches!(
@@ -217,6 +243,29 @@ impl Tp2Collectives {
 
     pub fn broadcast_from_chip0(&self, src0: &[f32]) -> Vec<f32> {
         DualBlackholeMesh::broadcast_devs(self.topology.dev0, self.topology.dev1, src0)
+    }
+
+    pub fn merge_vocab_top16(
+        &self,
+        rank0: &[Tp2Top16Candidate],
+        rank1: &[Tp2Top16Candidate],
+    ) -> Vec<Tp2Top16Candidate> {
+        let mut merged = Vec::with_capacity(rank0.len() + rank1.len());
+        merged.extend_from_slice(rank0);
+        merged.extend_from_slice(rank1);
+        merged.sort_by(|a, b| {
+            b.logit
+                .total_cmp(&a.logit)
+                .then_with(|| a.token_id.cmp(&b.token_id))
+        });
+        merged.truncate(16);
+        merged
+    }
+
+    pub fn ep2_all_to_all(&self, send0_for_r1: &[f32], send1_for_r0: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let (g0, g1) = self.all_gather(send0_for_r1, send1_for_r0);
+        let half = send0_for_r1.len();
+        (g0[half..].to_vec(), g1[..half].to_vec())
     }
 
     pub fn dstreamer_l1_draft_sync(
@@ -509,6 +558,184 @@ mod tests {
         for (a, b) in ref_pairs.iter().zip(merged.iter()) {
             assert_eq!(a.1, b.1, "LM head Top-16 token id mismatch");
             assert!((a.0 - b.0).abs() < 1e-4, "LM head Top-16 logit mismatch");
+        }
+    }
+
+    #[test]
+    fn ethernet_800gbe_4lane_and_8lane_scaling() {
+        let t2 = Tp2Topology::p150a_dual_800g(2, 0x01);
+        let t4 = Tp2Topology::p150a_dual_800g_4lane();
+        let t8 = Tp2Topology::p150a_dual_800g_8lane();
+        assert!((t2.link.link_bandwidth_gbs() - 100.0).abs() < 1e-6);
+        assert!((t4.link.link_bandwidth_gbs() - 200.0).abs() < 1e-6);
+        assert!((t8.link.link_bandwidth_gbs() - 400.0).abs() < 1e-6);
+        let payload = 1024 * 1024;
+        assert!(t4.link.estimate_1hop_us(payload) < t2.link.estimate_1hop_us(payload));
+        assert!(t8.link.estimate_1hop_us(payload) < t4.link.estimate_1hop_us(payload));
+    }
+
+    #[test]
+    fn qwen4_ep2_moe_dispatch_combine_parity() {
+        let n_embd = 32usize;
+        let n_ff = 64usize;
+        let n_experts = 8usize;
+        let topk = 2usize;
+        let x: Vec<f32> = (0..n_embd).map(|i| ((i + 1) as f32 * 0.17).sin() * 0.4).collect();
+        let chosen = [1usize, 6usize];
+        let weights = [0.65f32, 0.35f32];
+        let mut wg_all = Vec::new();
+        let mut wu_all = Vec::new();
+        let mut wd_all = Vec::new();
+        for e in 0..n_experts {
+            let off = (e + 1) as f32 * 0.03;
+            wg_all.push((0..n_ff * n_embd).map(|i| ((i + 1) as f32 * 0.05 + off).sin() * 0.2).collect::<Vec<f32>>());
+            wu_all.push((0..n_ff * n_embd).map(|i| ((i + 1) as f32 * 0.07 + off).cos() * 0.2).collect::<Vec<f32>>());
+            wd_all.push((0..n_embd * n_ff).map(|i| ((i + 1) as f32 * 0.09 + off).sin() * 0.2).collect::<Vec<f32>>());
+        }
+        let run_exp = |e: usize| -> Vec<f32> {
+            let g = gemv(&wg_all[e], &x, n_ff, n_embd);
+            let u = gemv(&wu_all[e], &x, n_ff, n_embd);
+            let act: Vec<f32> = g.iter().zip(u.iter()).map(|(&gv, &uv)| silu(gv) * uv).collect();
+            gemv(&wd_all[e], &act, n_embd, n_ff)
+        };
+
+        let mut ref_out = vec![0.0f32; n_embd];
+        for s in 0..topk {
+            let y = run_exp(chosen[s]);
+            for i in 0..n_embd {
+                ref_out[i] += weights[s] * y[i];
+            }
+        }
+
+        let mut rank0_out = vec![0.0f32; n_embd];
+        let mut rank1_out = vec![0.0f32; n_embd];
+        for s in 0..topk {
+            let e = chosen[s];
+            let owner = e / (n_experts / 2);
+            let y = run_exp(e);
+            let dst = if owner == 0 { &mut rank0_out } else { &mut rank1_out };
+            for i in 0..n_embd {
+                dst[i] += weights[s] * y[i];
+            }
+        }
+
+        let ccl = Tp2Collectives::new(Tp2Topology::p150a_dual_800g_4lane());
+        let (from_r1, from_r0) = ccl.ep2_all_to_all(&rank0_out, &rank1_out);
+        let mut ep2_r0 = vec![0.0f32; n_embd];
+        let mut ep2_r1 = vec![0.0f32; n_embd];
+        for i in 0..n_embd {
+            ep2_r0[i] = rank0_out[i] + from_r1[i];
+            ep2_r1[i] = rank1_out[i] + from_r0[i];
+        }
+        let err0 = ref_out.iter().zip(ep2_r0.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let err1 = ref_out.iter().zip(ep2_r1.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err0 < 1e-4 && err1 < 1e-4, "EP=2 parity err0={err0} err1={err1}");
+    }
+
+    #[test]
+    fn muse_dense_tp2_gated_gqa_swiglu_and_top16_parity() {
+        let n_embd = 64usize;
+        let n_ff = 128usize;
+        let n_head = 8usize;
+        let n_kv = 2usize;
+        let dh = 8usize;
+        let q_dim = n_head * dh;
+        let kv_dim = n_kv * dh;
+        let vocab = 256usize;
+
+        let x: Vec<f32> = (0..n_embd).map(|i| ((i + 1) as f32 * 0.11).sin() * 0.5).collect();
+        let wq: Vec<f32> = (0..q_dim * n_embd).map(|i| ((i + 1) as f32 * 0.04).sin() * 0.25).collect();
+        let wgate: Vec<f32> = (0..q_dim * n_embd).map(|i| ((i + 1) as f32 * 0.08).cos() * 0.25).collect();
+        let wk: Vec<f32> = (0..kv_dim * n_embd).map(|i| ((i + 1) as f32 * 0.12).sin() * 0.25).collect();
+        let wv: Vec<f32> = (0..kv_dim * n_embd).map(|i| ((i + 1) as f32 * 0.16).cos() * 0.25).collect();
+        let wo: Vec<f32> = (0..n_embd * q_dim).map(|i| ((i + 1) as f32 * 0.20).sin() * 0.25).collect();
+
+        let run_muse_gqa = |wq_m: &[f32], wg_m: &[f32], wk_m: &[f32], wv_m: &[f32], wo_m: &[f32], nh: usize, nkv: usize| -> Vec<f32> {
+            let q = gemv(wq_m, &x, nh * dh, n_embd);
+            let g = gemv(wg_m, &x, nh * dh, n_embd);
+            let k = gemv(wk_m, &x, nkv * dh, n_embd);
+            let v = gemv(wv_m, &x, nkv * dh, n_embd);
+            let groups = nh / nkv;
+            let scale = 1.0 / (dh as f32).sqrt();
+            let mut attn = vec![0.0f32; nh * dh];
+            for h in 0..nh {
+                let kh = h / groups;
+                let mut dot = 0.0f32;
+                for d in 0..dh {
+                    dot += q[h * dh + d] * k[kh * dh + d];
+                }
+                let w = sigmoid(dot * scale);
+                for d in 0..dh {
+                    let idx = h * dh + d;
+                    attn[idx] = w * v[kh * dh + d] * sigmoid(g[idx]);
+                }
+            }
+            gemv(wo_m, &attn, n_embd, nh * dh)
+        };
+
+        let ccl = Tp2Collectives::new(Tp2Topology::p150a_dual_800g_4lane());
+        let gqa_ref = run_muse_gqa(&wq, &wgate, &wk, &wv, &wo, n_head, n_kv);
+        let mut gqa_r0 = run_muse_gqa(
+            &slice_rows(&wq, q_dim, n_embd, 0),
+            &slice_rows(&wgate, q_dim, n_embd, 0),
+            &slice_rows(&wk, kv_dim, n_embd, 0),
+            &slice_rows(&wv, kv_dim, n_embd, 0),
+            &slice_cols(&wo, n_embd, q_dim, 0),
+            n_head / 2,
+            n_kv / 2,
+        );
+        let mut gqa_r1 = run_muse_gqa(
+            &slice_rows(&wq, q_dim, n_embd, 1),
+            &slice_rows(&wgate, q_dim, n_embd, 1),
+            &slice_rows(&wk, kv_dim, n_embd, 1),
+            &slice_rows(&wv, kv_dim, n_embd, 1),
+            &slice_cols(&wo, n_embd, q_dim, 1),
+            n_head / 2,
+            n_kv / 2,
+        );
+        ccl.all_reduce_sum(&mut gqa_r0, &mut gqa_r1);
+        let gqa_err = gqa_ref.iter().zip(gqa_r0.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(gqa_err < 1e-4, "Muse Gated-GQA TP=2 err={gqa_err}");
+
+        let wg: Vec<f32> = (0..n_ff * n_embd).map(|i| ((i + 1) as f32 * 0.05).sin() * 0.25).collect();
+        let wu: Vec<f32> = (0..n_ff * n_embd).map(|i| ((i + 1) as f32 * 0.09).cos() * 0.25).collect();
+        let wd: Vec<f32> = (0..n_embd * n_ff).map(|i| ((i + 1) as f32 * 0.13).sin() * 0.25).collect();
+        let run_ffn = |wg_m: &[f32], wu_m: &[f32], wd_m: &[f32], ff: usize| -> Vec<f32> {
+            let g = gemv(wg_m, &x, ff, n_embd);
+            let u = gemv(wu_m, &x, ff, n_embd);
+            let act: Vec<f32> = g.iter().zip(u.iter()).map(|(&gv, &uv)| silu(gv) * uv).collect();
+            gemv(wd_m, &act, n_embd, ff)
+        };
+        let ffn_ref = run_ffn(&wg, &wu, &wd, n_ff);
+        let mut ffn_r0 = run_ffn(&slice_rows(&wg, n_ff, n_embd, 0), &slice_rows(&wu, n_ff, n_embd, 0), &slice_cols(&wd, n_embd, n_ff, 0), n_ff / 2);
+        let mut ffn_r1 = run_ffn(&slice_rows(&wg, n_ff, n_embd, 1), &slice_rows(&wu, n_ff, n_embd, 1), &slice_cols(&wd, n_embd, n_ff, 1), n_ff / 2);
+        ccl.all_reduce_sum(&mut ffn_r0, &mut ffn_r1);
+        let ffn_err = ffn_ref.iter().zip(ffn_r0.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(ffn_err < 1e-4, "Muse Dense FFN TP=2 err={ffn_err}");
+
+        let w_lm: Vec<f32> = (0..vocab * n_embd).map(|i| ((i + 1) as f32 * 0.07).cos() * 0.35).collect();
+        let logits_ref = gemv(&w_lm, &x, vocab, n_embd);
+        let mut ref_top: Vec<Tp2Top16Candidate> = logits_ref
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| Tp2Top16Candidate { logit: v, token_id: i as i32 })
+            .collect();
+        ref_top.sort_by(|a, b| b.logit.total_cmp(&a.logit).then_with(|| a.token_id.cmp(&b.token_id)));
+        ref_top.truncate(16);
+
+        let l0 = gemv(&slice_rows(&w_lm, vocab, n_embd, 0), &x, vocab / 2, n_embd);
+        let l1 = gemv(&slice_rows(&w_lm, vocab, n_embd, 1), &x, vocab / 2, n_embd);
+        let mut t0: Vec<Tp2Top16Candidate> = l0.iter().enumerate().map(|(i, &v)| Tp2Top16Candidate { logit: v, token_id: i as i32 }).collect();
+        t0.sort_by(|a, b| b.logit.total_cmp(&a.logit).then_with(|| a.token_id.cmp(&b.token_id)));
+        t0.truncate(16);
+        let mut t1: Vec<Tp2Top16Candidate> = l1.iter().enumerate().map(|(i, &v)| Tp2Top16Candidate { logit: v, token_id: (vocab / 2 + i) as i32 }).collect();
+        t1.sort_by(|a, b| b.logit.total_cmp(&a.logit).then_with(|| a.token_id.cmp(&b.token_id)));
+        t1.truncate(16);
+        let merged = ccl.merge_vocab_top16(&t0, &t1);
+        assert_eq!(merged.len(), 16);
+        for (a, b) in ref_top.iter().zip(merged.iter()) {
+            assert_eq!(a.token_id, b.token_id);
+            assert!((a.logit - b.logit).abs() < 1e-4);
         }
     }
 }

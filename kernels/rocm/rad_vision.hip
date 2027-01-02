@@ -31,7 +31,8 @@ extern "C" __global__ void gemm_f16_bias_wmma_k(const __half* __restrict__ W,
             int c = idx & 31;
             int gm = m0 + r;
             int gk = k0 + c;
-            smA[r][c] = (gm < B && gk < K) ? (_Float16)X[(size_t)gm * K + gk] : (_Float16)0.0f;
+            float xv = (gm < B && gk < K) ? X[(size_t)gm * K + gk] : 0.0f;
+            smA[r][c] = (_Float16)fminf(fmaxf(xv, -65500.0f), 65500.0f);
             int gn = n0 + r;
             smB[r][c] = (gn < N && gk < K) ? *reinterpret_cast<const _Float16*>(W + (size_t)gn * K + gk) : (_Float16)0.0f;
         }
@@ -440,10 +441,13 @@ extern "C" __global__ void vit_merge_2x2_k(const float* __restrict__ X,
     }
 }
 
+extern "C" void rad_rocm_invalidate_xi8(const void* xq);
+
 static __half* g_rocm_vis_qkv = nullptr;
 static size_t g_rocm_vis_qkv_cap = 0;
 
 extern "C" int rad_gemm_f16_bias(hipStream_t s, const __half* W, const float* bias, const float* X, float* Y, int N, int K, int B) {
+    rad_rocm_invalidate_xi8(Y);
     if (B >= 32 && (K & 15) == 0) {
         dim3 grid((N + 63) / 64, (B + 63) / 64);
         gemm_f16_bias_wmma_k<<<grid, dim3(128), 0, s>>>(W, bias, X, Y, N, K, B);
@@ -455,28 +459,42 @@ extern "C" int rad_gemm_f16_bias(hipStream_t s, const __half* W, const float* bi
 }
 
 extern "C" int rad_layernorm_f32(hipStream_t s, const float* X, const float* W, const float* B, float* Y, int N, int rows, float eps) {
+    rad_rocm_invalidate_xi8(Y);
     layernorm_f32_k<<<dim3(rows), dim3(256), 0, s>>>(X, W, B, Y, N, eps);
     return 0;
 }
 
 extern "C" int rad_gelu_f32(hipStream_t s, float* X, size_t n) {
+    rad_rocm_invalidate_xi8(X);
     gelu_f32_k<<<dim3((unsigned int)((n + 255) / 256)), dim3(256), 0, s>>>(X, n);
     return 0;
 }
 
 extern "C" int rad_ls_res_add_f32(hipStream_t s, float* X, const float* delta, const float* ls_w, int N, int rows) {
+    rad_rocm_invalidate_xi8(X);
     ls_res_add_f32_k<<<dim3((N + 255) / 256, rows), dim3(256), 0, s>>>(X, delta, ls_w, N, rows);
     return 0;
 }
 
 extern "C" int rad_vit_attn_f32(hipStream_t s, const float* Q, const float* K, const float* V, float* O, int seq_len, int n_head, int dh) {
+    rad_rocm_invalidate_xi8(O);
     if (dh == 64 && seq_len >= 32) {
         int seq_pad = (seq_len + 31) & ~31;
         size_t one = (size_t)n_head * seq_pad * 64;
         size_t need = one * 3 * sizeof(__half);
-        if (need > g_rocm_vis_qkv_cap) {
-            if (g_rocm_vis_qkv) (void)hipFree(g_rocm_vis_qkv);
-            (void)hipMalloc(&g_rocm_vis_qkv, need);
+        if (need > g_rocm_vis_qkv_cap || g_rocm_vis_qkv == nullptr) {
+            if (g_rocm_vis_qkv) {
+                (void)hipDeviceSynchronize();
+                (void)hipFree(g_rocm_vis_qkv);
+                g_rocm_vis_qkv = nullptr;
+                g_rocm_vis_qkv_cap = 0;
+            }
+            if (hipMalloc(&g_rocm_vis_qkv, need) != hipSuccess || g_rocm_vis_qkv == nullptr) {
+                g_rocm_vis_qkv = nullptr;
+                g_rocm_vis_qkv_cap = 0;
+                vit_attn_f32_k<<<dim3(n_head, (seq_len + 3) / 4), dim3(128), 0, s>>>(Q, K, V, O, seq_len, n_head, dh);
+                return 0;
+            }
             g_rocm_vis_qkv_cap = need;
         }
         __half* qh = g_rocm_vis_qkv;
@@ -493,6 +511,7 @@ extern "C" int rad_vit_attn_f32(hipStream_t s, const float* Q, const float* K, c
 }
 
 extern "C" int rad_vit_merge_2x2(hipStream_t s, const float* X, float* Y, int grid_h, int grid_w, int C) {
+    rad_rocm_invalidate_xi8(Y);
     int out_tokens = (grid_h / 2) * (grid_w / 2);
     vit_merge_2x2_k<<<dim3((C + 255) / 256, out_tokens), dim3(256), 0, s>>>(X, Y, grid_h, grid_w, C);
     return 0;

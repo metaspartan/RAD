@@ -2675,6 +2675,540 @@ kernel void mtl_nax_llm_moe_dn_ahead_n128_q4_tp(
     dispatch_moe_dn_ahead_q4<4>(w_down_exps, act_sorted, d_wtop, d_exp_pairs, tiles, indirect, slots_f16, p, tgid, lane, sg);
 }
 
+template <int KF, int KA>
+static inline void run_moe_gu_ahead_q4_i8(
+    const device uchar* tbase_g,
+    const device uchar* tbase_u,
+    const device int8_t* Xi8,
+    const thread uint (&x_off)[4][2],
+    const thread float (&sx_f)[4][2],
+    device half* act_sorted,
+    int nblk,
+    int m0,
+    int nt,
+    int col_base,
+    int sg_half,
+    int n_ff,
+    int act_kind,
+    short2 sc,
+    ushort lane
+) {
+    constexpr auto desc_set = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_acc = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_set, execution_simdgroup> op_set;
+    matmul2d<desc_acc, execution_simdgroup> op_acc;
+    auto ct_a = op_acc.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_b = op_acc.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto t0 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
+    auto t1 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
+    auto t2 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
+    auto t3 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
+
+    float cf0[16], cf1[16], cf2[16], cf3[16];
+    #pragma unroll
+    for (int e = 0; e < 16; ++e) {
+        cf0[e] = 0.0f;
+        if constexpr (KF > 1) cf1[e] = 0.0f;
+        if constexpr (KF > 2) cf2[e] = 0.0f;
+        if constexpr (KF > 3) cf3[e] = 0.0f;
+    }
+
+    ulong q_off = ulong(lane) * 16ul + ulong(sg_half) * 8ul;
+    int r_d = int(sc.x) & 4;
+    int q_d = sg_half * 2 + (int(sc.x) >> 3);
+
+    uint2 wvg[KA];
+    uint2 wvu[KA];
+    #pragma unroll
+    for (int a = 0; a < KA; ++a) {
+        if (a < nblk) {
+            wvg[a] = *reinterpret_cast<const device uint2*>(tbase_g + ulong(a) * 576ul + q_off);
+            wvu[a] = *reinterpret_cast<const device uint2*>(tbase_u + ulong(a) * 576ul + q_off);
+        }
+    }
+
+    for (int b = 0; b < nblk; ++b) {
+        uint2 cg_w = wvg[0];
+        uint2 cu_w = wvu[0];
+        #pragma unroll
+        for (int a = 0; a + 1 < KA; ++a) {
+            wvg[a] = wvg[a + 1];
+            wvu[a] = wvu[a + 1];
+        }
+        uint w[4] = {cg_w.x, cg_w.y, cu_w.x, cu_w.y};
+        uint k0 = uint(b) * 32u;
+
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            char4 lo = char4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)) - char4(8);
+            ct_b[q * 4 + 0] = lo.x; ct_b[q * 4 + 1] = lo.y; ct_b[q * 4 + 2] = lo.z; ct_b[q * 4 + 3] = lo.w;
+        }
+        {
+            char4 a0 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[0][0] + k0));
+            char4 a1 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[0][1] + k0));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_set.run(ct_a, ct_b, t0);
+        }
+        if constexpr (KF > 1) {
+            char4 a0 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[1][0] + k0));
+            char4 a1 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[1][1] + k0));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_set.run(ct_a, ct_b, t1);
+        }
+        if constexpr (KF > 2) {
+            char4 a0 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[2][0] + k0));
+            char4 a1 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[2][1] + k0));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_set.run(ct_a, ct_b, t2);
+        }
+        if constexpr (KF > 3) {
+            char4 a0 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[3][0] + k0));
+            char4 a1 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[3][1] + k0));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_set.run(ct_a, ct_b, t3);
+        }
+
+        if (b + KA < nblk) {
+            wvg[KA - 1] = *reinterpret_cast<const device uint2*>(tbase_g + ulong(b + KA) * 576ul + q_off);
+        }
+
+        uint k1 = k0 + 16u;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            char4 hi = char4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) - char4(8);
+            ct_b[q * 4 + 0] = hi.x; ct_b[q * 4 + 1] = hi.y; ct_b[q * 4 + 2] = hi.z; ct_b[q * 4 + 3] = hi.w;
+        }
+        {
+            char4 a0 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[0][0] + k1));
+            char4 a1 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[0][1] + k1));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_acc.run(ct_a, ct_b, t0);
+        }
+        if constexpr (KF > 1) {
+            char4 a0 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[1][0] + k1));
+            char4 a1 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[1][1] + k1));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_acc.run(ct_a, ct_b, t1);
+        }
+        if constexpr (KF > 2) {
+            char4 a0 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[2][0] + k1));
+            char4 a1 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[2][1] + k1));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_acc.run(ct_a, ct_b, t2);
+        }
+        if constexpr (KF > 3) {
+            char4 a0 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[3][0] + k1));
+            char4 a1 = *reinterpret_cast<const device char4*>(Xi8 + ulong(x_off[3][1] + k1));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_acc.run(ct_a, ct_b, t3);
+        }
+
+        const device half* dpg = reinterpret_cast<const device half*>(tbase_g + ulong(b) * 576ul + 512ul);
+        const device half* dpu = reinterpret_cast<const device half*>(tbase_u + ulong(b) * 576ul + 512ul);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float dg = float(dpg[(r_d + j) * 4 + q_d]);
+            float du = float(dpu[(r_d + j) * 4 + q_d]);
+            cf0[j] = fma(dg, float(t0[j]), cf0[j]);
+            cf0[4 + j] = fma(dg, float(t0[4 + j]), cf0[4 + j]);
+            cf0[8 + j] = fma(du, float(t0[8 + j]), cf0[8 + j]);
+            cf0[12 + j] = fma(du, float(t0[12 + j]), cf0[12 + j]);
+            if constexpr (KF > 1) {
+                cf1[j] = fma(dg, float(t1[j]), cf1[j]);
+                cf1[4 + j] = fma(dg, float(t1[4 + j]), cf1[4 + j]);
+                cf1[8 + j] = fma(du, float(t1[8 + j]), cf1[8 + j]);
+                cf1[12 + j] = fma(du, float(t1[12 + j]), cf1[12 + j]);
+            }
+            if constexpr (KF > 2) {
+                cf2[j] = fma(dg, float(t2[j]), cf2[j]);
+                cf2[4 + j] = fma(dg, float(t2[4 + j]), cf2[4 + j]);
+                cf2[8 + j] = fma(du, float(t2[8 + j]), cf2[8 + j]);
+                cf2[12 + j] = fma(du, float(t2[12 + j]), cf2[12 + j]);
+            }
+            if constexpr (KF > 3) {
+                cf3[j] = fma(dg, float(t3[j]), cf3[j]);
+                cf3[4 + j] = fma(dg, float(t3[4 + j]), cf3[4 + j]);
+                cf3[8 + j] = fma(du, float(t3[8 + j]), cf3[8 + j]);
+                cf3[12 + j] = fma(du, float(t3[12 + j]), cf3[12 + j]);
+            }
+        }
+
+        if (b + KA < nblk) {
+            wvu[KA - 1] = *reinterpret_cast<const device uint2*>(tbase_u + ulong(b + KA) * 576ul + q_off);
+        }
+    }
+
+    auto store_frag = [&](int fi, const thread float (&c)[16]) {
+        int r0 = fi * 16 + int(sc.y);
+        if (r0 < nt) {
+            float s0 = sx_f[fi][0];
+            ulong base = ulong(m0 + r0) * ulong(n_ff) + ulong(col_base + int(sc.x));
+            *reinterpret_cast<device half4*>(act_sorted + base) = half4(
+                half(nax_q4hc_act(c[0] * s0, c[8] * s0, act_kind)),
+                half(nax_q4hc_act(c[1] * s0, c[9] * s0, act_kind)),
+                half(nax_q4hc_act(c[2] * s0, c[10] * s0, act_kind)),
+                half(nax_q4hc_act(c[3] * s0, c[11] * s0, act_kind)));
+        }
+        int r1 = r0 + 8;
+        if (r1 < nt) {
+            float s1 = sx_f[fi][1];
+            ulong base = ulong(m0 + r1) * ulong(n_ff) + ulong(col_base + int(sc.x));
+            *reinterpret_cast<device half4*>(act_sorted + base) = half4(
+                half(nax_q4hc_act(c[4] * s1, c[12] * s1, act_kind)),
+                half(nax_q4hc_act(c[5] * s1, c[13] * s1, act_kind)),
+                half(nax_q4hc_act(c[6] * s1, c[14] * s1, act_kind)),
+                half(nax_q4hc_act(c[7] * s1, c[15] * s1, act_kind)));
+        }
+    };
+    store_frag(0, cf0);
+    if constexpr (KF > 1) store_frag(1, cf1);
+    if constexpr (KF > 2) store_frag(2, cf2);
+    if constexpr (KF > 3) store_frag(3, cf3);
+}
+
+kernel void mtl_nax_llm_moe_gu_act_ahead_q4_i8(
+    const device uchar* w_gate_exps [[buffer(0)]],
+    const device uchar* w_up_exps [[buffer(1)]],
+    const device int8_t* Xi8 [[buffer(2)]],
+    const device float* sx [[buffer(3)]],
+    const device int* d_exp_pairs [[buffer(4)]],
+    const device Q4hcMoeTile* tiles [[buffer(5)]],
+    const device uint* indirect [[buffer(6)]],
+    device half* act_sorted [[buffer(7)]],
+    constant Q4hcMoeAheadGuParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    int tile = int(tgid.y);
+    if (tile >= int(indirect[0])) return;
+    Q4hcMoeTile tl = tiles[tile];
+    int eid = tl.e;
+    int m0 = tl.m0;
+    int nt = tl.nt;
+    if (nt <= 0) return;
+    int sg_half = int(sg & 1u);
+    int n_tile = int(tgid.x) * 2 + int(sg >> 1);
+    int col_base = n_tile * 32 + sg_half * 16;
+    if (col_base >= p.n_ff) return;
+    int nblk = p.k_dim >> 5;
+    int n_tiles_ff = p.n_ff >> 5;
+    ulong tile_bytes = ulong(nblk) * 576ul;
+    ulong exp_off = (ulong(eid) * ulong(n_tiles_ff) + ulong(n_tile)) * tile_bytes;
+    const device uchar* tbase_g = w_gate_exps + exp_off;
+    const device uchar* tbase_u = w_up_exps + exp_off;
+    short2 sc = nax_coord(lane);
+    int m_frags = (nt + 15) >> 4;
+    uint x_off[4][2];
+    float sx_f[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            if (i < m_frags) {
+                int sr = m0 + min(i * 16 + int(sc.y) + h * 8, nt - 1);
+                int tok = d_exp_pairs[sr] / p.topk;
+                x_off[i][h] = uint(tok) * uint(p.k_dim) + uint(sc.x);
+                sx_f[i][h] = sx[tok];
+            } else {
+                x_off[i][h] = 0u;
+                sx_f[i][h] = 0.0f;
+            }
+        }
+    }
+    if (m_frags <= 1) {
+        run_moe_gu_ahead_q4_i8<1, 3>(tbase_g, tbase_u, Xi8, x_off, sx_f, act_sorted, nblk, m0, nt, col_base, sg_half, p.n_ff, p.act_kind, sc, lane);
+    } else if (m_frags == 2) {
+        run_moe_gu_ahead_q4_i8<2, 3>(tbase_g, tbase_u, Xi8, x_off, sx_f, act_sorted, nblk, m0, nt, col_base, sg_half, p.n_ff, p.act_kind, sc, lane);
+    } else if (m_frags == 3) {
+        run_moe_gu_ahead_q4_i8<3, 2>(tbase_g, tbase_u, Xi8, x_off, sx_f, act_sorted, nblk, m0, nt, col_base, sg_half, p.n_ff, p.act_kind, sc, lane);
+    } else {
+        run_moe_gu_ahead_q4_i8<4, 2>(tbase_g, tbase_u, Xi8, x_off, sx_f, act_sorted, nblk, m0, nt, col_base, sg_half, p.n_ff, p.act_kind, sc, lane);
+    }
+}
+
+template <int KF, int KA>
+static inline void run_moe_dn_ahead_q4_i8(
+    const device uchar* tbase,
+    const device int8_t* act_i8,
+    const device float* sa,
+    const device int* d_exp_pairs,
+    const device float* d_wtop,
+    device half* slots_f16,
+    int nblk,
+    int m0,
+    int nt,
+    int n_ff,
+    int row_base,
+    int n_embd,
+    short2 sc,
+    ushort lane
+) {
+    int cy = int(sc.y);
+    uint u_nff = uint(n_ff);
+    uint u_scx = uint(sc.x);
+    uint x_off[4][2];
+    #pragma unroll
+    for (int i = 0; i < KF; ++i) {
+        x_off[i][0] = uint(m0 + min(i * 16 + cy, nt - 1)) * u_nff + u_scx;
+        x_off[i][1] = uint(m0 + min(i * 16 + cy + 8, nt - 1)) * u_nff + u_scx;
+    }
+    constexpr auto desc_set = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_acc = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_set, execution_simdgroup> op_set;
+    matmul2d<desc_acc, execution_simdgroup> op_acc;
+    auto ct_a = op_acc.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_b = op_acc.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto t0 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
+    auto t1 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
+    auto t2 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
+    auto t3 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
+
+    float cf0[16], cf1[16], cf2[16], cf3[16];
+    #pragma unroll
+    for (int e = 0; e < 16; ++e) {
+        cf0[e] = 0.0f;
+        if constexpr (KF > 1) cf1[e] = 0.0f;
+        if constexpr (KF > 2) cf2[e] = 0.0f;
+        if constexpr (KF > 3) cf3[e] = 0.0f;
+    }
+
+    int r_d = int(sc.x) & 4;
+    int q_lo = int(sc.x) >> 3;
+    int q_hi = q_lo + 2;
+
+    uint4 wv[KA];
+    #pragma unroll
+    for (int a = 0; a < KA; ++a) {
+        if (a < nblk) {
+            wv[a] = reinterpret_cast<const device uint4*>(tbase + ulong(a) * 576ul)[lane];
+        }
+    }
+
+    for (int b = 0; b < nblk; ++b) {
+        uint4 cw = wv[0];
+        #pragma unroll
+        for (int a = 0; a + 1 < KA; ++a) {
+            wv[a] = wv[a + 1];
+        }
+        uint w[4] = {cw.x, cw.y, cw.z, cw.w};
+        uint k0 = uint(b) * 32u;
+
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            char4 lo = char4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)) - char4(8);
+            ct_b[q * 4 + 0] = lo.x; ct_b[q * 4 + 1] = lo.y; ct_b[q * 4 + 2] = lo.z; ct_b[q * 4 + 3] = lo.w;
+        }
+        {
+            char4 a0 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[0][0] + k0));
+            char4 a1 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[0][1] + k0));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_set.run(ct_a, ct_b, t0);
+        }
+        if constexpr (KF > 1) {
+            char4 a0 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[1][0] + k0));
+            char4 a1 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[1][1] + k0));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_set.run(ct_a, ct_b, t1);
+        }
+        if constexpr (KF > 2) {
+            char4 a0 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[2][0] + k0));
+            char4 a1 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[2][1] + k0));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_set.run(ct_a, ct_b, t2);
+        }
+        if constexpr (KF > 3) {
+            char4 a0 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[3][0] + k0));
+            char4 a1 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[3][1] + k0));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_set.run(ct_a, ct_b, t3);
+        }
+
+        if (b + KA < nblk) {
+            wv[KA - 1] = reinterpret_cast<const device uint4*>(tbase + ulong(b + KA) * 576ul)[lane];
+        }
+
+        uint k1 = k0 + 16u;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            char4 hi = char4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) - char4(8);
+            ct_b[q * 4 + 0] = hi.x; ct_b[q * 4 + 1] = hi.y; ct_b[q * 4 + 2] = hi.z; ct_b[q * 4 + 3] = hi.w;
+        }
+        {
+            char4 a0 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[0][0] + k1));
+            char4 a1 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[0][1] + k1));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_acc.run(ct_a, ct_b, t0);
+        }
+        if constexpr (KF > 1) {
+            char4 a0 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[1][0] + k1));
+            char4 a1 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[1][1] + k1));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_acc.run(ct_a, ct_b, t1);
+        }
+        if constexpr (KF > 2) {
+            char4 a0 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[2][0] + k1));
+            char4 a1 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[2][1] + k1));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_acc.run(ct_a, ct_b, t2);
+        }
+        if constexpr (KF > 3) {
+            char4 a0 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[3][0] + k1));
+            char4 a1 = *reinterpret_cast<const device char4*>(act_i8 + ulong(x_off[3][1] + k1));
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_acc.run(ct_a, ct_b, t3);
+        }
+
+        const device half* dp = reinterpret_cast<const device half*>(tbase + ulong(b) * 576ul + 512ul);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float dlo = float(dp[(r_d + j) * 4 + q_lo]);
+            float dhi = float(dp[(r_d + j) * 4 + q_hi]);
+            cf0[j] = fma(dlo, float(t0[j]), cf0[j]);
+            cf0[4 + j] = fma(dlo, float(t0[4 + j]), cf0[4 + j]);
+            cf0[8 + j] = fma(dhi, float(t0[8 + j]), cf0[8 + j]);
+            cf0[12 + j] = fma(dhi, float(t0[12 + j]), cf0[12 + j]);
+            if constexpr (KF > 1) {
+                cf1[j] = fma(dlo, float(t1[j]), cf1[j]);
+                cf1[4 + j] = fma(dlo, float(t1[4 + j]), cf1[4 + j]);
+                cf1[8 + j] = fma(dhi, float(t1[8 + j]), cf1[8 + j]);
+                cf1[12 + j] = fma(dhi, float(t1[12 + j]), cf1[12 + j]);
+            }
+            if constexpr (KF > 2) {
+                cf2[j] = fma(dlo, float(t2[j]), cf2[j]);
+                cf2[4 + j] = fma(dlo, float(t2[4 + j]), cf2[4 + j]);
+                cf2[8 + j] = fma(dhi, float(t2[8 + j]), cf2[8 + j]);
+                cf2[12 + j] = fma(dhi, float(t2[12 + j]), cf2[12 + j]);
+            }
+            if constexpr (KF > 3) {
+                cf3[j] = fma(dlo, float(t3[j]), cf3[j]);
+                cf3[4 + j] = fma(dlo, float(t3[4 + j]), cf3[4 + j]);
+                cf3[8 + j] = fma(dhi, float(t3[8 + j]), cf3[8 + j]);
+                cf3[12 + j] = fma(dhi, float(t3[12 + j]), cf3[12 + j]);
+            }
+        }
+    }
+
+    auto store_frag = [&](int fi, const thread float (&c)[16]) {
+        int r0 = fi * 16 + cy;
+        if (r0 < nt) {
+            int pr = d_exp_pairs[m0 + r0];
+            float wt = d_wtop[pr] * sa[m0 + r0];
+            ulong base = ulong(pr) * ulong(n_embd) + ulong(row_base);
+            *reinterpret_cast<device half4*>(slots_f16 + base + ulong(sc.x)) = half4(
+                half(c[0] * wt), half(c[1] * wt), half(c[2] * wt), half(c[3] * wt));
+            *reinterpret_cast<device half4*>(slots_f16 + base + ulong(16 + sc.x)) = half4(
+                half(c[8] * wt), half(c[9] * wt), half(c[10] * wt), half(c[11] * wt));
+        }
+        int r1 = r0 + 8;
+        if (r1 < nt) {
+            int pr = d_exp_pairs[m0 + r1];
+            float wt = d_wtop[pr] * sa[m0 + r1];
+            ulong base = ulong(pr) * ulong(n_embd) + ulong(row_base);
+            *reinterpret_cast<device half4*>(slots_f16 + base + ulong(sc.x)) = half4(
+                half(c[4] * wt), half(c[5] * wt), half(c[6] * wt), half(c[7] * wt));
+            *reinterpret_cast<device half4*>(slots_f16 + base + ulong(16 + sc.x)) = half4(
+                half(c[12] * wt), half(c[13] * wt), half(c[14] * wt), half(c[15] * wt));
+        }
+    };
+    store_frag(0, cf0);
+    if constexpr (KF > 1) store_frag(1, cf1);
+    if constexpr (KF > 2) store_frag(2, cf2);
+    if constexpr (KF > 3) store_frag(3, cf3);
+}
+
+template <int SG_N>
+static inline void dispatch_moe_dn_ahead_q4_i8(
+    const device uchar* w_down_exps,
+    const device int8_t* act_i8,
+    const device float* sa,
+    const device float* d_wtop,
+    const device int* d_exp_pairs,
+    const device Q4hcMoeTile* tiles,
+    const device uint* indirect,
+    device half* slots_f16,
+    constant Q4hcMoeAheadDnParams& p,
+    uint2 tgid,
+    ushort lane,
+    ushort sg
+) {
+    int tile = int(tgid.y);
+    if (tile >= int(indirect[0])) return;
+    Q4hcMoeTile tl = tiles[tile];
+    int eid = tl.e;
+    int m0 = tl.m0;
+    int nt = tl.nt;
+    if (nt <= 0) return;
+    int n_tile = int(tgid.x) * SG_N + int(sg);
+    int row_base = n_tile * 32;
+    if (row_base >= p.n_embd) return;
+    int nblk = p.n_ff >> 5;
+    int n_tiles_e = p.n_embd >> 5;
+    ulong tile_bytes = ulong(nblk) * 576ul;
+    const device uchar* tbase = w_down_exps + (ulong(eid) * ulong(n_tiles_e) + ulong(n_tile)) * tile_bytes;
+    short2 sc = nax_coord(lane);
+    int m_frags = (nt + 15) >> 4;
+    if (m_frags <= 1) {
+        run_moe_dn_ahead_q4_i8<1, 2>(tbase, act_i8, sa, d_exp_pairs, d_wtop, slots_f16, nblk, m0, nt, p.n_ff, row_base, p.n_embd, sc, lane);
+    } else if (m_frags == 2) {
+        run_moe_dn_ahead_q4_i8<2, 2>(tbase, act_i8, sa, d_exp_pairs, d_wtop, slots_f16, nblk, m0, nt, p.n_ff, row_base, p.n_embd, sc, lane);
+    } else if (m_frags == 3) {
+        run_moe_dn_ahead_q4_i8<3, 1>(tbase, act_i8, sa, d_exp_pairs, d_wtop, slots_f16, nblk, m0, nt, p.n_ff, row_base, p.n_embd, sc, lane);
+    } else {
+        run_moe_dn_ahead_q4_i8<4, 1>(tbase, act_i8, sa, d_exp_pairs, d_wtop, slots_f16, nblk, m0, nt, p.n_ff, row_base, p.n_embd, sc, lane);
+    }
+}
+
+kernel void mtl_nax_llm_moe_dn_ahead_n64_q4_i8(
+    const device uchar* w_down_exps [[buffer(0)]],
+    const device int8_t* act_i8 [[buffer(1)]],
+    const device float* sa [[buffer(2)]],
+    const device float* d_wtop [[buffer(3)]],
+    const device int* d_exp_pairs [[buffer(4)]],
+    const device Q4hcMoeTile* tiles [[buffer(5)]],
+    const device uint* indirect [[buffer(6)]],
+    device half* slots_f16 [[buffer(7)]],
+    constant Q4hcMoeAheadDnParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    dispatch_moe_dn_ahead_q4_i8<2>(w_down_exps, act_i8, sa, d_wtop, d_exp_pairs, tiles, indirect, slots_f16, p, tgid, lane, sg);
+}
+
+kernel void mtl_nax_llm_moe_dn_ahead_n128_q4_i8(
+    const device uchar* w_down_exps [[buffer(0)]],
+    const device int8_t* act_i8 [[buffer(1)]],
+    const device float* sa [[buffer(2)]],
+    const device float* d_wtop [[buffer(3)]],
+    const device int* d_exp_pairs [[buffer(4)]],
+    const device Q4hcMoeTile* tiles [[buffer(5)]],
+    const device uint* indirect [[buffer(6)]],
+    device half* slots_f16 [[buffer(7)]],
+    constant Q4hcMoeAheadDnParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    dispatch_moe_dn_ahead_q4_i8<4>(w_down_exps, act_i8, sa, d_wtop, d_exp_pairs, tiles, indirect, slots_f16, p, tgid, lane, sg);
+}
+
 struct NaxHcDownDealParams {
     int n_out;
     int low_rank;

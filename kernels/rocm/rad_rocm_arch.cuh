@@ -222,6 +222,7 @@ __device__ __forceinline__ wmma_h16_v rad_gfx11_load_h16(const _Float16* p) {
 
 #if RAD_ROCM_IS_GFX12
 typedef float rad_f2_v __attribute__((ext_vector_type(2)));
+typedef __bf16 wmma_bf8_v __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ int32_t rad_pack4_fp8(float a, float b, float c, float d) {
     uint32_t p = 0u;
     p = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, p, false);
@@ -238,6 +239,21 @@ __device__ __forceinline__ float4 rad_unpack4_fp8(uint32_t p) {
 __device__ __forceinline__ wmma_f8_v rad_wmma_f32_16x16x16_fp8(wmma_i2_v a, wmma_i2_v b, wmma_f8_v c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
 }
+
+__device__ __forceinline__ wmma_f8_v rad_wmma_f32_16x16x16_bf16(wmma_bf8_v a, wmma_bf8_v b, wmma_f8_v c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+}
+
+__device__ __forceinline__ void rad_s_setprio(int p) {
+    if (p == 0) __builtin_amdgcn_s_setprio(0);
+    else if (p == 1) __builtin_amdgcn_s_setprio(1);
+    else if (p == 2) __builtin_amdgcn_s_setprio(2);
+    else __builtin_amdgcn_s_setprio(3);
+}
+
+__device__ __forceinline__ void rad_sched_barrier() {
+    __builtin_amdgcn_sched_barrier(0);
+}
 #else
 __device__ __forceinline__ int32_t rad_pack4_fp8(float, float, float, float) {
     return 0;
@@ -250,6 +266,10 @@ __device__ __forceinline__ float4 rad_unpack4_fp8(uint32_t) {
 __device__ __forceinline__ wmma_f8_v rad_wmma_f32_16x16x16_fp8(wmma_i2_v, wmma_i2_v, wmma_f8_v c) {
     return c;
 }
+
+__device__ __forceinline__ void rad_s_setprio(int) {}
+
+__device__ __forceinline__ void rad_sched_barrier() {}
 #endif
 
 static inline bool rad_rocm_device_is_gfx12() {

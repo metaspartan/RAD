@@ -35,6 +35,7 @@ extern void rad_tt_shared_end_op(int dev_id);
 extern void rad_tt_shared_add_dram_bytes(uint64_t bytes);
 extern void rad_tt_shared_sub_dram_bytes(uint64_t bytes);
 extern std::mutex& rad_tt_shared_exec_mutex();
+extern int rad_tt_shared_native_llm_active();
 extern "C" uint64_t rad_tt_dram_bytes_allocated();
 extern "C" int rad_tt_device_count();
 #endif
@@ -283,6 +284,10 @@ static inline uint64_t hash_weight_key(int dev_id, size_t off, int n, int k, uin
 static inline bool bh_active() {
     const char* dis = std::getenv("RAD_TT_DISABLE_METAL");
     if (dis && dis[0] == '1') return false;
+    if (rad_tt_shared_native_llm_active() > 0) {
+        const char* ov = std::getenv("RAD_TT_BRIDGE_ALLOW_WITH_LLM");
+        if (!(ov && ov[0] == '1')) return false;
+    }
     return rad_tt_device_count() > 0;
 }
 

@@ -1,11 +1,69 @@
 use anyhow::{anyhow, Result};
-use rad_hip::{DevBuf, HipStream};
-use std::collections::HashMap;
+use rad_hip::{DevBuf, HipEvent, HipStream};
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use crate::weights::{dev_alloc, dequant, q4_soa_row_bytes};
+
+enum HostExpertBuf {
+    Pinned { ptr: *mut u8, len: usize },
+    Heap(Vec<u8>),
+}
+
+unsafe impl Send for HostExpertBuf {}
+unsafe impl Sync for HostExpertBuf {}
+
+impl HostExpertBuf {
+    fn alloc(len: usize, allow_pinned: bool) -> Self {
+        if allow_pinned && len > 0 {
+            let mut ptr = std::ptr::null_mut();
+            let rc = unsafe { rad_hip::hipHostMalloc(&mut ptr, len, 0) };
+            if rc == rad_hip::HIP_SUCCESS && !ptr.is_null() {
+                return Self::Pinned { ptr: ptr as *mut u8, len };
+            }
+        }
+        Self::Heap(vec![0u8; len])
+    }
+
+    fn is_pinned(&self) -> bool {
+        matches!(self, Self::Pinned { .. })
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Pinned { ptr, .. } => *ptr as *const u8,
+            Self::Heap(v) => v.as_ptr(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Pinned { ptr, len } => unsafe { std::slice::from_raw_parts_mut(*ptr, *len) },
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Pinned { ptr, len } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl Drop for HostExpertBuf {
+    fn drop(&mut self) {
+        if let Self::Pinned { ptr, .. } = self {
+            if !ptr.is_null() {
+                unsafe {
+                    let _ = rad_hip::hipHostFree(*ptr as *mut core::ffi::c_void);
+                }
+            }
+        }
+    }
+}
 
 pub fn ssd_stream_enabled() -> bool {
     std::env::var("RAD_SSD_STREAM")
@@ -218,6 +276,7 @@ pub struct HostEmbedTable {
     n_embd: usize,
     n_vocab: usize,
     scale: f32,
+    stage: Mutex<(Option<HostExpertBuf>, Vec<u8>)>,
 }
 
 impl HostEmbedTable {
@@ -239,6 +298,7 @@ impl HostEmbedTable {
             n_embd,
             n_vocab,
             scale,
+            stage: Mutex::new((None, vec![0u8; row_bytes])),
         })
     }
 
@@ -248,14 +308,29 @@ impl HostEmbedTable {
 
     pub fn lookup_batch_to_raw_dev(&self, s: HipStream, tokens: &[i32], dst_f32: *mut f32) -> Result<()> {
         let b = tokens.len();
-        let mut host = vec![0.0f32; b * self.n_embd];
-        let mut raw = vec![0u8; self.row_bytes];
+        let need_bytes = b * self.n_embd * 4;
+        if need_bytes == 0 {
+            return Ok(());
+        }
+        let mut guard = self.stage.lock().unwrap();
+        let (ref mut stage_opt, ref mut raw) = *guard;
+        if raw.len() < self.row_bytes {
+            raw.resize(self.row_bytes, 0);
+        }
+        let need_realloc = stage_opt.as_ref().map(|buf| buf.as_slice().len() < need_bytes).unwrap_or(true);
+        if need_realloc {
+            *stage_opt = Some(HostExpertBuf::alloc(need_bytes.max(self.n_embd * 4 * 16), true));
+        }
+        let buf = stage_opt.as_mut().unwrap();
+        let host_f32 = unsafe {
+            std::slice::from_raw_parts_mut(buf.as_mut_slice().as_mut_ptr() as *mut f32, b * self.n_embd)
+        };
         for (ti, &tok) in tokens.iter().enumerate() {
             let tid = (tok.max(0) as usize).min(self.n_vocab.saturating_sub(1));
             let off = self.offset + (tid as u64) * (self.row_bytes as u64);
-            read_exact_at(&self.file, off, &mut raw)?;
-            let row = dequant::dequant_gguf_to_f32(self.ggml_type, &raw, self.n_embd);
-            let out_row = &mut host[ti * self.n_embd..(ti + 1) * self.n_embd];
+            read_exact_at(&self.file, off, &mut raw[..self.row_bytes])?;
+            let row = dequant::dequant_gguf_to_f32(self.ggml_type, &raw[..self.row_bytes], self.n_embd);
+            let out_row = &mut host_f32[ti * self.n_embd..(ti + 1) * self.n_embd];
             if (self.scale - 1.0).abs() > 1e-6 {
                 for j in 0..self.n_embd {
                     out_row[j] = row[j] * self.scale;
@@ -267,8 +342,8 @@ impl HostEmbedTable {
         unsafe {
             let rc = rad_hip::hipMemcpyAsync(
                 dst_f32 as *mut core::ffi::c_void,
-                host.as_ptr() as *const core::ffi::c_void,
-                host.len() * 4,
+                buf.as_ptr() as *const core::ffi::c_void,
+                need_bytes,
                 rad_hip::HIP_MEMCPY_HOST_TO_DEVICE,
                 s,
             );
@@ -414,13 +489,40 @@ struct MoeCacheState {
     map: HashMap<(usize, usize), (u64, usize)>,
     slot_owner: Vec<Option<(usize, usize)>>,
     slot_tick: Vec<u64>,
+    slot_hits: Vec<u32>,
     free: Vec<usize>,
 }
 
 struct MoeRamCache {
     max_entries: usize,
     tick: u64,
-    map: HashMap<(usize, usize), (u64, Arc<Vec<u8>>)>,
+    map: HashMap<(usize, usize), (u64, Arc<HostExpertBuf>)>,
+}
+
+struct MoeDmaState {
+    dma_stream: HipStream,
+    dma_event: HipEvent,
+    compute_event: HipEvent,
+    in_flight: VecDeque<Arc<HostExpertBuf>>,
+}
+
+unsafe impl Send for MoeDmaState {}
+
+impl Drop for MoeDmaState {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.dma_stream.is_null() {
+                let _ = rad_hip::hipStreamSynchronize(self.dma_stream);
+                let _ = rad_hip::hipStreamDestroy(self.dma_stream);
+            }
+            if !self.dma_event.is_null() {
+                let _ = rad_hip::hipEventDestroy(self.dma_event);
+            }
+            if !self.compute_event.is_null() {
+                let _ = rad_hip::hipEventDestroy(self.compute_event);
+            }
+        }
+    }
 }
 
 pub struct SsdMoePool {
@@ -436,6 +538,7 @@ pub struct SsdMoePool {
     pub n_embd: usize,
     state: Mutex<MoeCacheState>,
     ram: Mutex<MoeRamCache>,
+    dma: Mutex<MoeDmaState>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -515,6 +618,14 @@ impl SsdMoePool {
             slot_bytes as f64 / (1024.0 * 1024.0),
         );
         let free: Vec<usize> = (0..max_slots).rev().collect();
+        let mut dma_stream: HipStream = std::ptr::null_mut();
+        let mut dma_event: HipEvent = std::ptr::null_mut();
+        let mut compute_event: HipEvent = std::ptr::null_mut();
+        unsafe {
+            let _ = rad_hip::hipStreamCreate(&mut dma_stream);
+            let _ = rad_hip::hipEventCreateWithFlags(&mut dma_event, 2);
+            let _ = rad_hip::hipEventCreateWithFlags(&mut compute_event, 2);
+        }
         Ok(Arc::new(Self {
             pool_gate,
             pool_up,
@@ -532,12 +643,19 @@ impl SsdMoePool {
                 map: HashMap::with_capacity(max_slots),
                 slot_owner: vec![None; max_slots],
                 slot_tick: vec![0u64; max_slots],
+                slot_hits: vec![0u32; max_slots],
                 free,
             }),
             ram: Mutex::new(MoeRamCache {
                 max_entries: ram_max,
                 tick: 0,
                 map: HashMap::with_capacity(ram_max.min(8192)),
+            }),
+            dma: Mutex::new(MoeDmaState {
+                dma_stream,
+                dma_event,
+                compute_event,
+                in_flight: VecDeque::with_capacity(128),
             }),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -578,6 +696,11 @@ impl SsdMoePool {
             let mut st = self.state.lock().unwrap();
             st.tick += 1;
             let now = st.tick;
+            if (now & 1023) == 0 {
+                for h in &mut st.slot_hits {
+                    *h >>= 1;
+                }
+            }
             let mut pinned_slots: Vec<bool> = vec![false; st.n_slots];
             let mut to_alloc: Vec<usize> = Vec::new();
             for &e in &unique {
@@ -585,6 +708,7 @@ impl SsdMoePool {
                     entry.0 = now;
                     let slot = entry.1;
                     st.slot_tick[slot] = now;
+                    st.slot_hits[slot] = st.slot_hits[slot].saturating_add(1).min(1024);
                     pinned_slots[slot] = true;
                     resolved.insert(e, slot);
                     self.hits.fetch_add(1, Ordering::Relaxed);
@@ -598,11 +722,14 @@ impl SsdMoePool {
                     s
                 } else {
                     let mut vic_slot = usize::MAX;
-                    let mut vic_tick = u64::MAX;
+                    let mut vic_key = (u32::MAX, u64::MAX);
                     for s in 0..st.n_slots {
-                        if !pinned_slots[s] && st.slot_tick[s] < vic_tick {
-                            vic_tick = st.slot_tick[s];
-                            vic_slot = s;
+                        if !pinned_slots[s] {
+                            let k = (st.slot_hits[s], st.slot_tick[s]);
+                            if k < vic_key {
+                                vic_key = k;
+                                vic_slot = s;
+                            }
                         }
                     }
                     if vic_slot == usize::MAX {
@@ -616,6 +743,7 @@ impl SsdMoePool {
                 pinned_slots[slot] = true;
                 st.slot_owner[slot] = Some((layer_idx, e));
                 st.slot_tick[slot] = now;
+                st.slot_hits[slot] = 1;
                 st.map.insert((layer_idx, e), (now, slot));
                 resolved.insert(e, slot);
                 misses.push((e, slot));
@@ -630,7 +758,7 @@ impl SsdMoePool {
             let is_raw = self.raw_iq_types.is_some();
             let n_ff = self.n_ff_exp;
             let n_embd = self.n_embd;
-            let mut packed: Vec<Option<Arc<Vec<u8>>>> = vec![None; n_miss];
+            let mut packed: Vec<Option<Arc<HostExpertBuf>>> = vec![None; n_miss];
             let mut disk_misses: Vec<(usize, usize)> = Vec::new();
             {
                 let mut rc = self.ram.lock().unwrap();
@@ -652,16 +780,17 @@ impl SsdMoePool {
                 }
             }
             if !disk_misses.is_empty() {
-                let mut loaded: Vec<(usize, usize, Vec<u8>)> = disk_misses
+                let mut loaded: Vec<(usize, usize, HostExpertBuf)> = disk_misses
                     .iter()
-                    .map(|&(mi, e)| (mi, e, vec![0u8; slot_b]))
+                    .map(|&(mi, e)| (mi, e, HostExpertBuf::alloc(slot_b, true)))
                     .collect();
                 let err_slot: Mutex<Option<anyhow::Error>> = Mutex::new(None);
                 std::thread::scope(|sc| {
-                    for &mut (_, e, ref mut dst) in &mut loaded {
+                    for &mut (_, e, ref mut dst_buf) in &mut loaded {
                         let err_ref = &err_slot;
                         sc.spawn(move || {
                             let res = (|| -> Result<()> {
+                                let dst = dst_buf.as_mut_slice();
                                 if is_raw {
                                     read_exact_at(
                                         &gate_desc.file,
@@ -724,24 +853,61 @@ impl SsdMoePool {
                     packed[mi] = Some(arc);
                 }
             }
+            let mut dma = self.dma.lock().unwrap();
+            let all_pinned = packed.iter().all(|p| p.as_ref().map(|b| b.is_pinned()).unwrap_or(false));
+            let use_async_dma = all_pinned
+                && !dma.dma_stream.is_null()
+                && !dma.dma_event.is_null()
+                && !dma.compute_event.is_null();
+            let copy_stream = if use_async_dma {
+                unsafe {
+                    let _ = rad_hip::hipEventRecord(dma.compute_event, stream);
+                    let _ = rad_hip::hipStreamWaitEvent(dma.dma_stream, dma.compute_event, 0);
+                }
+                dma.dma_stream
+            } else {
+                stream
+            };
             for (mi, &(_, slot)) in misses.iter().enumerate() {
                 let buf = packed[mi].as_ref().unwrap();
+                let slice = buf.as_slice();
                 unsafe {
                     let dst_g = (self.pool_gate.ptr as *mut u8).add(slot * g_b);
                     let dst_u = (self.pool_up.ptr as *mut u8).add(slot * u_b);
                     let dst_d = (self.pool_down.ptr as *mut u8).add(slot * d_b);
-                    let rc1 = rad_hip::hipMemcpyAsync(dst_g as *mut core::ffi::c_void, buf.as_ptr() as *const core::ffi::c_void, g_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, stream);
-                    let rc2 = rad_hip::hipMemcpyAsync(dst_u as *mut core::ffi::c_void, buf[g_b..].as_ptr() as *const core::ffi::c_void, u_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, stream);
-                    let rc3 = rad_hip::hipMemcpyAsync(dst_d as *mut core::ffi::c_void, buf[g_b + u_b..].as_ptr() as *const core::ffi::c_void, d_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, stream);
+                    let rc1 = rad_hip::hipMemcpyAsync(dst_g as *mut core::ffi::c_void, slice.as_ptr() as *const core::ffi::c_void, g_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, copy_stream);
+                    let rc2 = rad_hip::hipMemcpyAsync(dst_u as *mut core::ffi::c_void, slice[g_b..].as_ptr() as *const core::ffi::c_void, u_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, copy_stream);
+                    let rc3 = rad_hip::hipMemcpyAsync(dst_d as *mut core::ffi::c_void, slice[g_b + u_b..].as_ptr() as *const core::ffi::c_void, d_b, rad_hip::HIP_MEMCPY_HOST_TO_DEVICE, copy_stream);
                     if rc1 != rad_hip::HIP_SUCCESS || rc2 != rad_hip::HIP_SUCCESS || rc3 != rad_hip::HIP_SUCCESS {
                         anyhow::bail!("SSD MoE H2D upload failed rc={rc1}/{rc2}/{rc3}");
                     }
                 }
             }
-            unsafe {
-                let rc = rad_hip::hipStreamSynchronize(stream);
-                if rc != rad_hip::HIP_SUCCESS {
-                    anyhow::bail!("SSD MoE stream sync failed rc={rc}");
+            if use_async_dma {
+                unsafe {
+                    let rc_rec = rad_hip::hipEventRecord(dma.dma_event, dma.dma_stream);
+                    let rc_wait = rad_hip::hipStreamWaitEvent(stream, dma.dma_event, 0);
+                    if rc_rec != rad_hip::HIP_SUCCESS || rc_wait != rad_hip::HIP_SUCCESS {
+                        anyhow::bail!("SSD MoE async dma event failed rc={rc_rec}/{rc_wait}");
+                    }
+                }
+                for p in packed.into_iter().flatten() {
+                    dma.in_flight.push_back(p);
+                }
+                if dma.in_flight.len() > 256 {
+                    unsafe {
+                        let _ = rad_hip::hipStreamSynchronize(dma.dma_stream);
+                    }
+                    while dma.in_flight.len() > 64 {
+                        dma.in_flight.pop_front();
+                    }
+                }
+            } else {
+                unsafe {
+                    let rc = rad_hip::hipStreamSynchronize(stream);
+                    if rc != rad_hip::HIP_SUCCESS {
+                        anyhow::bail!("SSD MoE stream sync failed rc={rc}");
+                    }
                 }
             }
         }

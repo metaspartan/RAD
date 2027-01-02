@@ -2,9 +2,9 @@ use crate::config::AudioConfig;
 use crate::tts::{Qwen3TtsEngine, TtsParams};
 use crate::wav::resample_linear;
 use anyhow::{anyhow, Result};
-use rad_core::weights::{dev_alloc, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
+use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, GpuLinear, LinearFormat, WeightSource};
 use rad_core::StandardLlm;
-use rad_hip::HipStream;
+use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
 use std::sync::Mutex;
 use tokenizers::Tokenizer;
@@ -24,6 +24,23 @@ pub struct SophonParams<'a> {
     pub seed: u64,
 }
 
+struct AudioTowerScratch {
+    d_xq: Option<DevBuf>,
+    d_in: Option<DevBuf>,
+    d_out: Option<DevBuf>,
+}
+
+unsafe impl Send for AudioTowerScratch {}
+
+fn tower_ensure_buf(slot: &mut Option<DevBuf>, bytes: usize) -> Result<&mut DevBuf> {
+    let need = bytes.max(4);
+    let realloc = slot.as_ref().map(|b| b.len < need).unwrap_or(true);
+    if realloc {
+        *slot = Some(dev_alloc(need)?);
+    }
+    Ok(slot.as_mut().unwrap())
+}
+
 struct AudioTowerEncoder {
     conv1_w: Vec<f32>,
     conv1_b: Vec<f32>,
@@ -31,9 +48,31 @@ struct AudioTowerEncoder {
     proj_w1: Option<GpuLinear>,
     proj_w2: Option<GpuLinear>,
     out_dim: usize,
+    mel_cos: Vec<f32>,
+    mel_sin: Vec<f32>,
+    scratch: Mutex<AudioTowerScratch>,
 }
 
 impl AudioTowerEncoder {
+    fn build_mel_trig() -> (Vec<f32>, Vec<f32>) {
+        let n_mels = 128usize;
+        let win = 400usize;
+        let taps = win / 4;
+        let mut mel_cos = vec![0.0f32; n_mels * taps];
+        let mut mel_sin = vec![0.0f32; n_mels * taps];
+        for m in 0..n_mels {
+            let freq = 60.0 * (2.0f32).powf((m as f32) / 16.0);
+            for ti in 0..taps {
+                let n = (ti * 4) as f32;
+                let w = 0.5 - 0.5 * (std::f32::consts::TAU * n / (win as f32)).cos();
+                let ang = std::f32::consts::TAU * freq * n / 16000.0;
+                mel_cos[m * taps + ti] = w * ang.cos();
+                mel_sin[m * taps + ti] = w * ang.sin();
+            }
+        }
+        (mel_cos, mel_sin)
+    }
+
     fn try_load(thinker_dir: &Path, out_dim: usize) -> Self {
         let mut conv1_w = Vec::new();
         let mut conv1_b = Vec::new();
@@ -65,30 +104,42 @@ impl AudioTowerEncoder {
                 proj_w2 = src.load_linear_gpu(n, None, LinearFormat::F32).ok();
             }
         }
-        Self { conv1_w, conv1_b, conv_out, proj_w1, proj_w2, out_dim }
+        let (mel_cos, mel_sin) = Self::build_mel_trig();
+        let max_in = [&conv_out, &proj_w1, &proj_w2].iter().filter_map(|p| p.as_ref().map(|l| l.n_in)).max().unwrap_or(2048);
+        let max_out = [&conv_out, &proj_w1, &proj_w2].iter().filter_map(|p| p.as_ref().map(|l| l.n_out)).max().unwrap_or(out_dim.max(2048));
+        let scratch = AudioTowerScratch {
+            d_xq: dev_alloc(((out_dim.max(max_in).max(2048) + 31) / 32) * 40).ok(),
+            d_in: dev_alloc(max_in * 4).ok(),
+            d_out: dev_alloc(max_out * 4).ok(),
+        };
+        Self { conv1_w, conv1_b, conv_out, proj_w1, proj_w2, out_dim, mel_cos, mel_sin, scratch: Mutex::new(scratch) }
     }
 
     fn compute_log_mel(&self, pcm_16k: &[f32]) -> Vec<f32> {
         let n_mels = 128usize;
         let hop = 160usize;
         let win = 400usize;
+        let taps = win / 4;
         if pcm_16k.len() < win {
             return vec![0.0f32; n_mels];
         }
         let n_frames = ((pcm_16k.len() - win) / hop) + 1;
         let mut mel = vec![0.0f32; n_frames * n_mels];
+        let mut samples = [0.0f32; 100];
         for f in 0..n_frames {
             let start = f * hop;
+            for ti in 0..taps {
+                samples[ti] = pcm_16k[start + ti * 4];
+            }
             for m in 0..n_mels {
-                let freq = 60.0 * (2.0f32).powf((m as f32) / 16.0);
+                let c_row = &self.mel_cos[m * taps..(m + 1) * taps];
+                let s_row = &self.mel_sin[m * taps..(m + 1) * taps];
                 let mut re = 0.0f32;
                 let mut im = 0.0f32;
-                for n in (0..win).step_by(4) {
-                    let s = pcm_16k[start + n];
-                    let w = 0.5 - 0.5 * (std::f32::consts::TAU * (n as f32) / (win as f32)).cos();
-                    let ang = std::f32::consts::TAU * freq * (n as f32) / 16000.0;
-                    re += s * w * ang.cos();
-                    im -= s * w * ang.sin();
+                for ti in 0..taps {
+                    let s = samples[ti];
+                    re += s * c_row[ti];
+                    im -= s * s_row[ti];
                 }
                 let pwr = (re * re + im * im).max(1e-10);
                 mel[f * n_mels + m] = pwr.ln();
@@ -109,20 +160,26 @@ impl AudioTowerEncoder {
         }
         let _ = (&self.conv1_w, &self.conv1_b);
         let mut cur = pooled;
-        let d_xq = dev_alloc(((self.out_dim.max(2048) + 31) / 32) * 40)?;
+        let mut sc = self.scratch.lock().map_err(|_| anyhow!("audio tower scratch poisoned"))?;
+        let d_xq_ptr = tower_ensure_buf(&mut sc.d_xq, ((self.out_dim.max(2048) + 31) / 32) * 40)?.ptr;
         for proj in [&self.conv_out, &self.proj_w1, &self.proj_w2] {
             if let Some(ref lin) = proj {
                 let mut inp = vec![0.0f32; lin.n_in];
                 for i in 0..lin.n_in {
                     inp[i] = cur[i % cur.len()];
                 }
-                let d_in = rad_core::weights::upload_f32(&inp)?;
-                let d_out = dev_alloc(lin.n_out * 4)?;
-                lin.matmul(s, d_in.ptr as *const f32, d_xq.ptr, d_out.ptr as *mut f32, 1)?;
+                let d_in_ptr = {
+                    let b = tower_ensure_buf(&mut sc.d_in, lin.n_in * 4)?;
+                    let raw = unsafe { std::slice::from_raw_parts(inp.as_ptr() as *const u8, lin.n_in * 4) };
+                    dev_copy_from(b, raw, Some(s))?;
+                    b.ptr as *const f32
+                };
+                let d_out_ptr = tower_ensure_buf(&mut sc.d_out, lin.n_out * 4)?.ptr as *mut f32;
+                lin.matmul(s, d_in_ptr, d_xq_ptr, d_out_ptr, 1)?;
                 unsafe { rad_hip::hipStreamSynchronize(s); }
                 let mut nxt = vec![0.0f32; lin.n_out];
                 let raw = unsafe { std::slice::from_raw_parts_mut(nxt.as_mut_ptr() as *mut u8, lin.n_out * 4) };
-                dev_copy_to_host(&d_out, raw)?;
+                dev_copy_to_host(sc.d_out.as_ref().unwrap(), raw)?;
                 for v in &mut nxt {
                     *v = *v / (1.0 + (-*v).exp());
                 }
@@ -189,6 +246,9 @@ impl SophonRealtime2Engine {
                 proj_w1: None,
                 proj_w2: None,
                 out_dim: cfg.hidden_size,
+                mel_cos: Vec::new(),
+                mel_sin: Vec::new(),
+                scratch: Mutex::new(AudioTowerScratch { d_xq: None, d_in: None, d_out: None }),
             }
         };
         let thinker_tok = if load_thinker {
@@ -219,6 +279,14 @@ impl SophonRealtime2Engine {
 
     pub fn has_thinker(&self) -> bool {
         self.thinker_lm.is_some()
+    }
+
+    pub fn reset_session(&self) {
+        if let Some(ref lm_mx) = self.thinker_lm {
+            if let Ok(mut lm) = lm_mx.lock() {
+                lm.reset();
+            }
+        }
     }
 
     pub fn synthesize_text(
@@ -285,12 +353,24 @@ impl SophonRealtime2Engine {
                         user_pcm.to_vec()
                     };
                     let audio_emb = self.audio_tower.encode_to_hidden(self.stream, &pcm_16k)?;
-                    ids.insert(0, SOPHON_AUDIO_TOKEN_ID);
-                    lm.reset();
-                    lm.prefill_with_embeds(&ids, &[(0, &audio_emb)])?
-                } else {
-                    lm.reset();
+                    if lm.pos == 0 || lm.pos + ids.len() + 128 >= 4096 {
+                        ids.insert(0, SOPHON_AUDIO_TOKEN_ID);
+                        lm.prefill_with_embeds(&ids, &[(0, &audio_emb)])?
+                    } else {
+                        let (_, mut t_next) = lm.step_hidden_in_with_tok(&audio_emb)?;
+                        for &id in &ids {
+                            t_next = lm.step(id)?;
+                        }
+                        t_next
+                    }
+                } else if lm.pos == 0 || lm.pos + ids.len() + 128 >= 4096 {
                     lm.prefill(&ids)?
+                } else {
+                    let mut t_next = ids[0];
+                    for &id in &ids {
+                        t_next = lm.step(id)?;
+                    }
+                    t_next
                 };
                 let mut gen = Vec::new();
                 for _ in 0..96 {
@@ -313,8 +393,11 @@ impl SophonRealtime2Engine {
                 };
                 let audio_emb = self.audio_tower.encode_to_hidden(self.stream, &pcm_16k)?;
                 let mut lm = lm_mx.lock().map_err(|_| anyhow!("sophon thinker lock poisoned"))?;
-                lm.reset();
-                let mut next = lm.prefill_with_embeds(&[SOPHON_AUDIO_TOKEN_ID], &[(0, &audio_emb)])?;
+                let mut next = if lm.pos == 0 || lm.pos + 128 >= 4096 {
+                    lm.prefill_with_embeds(&[SOPHON_AUDIO_TOKEN_ID], &[(0, &audio_emb)])?
+                } else {
+                    lm.step_hidden_in_with_tok(&audio_emb)?.1
+                };
                 let mut gen = Vec::new();
                 for _ in 0..96 {
                     if lm.cfg.eos_token_ids.contains(&next) {

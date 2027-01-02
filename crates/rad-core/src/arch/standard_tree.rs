@@ -706,18 +706,37 @@ impl StandardLlm {
             return Ok(preds);
         }
         if let Some(tt) = self.tt_qwen4.clone() {
-            if sample_cfg.map(|(t, ..)| t > 1e-5).unwrap_or(false) {
-                anyhow::bail!("tt_qwen4 native verify_tree requires greedy sampling");
-            }
             let b = tree_tokens.len();
             if b == 0 || b > 32 {
                 anyhow::bail!("tt_qwen4 verify_tree supports 1..=32 nodes, got {b}");
             }
             let pos0 = self.pos;
             let ple_emb = self.tt_gather_ple_tree(0, tree_tokens, tree_parents);
-            let preds = tt
-                .verify_tree(0, tree_tokens, tree_parents, tree_depths, tree_anc, &ple_emb, pos0)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let preds = if let Some((temp, top_k, top_p, min_p, seed)) = sample_cfg {
+                if temp > 1e-5 {
+                    tt.verify_tree_sampled(
+                        0,
+                        tree_tokens,
+                        tree_parents,
+                        tree_depths,
+                        tree_anc,
+                        &ple_emb,
+                        pos0,
+                        temp,
+                        top_k,
+                        top_p,
+                        min_p,
+                        seed,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                } else {
+                    tt.verify_tree(0, tree_tokens, tree_parents, tree_depths, tree_anc, &ple_emb, pos0)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?
+                }
+            } else {
+                tt.verify_tree(0, tree_tokens, tree_parents, tree_depths, tree_anc, &ple_emb, pos0)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+            };
             self.tt_last_pos0 = pos0;
             self.tt_last_tree_tokens.clear();
             self.tt_last_tree_tokens.extend_from_slice(tree_tokens);

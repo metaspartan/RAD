@@ -73,6 +73,14 @@ static inline void zero_tile32_wr(uint32_t tile_addr) {
     }
 }
 
+static inline void zero_tile_bytes_wr(uint32_t tile_addr, uint32_t n_bytes) {
+    uint32_t* p = reinterpret_cast<uint32_t*>(tile_addr);
+    const uint32_t n_u32 = n_bytes >> 2;
+    for (uint32_t i = 0u; i < n_u32; ++i) {
+        p[i] = 0u;
+    }
+}
+
 static inline void copy_tile8_rows_to_tile32(uint32_t src_512, uint32_t dst_2048, uint32_t dst_r0, uint32_t n_rows) {
     const uint32_t* s0 = reinterpret_cast<const uint32_t*>(src_512);
     const uint32_t* s1 = s0 + 64u;
@@ -189,8 +197,8 @@ static inline void run_gdn_writer() {
                 noc_async_read_one_packet(ctrl_noc0, l1_ctrl, 64u);
                 if constexpr (PAIR_MODE == 2u) {
                     noc_async_read_one_packet(ctrl_noc0 + 16384u, l1_ctrl + 64u, 192u);
-                    noc_async_read_one_packet(ctrl_noc0 + 32768u, l1_ctrl + 256u, 64u);
-                    noc_async_read_one_packet(ctrl_noc0 + 33280u, l1_ctrl + 320u, 64u);
+                    noc_async_read_one_packet(ctrl_noc0 + 32768u, l1_ctrl + 256u, 128u);
+                    noc_async_read_one_packet(ctrl_noc0 + 33280u, l1_ctrl + 384u, 64u);
                     noc_async_read_one_packet(s_mtbl.get_noc_addr(0u), l1_mtbl, 576u);
                 } else if constexpr (PAIR_MODE == 1u) {
                     noc_async_read_one_packet(ctrl_noc0 + 16384u, l1_ctrl + 64u, 128u);
@@ -220,8 +228,8 @@ static inline void run_gdn_writer() {
                     if (n_units_v == 0u) {
                         n_units_v = 1u;
                     }
-                    if (n_units_v > 8u) {
-                        n_units_v = 8u;
+                    if (n_units_v > 16u) {
+                        n_units_v = 16u;
                     }
                 } else if constexpr (PAIR_MODE == 1u) {
                     if (mv < 2u) {
@@ -257,13 +265,16 @@ static inline void run_gdn_writer() {
                 uint32_t my_ssm[8][4];
                 const int32_t* pos_p = reinterpret_cast<const int32_t*>(l1_ctrl + 96u);
                 const int32_t* par_p = reinterpret_cast<const int32_t*>(l1_ctrl + 288u);
-                const uint32_t* seq_p = reinterpret_cast<const uint32_t*>(l1_ctrl + ((PAIR_MODE == 2u) ? 352u : ((PAIR_MODE == 1u) ? 224u : 160u)));
+                const uint32_t* seq_p = reinterpret_cast<const uint32_t*>(l1_ctrl + ((PAIR_MODE == 2u) ? 416u : ((PAIR_MODE == 1u) ? 224u : 160u)));
                 const BhMultiSeqTable* tbl = reinterpret_cast<const BhMultiSeqTable*>(l1_mtbl);
                 for (uint32_t li = 0u; li < u_cnt; ++li) {
                     const uint32_t ui = u_start + li;
-                    const uint32_t seq = seq_p[ui] & 15u;
+                    uint32_t seq = (ui < 8u) ? (seq_p[ui] & 15u) : 0u;
                     if constexpr (PAIR_MODE == 2u) {
                         uint32_t pk = static_cast<uint32_t>(par_p[ui]);
+                        if ((pk >> 16) != 0u || ui >= 8u) {
+                            seq = (pk >> 16) & 15u;
+                        }
                         my_off[li] = (pk >> 8) & 0xFFu;
                         uint32_t ku = pk & 0xFFu;
                         if (ku == 0u) {
@@ -297,12 +308,15 @@ static inline void run_gdn_writer() {
                     }
                 }
 
+                const uint32_t s_tb = get_tile_size(cb_s_hi);
+                const uint32_t bank_rot = (vh + lane * 3u) & 7u;
                 cb_reserve_back(cb_s_hi, 8u);
                 uint32_t l_shi0 = get_write_ptr(cb_s_hi);
                 if (my_pos[0] > 0) {
-                    const auto s_ss0 = TensorAccessor(s_ss_args, my_ssm[0][0], 2048u);
+                    const auto s_ss0 = TensorAccessor(s_ss_args, my_ssm[0][0], s_tb);
                     for (uint32_t j = 0u; j < 8u; ++j) {
-                        noc_async_read_one_packet(s_ss0.get_noc_addr(s_base + 8u + j), l_shi0 + (j << 11), 2048u);
+                        uint32_t jj = (j + bank_rot) & 7u;
+                        noc_async_read_one_packet(s_ss0.get_noc_addr(s_base + 8u + jj), l_shi0 + jj * s_tb, s_tb);
                     }
                 }
                 uint32_t l1_st = get_write_ptr(cb_stage);
@@ -315,9 +329,9 @@ static inline void run_gdn_writer() {
                     noc_async_read_barrier();
                 } else {
                     for (uint32_t j = 0u; j < 8u; ++j) {
-                        zero_tile32_wr(l_shi0 + (j << 11));
+                        zero_tile_bytes_wr(l_shi0 + j * s_tb, s_tb);
                     }
-                    const uint32_t f_z0 = *reinterpret_cast<const volatile uint32_t*>(l_shi0 + (8u << 11) - 4u);
+                    const uint32_t f_z0 = *reinterpret_cast<const volatile uint32_t*>(l_shi0 + 8u * s_tb - 4u);
                     asm volatile("addi zero, %0, 0" :: "r"(f_z0) : "memory");
                 }
                 cb_push_back(cb_s_hi, 8u);
@@ -326,9 +340,10 @@ static inline void run_gdn_writer() {
                     cb_reserve_back(cb_s_hi, 8u);
                     uint32_t l_shi1 = get_write_ptr(cb_s_hi);
                     if (my_pos[1] > 0) {
-                        const auto s_ss1 = TensorAccessor(s_ss_args, my_ssm[1][0], 2048u);
+                        const auto s_ss1 = TensorAccessor(s_ss_args, my_ssm[1][0], s_tb);
                         for (uint32_t j = 0u; j < 8u; ++j) {
-                            noc_async_read_one_packet(s_ss1.get_noc_addr(s_base + 8u + j), l_shi1 + (j << 11), 2048u);
+                            uint32_t jj = (j + bank_rot) & 7u;
+                            noc_async_read_one_packet(s_ss1.get_noc_addr(s_base + 8u + jj), l_shi1 + jj * s_tb, s_tb);
                         }
                     }
                 }
@@ -348,7 +363,7 @@ static inline void run_gdn_writer() {
                         for (uint32_t li = mb_u0; li < mb_u1; ++li) {
                             uint32_t ku = my_k[li];
                             for (uint32_t st = 0u; st < ku; ++st) {
-                                const auto s_ss_st = TensorAccessor(s_ss_args, my_ssm[li][st], 2048u);
+                                const auto s_ss_st = TensorAccessor(s_ss_args, my_ssm[li][st], s_tb);
                                 if (wr_pending) {
                                     cb_wait_front(cb_s_wr, 16u);
                                     noc_async_writes_flushed();
@@ -358,7 +373,8 @@ static inline void run_gdn_writer() {
                                 }
                                 uint32_t l_sw0 = get_read_ptr(cb_s_wr);
                                 for (uint32_t j = 0u; j < 8u; ++j) {
-                                    noc_async_write_one_packet(l_sw0 + (j << 11), s_ss_st.get_noc_addr(s_base + j), 2048u);
+                                    uint32_t jj = (j + bank_rot) & 7u;
+                                    noc_async_write_one_packet(l_sw0 + jj * s_tb, s_ss_st.get_noc_addr(s_base + jj), s_tb);
                                 }
                                 wr_pending = true;
 
@@ -368,9 +384,9 @@ static inline void run_gdn_writer() {
                                         noc_async_read_barrier();
                                     } else {
                                         for (uint32_t j = 0u; j < 8u; ++j) {
-                                            zero_tile32_wr(l_shi_n + (j << 11));
+                                            zero_tile_bytes_wr(l_shi_n + j * s_tb, s_tb);
                                         }
-                                        const uint32_t f_zn = *reinterpret_cast<const volatile uint32_t*>(l_shi_n + (8u << 11) - 4u);
+                                        const uint32_t f_zn = *reinterpret_cast<const volatile uint32_t*>(l_shi_n + 8u * s_tb - 4u);
                                         asm volatile("addi zero, %0, 0" :: "r"(f_zn) : "memory");
                                     }
                                     cb_push_back(cb_s_hi, 8u);
@@ -381,16 +397,18 @@ static inline void run_gdn_writer() {
                                 cb_pop_front(cb_s_wr, 8u);
                                 uint32_t l_sw1 = get_read_ptr(cb_s_wr);
                                 for (uint32_t j = 0u; j < 8u; ++j) {
-                                    noc_async_write_one_packet(l_sw1 + (j << 11), s_ss_st.get_noc_addr(s_base + 8u + j), 2048u);
+                                    uint32_t jj = (j + bank_rot) & 7u;
+                                    noc_async_write_one_packet(l_sw1 + jj * s_tb, s_ss_st.get_noc_addr(s_base + 8u + jj), s_tb);
                                 }
                             }
                             if (li + 2u < u_cnt) {
                                 cb_reserve_back(cb_s_hi, 8u);
                                 uint32_t l_shi_n2 = get_write_ptr(cb_s_hi);
                                 if (my_pos[li + 2u] > 0) {
-                                    const auto s_ss_n2 = TensorAccessor(s_ss_args, my_ssm[li + 2u][0], 2048u);
+                                    const auto s_ss_n2 = TensorAccessor(s_ss_args, my_ssm[li + 2u][0], s_tb);
                                     for (uint32_t j = 0u; j < 8u; ++j) {
-                                        noc_async_read_one_packet(s_ss_n2.get_noc_addr(s_base + 8u + j), l_shi_n2 + (j << 11), 2048u);
+                                        uint32_t jj = (j + bank_rot) & 7u;
+                                        noc_async_read_one_packet(s_ss_n2.get_noc_addr(s_base + 8u + jj), l_shi_n2 + jj * s_tb, s_tb);
                                     }
                                 }
                             }
@@ -459,7 +477,7 @@ static inline void run_gdn_writer() {
 
                 bool wr_pending = false;
                 for (uint32_t li = 0u; li < u_cnt; ++li) {
-                    const auto s_ss_a = TensorAccessor(s_ss_args, my_ssm[li][0], 2048u);
+                    const auto s_ss_a = TensorAccessor(s_ss_args, my_ssm[li][0], s_tb);
 
                     if (wr_pending) {
                         cb_wait_front(cb_s_wr, 16u);
@@ -470,7 +488,8 @@ static inline void run_gdn_writer() {
                     }
                     uint32_t l_sw0 = get_read_ptr(cb_s_wr);
                     for (uint32_t j = 0u; j < 8u; ++j) {
-                        noc_async_write_one_packet(l_sw0 + (j << 11), s_ss_a.get_noc_addr(s_base + j), 2048u);
+                        uint32_t jj = (j + bank_rot) & 7u;
+                        noc_async_write_one_packet(l_sw0 + jj * s_tb, s_ss_a.get_noc_addr(s_base + jj), s_tb);
                     }
                     wr_pending = true;
 
@@ -480,9 +499,9 @@ static inline void run_gdn_writer() {
                             noc_async_read_barrier();
                         } else {
                             for (uint32_t j = 0u; j < 8u; ++j) {
-                                zero_tile32_wr(l_shi_n + (j << 11));
+                                zero_tile_bytes_wr(l_shi_n + j * s_tb, s_tb);
                             }
-                            const uint32_t f_zn = *reinterpret_cast<const volatile uint32_t*>(l_shi_n + (8u << 11) - 4u);
+                            const uint32_t f_zn = *reinterpret_cast<const volatile uint32_t*>(l_shi_n + 8u * s_tb - 4u);
                             asm volatile("addi zero, %0, 0" :: "r"(f_zn) : "memory");
                         }
                         cb_push_back(cb_s_hi, 8u);
@@ -493,18 +512,20 @@ static inline void run_gdn_writer() {
                     cb_pop_front(cb_s_wr, 8u);
                     uint32_t l_sw1 = get_read_ptr(cb_s_wr);
                     for (uint32_t j = 0u; j < 8u; ++j) {
-                        noc_async_write_one_packet(l_sw1 + (j << 11), s_ss_a.get_noc_addr(s_base + 8u + j), 2048u);
+                        uint32_t jj = (j + bank_rot) & 7u;
+                        noc_async_write_one_packet(l_sw1 + jj * s_tb, s_ss_a.get_noc_addr(s_base + 8u + jj), s_tb);
                     }
 
                     if constexpr (PAIR_MODE == 1u) {
-                        const auto s_ss_d = TensorAccessor(s_ss_args, my_ssm[li][1], 2048u);
+                        const auto s_ss_d = TensorAccessor(s_ss_args, my_ssm[li][1], s_tb);
 
                         cb_wait_front(cb_s_wr, 16u);
                         noc_async_writes_flushed();
                         cb_pop_front(cb_s_wr, 8u);
                         uint32_t l_sw2 = get_read_ptr(cb_s_wr);
                         for (uint32_t j = 0u; j < 8u; ++j) {
-                            noc_async_write_one_packet(l_sw2 + (j << 11), s_ss_d.get_noc_addr(s_base + j), 2048u);
+                            uint32_t jj = (j + bank_rot) & 7u;
+                            noc_async_write_one_packet(l_sw2 + jj * s_tb, s_ss_d.get_noc_addr(s_base + jj), s_tb);
                         }
 
                         cb_wait_front(cb_s_wr, 16u);
@@ -512,7 +533,8 @@ static inline void run_gdn_writer() {
                         cb_pop_front(cb_s_wr, 8u);
                         uint32_t l_sw3 = get_read_ptr(cb_s_wr);
                         for (uint32_t j = 0u; j < 8u; ++j) {
-                            noc_async_write_one_packet(l_sw3 + (j << 11), s_ss_d.get_noc_addr(s_base + 8u + j), 2048u);
+                            uint32_t jj = (j + bank_rot) & 7u;
+                            noc_async_write_one_packet(l_sw3 + jj * s_tb, s_ss_d.get_noc_addr(s_base + 8u + jj), s_tb);
                         }
                     }
 
@@ -520,9 +542,10 @@ static inline void run_gdn_writer() {
                         cb_reserve_back(cb_s_hi, 8u);
                         uint32_t l_shi_n2 = get_write_ptr(cb_s_hi);
                         if (my_pos[li + 2u] > 0) {
-                            const auto s_ss_n2 = TensorAccessor(s_ss_args, my_ssm[li + 2u][0], 2048u);
+                            const auto s_ss_n2 = TensorAccessor(s_ss_args, my_ssm[li + 2u][0], s_tb);
                             for (uint32_t j = 0u; j < 8u; ++j) {
-                                noc_async_read_one_packet(s_ss_n2.get_noc_addr(s_base + 8u + j), l_shi_n2 + (j << 11), 2048u);
+                                uint32_t jj = (j + bank_rot) & 7u;
+                                noc_async_read_one_packet(s_ss_n2.get_noc_addr(s_base + 8u + jj), l_shi_n2 + jj * s_tb, s_tb);
                             }
                         }
                     }
@@ -597,18 +620,21 @@ static inline void run_gdn_writer() {
                 invalidate_l1_cache();
                 const uint32_t pos0 = reinterpret_cast<const BhCtrlHeaderLocal*>(l1_ctrl)->pos0;
 
+                const uint32_t s_tb = get_tile_size(cb_s_hi);
                 cb_reserve_back(cb_s_hi, 8u);
                 const uint32_t l_shi = get_write_ptr(cb_s_hi);
                 if (pos0 != 0u) {
+                    const uint32_t bank_rot3 = vh & 7u;
                     for (uint32_t j = 0u; j < 8u; ++j) {
-                        noc_async_read_one_packet(s_ss.get_noc_addr(s_base + 8u + j), l_shi + (j << 11), 2048u);
+                        uint32_t jj = (j + bank_rot3) & 7u;
+                        noc_async_read_one_packet(s_ss.get_noc_addr(s_base + 8u + jj), l_shi + jj * s_tb, s_tb);
                     }
                     noc_async_read_barrier();
                 } else {
                     for (uint32_t j = 0u; j < 8u; ++j) {
-                        zero_tile32_wr(l_shi + (j << 11));
+                        zero_tile_bytes_wr(l_shi + j * s_tb, s_tb);
                     }
-                    const uint32_t f_z = *reinterpret_cast<const volatile uint32_t*>(l_shi + (8u << 11) - 4u);
+                    const uint32_t f_z = *reinterpret_cast<const volatile uint32_t*>(l_shi + 8u * s_tb - 4u);
                     asm volatile("addi zero, %0, 0" :: "r"(f_z) : "memory");
                 }
                 cb_push_back(cb_s_hi, 8u);
@@ -689,11 +715,12 @@ static inline void run_gdn_writer() {
                 }
                 if constexpr (TREE_MODE == 0u) {
                     if (tm_cnt > 0u) {
+                        const uint32_t s_tb = get_tile_size(cb_s_wr);
                         for (uint32_t b0 = 0u; b0 < 16u; b0 += 4u) {
                             cb_wait_front(cb_s_wr, 4);
                             uint32_t l_sw = get_read_ptr(cb_s_wr);
                             for (uint32_t j = 0u; j < 4u; ++j) {
-                                noc_async_write_page(s_base + b0 + j, s_ss, l_sw + (j << 11));
+                                noc_async_write_one_packet(l_sw + j * s_tb, s_ss.get_noc_addr(s_base + b0 + j), s_tb, noc_index, 3u);
                             }
                             noc_async_writes_flushed();
                             cb_pop_front(cb_s_wr, 4);
@@ -798,12 +825,13 @@ static inline void run_gdn_writer() {
         const auto s_ss = TensorAccessor(s_ss_args, ss_addr);
         constexpr tt::CBIndex cb_s_wr = tt::CBIndex::c_16;
 
+        const uint32_t s_tb = get_tile_size(cb_s_wr);
         uint32_t s_base = ssm_tile_off + vh * 16u;
         for (uint32_t b0 = 0u; b0 < 16u; b0 += 4u) {
             cb_wait_front(cb_s_wr, 4);
             uint32_t l_sw = get_read_ptr(cb_s_wr);
             for (uint32_t j = 0u; j < 4u; ++j) {
-                noc_async_write_page(s_base + b0 + j, s_ss, l_sw + (j << 11));
+                noc_async_write_one_packet(l_sw + j * s_tb, s_ss.get_noc_addr(s_base + b0 + j), s_tb, noc_index, 3u);
             }
             noc_async_writes_flushed();
             cb_pop_front(cb_s_wr, 4);
@@ -839,6 +867,7 @@ static inline void run_gdn_writer() {
         const auto s_ss = TensorAccessor(s_ss_args, ss_addr);
         constexpr tt::CBIndex cb_s_wr = tt::CBIndex::c_16;
 
+        const uint32_t s_tb = get_tile_size(cb_s_wr);
         uint32_t end_head = start_head + num_heads;
         for (uint32_t hid = start_head; hid < end_head; ++hid) {
             uint32_t gi = hid >> 5;
@@ -848,7 +877,7 @@ static inline void run_gdn_writer() {
                 cb_wait_front(cb_s_wr, 4);
                 uint32_t l_sw = get_read_ptr(cb_s_wr);
                 for (uint32_t j = 0u; j < 4u; ++j) {
-                    noc_async_write_page(s_base + b0 + j, s_ss, l_sw + (j << 11));
+                    noc_async_write_one_packet(l_sw + j * s_tb, s_ss.get_noc_addr(s_base + b0 + j), s_tb, noc_index, 3u);
                 }
                 noc_async_writes_flushed();
                 cb_pop_front(cb_s_wr, 4);
@@ -926,12 +955,13 @@ static inline void run_gdn_writer() {
             cb_pop_front(cb_out, 4);
         }
         if (tm_cnt > 0u) {
+            const uint32_t s_tb = get_tile_size(cb_s_wr);
             uint32_t s_base = ssm_tile_off + vh * 16u;
             for (uint32_t b0 = 0u; b0 < 16u; b0 += 4u) {
                 cb_wait_front(cb_s_wr, 4);
                 uint32_t l_sw = get_read_ptr(cb_s_wr);
                 for (uint32_t j = 0u; j < 4u; ++j) {
-                    noc_async_write_page(s_base + b0 + j, s_ss, l_sw + (j << 11));
+                    noc_async_write_one_packet(l_sw + j * s_tb, s_ss.get_noc_addr(s_base + b0 + j), s_tb, noc_index, 3u);
                 }
                 noc_async_writes_flushed();
                 cb_pop_front(cb_s_wr, 4);

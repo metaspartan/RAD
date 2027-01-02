@@ -91,11 +91,12 @@ void kernel_main() {
 
     constexpr uint32_t raw_tb = (raw_bfp8 != 0u) ? 1088u : 2048u;
     const uint32_t out_tb = get_tile_size(CB_OUT);
+    const uint32_t s_tb = get_tile_size(CB_S_WR);
 
     const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
     const auto s_raw = TensorAccessor(s_raw_args, raw_addr, raw_tb);
     const auto s_cs = TensorAccessor(s_cs_args, cs_addr, 2048u);
-    const auto s_ss = TensorAccessor(s_ss_args, ss_addr, 2048u);
+    const auto s_ss = TensorAccessor(s_ss_args, ss_addr, s_tb);
     const auto s_out = TensorAccessor(s_out_args, out_addr, out_tb);
 
     const uint32_t l_ctrl = get_write_ptr(CB_CTRL_WR);
@@ -167,13 +168,21 @@ void kernel_main() {
         }
     }
 
+    bool prev_out = false;
     for (uint32_t tm = 0u; tm < mt; ++tm) {
         const uint32_t out_base = (tm << 7) + (vh << 2);
-        cb_wait_front(CB_OUT, 4u);
+        cb_wait_front(CB_OUT, prev_out ? 8u : 4u);
+        if (prev_out) {
+            noc_async_writes_flushed();
+            cb_pop_front(CB_OUT, 4u);
+        }
         const uint32_t l_out = get_read_ptr(CB_OUT);
         for (uint32_t d = 0u; d < 4u; ++d) {
-            noc_async_write_page(out_base + d, s_out, l_out + d * out_tb);
+            noc_async_write_one_packet(l_out + d * out_tb, s_out.get_noc_addr(out_base + d), out_tb, noc_index, 3u);
         }
+        prev_out = true;
+    }
+    if (prev_out) {
         noc_async_writes_flushed();
         cb_pop_front(CB_OUT, 4u);
     }
@@ -184,7 +193,7 @@ void kernel_main() {
             cb_wait_front(CB_S_WR, 4u);
             const uint32_t l_sw = get_read_ptr(CB_S_WR);
             for (uint32_t j = 0u; j < 4u; ++j) {
-                noc_async_write_page(s_base + b0 + j, s_ss, l_sw + (j << 11));
+                noc_async_write_one_packet(l_sw + j * s_tb, s_ss.get_noc_addr(s_base + b0 + j), s_tb, noc_index, 3u);
             }
             noc_async_writes_flushed();
             cb_pop_front(CB_S_WR, 4u);
@@ -193,7 +202,7 @@ void kernel_main() {
 
     if (m_valid > 0u) {
         for (uint32_t idx = 0u; idx < 8u; ++idx) {
-            noc_async_write_page(cs_tile_off + tds[idx], s_cs, cs_base + (idx << 11));
+            noc_async_write_one_packet(cs_base + (idx << 11), s_cs.get_noc_addr(cs_tile_off + tds[idx]), 2048u, noc_index, 3u);
         }
         noc_async_writes_flushed();
     }

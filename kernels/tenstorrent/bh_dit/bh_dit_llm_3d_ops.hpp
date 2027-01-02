@@ -180,6 +180,177 @@ struct BhScopedBuf {
 };
 #endif
 
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx2,fma")))
+static inline float attn_hsum256_avx2(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(s);
+}
+
+__attribute__((target("avx2,fma")))
+static inline void attn_qk_block4_avx2(
+    const float* q0,
+    const float* q1,
+    const float* q2,
+    const float* q3,
+    const float* k_pack,
+    int wlen,
+    int dh,
+    float scale,
+    float* s0,
+    float* s1,
+    float* s2,
+    float* s3,
+    float& mx0,
+    float& mx1,
+    float& mx2,
+    float& mx3
+) {
+    mx0 = -1e30f;
+    mx1 = -1e30f;
+    mx2 = -1e30f;
+    mx3 = -1e30f;
+    for (int ki = 0; ki < wlen; ++ki) {
+        const float* kp = k_pack + static_cast<size_t>(ki) * dh;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        int d = 0;
+        for (; d + 7 < dh; d += 8) {
+            __m256 vk = _mm256_loadu_ps(kp + d);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), vk, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), vk, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), vk, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d), vk, a3);
+        }
+        float d0 = attn_hsum256_avx2(a0);
+        float d1 = attn_hsum256_avx2(a1);
+        float d2 = attn_hsum256_avx2(a2);
+        float d3 = attn_hsum256_avx2(a3);
+        for (; d < dh; ++d) {
+            float kv = kp[d];
+            d0 += q0[d] * kv;
+            d1 += q1[d] * kv;
+            d2 += q2[d] * kv;
+            d3 += q3[d] * kv;
+        }
+        d0 *= scale;
+        d1 *= scale;
+        d2 *= scale;
+        d3 *= scale;
+        s0[ki] = d0;
+        s1[ki] = d1;
+        s2[ki] = d2;
+        s3[ki] = d3;
+        if (d0 > mx0) mx0 = d0;
+        if (d1 > mx1) mx1 = d1;
+        if (d2 > mx2) mx2 = d2;
+        if (d3 > mx3) mx3 = d3;
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static inline void attn_pv_block4_avx2(
+    const float* p0,
+    const float* p1,
+    const float* p2,
+    const float* p3,
+    const float* v_pack,
+    int wlen,
+    int dh,
+    float* o0,
+    float* o1,
+    float* o2,
+    float* o3
+) {
+    int d = 0;
+    for (; d + 7 < dh; d += 8) {
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        for (int ki = 0; ki < wlen; ++ki) {
+            __m256 vv = _mm256_loadu_ps(v_pack + static_cast<size_t>(ki) * dh + d);
+            a0 = _mm256_fmadd_ps(_mm256_set1_ps(p0[ki]), vv, a0);
+            a1 = _mm256_fmadd_ps(_mm256_set1_ps(p1[ki]), vv, a1);
+            a2 = _mm256_fmadd_ps(_mm256_set1_ps(p2[ki]), vv, a2);
+            a3 = _mm256_fmadd_ps(_mm256_set1_ps(p3[ki]), vv, a3);
+        }
+        _mm256_storeu_ps(o0 + d, a0);
+        _mm256_storeu_ps(o1 + d, a1);
+        _mm256_storeu_ps(o2 + d, a2);
+        _mm256_storeu_ps(o3 + d, a3);
+    }
+    for (; d < dh; ++d) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int ki = 0; ki < wlen; ++ki) {
+            float vv = v_pack[static_cast<size_t>(ki) * dh + d];
+            a0 += p0[ki] * vv;
+            a1 += p1[ki] * vv;
+            a2 += p2[ki] * vv;
+            a3 += p3[ki] * vv;
+        }
+        o0[d] = a0;
+        o1[d] = a1;
+        o2[d] = a2;
+        o3[d] = a3;
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static inline void attn_single_avx2(
+    const float* qp,
+    const float* k_pack,
+    const float* v_pack,
+    int wlen,
+    int dh,
+    float scale,
+    float* scores,
+    float* op
+) {
+    float mx = -1e30f;
+    for (int ki = 0; ki < wlen; ++ki) {
+        const float* kp = k_pack + static_cast<size_t>(ki) * dh;
+        __m256 a0 = _mm256_setzero_ps();
+        int d = 0;
+        for (; d + 7 < dh; d += 8) {
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d), _mm256_loadu_ps(kp + d), a0);
+        }
+        float dot = attn_hsum256_avx2(a0);
+        for (; d < dh; ++d) dot += qp[d] * kp[d];
+        float sc = dot * scale;
+        scores[ki] = sc;
+        if (sc > mx) mx = sc;
+    }
+    float sum = 0.0f;
+    for (int ki = 0; ki < wlen; ++ki) {
+        float e = std::exp(scores[ki] - mx);
+        scores[ki] = e;
+        sum += e;
+    }
+    float inv_l = 1.0f / std::max(sum, 1e-12f);
+    for (int ki = 0; ki < wlen; ++ki) scores[ki] *= inv_l;
+    int d = 0;
+    for (; d + 7 < dh; d += 8) {
+        __m256 a0 = _mm256_setzero_ps();
+        for (int ki = 0; ki < wlen; ++ki) {
+            a0 = _mm256_fmadd_ps(_mm256_set1_ps(scores[ki]), _mm256_loadu_ps(v_pack + static_cast<size_t>(ki) * dh + d), a0);
+        }
+        _mm256_storeu_ps(op + d, a0);
+    }
+    for (; d < dh; ++d) {
+        float a0 = 0.0f;
+        for (int ki = 0; ki < wlen; ++ki) a0 += scores[ki] * v_pack[static_cast<size_t>(ki) * dh + d];
+        op[d] = a0;
+    }
+}
+#endif
+
 }
 
 extern "C" {
@@ -982,10 +1153,20 @@ RAD_TT_API int rad_ls_res_add_f32(void*, float* x, const float* delta, const flo
     bh_dit::sync_read(x);
     bh_dit::sync_read(delta);
     bh_dit::sync_read(ls_w);
-    for (int r = 0; r < rows; ++r) {
-        float* xr = x + static_cast<size_t>(r) * n;
-        const float* dr = delta + static_cast<size_t>(r) * n;
-        for (int i = 0; i < n; ++i) xr[i] += dr[i] * ls_w[i];
+    if (rows >= 32) {
+        bh_dit::parallel_for_host(rows, [&](int r0, int r1) {
+            for (int r = r0; r < r1; ++r) {
+                float* xr = x + static_cast<size_t>(r) * n;
+                const float* dr = delta + static_cast<size_t>(r) * n;
+                for (int i = 0; i < n; ++i) xr[i] += dr[i] * ls_w[i];
+            }
+        });
+    } else {
+        for (int r = 0; r < rows; ++r) {
+            float* xr = x + static_cast<size_t>(r) * n;
+            const float* dr = delta + static_cast<size_t>(r) * n;
+            for (int i = 0; i < n; ++i) xr[i] += dr[i] * ls_w[i];
+        }
     }
     bh_dit::mark_write(x);
     return 0;
@@ -1105,15 +1286,22 @@ RAD_TT_API int rad_3d_gelu(void*, const float* x, float* y, int n, int approx) {
     }
 #endif
     bh_dit::sync_read(x);
-    for (int i = 0; i < n; ++i) {
-        float v = x[i];
-        if (approx != 0) {
-            float c = 0.7978845608028654f * (v + 0.044715f * v * v * v);
-            c = std::min(std::max(c, -15.0f), 15.0f);
-            y[i] = 0.5f * v * (1.0f + std::tanh(c));
-        } else {
-            y[i] = 0.5f * v * (1.0f + std::erff(v * 0.7071067811865475f));
+    auto run_gelu_range = [&](int i0, int i1) {
+        for (int i = i0; i < i1; ++i) {
+            float v = x[i];
+            if (approx != 0) {
+                float c = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+                c = std::min(std::max(c, -15.0f), 15.0f);
+                y[i] = 0.5f * v * (1.0f + std::tanh(c));
+            } else {
+                y[i] = 0.5f * v * (1.0f + std::erff(v * 0.7071067811865475f));
+            }
         }
+    };
+    if (n >= 16384) {
+        bh_dit::parallel_for_host(n, run_gelu_range);
+    } else {
+        run_gelu_range(0, n);
     }
     bh_dit::mark_write(y);
     return 0;
@@ -1339,21 +1527,28 @@ RAD_TT_API int rad_3d_rope2d(void*, float* q, float* k, const float* cos_tbl, co
     bh_dit::sync_read(cos_tbl);
     bh_dit::sync_read(sin_tbl);
     int half_d = dh >> 1;
-    for (int tok = n_prefix; tok < n_tokens; ++tok) {
-        int pt = tok - n_prefix;
-        for (int h = 0; h < n_heads; ++h) {
-            size_t base = (static_cast<size_t>(tok) * n_heads + h) * dh;
-            for (int m = 0; m < half_d; ++m) {
-                float c = cos_tbl[static_cast<size_t>(pt) * dh + m];
-                float s = sin_tbl[static_cast<size_t>(pt) * dh + m];
-                float q0 = q[base + m], q1 = q[base + m + half_d];
-                q[base + m] = q0 * c - q1 * s;
-                q[base + m + half_d] = q1 * c + q0 * s;
-                float k0 = k[base + m], k1 = k[base + m + half_d];
-                k[base + m] = k0 * c - k1 * s;
-                k[base + m + half_d] = k1 * c + k0 * s;
+    int n_apply = n_tokens - n_prefix;
+    if (n_apply > 0) {
+        bh_dit::parallel_for_host(n_apply, [&](int p0, int p1) {
+            for (int pt = p0; pt < p1; ++pt) {
+                int tok = n_prefix + pt;
+                const float* cs = cos_tbl + static_cast<size_t>(pt) * dh;
+                const float* sn = sin_tbl + static_cast<size_t>(pt) * dh;
+                for (int h = 0; h < n_heads; ++h) {
+                    size_t base = (static_cast<size_t>(tok) * n_heads + h) * dh;
+                    for (int m = 0; m < half_d; ++m) {
+                        float c = cs[m];
+                        float s = sn[m];
+                        float q0 = q[base + m], q1 = q[base + m + half_d];
+                        q[base + m] = q0 * c - q1 * s;
+                        q[base + m + half_d] = q1 * c + q0 * s;
+                        float k0 = k[base + m], k1 = k[base + m + half_d];
+                        k[base + m] = k0 * c - k1 * s;
+                        k[base + m + half_d] = k1 * c + k0 * s;
+                    }
+                }
             }
-        }
+        });
     }
     bh_dit::mark_write(q);
     bh_dit::mark_write(k);
@@ -1567,40 +1762,177 @@ RAD_TT_API int rad_3d_varlen_attn(void*, const float* q, const float* k, const f
     bh_dit::sync_read(fwd_idx);
     bh_dit::sync_read(cu_seqlens);
     float scale = 1.0f / std::sqrt(static_cast<float>(dh));
-    bh_dit::parallel_for_host(n_windows, [&](int w0, int w1) {
-        std::vector<float> acc(static_cast<size_t>(dh));
-        for (int wi = w0; wi < w1; ++wi) {
-            int s0 = cu_seqlens[wi];
-            int s1 = cu_seqlens[wi + 1];
-            for (int lh = 0; lh < head_count; ++lh) {
+    const int total_wh = n_windows * head_count;
+    const size_t head_stride = static_cast<size_t>(n_heads) * static_cast<size_t>(dh);
+    if (n_windows == 1) {
+        int s0 = cu_seqlens[0];
+        int s1 = cu_seqlens[1];
+        int wlen = s1 - s0;
+        if (wlen > 0) {
+            const size_t head_pack_elems = static_cast<size_t>(wlen) * static_cast<size_t>(dh);
+            std::vector<float> k_packed(static_cast<size_t>(head_count) * head_pack_elems);
+            std::vector<float> v_packed(static_cast<size_t>(head_count) * head_pack_elems);
+            bh_dit::parallel_for_host(head_count, [&](int lh0, int lh1) {
+                for (int lh = lh0; lh < lh1; ++lh) {
+                    int h = head_offset + lh;
+                    size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(dh);
+                    float* kd = k_packed.data() + static_cast<size_t>(lh) * head_pack_elems;
+                    float* vd = v_packed.data() + static_cast<size_t>(lh) * head_pack_elems;
+                    for (int ki = 0; ki < wlen; ++ki) {
+                        int k_tok = fwd_idx[s0 + ki];
+                        std::memcpy(kd + static_cast<size_t>(ki) * dh, k + static_cast<size_t>(k_tok) * head_stride + h_off, static_cast<size_t>(dh) * sizeof(float));
+                        std::memcpy(vd + static_cast<size_t>(ki) * dh, v + static_cast<size_t>(k_tok) * head_stride + h_off, static_cast<size_t>(dh) * sizeof(float));
+                    }
+                }
+            });
+            const bool use_avx2 = bh_dit::cpu_has_avx2_fma();
+            constexpr int kQBlk = 64;
+            int n_qblk = (wlen + kQBlk - 1) / kQBlk;
+            int jobs = head_count * n_qblk;
+            bh_dit::parallel_for_host(jobs, [&](int j0, int j1) {
+                std::vector<float> scores(static_cast<size_t>(wlen) * 4u);
+                std::vector<float> acc(static_cast<size_t>(dh));
+                for (int job = j0; job < j1; ++job) {
+                    int lh = job / n_qblk;
+                    int qb = job % n_qblk;
+                    int h = head_offset + lh;
+                    size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(dh);
+                    const float* kp_h = k_packed.data() + static_cast<size_t>(lh) * head_pack_elems;
+                    const float* vp_h = v_packed.data() + static_cast<size_t>(lh) * head_pack_elems;
+                    int qi0 = s0 + qb * kQBlk;
+                    int qi1 = std::min(qi0 + kQBlk, s1);
+                    int qi = qi0;
+#if defined(__x86_64__) && defined(__GNUC__)
+                    if (use_avx2) {
+                        float* sc0 = scores.data();
+                        float* sc1 = sc0 + wlen;
+                        float* sc2 = sc1 + wlen;
+                        float* sc3 = sc2 + wlen;
+                        for (; qi + 3 < qi1; qi += 4) {
+                            int t0 = fwd_idx[qi];
+                            int t1 = fwd_idx[qi + 1];
+                            int t2 = fwd_idx[qi + 2];
+                            int t3 = fwd_idx[qi + 3];
+                            const float* q0 = q + static_cast<size_t>(t0) * head_stride + h_off;
+                            const float* q1 = q + static_cast<size_t>(t1) * head_stride + h_off;
+                            const float* q2 = q + static_cast<size_t>(t2) * head_stride + h_off;
+                            const float* q3 = q + static_cast<size_t>(t3) * head_stride + h_off;
+                            float mx0, mx1, mx2, mx3;
+                            bh_dit_ext::attn_qk_block4_avx2(q0, q1, q2, q3, kp_h, wlen, dh, scale, sc0, sc1, sc2, sc3, mx0, mx1, mx2, mx3);
+                            float sm0 = 0.0f, sm1 = 0.0f, sm2 = 0.0f, sm3 = 0.0f;
+                            for (int ki = 0; ki < wlen; ++ki) {
+                                float e0 = std::exp(sc0[ki] - mx0);
+                                float e1 = std::exp(sc1[ki] - mx1);
+                                float e2 = std::exp(sc2[ki] - mx2);
+                                float e3 = std::exp(sc3[ki] - mx3);
+                                sc0[ki] = e0; sm0 += e0;
+                                sc1[ki] = e1; sm1 += e1;
+                                sc2[ki] = e2; sm2 += e2;
+                                sc3[ki] = e3; sm3 += e3;
+                            }
+                            float inv0 = 1.0f / std::max(sm0, 1e-12f);
+                            float inv1 = 1.0f / std::max(sm1, 1e-12f);
+                            float inv2 = 1.0f / std::max(sm2, 1e-12f);
+                            float inv3 = 1.0f / std::max(sm3, 1e-12f);
+                            for (int ki = 0; ki < wlen; ++ki) {
+                                sc0[ki] *= inv0;
+                                sc1[ki] *= inv1;
+                                sc2[ki] *= inv2;
+                                sc3[ki] *= inv3;
+                            }
+                            float* o0 = out + static_cast<size_t>(t0) * head_stride + h_off;
+                            float* o1 = out + static_cast<size_t>(t1) * head_stride + h_off;
+                            float* o2 = out + static_cast<size_t>(t2) * head_stride + h_off;
+                            float* o3 = out + static_cast<size_t>(t3) * head_stride + h_off;
+                            bh_dit_ext::attn_pv_block4_avx2(sc0, sc1, sc2, sc3, vp_h, wlen, dh, o0, o1, o2, o3);
+                        }
+                        for (; qi < qi1; ++qi) {
+                            int q_tok = fwd_idx[qi];
+                            const float* qp = q + static_cast<size_t>(q_tok) * head_stride + h_off;
+                            float* op = out + static_cast<size_t>(q_tok) * head_stride + h_off;
+                            bh_dit_ext::attn_single_avx2(qp, kp_h, vp_h, wlen, dh, scale, sc0, op);
+                        }
+                        continue;
+                    }
+#endif
+                    for (; qi < qi1; ++qi) {
+                        int q_tok = fwd_idx[qi];
+                        const float* qp = q + static_cast<size_t>(q_tok) * head_stride + h_off;
+                        float mx = -1e30f;
+                        for (int ki = 0; ki < wlen; ++ki) {
+                            const float* kp = kp_h + static_cast<size_t>(ki) * dh;
+                            float dot = 0.0f;
+                            for (int d = 0; d < dh; ++d) dot += qp[d] * kp[d];
+                            float sc = dot * scale;
+                            scores[ki] = sc;
+                            if (sc > mx) mx = sc;
+                        }
+                        float sum = 0.0f;
+                        for (int ki = 0; ki < wlen; ++ki) {
+                            float e = std::exp(scores[ki] - mx);
+                            scores[ki] = e;
+                            sum += e;
+                        }
+                        float inv_l = 1.0f / std::max(sum, 1e-12f);
+                        std::fill(acc.begin(), acc.end(), 0.0f);
+                        for (int ki = 0; ki < wlen; ++ki) {
+                            float w = scores[ki] * inv_l;
+                            const float* vp = vp_h + static_cast<size_t>(ki) * dh;
+                            for (int d = 0; d < dh; ++d) acc[d] += w * vp[d];
+                        }
+                        float* op = out + static_cast<size_t>(q_tok) * head_stride + h_off;
+                        for (int d = 0; d < dh; ++d) op[d] = acc[d];
+                    }
+                }
+            });
+        }
+    } else {
+        bh_dit::parallel_for_host(total_wh, [&](int j0, int j1) {
+            std::vector<float> scores;
+            std::vector<float> acc(static_cast<size_t>(dh));
+            for (int job = j0; job < j1; ++job) {
+                int wi = job / head_count;
+                int lh = job % head_count;
                 int h = head_offset + lh;
+                size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(dh);
+                int s0 = cu_seqlens[wi];
+                int s1 = cu_seqlens[wi + 1];
+                int wlen = s1 - s0;
+                if (wlen <= 0) continue;
+                if (static_cast<int>(scores.size()) < wlen) scores.resize(static_cast<size_t>(wlen));
                 for (int qi = s0; qi < s1; ++qi) {
                     int q_tok = fwd_idx[qi];
-                    const float* qp = q + (static_cast<size_t>(q_tok) * n_heads + h) * dh;
-                    float m = -1e30f, l = 0.0f;
-                    std::fill(acc.begin(), acc.end(), 0.0f);
-                    for (int ki = s0; ki < s1; ++ki) {
-                        int k_tok = fwd_idx[ki];
-                        size_t kv_off = (static_cast<size_t>(k_tok) * n_heads + h) * dh;
-                        const float* kp = k + kv_off;
-                        const float* vp = v + kv_off;
+                    const float* qp = q + static_cast<size_t>(q_tok) * head_stride + h_off;
+                    float mx = -1e30f;
+                    for (int ki = 0; ki < wlen; ++ki) {
+                        int k_tok = fwd_idx[s0 + ki];
+                        const float* kp = k + static_cast<size_t>(k_tok) * head_stride + h_off;
                         float dot = 0.0f;
                         for (int d = 0; d < dh; ++d) dot += qp[d] * kp[d];
                         float sc = dot * scale;
-                        float m_new = std::max(m, sc);
-                        float alpha = std::exp(m - m_new);
-                        float beta = std::exp(sc - m_new);
-                        l = l * alpha + beta;
-                        for (int d = 0; d < dh; ++d) acc[d] = acc[d] * alpha + beta * vp[d];
-                        m = m_new;
+                        scores[ki] = sc;
+                        if (sc > mx) mx = sc;
                     }
-                    float inv_l = 1.0f / std::max(l, 1e-12f);
-                    float* op = out + (static_cast<size_t>(q_tok) * n_heads + h) * dh;
-                    for (int d = 0; d < dh; ++d) op[d] = acc[d] * inv_l;
+                    float sum = 0.0f;
+                    for (int ki = 0; ki < wlen; ++ki) {
+                        float e = std::exp(scores[ki] - mx);
+                        scores[ki] = e;
+                        sum += e;
+                    }
+                    float inv_l = 1.0f / std::max(sum, 1e-12f);
+                    std::fill(acc.begin(), acc.end(), 0.0f);
+                    for (int ki = 0; ki < wlen; ++ki) {
+                        float w = scores[ki] * inv_l;
+                        int k_tok = fwd_idx[s0 + ki];
+                        const float* vp = v + static_cast<size_t>(k_tok) * head_stride + h_off;
+                        for (int d = 0; d < dh; ++d) acc[d] += w * vp[d];
+                    }
+                    float* op = out + static_cast<size_t>(q_tok) * head_stride + h_off;
+                    for (int d = 0; d < dh; ++d) op[d] = acc[d];
                 }
             }
-        }
-    });
+        });
+    }
     bh_dit::mark_write(out);
     return 0;
 }

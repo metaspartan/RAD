@@ -2,6 +2,7 @@
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/compute/matmul.h"
 #include "api/compute/transpose.h"
 #include "api/compute/eltwise_binary.h"
@@ -51,6 +52,8 @@ void kernel_main() {
     for (uint32_t hi = 0u; hi < num_heads; ++hi) {
         cb_wait_front(cb_scal, 2u);
         cb_wait_front(cb_k_win, 4u);
+        reconfig_full_operand(cb_k_win, cb_scal);
+        pack_reconfig_data_format(cb_k_sc);
         mul_init(cb_k_win, cb_scal);
         tile_regs_acquire();
         for (uint32_t d = 0u; d < 4u; ++d) {
@@ -67,6 +70,7 @@ void kernel_main() {
         tile_regs_release();
 
         cb_wait_front(cb_e_win, 4u);
+        reconfig_full_operand_srca(cb_e_win);
         transpose_init(cb_e_win);
         tile_regs_acquire();
         for (uint32_t d = 0u; d < 4u; ++d) {
@@ -88,10 +92,13 @@ void kernel_main() {
             cb_wait_front(cb_s_in, 16u);
         }
 
+        pack_reconfig_data_format(cb_s_out);
         for (uint32_t ri0 = 0u; ri0 < 4u; ri0 += 2u) {
             if (has_s0 != 0u) {
+                reconfig_full_operand(cb_s_in, cb_scal);
                 mul_init(cb_s_in, cb_scal);
             } else {
+                reconfig_full_operand(cb_k_sc, cb_e_t);
                 matmul_block_init(cb_e_t, cb_k_sc, false, 4u, 2u, 1u);
             }
             tile_regs_acquire();
@@ -102,6 +109,7 @@ void kernel_main() {
                         mul_tiles(cb_s_in, cb_scal, ri * 4u + cj, 1u, dr * 4u + cj);
                     }
                 }
+                reconfig_full_operand(cb_k_sc, cb_e_t);
                 matmul_block_init(cb_e_t, cb_k_sc, false, 4u, 2u, 1u);
             }
             matmul_block(cb_e_t, cb_k_sc, ri0, 0u, 0u, false, 4u, 2u, 1u);

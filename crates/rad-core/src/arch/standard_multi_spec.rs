@@ -55,8 +55,10 @@ impl StandardLlm {
                 && (tt.supports_batch_spec() || tt.supports_batch_pair())
                 && std::env::var("RAD_TT_MULTI_SPEC").map(|v| v == "1").unwrap_or(false);
         }
-        if self.tt_muse().is_some() {
-            return false;
+        if let Some(tt) = self.tt_muse() {
+            return tt.is_finalized()
+                && tt.supports_batch_spec()
+                && std::env::var("RAD_TT_MUSE_MULTI_SPEC").map(|v| v != "0").unwrap_or(true);
         }
         self.looped.is_none()
             && self.layers.iter().all(|l| {
@@ -66,15 +68,19 @@ impl StandardLlm {
     }
 
     pub fn tt_supports_batch_spec(&self) -> bool {
-        self.tt_qwen4
-            .as_ref()
+        if let Some(ref tt) = self.tt_qwen4 {
+            return tt.is_finalized() && tt.supports_batch_spec();
+        }
+        self.tt_muse()
             .map(|tt| tt.is_finalized() && tt.supports_batch_spec())
             .unwrap_or(false)
     }
 
     pub fn tt_supports_commit_and_draft_tree(&self) -> bool {
-        self.tt_qwen4
-            .as_ref()
+        if let Some(ref tt) = self.tt_qwen4 {
+            return tt.is_finalized() && tt.supports_commit_and_draft_tree();
+        }
+        self.tt_muse()
             .map(|tt| tt.is_finalized() && tt.supports_commit_and_draft_tree())
             .unwrap_or(false)
     }
@@ -87,33 +93,48 @@ impl StandardLlm {
         tree_b: usize,
         max_total: usize,
     ) -> Result<Option<(Vec<i32>, Vec<i32>, Vec<i32>, Vec<u64>)>> {
-        let Some(tt) = self.tt_qwen4.clone() else {
-            return Ok(None);
-        };
         let n_acc = path.len();
         if n_acc == 0 {
             return Ok(None);
         }
         let commit_pos0 = self.tt_last_pos0;
         let draft_pos0 = commit_pos0 + n_acc;
-        let res = tt
-            .commit_and_draft_tree(seq, path, commit_pos0, anchor_tok, draft_pos0, tree_b, max_total)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        if res.is_some() {
-            let acc_toks: Vec<i32> = path
-                .iter()
-                .filter_map(|&n| self.tt_last_tree_tokens.get(n as usize).copied())
-                .collect();
-            self.tt_advance_ple_prev(seq, &acc_toks);
-            if seq == 0 {
-                self.pos = draft_pos0;
-            } else if let Some(ref mut m) = self.multi {
-                if let Some(slot) = m.extra.get_mut(seq - 1) {
-                    slot.pos = draft_pos0;
+        if let Some(tt) = self.tt_qwen4.clone() {
+            let res = tt
+                .commit_and_draft_tree(seq, path, commit_pos0, anchor_tok, draft_pos0, tree_b, max_total)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if res.is_some() {
+                let acc_toks: Vec<i32> = path
+                    .iter()
+                    .filter_map(|&n| self.tt_last_tree_tokens.get(n as usize).copied())
+                    .collect();
+                self.tt_advance_ple_prev(seq, &acc_toks);
+                if seq == 0 {
+                    self.pos = draft_pos0;
+                } else if let Some(ref mut m) = self.multi {
+                    if let Some(slot) = m.extra.get_mut(seq - 1) {
+                        slot.pos = draft_pos0;
+                    }
                 }
             }
+            return Ok(res);
         }
-        Ok(res)
+        if let Some(tt) = self.tt_muse() {
+            let res = tt
+                .commit_and_draft_tree(seq, path, commit_pos0, anchor_tok, draft_pos0, tree_b, max_total)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if res.is_some() {
+                if seq == 0 {
+                    self.pos = draft_pos0;
+                } else if let Some(ref mut m) = self.multi {
+                    if let Some(slot) = m.extra.get_mut(seq - 1) {
+                        slot.pos = draft_pos0;
+                    }
+                }
+            }
+            return Ok(res);
+        }
+        Ok(None)
     }
 
     pub fn tt_prefix_slot_count(&self) -> usize {
@@ -193,6 +214,33 @@ impl StandardLlm {
                 return Ok(chains);
             }
         }
+        if let Some(tt) = self.tt_muse() {
+            if tt.supports_dstreamer_draft_multi_k() {
+                let seq_ids_i32: Vec<i32> = seqs.iter().map(|&sq| sq as i32).collect();
+                let pos0s_i32: Vec<i32> = seqs.iter().map(|&sq| self.seq_pos(sq) as i32).collect();
+                let k_i32: Vec<i32> = k_lens.iter().map(|&k| k.clamp(1, 4) as i32).collect();
+                if let Some(chains) = tt
+                    .dstreamer_draft_multi_k(&seq_ids_i32, anchor_toks, &pos0s_i32, &k_i32)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                {
+                    if chains.len() == n {
+                        return Ok(chains);
+                    }
+                }
+            }
+            if max_k <= 2 && tt.supports_dstreamer_draft_multi() {
+                let drafts = self.tt_draft_multi_1step(seqs, anchor_toks, histories)?;
+                let mut chains = Vec::with_capacity(n);
+                for u in 0..n {
+                    if k_lens[u] >= 2 {
+                        chains.push(vec![anchor_toks[u], drafts[u]]);
+                    } else {
+                        chains.push(vec![anchor_toks[u]]);
+                    }
+                }
+                return Ok(chains);
+            }
+        }
         let mut chains = Vec::with_capacity(n);
         for u in 0..n {
             let ku = k_lens[u].clamp(1, 4);
@@ -223,6 +271,20 @@ impl StandardLlm {
             anyhow::bail!("invalid tt_draft_multi_1step args n={n}");
         }
         if let Some(ref tt) = self.tt_qwen4 {
+            if tt.supports_dstreamer_draft_multi() {
+                let seq_ids_i32: Vec<i32> = seqs.iter().map(|&sq| sq as i32).collect();
+                let pos0s_i32: Vec<i32> = seqs.iter().map(|&sq| self.seq_pos(sq) as i32).collect();
+                if let Some(drafts) = tt
+                    .dstreamer_draft_multi_1step(&seq_ids_i32, anchor_toks, &pos0s_i32)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                {
+                    if drafts.len() == n {
+                        return Ok(drafts);
+                    }
+                }
+            }
+        }
+        if let Some(tt) = self.tt_muse() {
             if tt.supports_dstreamer_draft_multi() {
                 let seq_ids_i32: Vec<i32> = seqs.iter().map(|&sq| sq as i32).collect();
                 let pos0s_i32: Vec<i32> = seqs.iter().map(|&sq| self.seq_pos(sq) as i32).collect();
@@ -553,6 +615,48 @@ impl StandardLlm {
                 } else {
                     preds.push(vec![a_preds[u]]);
                 }
+            }
+            return Ok((chains.to_vec(), preds));
+        }
+        if let Some(tt) = self.tt_muse() {
+            let Some(chains) = chains_opt else {
+                anyhow::bail!("tt_muse verify_multi_chains requires host chains");
+            };
+            if n_users > 8 {
+                anyhow::bail!("tt_muse verify_multi_chains n_users={n_users} > 8");
+            }
+            let max_s = self.multi.as_ref().map(|m| m.max_seqs).unwrap_or(1);
+            let mut seq_ids_i32 = Vec::with_capacity(n_users);
+            let mut pos0s_i32 = Vec::with_capacity(n_users);
+            let mut k_lens_i32 = Vec::with_capacity(n_users);
+            let mut tok_ids_flat = Vec::with_capacity(32);
+            for u in 0..n_users {
+                let sq = seqs[u];
+                if sq >= max_s {
+                    anyhow::bail!("seq {sq} >= max_seqs {max_s}");
+                }
+                let ch = &chains[u];
+                if ch.is_empty() || ch.len() > 4 {
+                    anyhow::bail!("tt_muse verify_multi_chains requires chain len 1..=4, got {}", ch.len());
+                }
+                let p0 = self.seq_pos(sq);
+                if p0 + ch.len() >= self.slot_max_ctx(sq) {
+                    anyhow::bail!("multi spec ctx overflow seq={sq}");
+                }
+                seq_ids_i32.push(sq as i32);
+                pos0s_i32.push(p0 as i32);
+                k_lens_i32.push(ch.len() as i32);
+                tok_ids_flat.extend_from_slice(ch);
+            }
+            let preds_flat = tt
+                .step_decode_batch_spec(&seq_ids_i32, &tok_ids_flat, &pos0s_i32, &k_lens_i32)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut preds = Vec::with_capacity(n_users);
+            let mut off = 0usize;
+            for u in 0..n_users {
+                let ku = chains[u].len();
+                preds.push(preds_flat[off..off + ku].to_vec());
+                off += ku;
             }
             return Ok((chains.to_vec(), preds));
         }
@@ -989,7 +1093,7 @@ impl StandardLlm {
             }).unwrap_or(false);
             let failed = self.tree_state.as_ref().map(|st| st.multi_verify_failed.iter().any(|k| *k == key5)).unwrap_or(false);
             let warm_hits = self.tree_state.as_ref().map(|st| st.multi_verify_warmed.iter().filter(|k| **k == key5).count()).unwrap_or(0);
-            let need_warm = if sparse_mask != 0 && n_users <= 3 { 32 } else if uniform_len || b <= 48 { 1 } else { 6 };
+            let need_warm = if sparse_mask != 0 && n_users <= 3 { 32 } else if uniform_len || b <= 64 { 1 } else { 6 };
             if !have_graph && !failed {
                 if warm_hits < need_warm {
                     self.tree_state.as_mut().unwrap().multi_verify_warmed.push(key5.clone());
@@ -1051,7 +1155,7 @@ impl StandardLlm {
         let d_out_ptr = st.d_out_toks.ptr as *mut i32;
         let vocab = self.cfg.vocab_size;
         if screened_ok && !all_greedy {
-            if let Some(ref head) = self.lm_head {
+            if let (Some(ref head), Some(w_fmt)) = (&self.lm_head, self.lm_head_screen_fmt()) {
                 let xq_p = self.xq_buf.ptr as *const core::ffi::c_void;
                 let mut batched_ok = false;
                 if b <= 256 {
@@ -1100,7 +1204,7 @@ impl StandardLlm {
                             ops_ext::rad_llm_lm_head_screen_sample_multi(
                                 s,
                                 head.w.ptr as *const u8,
-                                8,
+                                w_fmt,
                                 xq_p,
                                 vocab as i32,
                                 n_embd as i32,
@@ -1133,7 +1237,7 @@ impl StandardLlm {
                             ops_ext::rad_llm_lm_head_screen_sample(
                                 s,
                                 head.w.ptr as *const u8,
-                                8,
+                                w_fmt,
                                 xq_p,
                                 std::ptr::null(),
                                 vocab as i32,
@@ -2025,7 +2129,7 @@ impl StandardLlm {
         let vocab = self.cfg.vocab_size;
         let mut screened_ok = false;
         if screen_in_body {
-            if let Some(ref head) = self.lm_head {
+            if let (Some(ref head), Some(w_fmt)) = (&self.lm_head, self.lm_head_screen_fmt()) {
                 let mut ok = true;
                 let max_ch = if cfg!(target_os = "macos") || b >= 17 { 1024usize } else { 16usize };
                 let mut r_off = 0usize;
@@ -2044,7 +2148,7 @@ impl StandardLlm {
                         ops_ext::rad_llm_lm_head_screen_sample(
                             s,
                             head.w.ptr as *const u8,
-                            8,
+                            w_fmt,
                             xq_p,
                             row_x,
                             vocab as i32,
@@ -2103,6 +2207,22 @@ impl StandardLlm {
                 }
                 if u < acc_tokens.len() && !acc_tokens[u].is_empty() {
                     self.tt_advance_ple_prev(sq, &acc_tokens[u]);
+                }
+            }
+            return Ok(());
+        }
+        if let Some(tt) = self.tt_muse() {
+            let seq_ids_i32: Vec<i32> = seqs.iter().map(|&sq| sq as i32).collect();
+            let acc_lens_i32: Vec<i32> = acc_lens.iter().map(|&a| (a.clamp(1, 4)) as i32).collect();
+            tt.commit_batch_spec(&seq_ids_i32, &acc_lens_i32)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            for u in 0..n_users {
+                let sq = seqs[u];
+                let n_acc = acc_lens[u];
+                if sq == 0 {
+                    self.pos += n_acc;
+                } else if let Some(ref mut m) = self.multi {
+                    m.extra[sq - 1].pos += n_acc;
                 }
             }
             return Ok(());
@@ -3107,14 +3227,14 @@ impl StandardLlm {
         };
         let mut screened_ok = false;
         if self.can_screen_lm_head(n_users) {
-            if let Some(ref head) = self.lm_head {
+            if let (Some(ref head), Some(w_fmt)) = (&self.lm_head, self.lm_head_screen_fmt()) {
                 let xq_p = if cfg!(target_os = "macos") {
                     std::ptr::null()
                 } else {
                     unsafe { ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd_i, n_users as i32); }
                     self.xq_buf.ptr as *const core::ffi::c_void
                 };
-                let rc = unsafe { ops_ext::rad_llm_lm_head_screen_sample(s, head.w.ptr as *const u8, 8, xq_p, head_x_ptr, self.cfg.vocab_size as i32, n_embd_i, n_users as i32, 0, 0, self.cfg.final_logit_softcap, 0.0, 0, 1.0, 0.0, 0, args_ptr, std::ptr::null_mut()) };
+                let rc = unsafe { ops_ext::rad_llm_lm_head_screen_sample(s, head.w.ptr as *const u8, w_fmt, xq_p, head_x_ptr, self.cfg.vocab_size as i32, n_embd_i, n_users as i32, 0, 0, self.cfg.final_logit_softcap, 0.0, 0, 1.0, 0.0, 0, args_ptr, std::ptr::null_mut()) };
                 if rc == 0 {
                     screened_ok = true;
                 }
@@ -3900,12 +4020,12 @@ impl StandardLlm {
         }
         let mut screened_ok = false;
         if self.can_screen_lm_head(out_n) {
-            if let Some(ref head) = self.lm_head {
+            if let (Some(ref head), Some(w_fmt)) = (&self.lm_head, self.lm_head_screen_fmt()) {
                 unsafe { ops::rad_quantize_q8_1(s, head_x_ptr, self.xq_buf.ptr, n_embd_i, out_n as i32); }
                 let xq_p = self.xq_buf.ptr as *const core::ffi::c_void;
                 let rc = unsafe {
                     ops_ext::rad_llm_lm_head_screen_sample(
-                        s, head.w.ptr as *const u8, 8, xq_p, head_x_ptr,
+                        s, head.w.ptr as *const u8, w_fmt, xq_p, head_x_ptr,
                         vocab as i32, n_embd_i, out_n as i32, 0, 0,
                         self.cfg.final_logit_softcap, 0.0, if all_greedy { 0 } else { -2 }, 1.0, 0.0, 0,
                         d_out_ptr, std::ptr::null_mut(),
@@ -3938,7 +4058,7 @@ impl StandardLlm {
                         }
                         let rc2 = unsafe {
                             ops_ext::rad_llm_lm_head_screen_sample_multi(
-                                s, head.w.ptr as *const u8, 8, xq_p, vocab as i32, n_embd_i,
+                                s, head.w.ptr as *const u8, w_fmt, xq_p, vocab as i32, n_embd_i,
                                 self.cfg.final_logit_softcap,
                                 r_idxs.as_ptr(), temps.as_ptr(), top_ks.as_ptr(), top_ps.as_ptr(), min_ps.as_ptr(), seeds.as_ptr(),
                                 r_idxs.len() as i32, d_out_ptr,

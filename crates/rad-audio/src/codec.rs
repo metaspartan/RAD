@@ -1,11 +1,49 @@
 use crate::config::AudioArch;
 use crate::wav::PthArchive;
 use anyhow::{anyhow, Result};
+#[cfg(target_os = "macos")]
+use rad_core::arch::ops_ext;
 use rad_core::ops;
 use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, WeightSource};
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn rad_mtl_audio_snake_beta(s: HipStream, x: *const f32, a: *const f32, ib: *const f32, y: *mut f32, t: i32, c: i32) -> i32;
+    fn rad_mtl_audio_causal_im2col(s: HipStream, x: *const f32, col: *mut f32, t: i32, c_in: i32, k: i32, dilation: i32) -> i32;
+    fn rad_mtl_audio_bias_add(s: HipStream, x: *mut f32, bias: *const f32, t: i32, c: i32, act_mode: i32) -> i32;
+    fn rad_mtl_audio_res_scale_add(s: HipStream, dst: *mut f32, src: *const f32, scale: *const f32, t: i32, c: i32) -> i32;
+    fn rad_mtl_audio_swiglu(s: HipStream, gu: *const f32, act: *mut f32, t: i32, d: i32) -> i32;
+    fn rad_mtl_audio_qkv_rope_split(s: HipStream, qkv: *const f32, q: *mut f32, k: *mut f32, v: *mut f32, t: i32, n_head: i32, dh: i32, theta: f32) -> i32;
+    fn rad_mtl_audio_causal_swa_attn(s: HipStream, q: *const f32, k: *const f32, v: *const f32, out: *mut f32, t: i32, n_head: i32, dh: i32, window: i32) -> i32;
+    fn rad_mtl_audio_causal_dw_conv1d(s: HipStream, x: *const f32, w_kc: *const f32, b: *const f32, out: *mut f32, t: i32, c: i32, k: i32) -> i32;
+    fn rad_mtl_audio_up_overlap_add(s: HipStream, ya: *const f32, yb: *const f32, out: *mut f32, t_in: i32, rc: i32) -> i32;
+    fn rad_mtl_audio_conv_out_tanh(s: HipStream, x: *const f32, w_ck: *const f32, bias: f32, wav: *mut f32, t: i32, c: i32, k: i32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+struct LibraPipeScratch {
+    b0: Option<DevBuf>,
+    b1: Option<DevBuf>,
+    b2: Option<DevBuf>,
+    b3: Option<DevBuf>,
+    b4: Option<DevBuf>,
+    b5: Option<DevBuf>,
+    col: Option<DevBuf>,
+    wav: Option<DevBuf>,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for LibraPipeScratch {}
+
+#[cfg(target_os = "macos")]
+impl LibraPipeScratch {
+    fn new() -> Self {
+        Self { b0: None, b1: None, b2: None, b3: None, b4: None, b5: None, col: None, wav: None }
+    }
+}
 
 struct CodecGpuScratch {
     d_x: Option<DevBuf>,
@@ -321,6 +359,14 @@ struct LibraTrLayer {
     d_wo: DevBuf,
     d_wgu: DevBuf,
     d_wd: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_ln1: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_ln2: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_ls1: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_ls2: DevBuf,
 }
 
 struct LibraUpStage {
@@ -335,6 +381,22 @@ struct LibraUpStage {
     d_w2: DevBuf,
     b2: Vec<f32>,
     gamma: Vec<f32>,
+    #[cfg(target_os = "macos")]
+    d_tb: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_dw_w: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_dw_b: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_ln_w: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_ln_b: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_b1: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_b2: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_gamma: DevBuf,
 }
 
 struct LibraResUnit {
@@ -347,6 +409,18 @@ struct LibraResUnit {
     d_w2: DevBuf,
     b2: Vec<f32>,
     dilation: usize,
+    #[cfg(target_os = "macos")]
+    d_s1_a: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_s1_ib: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_c1_b: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_s2_a: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_s2_ib: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_b2: DevBuf,
 }
 
 struct LibraBodyBlock {
@@ -359,6 +433,12 @@ struct LibraBodyBlock {
     d_tw_b: DevBuf,
     tb: Vec<f32>,
     res: Vec<LibraResUnit>,
+    #[cfg(target_os = "macos")]
+    d_snake_a: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_snake_ib: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_tb: DevBuf,
 }
 
 pub struct LibraCodecDecoder {
@@ -383,6 +463,24 @@ pub struct LibraCodecDecoder {
     snake_out_ib: Vec<f32>,
     conv_out_w: Vec<f32>,
     conv_out_b: f32,
+    #[cfg(target_os = "macos")]
+    d_pre_conv_b: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_tr_in_b: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_tr_norm: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_tr_out_b: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_conv0_b: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_snake_out_a: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_snake_out_ib: DevBuf,
+    #[cfg(target_os = "macos")]
+    d_conv_out_w: DevBuf,
+    #[cfg(target_os = "macos")]
+    pipe: Mutex<LibraPipeScratch>,
 }
 
 impl LibraCodecDecoder {
@@ -404,15 +502,29 @@ impl LibraCodecDecoder {
         let mut tr_layers = Vec::with_capacity(8);
         for i in 0..8 {
             let p = format!("head.tr.layers.{i}");
+            let ln1 = src.load_f32(&format!("{p}.ln1"))?;
+            let ln2 = src.load_f32(&format!("{p}.ln2"))?;
+            let ls1 = src.load_f32(&format!("{p}.ls1"))?;
+            let ls2 = src.load_f32(&format!("{p}.ls2"))?;
+            #[cfg(target_os = "macos")]
+            let (d_ln1, d_ln2, d_ls1, d_ls2) = (upload_f32(stream, &ln1)?, upload_f32(stream, &ln2)?, upload_f32(stream, &ls1)?, upload_f32(stream, &ls2)?);
             tr_layers.push(LibraTrLayer {
-                ln1: src.load_f32(&format!("{p}.ln1"))?,
-                ln2: src.load_f32(&format!("{p}.ln2"))?,
-                ls1: src.load_f32(&format!("{p}.ls1"))?,
-                ls2: src.load_f32(&format!("{p}.ls2"))?,
+                ln1,
+                ln2,
+                ls1,
+                ls2,
                 d_wqkv: load_t(&format!("{p}.wqkv"), 512, 3072)?,
                 d_wo: load_t(&format!("{p}.wo"), 1024, 512)?,
                 d_wgu: load_t(&format!("{p}.wgu"), 512, 2048)?,
                 d_wd: load_t(&format!("{p}.wd"), 1024, 512)?,
+                #[cfg(target_os = "macos")]
+                d_ln1,
+                #[cfg(target_os = "macos")]
+                d_ln2,
+                #[cfg(target_os = "macos")]
+                d_ls1,
+                #[cfg(target_os = "macos")]
+                d_ls2,
             });
         }
         let tr_norm = src.load_f32("head.tr.norm")?;
@@ -421,18 +533,48 @@ impl LibraCodecDecoder {
         let mut ups = Vec::with_capacity(2);
         for i in 0..2 {
             let p = format!("head.up.{i}");
+            let tb = src.load_f32(&format!("{p}.tb"))?;
+            let dw_w = src.load_f32(&format!("{p}.dw_w"))?;
+            let dw_b = src.load_f32(&format!("{p}.dw_b"))?;
+            let ln_w = src.load_f32(&format!("{p}.ln_w"))?;
+            let ln_b = src.load_f32(&format!("{p}.ln_b"))?;
+            let b1 = src.load_f32(&format!("{p}.b1"))?;
+            let b2 = src.load_f32(&format!("{p}.b2"))?;
+            let gamma = src.load_f32(&format!("{p}.gamma"))?;
+            #[cfg(target_os = "macos")]
+            let (d_tb, d_dw_w, d_dw_b, d_ln_w, d_ln_b, d_b1, d_b2, d_gamma) = (
+                upload_f32(stream, &tb)?, upload_f32(stream, &dw_w)?, upload_f32(stream, &dw_b)?,
+                upload_f32(stream, &ln_w)?, upload_f32(stream, &ln_b)?, upload_f32(stream, &b1)?,
+                upload_f32(stream, &b2)?, upload_f32(stream, &gamma)?,
+            );
             ups.push(LibraUpStage {
                 d_tw: load_t(&format!("{p}.tw"), 1024, 2048)?,
-                tb: src.load_f32(&format!("{p}.tb"))?,
-                dw_w: src.load_f32(&format!("{p}.dw_w"))?,
-                dw_b: src.load_f32(&format!("{p}.dw_b"))?,
-                ln_w: src.load_f32(&format!("{p}.ln_w"))?,
-                ln_b: src.load_f32(&format!("{p}.ln_b"))?,
+                tb,
+                dw_w,
+                dw_b,
+                ln_w,
+                ln_b,
                 d_w1: load_t(&format!("{p}.w1"), 1024, 4096)?,
-                b1: src.load_f32(&format!("{p}.b1"))?,
+                b1,
                 d_w2: load_t(&format!("{p}.w2"), 4096, 1024)?,
-                b2: src.load_f32(&format!("{p}.b2"))?,
-                gamma: src.load_f32(&format!("{p}.gamma"))?,
+                b2,
+                gamma,
+                #[cfg(target_os = "macos")]
+                d_tb,
+                #[cfg(target_os = "macos")]
+                d_dw_w,
+                #[cfg(target_os = "macos")]
+                d_dw_b,
+                #[cfg(target_os = "macos")]
+                d_ln_w,
+                #[cfg(target_os = "macos")]
+                d_ln_b,
+                #[cfg(target_os = "macos")]
+                d_b1,
+                #[cfg(target_os = "macos")]
+                d_b2,
+                #[cfg(target_os = "macos")]
+                d_gamma,
             });
         }
         let d_conv0_w = upload_f32(stream, &src.load_f32("head.conv0.w")?)?;
@@ -450,34 +592,74 @@ impl LibraCodecDecoder {
                 let c1_t = transpose_2d(&c1_raw, 7 * c_out, c_out);
                 let w2_raw = src.load_f32(&format!("{rp}.w2"))?;
                 let w2_t = transpose_2d(&w2_raw, c_out, c_out);
+                let s1_a = src.load_f32(&format!("{rp}.s1.a"))?;
+                let s1_ib = src.load_f32(&format!("{rp}.s1.ib"))?;
+                let c1_b = src.load_f32(&format!("{rp}.c1.b"))?;
+                let s2_a = src.load_f32(&format!("{rp}.s2.a"))?;
+                let s2_ib = src.load_f32(&format!("{rp}.s2.ib"))?;
+                let b2 = src.load_f32(&format!("{rp}.b2"))?;
+                #[cfg(target_os = "macos")]
+                let (d_s1_a, d_s1_ib, d_c1_b, d_s2_a, d_s2_ib, d_b2) = (
+                    upload_f32(stream, &s1_a)?, upload_f32(stream, &s1_ib)?, upload_f32(stream, &c1_b)?,
+                    upload_f32(stream, &s2_a)?, upload_f32(stream, &s2_ib)?, upload_f32(stream, &b2)?,
+                );
                 res.push(LibraResUnit {
-                    s1_a: src.load_f32(&format!("{rp}.s1.a"))?,
-                    s1_ib: src.load_f32(&format!("{rp}.s1.ib"))?,
+                    s1_a,
+                    s1_ib,
                     d_c1_w: upload_f32(stream, &c1_t)?,
-                    c1_b: src.load_f32(&format!("{rp}.c1.b"))?,
-                    s2_a: src.load_f32(&format!("{rp}.s2.a"))?,
-                    s2_ib: src.load_f32(&format!("{rp}.s2.ib"))?,
+                    c1_b,
+                    s2_a,
+                    s2_ib,
                     d_w2: upload_f32(stream, &w2_t)?,
-                    b2: src.load_f32(&format!("{rp}.b2"))?,
+                    b2,
                     dilation: dil,
+                    #[cfg(target_os = "macos")]
+                    d_s1_a,
+                    #[cfg(target_os = "macos")]
+                    d_s1_ib,
+                    #[cfg(target_os = "macos")]
+                    d_c1_b,
+                    #[cfg(target_os = "macos")]
+                    d_s2_a,
+                    #[cfg(target_os = "macos")]
+                    d_s2_ib,
+                    #[cfg(target_os = "macos")]
+                    d_b2,
                 });
             }
+            let snake_a = src.load_f32(&format!("{bp}.snake.a"))?;
+            let snake_ib = src.load_f32(&format!("{bp}.snake.ib"))?;
+            let tb = src.load_f32(&format!("{bp}.tb"))?;
+            #[cfg(target_os = "macos")]
+            let (d_snake_a, d_snake_ib, d_tb) = (upload_f32(stream, &snake_a)?, upload_f32(stream, &snake_ib)?, upload_f32(stream, &tb)?);
             blocks.push(LibraBodyBlock {
                 rate,
                 c_in,
                 c_out,
-                snake_a: src.load_f32(&format!("{bp}.snake.a"))?,
-                snake_ib: src.load_f32(&format!("{bp}.snake.ib"))?,
+                snake_a,
+                snake_ib,
                 d_tw_a: load_t(&format!("{bp}.tw_a"), c_in, rate * c_out)?,
                 d_tw_b: load_t(&format!("{bp}.tw_b"), c_in, rate * c_out)?,
-                tb: src.load_f32(&format!("{bp}.tb"))?,
+                tb,
                 res,
+                #[cfg(target_os = "macos")]
+                d_snake_a,
+                #[cfg(target_os = "macos")]
+                d_snake_ib,
+                #[cfg(target_os = "macos")]
+                d_tb,
             });
         }
         let snake_out_a = src.load_f32("body.snake_out.a")?;
         let snake_out_ib = src.load_f32("body.snake_out.ib")?;
         let conv_out_w = src.load_f32("body.conv_out.w")?;
         let conv_out_b = src.load_f32("body.conv_out.b")?.first().copied().unwrap_or(0.0);
+        #[cfg(target_os = "macos")]
+        let (d_pre_conv_b, d_tr_in_b, d_tr_norm, d_tr_out_b, d_conv0_b, d_snake_out_a, d_snake_out_ib, d_conv_out_w) = (
+            upload_f32(stream, &pre_conv_b)?, upload_f32(stream, &tr_in_b)?, upload_f32(stream, &tr_norm)?,
+            upload_f32(stream, &tr_out_b)?, upload_f32(stream, &conv0_b)?, upload_f32(stream, &snake_out_a)?,
+            upload_f32(stream, &snake_out_ib)?, upload_f32(stream, &conv_out_w)?,
+        );
 
         Ok(Self {
             stream,
@@ -501,6 +683,24 @@ impl LibraCodecDecoder {
             snake_out_ib,
             conv_out_w,
             conv_out_b,
+            #[cfg(target_os = "macos")]
+            d_pre_conv_b,
+            #[cfg(target_os = "macos")]
+            d_tr_in_b,
+            #[cfg(target_os = "macos")]
+            d_tr_norm,
+            #[cfg(target_os = "macos")]
+            d_tr_out_b,
+            #[cfg(target_os = "macos")]
+            d_conv0_b,
+            #[cfg(target_os = "macos")]
+            d_snake_out_a,
+            #[cfg(target_os = "macos")]
+            d_snake_out_ib,
+            #[cfg(target_os = "macos")]
+            d_conv_out_w,
+            #[cfg(target_os = "macos")]
+            pipe: Mutex::new(LibraPipeScratch::new()),
         })
     }
 
@@ -556,15 +756,29 @@ impl LibraCodecDecoder {
             qkv.extend_from_slice(&src.load_f32(&format!("{p}.self_attn.v_proj.weight"))?);
             let mut gu = src.load_f32(&format!("{p}.mlp.gate_proj.weight"))?;
             gu.extend_from_slice(&src.load_f32(&format!("{p}.mlp.up_proj.weight"))?);
+            let ln1 = src.load_f32(&format!("{p}.input_layernorm.weight"))?;
+            let ln2 = src.load_f32(&format!("{p}.post_attention_layernorm.weight"))?;
+            let ls1 = src.load_f32(&format!("{p}.self_attn_layer_scale.scale"))?;
+            let ls2 = src.load_f32(&format!("{p}.mlp_layer_scale.scale"))?;
+            #[cfg(target_os = "macos")]
+            let (d_ln1, d_ln2, d_ls1, d_ls2) = (upload_f32(stream, &ln1)?, upload_f32(stream, &ln2)?, upload_f32(stream, &ls1)?, upload_f32(stream, &ls2)?);
             tr_layers.push(LibraTrLayer {
-                ln1: src.load_f32(&format!("{p}.input_layernorm.weight"))?,
-                ln2: src.load_f32(&format!("{p}.post_attention_layernorm.weight"))?,
-                ls1: src.load_f32(&format!("{p}.self_attn_layer_scale.scale"))?,
-                ls2: src.load_f32(&format!("{p}.mlp_layer_scale.scale"))?,
+                ln1,
+                ln2,
+                ls1,
+                ls2,
                 d_wqkv: upload_f32(stream, &qkv)?,
                 d_wo: upload_f32(stream, &src.load_f32(&format!("{p}.self_attn.o_proj.weight"))?)?,
                 d_wgu: upload_f32(stream, &gu)?,
                 d_wd: upload_f32(stream, &src.load_f32(&format!("{p}.mlp.down_proj.weight"))?)?,
+                #[cfg(target_os = "macos")]
+                d_ln1,
+                #[cfg(target_os = "macos")]
+                d_ln2,
+                #[cfg(target_os = "macos")]
+                d_ls1,
+                #[cfg(target_os = "macos")]
+                d_ls2,
             });
         }
         let tr_norm = src.load_f32("decoder.pre_transformer.norm.weight")?;
@@ -589,18 +803,46 @@ impl LibraCodecDecoder {
             tb.extend_from_slice(&tb_raw);
             let dw_raw = src.load_f32(&format!("{p}.1.dwconv.conv.weight"))?;
             let dw_w = transpose_2d(&dw_raw, 1024, 7);
+            let dw_b = src.load_f32(&format!("{p}.1.dwconv.conv.bias"))?;
+            let ln_w = src.load_f32(&format!("{p}.1.norm.weight"))?;
+            let ln_b = src.load_f32(&format!("{p}.1.norm.bias"))?;
+            let b1 = src.load_f32(&format!("{p}.1.pwconv1.bias"))?;
+            let b2 = src.load_f32(&format!("{p}.1.pwconv2.bias"))?;
+            let gamma = src.load_f32(&format!("{p}.1.gamma"))?;
+            #[cfg(target_os = "macos")]
+            let (d_tb, d_dw_w, d_dw_b, d_ln_w, d_ln_b, d_b1, d_b2, d_gamma) = (
+                upload_f32(stream, &tb)?, upload_f32(stream, &dw_w)?, upload_f32(stream, &dw_b)?,
+                upload_f32(stream, &ln_w)?, upload_f32(stream, &ln_b)?, upload_f32(stream, &b1)?,
+                upload_f32(stream, &b2)?, upload_f32(stream, &gamma)?,
+            );
             ups.push(LibraUpStage {
                 d_tw: upload_f32(stream, &tw)?,
                 tb,
                 dw_w,
-                dw_b: src.load_f32(&format!("{p}.1.dwconv.conv.bias"))?,
-                ln_w: src.load_f32(&format!("{p}.1.norm.weight"))?,
-                ln_b: src.load_f32(&format!("{p}.1.norm.bias"))?,
+                dw_b,
+                ln_w,
+                ln_b,
                 d_w1: upload_f32(stream, &src.load_f32(&format!("{p}.1.pwconv1.weight"))?)?,
-                b1: src.load_f32(&format!("{p}.1.pwconv1.bias"))?,
+                b1,
                 d_w2: upload_f32(stream, &src.load_f32(&format!("{p}.1.pwconv2.weight"))?)?,
-                b2: src.load_f32(&format!("{p}.1.pwconv2.bias"))?,
-                gamma: src.load_f32(&format!("{p}.1.gamma"))?,
+                b2,
+                gamma,
+                #[cfg(target_os = "macos")]
+                d_tb,
+                #[cfg(target_os = "macos")]
+                d_dw_w,
+                #[cfg(target_os = "macos")]
+                d_dw_b,
+                #[cfg(target_os = "macos")]
+                d_ln_w,
+                #[cfg(target_os = "macos")]
+                d_ln_b,
+                #[cfg(target_os = "macos")]
+                d_b1,
+                #[cfg(target_os = "macos")]
+                d_b2,
+                #[cfg(target_os = "macos")]
+                d_gamma,
             });
         }
         let conv0_raw = src.load_f32("decoder.decoder.0.conv.weight")?;
@@ -618,16 +860,39 @@ impl LibraCodecDecoder {
                 let c1_raw = src.load_f32(&format!("{rp}.conv1.conv.weight"))?;
                 let c1_oki = permute_oik_to_oki(&c1_raw, c_out, c_out, 7);
                 let w2_raw = src.load_f32(&format!("{rp}.conv2.conv.weight"))?;
+                let s1_a = load_exp(&format!("{rp}.act1.alpha"), false)?;
+                let s1_ib = load_exp(&format!("{rp}.act1.beta"), true)?;
+                let c1_b = src.load_f32(&format!("{rp}.conv1.conv.bias"))?;
+                let s2_a = load_exp(&format!("{rp}.act2.alpha"), false)?;
+                let s2_ib = load_exp(&format!("{rp}.act2.beta"), true)?;
+                let b2 = src.load_f32(&format!("{rp}.conv2.conv.bias"))?;
+                #[cfg(target_os = "macos")]
+                let (d_s1_a, d_s1_ib, d_c1_b, d_s2_a, d_s2_ib, d_b2) = (
+                    upload_f32(stream, &s1_a)?, upload_f32(stream, &s1_ib)?, upload_f32(stream, &c1_b)?,
+                    upload_f32(stream, &s2_a)?, upload_f32(stream, &s2_ib)?, upload_f32(stream, &b2)?,
+                );
                 res.push(LibraResUnit {
-                    s1_a: load_exp(&format!("{rp}.act1.alpha"), false)?,
-                    s1_ib: load_exp(&format!("{rp}.act1.beta"), true)?,
+                    s1_a,
+                    s1_ib,
                     d_c1_w: upload_f32(stream, &c1_oki)?,
-                    c1_b: src.load_f32(&format!("{rp}.conv1.conv.bias"))?,
-                    s2_a: load_exp(&format!("{rp}.act2.alpha"), false)?,
-                    s2_ib: load_exp(&format!("{rp}.act2.beta"), true)?,
+                    c1_b,
+                    s2_a,
+                    s2_ib,
                     d_w2: upload_f32(stream, &w2_raw)?,
-                    b2: src.load_f32(&format!("{rp}.conv2.conv.bias"))?,
+                    b2,
                     dilation: dil,
+                    #[cfg(target_os = "macos")]
+                    d_s1_a,
+                    #[cfg(target_os = "macos")]
+                    d_s1_ib,
+                    #[cfg(target_os = "macos")]
+                    d_c1_b,
+                    #[cfg(target_os = "macos")]
+                    d_s2_a,
+                    #[cfg(target_os = "macos")]
+                    d_s2_ib,
+                    #[cfg(target_os = "macos")]
+                    d_b2,
                 });
             }
             let tw_raw = src.load_f32(&format!("{bp}.1.conv.weight"))?;
@@ -649,22 +914,38 @@ impl LibraCodecDecoder {
             for _ in 0..rate {
                 tb.extend_from_slice(&tb_raw);
             }
+            let snake_a = load_exp(&format!("{bp}.0.alpha"), false)?;
+            let snake_ib = load_exp(&format!("{bp}.0.beta"), true)?;
+            #[cfg(target_os = "macos")]
+            let (d_snake_a, d_snake_ib, d_tb) = (upload_f32(stream, &snake_a)?, upload_f32(stream, &snake_ib)?, upload_f32(stream, &tb)?);
             blocks.push(LibraBodyBlock {
                 rate,
                 c_in,
                 c_out,
-                snake_a: load_exp(&format!("{bp}.0.alpha"), false)?,
-                snake_ib: load_exp(&format!("{bp}.0.beta"), true)?,
+                snake_a,
+                snake_ib,
                 d_tw_a: upload_f32(stream, &tw_a)?,
                 d_tw_b: upload_f32(stream, &tw_b)?,
                 tb,
                 res,
+                #[cfg(target_os = "macos")]
+                d_snake_a,
+                #[cfg(target_os = "macos")]
+                d_snake_ib,
+                #[cfg(target_os = "macos")]
+                d_tb,
             });
         }
         let snake_out_a = load_exp("decoder.decoder.5.alpha", false)?;
         let snake_out_ib = load_exp("decoder.decoder.5.beta", true)?;
         let conv_out_w = src.load_f32("decoder.decoder.6.conv.weight")?;
         let conv_out_b = src.load_f32("decoder.decoder.6.conv.bias")?.first().copied().unwrap_or(0.0);
+        #[cfg(target_os = "macos")]
+        let (d_pre_conv_b, d_tr_in_b, d_tr_norm, d_tr_out_b, d_conv0_b, d_snake_out_a, d_snake_out_ib, d_conv_out_w) = (
+            upload_f32(stream, &pre_conv_b)?, upload_f32(stream, &tr_in_b)?, upload_f32(stream, &tr_norm)?,
+            upload_f32(stream, &tr_out_b)?, upload_f32(stream, &conv0_b)?, upload_f32(stream, &snake_out_a)?,
+            upload_f32(stream, &snake_out_ib)?, upload_f32(stream, &conv_out_w)?,
+        );
 
         Ok(Self {
             stream,
@@ -688,10 +969,149 @@ impl LibraCodecDecoder {
             snake_out_ib,
             conv_out_w,
             conv_out_b,
+            #[cfg(target_os = "macos")]
+            d_pre_conv_b,
+            #[cfg(target_os = "macos")]
+            d_tr_in_b,
+            #[cfg(target_os = "macos")]
+            d_tr_norm,
+            #[cfg(target_os = "macos")]
+            d_tr_out_b,
+            #[cfg(target_os = "macos")]
+            d_conv0_b,
+            #[cfg(target_os = "macos")]
+            d_snake_out_a,
+            #[cfg(target_os = "macos")]
+            d_snake_out_ib,
+            #[cfg(target_os = "macos")]
+            d_conv_out_w,
+            #[cfg(target_os = "macos")]
+            pipe: Mutex::new(LibraPipeScratch::new()),
         })
     }
 
+    #[cfg(target_os = "macos")]
+    fn decode_codes_metal(&self, codes: &[[i32; 16]]) -> Result<Vec<f32>> {
+        let t0 = codes.len();
+        if t0 == 0 {
+            return Ok(Vec::new());
+        }
+        let s = self.stream;
+        let mut q_first = vec![0.0f32; t0 * 256];
+        let mut q_rest = vec![0.0f32; t0 * 256];
+        for (ti, frame) in codes.iter().enumerate() {
+            let c0 = (frame[0].clamp(0, 2047)) as usize;
+            q_first[ti * 256..(ti + 1) * 256].copy_from_slice(&self.cb_first[c0 * 256..(c0 + 1) * 256]);
+            let dst = &mut q_rest[ti * 256..(ti + 1) * 256];
+            for g in 1..16 {
+                let cg = (frame[g].clamp(0, 2047)) as usize;
+                let row = ((g - 1) * 2048 + cg) * 256;
+                for d in 0..256 {
+                    dst[d] += self.cb_rest[row + d];
+                }
+            }
+        }
+        let final_t = t0 * 1920;
+        let max_act_bytes = (final_t * 96).max(t0 * 640 * 192).max(t0 * 160 * 384).max(t0 * 32 * 768).max(t0 * 4 * 4096) * 4;
+        let max_col_bytes = (final_t * 7 * 96).max(t0 * 640 * 7 * 192).max(t0 * 160 * 7 * 384).max(t0 * 32 * 7 * 768) * 4;
+        let max_aux_bytes = (t0 * 3072).max(t0 * 4 * 1024) * 4;
+        let mut sc = self.pipe.lock().map_err(|_| anyhow!("libra pipe scratch poisoned"))?;
+        let p0 = ensure_buf(&mut sc.b0, max_act_bytes)?.ptr as *mut f32;
+        let p1 = ensure_buf(&mut sc.b1, max_act_bytes)?.ptr as *mut f32;
+        let p2 = ensure_buf(&mut sc.b2, max_act_bytes)?.ptr as *mut f32;
+        let p3 = ensure_buf(&mut sc.b3, max_aux_bytes)?.ptr as *mut f32;
+        let p4 = ensure_buf(&mut sc.b4, max_aux_bytes)?.ptr as *mut f32;
+        let p5 = ensure_buf(&mut sc.b5, max_aux_bytes)?.ptr as *mut f32;
+        let pcol = ensure_buf(&mut sc.col, max_col_bytes)?.ptr as *mut f32;
+        let pwav = ensure_buf(&mut sc.wav, final_t * 4)?.ptr as *mut f32;
+        unsafe {
+            let rf = std::slice::from_raw_parts(q_first.as_ptr() as *const u8, q_first.len() * 4);
+            let rr = std::slice::from_raw_parts(q_rest.as_ptr() as *const u8, q_rest.len() * 4);
+            dev_copy_from(sc.b0.as_mut().unwrap(), rf, Some(s))?;
+            dev_copy_from(sc.b1.as_mut().unwrap(), rr, Some(s))?;
+            ops::rad_gemm_f32(s, self.d_proj_first.ptr as *const f32, p0 as *const f32, p2, 512, 256, t0 as i32);
+            ops::rad_gemm_f32(s, self.d_proj_rest.ptr as *const f32, p1 as *const f32, p3, 512, 256, t0 as i32);
+            ops::rad_vec_add(s, p2 as *const f32, p3 as *const f32, p0, (t0 * 512) as i32);
+            rad_mtl_audio_causal_im2col(s, p0 as *const f32, pcol, t0 as i32, 512, 3, 1);
+            ops::rad_gemm_f32(s, self.d_pre_conv_w.ptr as *const f32, pcol as *const f32, p1, 1024, 1536, t0 as i32);
+            rad_mtl_audio_bias_add(s, p1, self.d_pre_conv_b.ptr as *const f32, t0 as i32, 1024, 0);
+            ops::rad_gemm_f32(s, self.d_tr_in_w.ptr as *const f32, p1 as *const f32, p0, 512, 1024, t0 as i32);
+            rad_mtl_audio_bias_add(s, p0, self.d_tr_in_b.ptr as *const f32, t0 as i32, 512, 0);
+            for layer in &self.tr_layers {
+                ops_ext::rad_llm_rmsnorm(s, p0 as *const f32, layer.d_ln1.ptr as *const f32, p1, 512, t0 as i32, 1e-5, 0.0);
+                ops::rad_gemm_f32(s, layer.d_wqkv.ptr as *const f32, p1 as *const f32, p2, 3072, 512, t0 as i32);
+                rad_mtl_audio_qkv_rope_split(s, p2 as *const f32, p3, p4, p5, t0 as i32, 16, 64, 10_000.0);
+                rad_mtl_audio_causal_swa_attn(s, p3 as *const f32, p4 as *const f32, p5 as *const f32, p1, t0 as i32, 16, 64, 72);
+                ops::rad_gemm_f32(s, layer.d_wo.ptr as *const f32, p1 as *const f32, p2, 512, 1024, t0 as i32);
+                rad_mtl_audio_res_scale_add(s, p0, p2 as *const f32, layer.d_ls1.ptr as *const f32, t0 as i32, 512);
+                ops_ext::rad_llm_rmsnorm(s, p0 as *const f32, layer.d_ln2.ptr as *const f32, p1, 512, t0 as i32, 1e-5, 0.0);
+                ops::rad_gemm_f32(s, layer.d_wgu.ptr as *const f32, p1 as *const f32, p2, 2048, 512, t0 as i32);
+                rad_mtl_audio_swiglu(s, p2 as *const f32, p1, t0 as i32, 1024);
+                ops::rad_gemm_f32(s, layer.d_wd.ptr as *const f32, p1 as *const f32, p2, 512, 1024, t0 as i32);
+                rad_mtl_audio_res_scale_add(s, p0, p2 as *const f32, layer.d_ls2.ptr as *const f32, t0 as i32, 512);
+            }
+            ops_ext::rad_llm_rmsnorm(s, p0 as *const f32, self.d_tr_norm.ptr as *const f32, p1, 512, t0 as i32, 1e-5, 0.0);
+            ops::rad_gemm_f32(s, self.d_tr_out_w.ptr as *const f32, p1 as *const f32, p0, 1024, 512, t0 as i32);
+            rad_mtl_audio_bias_add(s, p0, self.d_tr_out_b.ptr as *const f32, t0 as i32, 1024, 0);
+            let mut cur_t = t0;
+            let mut x_ptr = p0;
+            let mut tmp_a = p1;
+            let tmp_b = p2;
+            for up in &self.ups {
+                ops::rad_gemm_f32(s, up.d_tw.ptr as *const f32, x_ptr as *const f32, tmp_a, 2048, 1024, cur_t as i32);
+                rad_mtl_audio_bias_add(s, tmp_a, up.d_tb.ptr as *const f32, cur_t as i32, 2048, 0);
+                cur_t *= 2;
+                std::mem::swap(&mut x_ptr, &mut tmp_a);
+                rad_mtl_audio_causal_dw_conv1d(s, x_ptr as *const f32, up.d_dw_w.ptr as *const f32, up.d_dw_b.ptr as *const f32, tmp_a, cur_t as i32, 1024, 7);
+                ops::rad_layernorm_f32(s, tmp_a as *const f32, up.d_ln_w.ptr as *const f32, up.d_ln_b.ptr as *const f32, tmp_b, 1024, cur_t as i32, 1e-6);
+                ops::rad_gemm_f32(s, up.d_w1.ptr as *const f32, tmp_b as *const f32, tmp_a, 4096, 1024, cur_t as i32);
+                rad_mtl_audio_bias_add(s, tmp_a, up.d_b1.ptr as *const f32, cur_t as i32, 4096, 1);
+                ops::rad_gemm_f32(s, up.d_w2.ptr as *const f32, tmp_a as *const f32, tmp_b, 1024, 4096, cur_t as i32);
+                rad_mtl_audio_bias_add(s, tmp_b, up.d_b2.ptr as *const f32, cur_t as i32, 1024, 0);
+                rad_mtl_audio_res_scale_add(s, x_ptr, tmp_b as *const f32, up.d_gamma.ptr as *const f32, cur_t as i32, 1024);
+            }
+            rad_mtl_audio_causal_im2col(s, x_ptr as *const f32, pcol, cur_t as i32, 1024, 7, 1);
+            ops::rad_gemm_f32(s, self.d_conv0_w.ptr as *const f32, pcol as *const f32, tmp_a, 1536, 7168, cur_t as i32);
+            rad_mtl_audio_bias_add(s, tmp_a, self.d_conv0_b.ptr as *const f32, cur_t as i32, 1536, 0);
+            std::mem::swap(&mut x_ptr, &mut tmp_a);
+            let mut cur_c = 1536usize;
+            for blk in &self.blocks {
+                rad_mtl_audio_snake_beta(s, x_ptr as *const f32, blk.d_snake_a.ptr as *const f32, blk.d_snake_ib.ptr as *const f32, x_ptr, cur_t as i32, cur_c as i32);
+                let rc = blk.rate * blk.c_out;
+                ops::rad_gemm_f32(s, blk.d_tw_a.ptr as *const f32, x_ptr as *const f32, tmp_a, rc as i32, blk.c_in as i32, cur_t as i32);
+                rad_mtl_audio_bias_add(s, tmp_a, blk.d_tb.ptr as *const f32, cur_t as i32, rc as i32, 0);
+                ops::rad_gemm_f32(s, blk.d_tw_b.ptr as *const f32, x_ptr as *const f32, tmp_b, rc as i32, blk.c_in as i32, cur_t as i32);
+                rad_mtl_audio_up_overlap_add(s, tmp_a as *const f32, tmp_b as *const f32, x_ptr, cur_t as i32, rc as i32);
+                cur_t *= blk.rate;
+                cur_c = blk.c_out;
+                for ru in &blk.res {
+                    rad_mtl_audio_snake_beta(s, x_ptr as *const f32, ru.d_s1_a.ptr as *const f32, ru.d_s1_ib.ptr as *const f32, tmp_a, cur_t as i32, cur_c as i32);
+                    rad_mtl_audio_causal_im2col(s, tmp_a as *const f32, pcol, cur_t as i32, cur_c as i32, 7, ru.dilation as i32);
+                    ops::rad_gemm_f32(s, ru.d_c1_w.ptr as *const f32, pcol as *const f32, tmp_b, cur_c as i32, (7 * cur_c) as i32, cur_t as i32);
+                    rad_mtl_audio_bias_add(s, tmp_b, ru.d_c1_b.ptr as *const f32, cur_t as i32, cur_c as i32, 0);
+                    rad_mtl_audio_snake_beta(s, tmp_b as *const f32, ru.d_s2_a.ptr as *const f32, ru.d_s2_ib.ptr as *const f32, tmp_b, cur_t as i32, cur_c as i32);
+                    ops::rad_gemm_f32(s, ru.d_w2.ptr as *const f32, tmp_b as *const f32, tmp_a, cur_c as i32, cur_c as i32, cur_t as i32);
+                    rad_mtl_audio_bias_add(s, tmp_a, ru.d_b2.ptr as *const f32, cur_t as i32, cur_c as i32, 0);
+                    rad_mtl_audio_res_scale_add(s, x_ptr, tmp_a as *const f32, std::ptr::null(), cur_t as i32, cur_c as i32);
+                }
+            }
+            rad_mtl_audio_snake_beta(s, x_ptr as *const f32, self.d_snake_out_a.ptr as *const f32, self.d_snake_out_ib.ptr as *const f32, x_ptr, cur_t as i32, cur_c as i32);
+            rad_mtl_audio_conv_out_tanh(s, x_ptr as *const f32, self.d_conv_out_w.ptr as *const f32, self.conv_out_b, pwav, cur_t as i32, cur_c as i32, 7);
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut wav = vec![0.0f32; final_t];
+        let raw = unsafe { std::slice::from_raw_parts_mut(wav.as_mut_ptr() as *mut u8, final_t * 4) };
+        dev_copy_to_host(sc.wav.as_ref().unwrap(), raw)?;
+        Ok(wav)
+    }
+
     pub fn decode_codes(&self, codes: &[[i32; 16]]) -> Result<Vec<f32>> {
+        #[cfg(target_os = "macos")]
+        {
+            if std::env::var("RAD_AUDIO_GPU_CODEC").map(|v| v != "0").unwrap_or(true) {
+                return self.decode_codes_metal(codes);
+            }
+        }
         let t0 = codes.len();
         if t0 == 0 {
             return Ok(Vec::new());

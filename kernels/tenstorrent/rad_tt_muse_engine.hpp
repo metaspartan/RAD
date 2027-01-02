@@ -175,6 +175,23 @@ int rad_tt_muse_commit_batch_pair(
     int n_seqs
 );
 
+int rad_tt_muse_commit_batch_spec(
+    int64_t handle,
+    const int32_t* seq_ids,
+    const int32_t* acc_lens,
+    int n_seqs
+);
+
+int rad_tt_muse_step_decode_batch_spec(
+    int64_t handle,
+    const int32_t* seq_ids,
+    const int32_t* tok_ids,
+    const int32_t* pos0s,
+    const int32_t* n_toks_per_seq,
+    int n_seqs,
+    int32_t* out_preds
+);
+
 int rad_tt_muse_verify_tree(
     int64_t handle,
     int seq_id,
@@ -224,6 +241,32 @@ int rad_tt_muse_dstreamer_draft_multi(
     const int32_t* pos0s,
     int n_seqs,
     int32_t* out_draft_toks
+);
+
+int rad_tt_muse_dstreamer_draft_multi_k(
+    int64_t handle,
+    const int32_t* seq_ids,
+    const int32_t* anchor_toks,
+    const int32_t* pos0s,
+    const int32_t* k_lens,
+    int n_seqs,
+    int32_t* out_chains
+);
+
+int rad_tt_muse_commit_and_draft_tree(
+    int64_t handle,
+    int seq_id,
+    const int32_t* path,
+    int n_acc,
+    int commit_pos0,
+    int32_t anchor_tok,
+    int draft_pos0,
+    int tree_b,
+    int max_total,
+    int32_t* out_toks,
+    int32_t* out_parents,
+    int32_t* out_depths,
+    uint64_t* out_anc
 );
 
 }

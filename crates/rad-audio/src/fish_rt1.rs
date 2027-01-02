@@ -7,8 +7,83 @@ use rad_core::ops;
 use rad_core::weights::{dev_alloc, dev_copy_from, dev_copy_to_host, upload_f32, GpuLinear, LinearFormat, WeightSource};
 use rad_hip::{DevBuf, HipStream};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use tokenizers::Tokenizer;
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn rad_mtl_audio_causal_swa_attn(s: HipStream, q: *const f32, k: *const f32, v: *const f32, out: *mut f32, t: i32, n_head: i32, dh: i32, window: i32) -> i32;
+}
+
+struct FishMelTables {
+    bank: Vec<Vec<(usize, f32)>>,
+    dft_cos: Vec<f32>,
+    dft_sin: Vec<f32>,
+}
+
+fn fish_mel_tables() -> &'static FishMelTables {
+    static TBL: OnceLock<FishMelTables> = OnceLock::new();
+    TBL.get_or_init(|| {
+        let bank = build_mel_filterbank(FISH_RT1_N_FFT, FISH_RT1_MEL_BINS, FISH_RT1_INPUT_SR);
+        let n_bins = FISH_RT1_N_FFT / 2 + 1;
+        let mut hann = vec![0.0f32; FISH_RT1_N_FFT];
+        for i in 0..FISH_RT1_N_FFT {
+            hann[i] = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / FISH_RT1_N_FFT as f32).cos());
+        }
+        let mut dft_cos = vec![0.0f32; n_bins * FISH_RT1_N_FFT];
+        let mut dft_sin = vec![0.0f32; n_bins * FISH_RT1_N_FFT];
+        for b in 0..n_bins {
+            let w_step = std::f32::consts::TAU * (b as f32) / (FISH_RT1_N_FFT as f32);
+            for k in 0..FISH_RT1_N_FFT {
+                let (sn, cs) = (w_step * (k as f32)).sin_cos();
+                dft_cos[b * FISH_RT1_N_FFT + k] = hann[k] * cs;
+                dft_sin[b * FISH_RT1_N_FFT + k] = hann[k] * sn;
+            }
+        }
+        FishMelTables { bank, dft_cos, dft_sin }
+    })
+}
+
+struct FishEncScratch {
+    d_in: Option<DevBuf>,
+    d_co_xq: Option<DevBuf>,
+    d_x: Option<DevBuf>,
+    d_xq: Option<DevBuf>,
+    d_norm: Option<DevBuf>,
+    d_q: Option<DevBuf>,
+    d_k: Option<DevBuf>,
+    d_v: Option<DevBuf>,
+    d_attn: Option<DevBuf>,
+    d_proj: Option<DevBuf>,
+    d_mid: Option<DevBuf>,
+    d_cos: Option<DevBuf>,
+    d_sin: Option<DevBuf>,
+    d_p1: Option<DevBuf>,
+    d_out: Option<DevBuf>,
+    rope_cap: usize,
+}
+
+unsafe impl Send for FishEncScratch {}
+
+impl FishEncScratch {
+    fn new() -> Self {
+        Self {
+            d_in: None, d_co_xq: None, d_x: None, d_xq: None, d_norm: None,
+            d_q: None, d_k: None, d_v: None, d_attn: None, d_proj: None,
+            d_mid: None, d_cos: None, d_sin: None, d_p1: None, d_out: None,
+            rope_cap: 0,
+        }
+    }
+}
+
+fn fish_ensure_buf(slot: &mut Option<DevBuf>, bytes: usize) -> Result<&mut DevBuf> {
+    let need = bytes.max(4);
+    let realloc = slot.as_ref().map(|b| b.len < need).unwrap_or(true);
+    if realloc {
+        *slot = Some(dev_alloc(need)?);
+    }
+    Ok(slot.as_mut().unwrap())
+}
 
 pub const FISH_RT1_INPUT_SR: u32 = 16000;
 pub const FISH_RT1_OUTPUT_SR: u32 = 24000;
@@ -92,31 +167,28 @@ pub fn compute_log_mel_128(pcm_16k: &[f32]) -> (Vec<f32>, usize) {
     }
     let n_frames = (pcm_16k.len() - FISH_RT1_N_FFT) / FISH_RT1_HOP + 1;
     let n_bins = FISH_RT1_N_FFT / 2 + 1;
-    let bank = build_mel_filterbank(FISH_RT1_N_FFT, FISH_RT1_MEL_BINS, FISH_RT1_INPUT_SR);
-    let mut hann = vec![0.0f32; FISH_RT1_N_FFT];
-    for i in 0..FISH_RT1_N_FFT {
-        hann[i] = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / FISH_RT1_N_FFT as f32).cos());
-    }
+    let tbl = fish_mel_tables();
     let mut mel = vec![0.0f32; n_frames * FISH_RT1_MEL_BINS];
     let mut power = vec![0.0f32; n_bins];
     let mut max_log = f32::NEG_INFINITY;
     for f in 0..n_frames {
         let off = f * FISH_RT1_HOP;
+        let frame = &pcm_16k[off..off + FISH_RT1_N_FFT];
         for b in 0..n_bins {
+            let c_row = &tbl.dft_cos[b * FISH_RT1_N_FFT..(b + 1) * FISH_RT1_N_FFT];
+            let s_row = &tbl.dft_sin[b * FISH_RT1_N_FFT..(b + 1) * FISH_RT1_N_FFT];
             let mut re = 0.0f32;
             let mut im = 0.0f32;
-            let w_step = std::f32::consts::TAU * (b as f32) / (FISH_RT1_N_FFT as f32);
             for k in 0..FISH_RT1_N_FFT {
-                let s = pcm_16k[off + k] * hann[k];
-                let ang = w_step * (k as f32);
-                re += s * ang.cos();
-                im -= s * ang.sin();
+                let s = frame[k];
+                re += s * c_row[k];
+                im -= s * s_row[k];
             }
             power[b] = re * re + im * im;
         }
         for m in 0..FISH_RT1_MEL_BINS {
             let mut e = 0.0f32;
-            for &(b, w) in &bank[m] {
+            for &(b, w) in &tbl.bank[m] {
                 e += power[b] * w;
             }
             let lv = e.max(1e-10).log10();
@@ -231,6 +303,7 @@ struct FishAudioEncoder {
     ln_post_b: DevBuf,
     proj1: Option<GpuLinear>,
     proj2: Option<GpuLinear>,
+    scratch: Mutex<FishEncScratch>,
 }
 
 impl FishAudioEncoder {
@@ -304,13 +377,15 @@ impl FishAudioEncoder {
             ln_post_b,
             proj1,
             proj2,
+            scratch: Mutex::new(FishEncScratch::new()),
         }
     }
 
     fn encode_audio(&self, s: HipStream, pcm_16k: &[f32], _d_xq: &DevBuf) -> Result<Vec<f32>> {
         let (mel, n_frames) = compute_log_mel_128(pcm_16k);
         let d_model = self.d_model;
-        let (d_x, n_tok) = if let (Some(c1), Some(c2), Some(c3), Some(co)) = (&self.conv1, &self.conv2, &self.conv3, &self.conv_out) {
+        let mut sc = self.scratch.lock().map_err(|_| anyhow!("fish enc scratch poisoned"))?;
+        let n_tok = if let (Some(c1), Some(c2), Some(c3), Some(co)) = (&self.conv1, &self.conv2, &self.conv3, &self.conv_out) {
             let mut flat_chunks: Vec<f32> = Vec::new();
             let mut total_t3 = 0usize;
             let block_frames = 100usize;
@@ -347,11 +422,16 @@ impl FishAudioEncoder {
             if total_t3 == 0 {
                 return Ok(Vec::new());
             }
-            let d_in = upload_f32(&flat_chunks)?;
-            let d_co_xq = dev_alloc(total_t3 * ((co.n_in + 31) / 32).max(1) * 40)?;
-            let d_x = dev_alloc(total_t3 * d_model * 4)?;
-            co.matmul(s, d_in.ptr as *const f32, d_co_xq.ptr, d_x.ptr as *mut f32, total_t3)?;
-            (d_x, total_t3)
+            let d_in_ptr = {
+                let b = fish_ensure_buf(&mut sc.d_in, flat_chunks.len() * 4)?;
+                let raw = unsafe { std::slice::from_raw_parts(flat_chunks.as_ptr() as *const u8, flat_chunks.len() * 4) };
+                dev_copy_from(b, raw, Some(s))?;
+                b.ptr as *const f32
+            };
+            let d_co_xq_ptr = fish_ensure_buf(&mut sc.d_co_xq, total_t3 * ((co.n_in + 31) / 32).max(1) * 40)?.ptr;
+            let d_x_ptr = fish_ensure_buf(&mut sc.d_x, total_t3 * d_model * 4)?.ptr as *mut f32;
+            co.matmul(s, d_in_ptr, d_co_xq_ptr, d_x_ptr, total_t3)?;
+            total_t3
         } else {
             let stride = 8usize;
             let n_tok = (n_frames / stride).clamp(1, 64);
@@ -373,7 +453,10 @@ impl FishAudioEncoder {
                     flat[t * d_model + i] = pooled[i % FISH_RT1_MEL_BINS];
                 }
             }
-            (upload_f32(&flat)?, n_tok)
+            let b = fish_ensure_buf(&mut sc.d_x, flat.len() * 4)?;
+            let raw = unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
+            dev_copy_from(b, raw, Some(s))?;
+            n_tok
         };
         if n_tok == 0 {
             return Ok(Vec::new());
@@ -383,61 +466,73 @@ impl FishAudioEncoder {
         let half_d = hd / 2;
         let max_ff = self.layers.iter().map(|l| l.fc1.n_out).max().unwrap_or(d_model * 4);
         let max_k = d_model.max(max_ff).max(self.proj1.as_ref().map(|p| p.n_out).unwrap_or(0));
-        let d_xq = dev_alloc(n_tok * ((max_k + 31) / 32).max(1) * 40)?;
-        let d_norm = dev_alloc(n_tok * d_model * 4)?;
-        let d_q = dev_alloc(n_tok * d_model * 4)?;
-        let d_k = dev_alloc(n_tok * d_model * 4)?;
-        let d_v = dev_alloc(n_tok * d_model * 4)?;
-        let mut d_attn = dev_alloc(n_tok * d_model * 4)?;
-        let d_proj = dev_alloc(n_tok * d_model * 4)?;
-        let d_mid = dev_alloc(n_tok * max_ff * 4)?;
+        let d_x_ptr = sc.d_x.as_ref().unwrap().ptr as *mut f32;
+        let d_xq_ptr = fish_ensure_buf(&mut sc.d_xq, n_tok * ((max_k + 31) / 32).max(1) * 40)?.ptr;
+        let d_norm_ptr = fish_ensure_buf(&mut sc.d_norm, n_tok * d_model * 4)?.ptr as *mut f32;
+        let d_q_ptr = fish_ensure_buf(&mut sc.d_q, n_tok * d_model * 4)?.ptr as *mut f32;
+        let d_k_ptr = fish_ensure_buf(&mut sc.d_k, n_tok * d_model * 4)?.ptr as *mut f32;
+        let d_v_ptr = fish_ensure_buf(&mut sc.d_v, n_tok * d_model * 4)?.ptr as *mut f32;
+        let d_attn_ptr = fish_ensure_buf(&mut sc.d_attn, n_tok * d_model * 4)?.ptr as *mut f32;
+        let d_proj_ptr = fish_ensure_buf(&mut sc.d_proj, n_tok * d_model * 4)?.ptr as *mut f32;
+        let d_mid_ptr = fish_ensure_buf(&mut sc.d_mid, n_tok * max_ff * 4)?.ptr as *mut f32;
 
-        let mut cos_tbl = vec![0.0f32; n_tok * n_heads * half_d];
-        let mut sin_tbl = vec![0.0f32; n_tok * n_heads * half_d];
-        let mut inv_f = vec![0.0f32; half_d];
-        for i in 0..half_d {
-            inv_f[i] = 1.0f32 / (10000.0f32).powf((2 * i) as f32 / hd as f32);
-        }
-        for t in 0..n_tok {
-            let tf = t as f32;
-            for h in 0..n_heads {
-                let base = (t * n_heads + h) * half_d;
-                for i in 0..half_d {
-                    let (sn, cs) = (tf * inv_f[i]).sin_cos();
-                    cos_tbl[base + i] = cs;
-                    sin_tbl[base + i] = sn;
+        if n_tok > sc.rope_cap {
+            let cap = n_tok.max(512);
+            let mut cos_tbl = vec![0.0f32; cap * n_heads * half_d];
+            let mut sin_tbl = vec![0.0f32; cap * n_heads * half_d];
+            let mut inv_f = vec![0.0f32; half_d];
+            for i in 0..half_d {
+                inv_f[i] = 1.0f32 / (10000.0f32).powf((2 * i) as f32 / hd as f32);
+            }
+            for t in 0..cap {
+                let tf = t as f32;
+                for h in 0..n_heads {
+                    let base = (t * n_heads + h) * half_d;
+                    for i in 0..half_d {
+                        let (sn, cs) = (tf * inv_f[i]).sin_cos();
+                        cos_tbl[base + i] = cs;
+                        sin_tbl[base + i] = sn;
+                    }
                 }
             }
+            let raw_c = unsafe { std::slice::from_raw_parts(cos_tbl.as_ptr() as *const u8, cos_tbl.len() * 4) };
+            let raw_s = unsafe { std::slice::from_raw_parts(sin_tbl.as_ptr() as *const u8, sin_tbl.len() * 4) };
+            let bc = fish_ensure_buf(&mut sc.d_cos, raw_c.len())?;
+            dev_copy_from(bc, raw_c, Some(s))?;
+            let bs = fish_ensure_buf(&mut sc.d_sin, raw_s.len())?;
+            dev_copy_from(bs, raw_s, Some(s))?;
+            sc.rope_cap = cap;
         }
-        let d_cos = upload_f32(&cos_tbl)?;
-        let d_sin = upload_f32(&sin_tbl)?;
+        let d_cos_ptr = sc.d_cos.as_ref().unwrap().ptr as *const f32;
+        let d_sin_ptr = sc.d_sin.as_ref().unwrap().ptr as *const f32;
 
+        #[cfg(not(target_os = "macos"))]
         let scale = 1.0 / (hd as f32).sqrt();
         for layer in &self.layers {
             unsafe {
                 ops::rad_layernorm_f32(
                     s,
-                    d_x.ptr as *const f32,
+                    d_x_ptr as *const f32,
                     layer.ln1_w.ptr as *const f32,
                     layer.ln1_b.ptr as *const f32,
-                    d_norm.ptr as *mut f32,
+                    d_norm_ptr,
                     d_model as i32,
                     n_tok as i32,
                     1e-5,
                 );
             }
-            layer.wq.matmul(s, d_norm.ptr as *const f32, d_xq.ptr, d_q.ptr as *mut f32, n_tok)?;
-            layer.wk.matmul(s, d_norm.ptr as *const f32, d_xq.ptr, d_k.ptr as *mut f32, n_tok)?;
-            layer.wv.matmul(s, d_norm.ptr as *const f32, d_xq.ptr, d_v.ptr as *mut f32, n_tok)?;
+            layer.wq.matmul(s, d_norm_ptr as *const f32, d_xq_ptr, d_q_ptr, n_tok)?;
+            layer.wk.matmul(s, d_norm_ptr as *const f32, d_xq_ptr, d_k_ptr, n_tok)?;
+            layer.wv.matmul(s, d_norm_ptr as *const f32, d_xq_ptr, d_v_ptr, n_tok)?;
             unsafe {
                 ops_ext::rad_flux_qk_norm_rope(
                     s,
-                    d_q.ptr as *mut f32,
-                    d_k.ptr as *mut f32,
+                    d_q_ptr,
+                    d_k_ptr,
                     std::ptr::null(),
                     std::ptr::null(),
-                    d_cos.ptr as *const f32,
-                    d_sin.ptr as *const f32,
+                    d_cos_ptr,
+                    d_sin_ptr,
                     n_tok as i32,
                     n_heads as i32,
                     hd as i32,
@@ -448,10 +543,10 @@ impl FishAudioEncoder {
                 unsafe {
                     ops_ext::rad_flux_cross_attn(
                         s,
-                        d_q.ptr as *const f32,
-                        d_k.ptr as *const f32,
-                        d_v.ptr as *const f32,
-                        d_attn.ptr as *mut f32,
+                        d_q_ptr as *const f32,
+                        d_k_ptr as *const f32,
+                        d_v_ptr as *const f32,
+                        d_attn_ptr,
                         n_tok as i32,
                         n_tok as i32,
                         n_heads as i32,
@@ -460,113 +555,130 @@ impl FishAudioEncoder {
                     );
                 }
             } else {
-                unsafe { rad_hip::hipStreamSynchronize(s); }
-                let mut q_h = vec![0.0f32; n_tok * d_model];
-                let mut k_h = vec![0.0f32; n_tok * d_model];
-                let mut v_h = vec![0.0f32; n_tok * d_model];
-                let mut o_h = vec![0.0f32; n_tok * d_model];
+                #[cfg(target_os = "macos")]
                 unsafe {
-                    dev_copy_to_host(&d_q, std::slice::from_raw_parts_mut(q_h.as_mut_ptr() as *mut u8, q_h.len() * 4))?;
-                    dev_copy_to_host(&d_k, std::slice::from_raw_parts_mut(k_h.as_mut_ptr() as *mut u8, k_h.len() * 4))?;
-                    dev_copy_to_host(&d_v, std::slice::from_raw_parts_mut(v_h.as_mut_ptr() as *mut u8, v_h.len() * 4))?;
+                    rad_mtl_audio_causal_swa_attn(
+                        s,
+                        d_q_ptr as *const f32,
+                        d_k_ptr as *const f32,
+                        d_v_ptr as *const f32,
+                        d_attn_ptr,
+                        n_tok as i32,
+                        n_heads as i32,
+                        hd as i32,
+                        256,
+                    );
                 }
-                for t in 0..n_tok {
-                    let win_start = t.saturating_sub(255);
-                    let win_len = t + 1 - win_start;
-                    for h in 0..n_heads {
-                        let h0 = h * hd;
-                        let mut scores = vec![0.0f32; win_len];
-                        let mut mx = f32::NEG_INFINITY;
-                        for (idx, j) in (win_start..=t).enumerate() {
-                            let mut dot = 0.0f32;
-                            for d in 0..hd {
-                                dot += q_h[t * d_model + h0 + d] * k_h[j * d_model + h0 + d];
+                #[cfg(not(target_os = "macos"))]
+                {
+                    unsafe { rad_hip::hipStreamSynchronize(s); }
+                    let mut q_h = vec![0.0f32; n_tok * d_model];
+                    let mut k_h = vec![0.0f32; n_tok * d_model];
+                    let mut v_h = vec![0.0f32; n_tok * d_model];
+                    let mut o_h = vec![0.0f32; n_tok * d_model];
+                    unsafe {
+                        dev_copy_to_host(sc.d_q.as_ref().unwrap(), std::slice::from_raw_parts_mut(q_h.as_mut_ptr() as *mut u8, q_h.len() * 4))?;
+                        dev_copy_to_host(sc.d_k.as_ref().unwrap(), std::slice::from_raw_parts_mut(k_h.as_mut_ptr() as *mut u8, k_h.len() * 4))?;
+                        dev_copy_to_host(sc.d_v.as_ref().unwrap(), std::slice::from_raw_parts_mut(v_h.as_mut_ptr() as *mut u8, v_h.len() * 4))?;
+                    }
+                    for t in 0..n_tok {
+                        let win_start = t.saturating_sub(255);
+                        let win_len = t + 1 - win_start;
+                        for h in 0..n_heads {
+                            let h0 = h * hd;
+                            let mut scores = vec![0.0f32; win_len];
+                            let mut mx = f32::NEG_INFINITY;
+                            for (idx, j) in (win_start..=t).enumerate() {
+                                let mut dot = 0.0f32;
+                                for d in 0..hd {
+                                    dot += q_h[t * d_model + h0 + d] * k_h[j * d_model + h0 + d];
+                                }
+                                let sv = dot * scale;
+                                scores[idx] = sv;
+                                if sv > mx {
+                                    mx = sv;
+                                }
                             }
-                            let sv = dot * scale;
-                            scores[idx] = sv;
-                            if sv > mx {
-                                mx = sv;
+                            let mut denom = 0.0f32;
+                            for sv in &mut scores {
+                                *sv = (*sv - mx).exp();
+                                denom += *sv;
                             }
-                        }
-                        let mut denom = 0.0f32;
-                        for sv in &mut scores {
-                            *sv = (*sv - mx).exp();
-                            denom += *sv;
-                        }
-                        let inv_d = 1.0 / denom.max(1e-9);
-                        for (idx, j) in (win_start..=t).enumerate() {
-                            let w = scores[idx] * inv_d;
-                            for d in 0..hd {
-                                o_h[t * d_model + h0 + d] += w * v_h[j * d_model + h0 + d];
+                            let inv_d = 1.0 / denom.max(1e-9);
+                            for (idx, j) in (win_start..=t).enumerate() {
+                                let w = scores[idx] * inv_d;
+                                for d in 0..hd {
+                                    o_h[t * d_model + h0 + d] += w * v_h[j * d_model + h0 + d];
+                                }
                             }
                         }
                     }
+                    let raw_o = unsafe { std::slice::from_raw_parts(o_h.as_ptr() as *const u8, o_h.len() * 4) };
+                    dev_copy_from(sc.d_attn.as_mut().unwrap(), raw_o, Some(s))?;
                 }
-                let raw_o = unsafe { std::slice::from_raw_parts(o_h.as_ptr() as *const u8, o_h.len() * 4) };
-                dev_copy_from(&mut d_attn, raw_o, Some(s))?;
             }
-            layer.wo.matmul(s, d_attn.ptr as *const f32, d_xq.ptr, d_proj.ptr as *mut f32, n_tok)?;
+            layer.wo.matmul(s, d_attn_ptr as *const f32, d_xq_ptr, d_proj_ptr, n_tok)?;
             unsafe {
-                ops_ext::rad_llm_res_add_batch(s, d_x.ptr as *mut f32, d_proj.ptr as *const f32, d_model as i32, n_tok as i32);
+                ops_ext::rad_llm_res_add_batch(s, d_x_ptr, d_proj_ptr as *const f32, d_model as i32, n_tok as i32);
                 ops::rad_layernorm_f32(
                     s,
-                    d_x.ptr as *const f32,
+                    d_x_ptr as *const f32,
                     layer.ln2_w.ptr as *const f32,
                     layer.ln2_b.ptr as *const f32,
-                    d_norm.ptr as *mut f32,
+                    d_norm_ptr,
                     d_model as i32,
                     n_tok as i32,
                     1e-5,
                 );
             }
-            layer.fc1.matmul(s, d_norm.ptr as *const f32, d_xq.ptr, d_mid.ptr as *mut f32, n_tok)?;
+            layer.fc1.matmul(s, d_norm_ptr as *const f32, d_xq_ptr, d_mid_ptr, n_tok)?;
             unsafe {
-                ops::rad_gelu_f32(s, d_mid.ptr as *mut f32, n_tok * layer.fc1.n_out);
+                ops::rad_gelu_f32(s, d_mid_ptr, n_tok * layer.fc1.n_out);
             }
-            layer.fc2.matmul(s, d_mid.ptr as *const f32, d_xq.ptr, d_proj.ptr as *mut f32, n_tok)?;
+            layer.fc2.matmul(s, d_mid_ptr as *const f32, d_xq_ptr, d_proj_ptr, n_tok)?;
             unsafe {
-                ops_ext::rad_llm_res_add_batch(s, d_x.ptr as *mut f32, d_proj.ptr as *const f32, d_model as i32, n_tok as i32);
+                ops_ext::rad_llm_res_add_batch(s, d_x_ptr, d_proj_ptr as *const f32, d_model as i32, n_tok as i32);
             }
         }
         unsafe {
             ops::rad_layernorm_f32(
                 s,
-                d_x.ptr as *const f32,
+                d_x_ptr as *const f32,
                 self.ln_post_w.ptr as *const f32,
                 self.ln_post_b.ptr as *const f32,
-                d_norm.ptr as *mut f32,
+                d_norm_ptr,
                 d_model as i32,
                 n_tok as i32,
                 1e-5,
             );
         }
-        let (d_h1, h1_dim) = if let Some(ref p1) = self.proj1 {
-            let d_p1 = dev_alloc(n_tok * p1.n_out * 4)?;
-            p1.matmul(s, d_norm.ptr as *const f32, d_xq.ptr, d_p1.ptr as *mut f32, n_tok)?;
+        let (has_p1, h1_dim) = if let Some(ref p1) = self.proj1 {
+            let d_p1_ptr = fish_ensure_buf(&mut sc.d_p1, n_tok * p1.n_out * 4)?.ptr as *mut f32;
+            p1.matmul(s, d_norm_ptr as *const f32, d_xq_ptr, d_p1_ptr, n_tok)?;
             unsafe {
-                ops::rad_gelu_f32(s, d_p1.ptr as *mut f32, n_tok * p1.n_out);
+                ops::rad_gelu_f32(s, d_p1_ptr, n_tok * p1.n_out);
             }
-            (Some(d_p1), p1.n_out)
+            (true, p1.n_out)
         } else {
-            (None, d_model)
+            (false, d_model)
         };
-        let h1_ptr = d_h1.as_ref().map(|b| b.ptr as *const f32).unwrap_or(d_norm.ptr as *const f32);
+        let h1_ptr = if has_p1 { sc.d_p1.as_ref().unwrap().ptr as *const f32 } else { d_norm_ptr as *const f32 };
         if let Some(ref p2) = self.proj2 {
-            let d_out = dev_alloc(n_tok * p2.n_out * 4)?;
-            p2.matmul(s, h1_ptr, d_xq.ptr, d_out.ptr as *mut f32, n_tok)?;
+            let d_out_ptr = fish_ensure_buf(&mut sc.d_out, n_tok * p2.n_out * 4)?.ptr as *mut f32;
+            p2.matmul(s, h1_ptr, d_xq_ptr, d_out_ptr, n_tok)?;
             unsafe { rad_hip::hipStreamSynchronize(s); }
             let mut flat_out = vec![0.0f32; n_tok * p2.n_out];
             let raw = unsafe { std::slice::from_raw_parts_mut(flat_out.as_mut_ptr() as *mut u8, flat_out.len() * 4) };
-            dev_copy_to_host(&d_out, raw)?;
+            dev_copy_to_host(sc.d_out.as_ref().unwrap(), raw)?;
             Ok(flat_out)
         } else {
             unsafe { rad_hip::hipStreamSynchronize(s); }
             let mut h1_host = vec![0.0f32; n_tok * h1_dim];
             let raw = unsafe { std::slice::from_raw_parts_mut(h1_host.as_mut_ptr() as *mut u8, h1_host.len() * 4) };
-            if let Some(ref b) = d_h1 {
-                dev_copy_to_host(b, raw)?;
+            if has_p1 {
+                dev_copy_to_host(sc.d_p1.as_ref().unwrap(), raw)?;
             } else {
-                dev_copy_to_host(&d_norm, raw)?;
+                dev_copy_to_host(sc.d_norm.as_ref().unwrap(), raw)?;
             }
             let mut flat_out = vec![0.0f32; n_tok * self.output_dim];
             for t in 0..n_tok {

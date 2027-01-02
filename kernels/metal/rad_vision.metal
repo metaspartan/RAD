@@ -25,7 +25,7 @@ kernel void mtl_gemm_f16_bias(
             int c = idx & 31;
             int gm = m0 + r;
             int gk = k0 + c;
-            smA[r][c] = (gm < p.B && gk < p.K) ? half(X[ulong(gm) * ulong(p.K) + ulong(gk)]) : half(0.0f);
+            smA[r][c] = (gm < p.B && gk < p.K) ? half(clamp(X[ulong(gm) * ulong(p.K) + ulong(gk)], -65500.0f, 65500.0f)) : half(0.0f);
 
             int gn = n0 + r;
             smB[c][r] = (gn < p.N && gk < p.K) ? W[ulong(gn) * ulong(p.K) + ulong(gk)] : half(0.0f);

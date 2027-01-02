@@ -55,7 +55,7 @@ static inline uint64_t ma_swa_kv_noc(
     uint32_t tbytes
 ) {
     uint32_t bank_id = (kh << 2) + d;
-    uint32_t off = (ring_blk & 63u) * tbytes;
+    uint32_t off = (ring_blk & 127u) * tbytes;
     return get_noc_addr_from_bank_id<true>(bank_id, ring_addr + off);
 }
 
@@ -303,7 +303,8 @@ void kernel_main() {
     constexpr uint32_t IS_SWA = get_compile_time_arg_val(0);
     constexpr uint32_t KV_MODE = get_compile_time_arg_val(1);
     constexpr uint32_t PF_SPLIT = get_compile_time_arg_val(2);
-    constexpr auto s_ctrl_args = TensorAccessorArgs<3>();
+    constexpr uint32_t MULTI_SPLIT = get_compile_time_arg_val(3);
+    constexpr auto s_ctrl_args = TensorAccessorArgs<4>();
     constexpr auto s_q_args = TensorAccessorArgs<s_ctrl_args.next_compile_time_args_offset()>();
     constexpr auto s_g_args = TensorAccessorArgs<s_q_args.next_compile_time_args_offset()>();
     constexpr auto s_k_args = TensorAccessorArgs<s_g_args.next_compile_time_args_offset()>();
@@ -336,11 +337,14 @@ void kernel_main() {
 
     const uint32_t cid = get_absolute_logical_y() * rect_w + get_absolute_logical_x();
     constexpr uint32_t N_SPLITS = (PF_SPLIT > 1u) ? PF_SPLIT : 1u;
-    if (cid >= 32u * N_SPLITS) {
+    constexpr uint32_t MS_SPLITS = (MULTI_SPLIT > 1u) ? MULTI_SPLIT : 1u;
+    constexpr uint32_t TOTAL_SPLITS = (PF_SPLIT > 1u) ? PF_SPLIT : MS_SPLITS;
+    if (cid >= 32u * TOTAL_SPLITS) {
         return;
     }
-    const uint32_t h = (PF_SPLIT > 1u) ? (cid / N_SPLITS) : cid;
+    const uint32_t h = (TOTAL_SPLITS > 1u) ? (cid / TOTAL_SPLITS) : cid;
     const uint32_t split_id = (PF_SPLIT > 1u) ? (cid % N_SPLITS) : 0u;
+    const uint32_t ms_id = (MULTI_SPLIT > 1u) ? (cid % MS_SPLITS) : 0u;
     const uint32_t kh = h >> 4;
     const uint32_t qh_in_kv = h & 15u;
 
@@ -484,29 +488,45 @@ void kernel_main() {
                 cb_push_back(cb_cs, 4u);
             }
 
-            for (uint32_t bi = 0u; bi < n_blks; ++bi) {
-                uint32_t abs_blk = first_blk + bi;
-                uint32_t valid_k = (abs_blk == own_blk) ? rows : 32u;
-                cb_reserve_back(cb_k_blk, 4u);
-                cb_reserve_back(cb_v_blk, 4u);
-                cb_reserve_back(cb_mask, 1u);
-                uint32_t l_kb = get_write_ptr(cb_k_blk);
-                uint32_t l_vb = get_write_ptr(cb_v_blk);
-                uint32_t l_mk = get_write_ptr(cb_mask);
+            auto issue_pf_kv = [&](uint32_t bi_idx, uint32_t l_kb, uint32_t l_vb) {
+                const uint32_t abs_blk = first_blk + bi_idx;
+                noc_async_read_set_trid(1u + (bi_idx % 12u));
                 for (uint32_t d = 0u; d < 4u; ++d) {
                     if constexpr (IS_SWA != 0u) {
-                        noc_async_read(ma_swa_kv_noc(swa_k_addr, kh, abs_blk, d, kv_tbytes), l_kb + d * kv_tbytes, kv_tbytes);
-                        noc_async_read(ma_swa_kv_noc(swa_v_addr, kh, abs_blk, d, kv_tbytes), l_vb + d * kv_tbytes, kv_tbytes);
+                        noc_async_read_one_packet(ma_swa_kv_noc(swa_k_addr, kh, abs_blk, d, kv_tbytes), l_kb + d * kv_tbytes, kv_tbytes);
+                        noc_async_read_one_packet(ma_swa_kv_noc(swa_v_addr, kh, abs_blk, d, kv_tbytes), l_vb + d * kv_tbytes, kv_tbytes);
                     } else {
-                        noc_async_read(ma_global_kv_noc(kvpt, 0u, kh, abs_blk, d, kv_tbytes), l_kb + d * kv_tbytes, kv_tbytes);
-                        noc_async_read(ma_global_kv_noc(kvpt, 1u, kh, abs_blk, d, kv_tbytes), l_vb + d * kv_tbytes, kv_tbytes);
+                        noc_async_read_one_packet(ma_global_kv_noc(kvpt, 0u, kh, abs_blk, d, kv_tbytes), l_kb + d * kv_tbytes, kv_tbytes);
+                        noc_async_read_one_packet(ma_global_kv_noc(kvpt, 1u, kh, abs_blk, d, kv_tbytes), l_vb + d * kv_tbytes, kv_tbytes);
                     }
                 }
-                ma_build_mask_tile(l_mk, rows, q_pos, abs_blk << 5, valid_k, IS_SWA, swa_win, 0u, 0u, hdr->anc_mask, 0u, 0u);
+            };
+
+            if (n_blks > 0u) {
+                cb_reserve_back(cb_k_blk, 4u);
+                cb_reserve_back(cb_v_blk, 4u);
+                issue_pf_kv(0u, get_write_ptr(cb_k_blk), get_write_ptr(cb_v_blk));
+                for (uint32_t bi = 0u; bi < n_blks; ++bi) {
+                    const uint32_t abs_blk = first_blk + bi;
+                    const uint32_t valid_k = (abs_blk == own_blk) ? rows : 32u;
+                    cb_reserve_back(cb_mask, 1u);
+                    ma_build_mask_tile(get_write_ptr(cb_mask), rows, q_pos, abs_blk << 5, valid_k, IS_SWA, swa_win, 0u, 0u, hdr->anc_mask, 0u, 0u);
+                    while (!noc_cmd_buf_ready(noc_index, read_cmd_buf) ||
+                           !ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1u + (bi % 12u))) {
+                    }
+                    cb_push_back(cb_k_blk, 4u);
+                    cb_push_back(cb_v_blk, 4u);
+                    cb_push_back(cb_mask, 1u);
+                    if (bi + 1u < n_blks) {
+                        cb_reserve_back(cb_k_blk, 4u);
+                        cb_reserve_back(cb_v_blk, 4u);
+                        issue_pf_kv(bi + 1u, get_write_ptr(cb_k_blk), get_write_ptr(cb_v_blk));
+                    }
+                }
                 noc_async_read_barrier();
-                cb_push_back(cb_k_blk, 4u);
-                cb_push_back(cb_v_blk, 4u);
-                cb_push_back(cb_mask, 1u);
+                while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
+                }
+                noc_async_read_set_trid(0u);
             }
         }
         return;
@@ -538,17 +558,27 @@ void kernel_main() {
             n_past_blks = (total_past_blks > first_past_blk) ? (total_past_blks - first_past_blk) : 0u;
         } else {
             uint32_t total_blks = 0u;
-            for (uint32_t r = 0u; r < rows; ++r) {
-                uint32_t klen_r = hdr->row_kv_len[r];
-                uint32_t nb = (klen_r + 31u) >> 5;
-                uint32_t first_b = 0u;
-                if constexpr (IS_SWA != 0u) {
-                    int32_t mp = (q_pos[r] > static_cast<int32_t>(swa_win)) ? (q_pos[r] - static_cast<int32_t>(swa_win)) : 0;
-                    first_b = static_cast<uint32_t>(mp) >> 5;
+            uint32_t u_idx = 0u;
+            uint32_t r = 0u;
+            while (r < rows) {
+                uint32_t seq_u = hdr->row_seq[r];
+                uint32_t r0 = r;
+                while (r < rows && hdr->row_seq[r] == seq_u) {
+                    ++r;
                 }
-                if (nb > first_b) {
-                    total_blks += (nb - first_b);
+                if ((u_idx % MS_SPLITS) == ms_id) {
+                    uint32_t klen_u = hdr->row_kv_len[r0];
+                    uint32_t nb = (klen_u + 31u) >> 5;
+                    uint32_t first_b = 0u;
+                    if constexpr (IS_SWA != 0u) {
+                        int32_t mp = (q_pos[r0] > static_cast<int32_t>(swa_win)) ? (q_pos[r0] - static_cast<int32_t>(swa_win)) : 0;
+                        first_b = static_cast<uint32_t>(mp) >> 5;
+                    }
+                    if (nb > first_b) {
+                        total_blks += (nb - first_b);
+                    }
                 }
+                ++u_idx;
             }
             n_past_blks = total_blks;
         }
@@ -615,11 +645,11 @@ void kernel_main() {
                 uint32_t l_mk = get_write_ptr(cb_mask);
                 for (uint32_t d = 0u; d < 4u; ++d) {
                     if constexpr (IS_SWA != 0u) {
-                        noc_async_read(ma_swa_kv_noc(swa_k_addr, kh, abs_blk, d, kv_tbytes), l_kb + d * kv_tbytes, kv_tbytes);
-                        noc_async_read(ma_swa_kv_noc(swa_v_addr, kh, abs_blk, d, kv_tbytes), l_vb + d * kv_tbytes, kv_tbytes);
+                        noc_async_read_one_packet(ma_swa_kv_noc(swa_k_addr, kh, abs_blk, d, kv_tbytes), l_kb + d * kv_tbytes, kv_tbytes);
+                        noc_async_read_one_packet(ma_swa_kv_noc(swa_v_addr, kh, abs_blk, d, kv_tbytes), l_vb + d * kv_tbytes, kv_tbytes);
                     } else {
-                        noc_async_read(ma_global_kv_noc(kvpt, 0u, kh, abs_blk, d, kv_tbytes), l_kb + d * kv_tbytes, kv_tbytes);
-                        noc_async_read(ma_global_kv_noc(kvpt, 1u, kh, abs_blk, d, kv_tbytes), l_vb + d * kv_tbytes, kv_tbytes);
+                        noc_async_read_one_packet(ma_global_kv_noc(kvpt, 0u, kh, abs_blk, d, kv_tbytes), l_kb + d * kv_tbytes, kv_tbytes);
+                        noc_async_read_one_packet(ma_global_kv_noc(kvpt, 1u, kh, abs_blk, d, kv_tbytes), l_vb + d * kv_tbytes, kv_tbytes);
                     }
                 }
                 ma_build_mask_tile(l_mk, rows, q_pos, abs_blk << 5, valid_k, IS_SWA, swa_win, 0u, 0u, hdr->anc_mask, 0u, 0u);
@@ -629,46 +659,57 @@ void kernel_main() {
                 cb_push_back(cb_mask, 1u);
             }
         } else {
-            for (uint32_t r = 0u; r < rows; ++r) {
-                uint32_t seq_r = hdr->row_seq[r];
-                uint32_t klen_r = hdr->row_kv_len[r];
-                uint32_t nb_r = (klen_r + 31u) >> 5;
-                uint32_t rem_r = klen_r & 31u;
-                uint32_t first_b = 0u;
-                if constexpr (IS_SWA != 0u) {
-                    int32_t mp = (q_pos[r] > static_cast<int32_t>(swa_win)) ? (q_pos[r] - static_cast<int32_t>(swa_win)) : 0;
-                    first_b = static_cast<uint32_t>(mp) >> 5;
+            uint32_t u_idx = 0u;
+            uint32_t r = 0u;
+            while (r < rows) {
+                uint32_t seq_u = hdr->row_seq[r];
+                uint32_t r0 = r;
+                while (r < rows && hdr->row_seq[r] == seq_u) {
+                    ++r;
                 }
-                if constexpr (IS_SWA == 0u) {
-                    noc_async_read_page(seq_r * n_glob_layers + glob_li, s_kvpt, l1_kvpt);
-                    noc_async_read_barrier();
-                    invalidate_l1_cache();
-                }
-                for (uint32_t bi = first_b; bi < nb_r; ++bi) {
-                    uint32_t valid_k = (bi + 1u == nb_r && rem_r != 0u) ? rem_r : 32u;
-                    cb_reserve_back(cb_k_blk, 4u);
-                    cb_reserve_back(cb_v_blk, 4u);
-                    cb_reserve_back(cb_mask, 1u);
-                    uint32_t l_kb = get_write_ptr(cb_k_blk);
-                    uint32_t l_vb = get_write_ptr(cb_v_blk);
-                    uint32_t l_mk = get_write_ptr(cb_mask);
-                    for (uint32_t d = 0u; d < 4u; ++d) {
-                        if constexpr (IS_SWA != 0u) {
-                            uint32_t seq_k = kvpt[seq_r];
-                            uint32_t seq_v = kvpt[16u + seq_r];
-                            noc_async_read(ma_swa_kv_noc(seq_k, kh, bi, d, kv_tbytes), l_kb + d * kv_tbytes, kv_tbytes);
-                            noc_async_read(ma_swa_kv_noc(seq_v, kh, bi, d, kv_tbytes), l_vb + d * kv_tbytes, kv_tbytes);
-                        } else {
-                            noc_async_read(ma_global_kv_noc(kvpt, 0u, kh, bi, d, kv_tbytes), l_kb + d * kv_tbytes, kv_tbytes);
-                            noc_async_read(ma_global_kv_noc(kvpt, 1u, kh, bi, d, kv_tbytes), l_vb + d * kv_tbytes, kv_tbytes);
-                        }
+                if ((u_idx % MS_SPLITS) == ms_id) {
+                    uint32_t klen_u = hdr->row_kv_len[r0];
+                    uint32_t nb_u = (klen_u + 31u) >> 5;
+                    uint32_t rem_u = klen_u & 31u;
+                    uint32_t first_b = 0u;
+                    if constexpr (IS_SWA != 0u) {
+                        int32_t mp = (q_pos[r0] > static_cast<int32_t>(swa_win)) ? (q_pos[r0] - static_cast<int32_t>(swa_win)) : 0;
+                        first_b = static_cast<uint32_t>(mp) >> 5;
                     }
-                    ma_build_mask_tile(l_mk, rows, q_pos, bi << 5, valid_k, IS_SWA, swa_win, 0u, 0u, hdr->anc_mask, 1u, 1u << r);
-                    noc_async_read_barrier();
-                    cb_push_back(cb_k_blk, 4u);
-                    cb_push_back(cb_v_blk, 4u);
-                    cb_push_back(cb_mask, 1u);
+                    uint32_t u_cnt = r - r0;
+                    uint32_t u_row_mask = (u_cnt >= 32u) ? 0xFFFFFFFFu : (((1u << u_cnt) - 1u) << r0);
+                    if constexpr (IS_SWA == 0u) {
+                        noc_async_read_page(seq_u * n_glob_layers + glob_li, s_kvpt, l1_kvpt);
+                        noc_async_read_barrier();
+                        invalidate_l1_cache();
+                    }
+                    for (uint32_t bi = first_b; bi < nb_u; ++bi) {
+                        uint32_t valid_k = (bi + 1u == nb_u && rem_u != 0u) ? rem_u : 32u;
+                        cb_reserve_back(cb_k_blk, 4u);
+                        cb_reserve_back(cb_v_blk, 4u);
+                        cb_reserve_back(cb_mask, 1u);
+                        uint32_t l_kb = get_write_ptr(cb_k_blk);
+                        uint32_t l_vb = get_write_ptr(cb_v_blk);
+                        uint32_t l_mk = get_write_ptr(cb_mask);
+                        for (uint32_t d = 0u; d < 4u; ++d) {
+                            if constexpr (IS_SWA != 0u) {
+                                uint32_t seq_k = kvpt[seq_u];
+                                uint32_t seq_v = kvpt[16u + seq_u];
+                                noc_async_read_one_packet(ma_swa_kv_noc(seq_k, kh, bi, d, kv_tbytes), l_kb + d * kv_tbytes, kv_tbytes);
+                                noc_async_read_one_packet(ma_swa_kv_noc(seq_v, kh, bi, d, kv_tbytes), l_vb + d * kv_tbytes, kv_tbytes);
+                            } else {
+                                noc_async_read_one_packet(ma_global_kv_noc(kvpt, 0u, kh, bi, d, kv_tbytes), l_kb + d * kv_tbytes, kv_tbytes);
+                                noc_async_read_one_packet(ma_global_kv_noc(kvpt, 1u, kh, bi, d, kv_tbytes), l_vb + d * kv_tbytes, kv_tbytes);
+                            }
+                        }
+                        ma_build_mask_tile(l_mk, rows, q_pos, bi << 5, valid_k, IS_SWA, swa_win, 0u, 0u, hdr->anc_mask, 1u, u_row_mask);
+                        noc_async_read_barrier();
+                        cb_push_back(cb_k_blk, 4u);
+                        cb_push_back(cb_v_blk, 4u);
+                        cb_push_back(cb_mask, 1u);
+                    }
                 }
+                ++u_idx;
             }
         }
 

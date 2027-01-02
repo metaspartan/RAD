@@ -626,6 +626,7 @@ void kernel_main() {
     constexpr uint32_t IS_SWA = get_compile_time_arg_val(0);
     constexpr uint32_t KV_MODE = get_compile_time_arg_val(1);
     constexpr uint32_t PF_SPLIT = get_compile_time_arg_val(2);
+    constexpr uint32_t MULTI_SPLIT = get_compile_time_arg_val(3);
     const uint32_t eps_bits = get_common_arg_val<uint32_t>(0);
     const uint32_t sync_l1_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t mt_total = get_common_arg_val<uint32_t>(2);
@@ -633,7 +634,8 @@ void kernel_main() {
 
     const uint32_t cid = get_absolute_logical_y() * rect_w + get_absolute_logical_x();
     constexpr uint32_t N_SPLITS = (PF_SPLIT > 1u) ? PF_SPLIT : 1u;
-    if (cid >= 32u * N_SPLITS) {
+    constexpr uint32_t TOTAL_SPLITS = (PF_SPLIT > 1u) ? PF_SPLIT : ((MULTI_SPLIT > 1u) ? MULTI_SPLIT : 1u);
+    if (cid >= 32u * TOTAL_SPLITS) {
         return;
     }
     const uint32_t split_id = (PF_SPLIT > 1u) ? (cid % N_SPLITS) : 0u;

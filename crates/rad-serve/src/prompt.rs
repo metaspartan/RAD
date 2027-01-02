@@ -18,7 +18,12 @@ pub(crate) fn msg_text_and_images_with_marker(
             for item in arr {
                 let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if ty == "image_url" || ty == "input_image" {
-                    if let Some(url) = item.get("image_url").and_then(|u| u.get("url").or(Some(u))).and_then(|v| v.as_str()) {
+                    if let Some(url) = item
+                        .get("image_url")
+                        .and_then(|u| u.get("url").or(Some(u)))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| item.get("url").and_then(|v| v.as_str()))
+                    {
                         images.push(url.to_string());
                         out.push_str(marker);
                     }

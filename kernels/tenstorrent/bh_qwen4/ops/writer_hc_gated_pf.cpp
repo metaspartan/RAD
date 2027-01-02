@@ -10,7 +10,7 @@ constexpr uint32_t CB_X = tt::CBIndex::c_22;
 constexpr uint32_t CB_TAKEN = tt::CBIndex::c_23;
 constexpr uint32_t CB_FRESH = tt::CBIndex::c_24;
 constexpr uint32_t WR_VC = 3u;
-constexpr uint32_t WR_MAX_INFLIGHT = 8u;
+constexpr uint32_t WR_MAX_INFLIGHT = 16u;
 
 FORCE_INLINE void wait_wr_slot() {
     while (noc_nonposted_writes_acked[noc_index] - NOC_STATUS_READ_REG(noc_index, NIU_MST_WR_ACK_RECEIVED) >= WR_MAX_INFLIGHT) {

@@ -192,7 +192,12 @@ __global__ __launch_bounds__(256) void rad_flux_bidir_attn_sage_i8_t(
 
     __shared__ int8_t sm_k[2][32][DH + 16];
     __shared__ float sm_sk[2][32];
+#if RAD_ROCM_IS_GFX12
+    __shared__ uint2 sm_vt_fp8[2][DH][4];
+    __shared__ float sm_vsc[2][DH];
+#else
     __shared__ _Float16 sm_vt[2][DH][36];
+#endif
 
     auto load_kv = [&](int buf, int k_base) {
         if (tid < 32) {
@@ -205,6 +210,29 @@ __global__ __launch_bounds__(256) void rad_flux_bidir_attn_sage_i8_t(
             *reinterpret_cast<uint4*>(&sm_k[buf][tk][d]) =
                 *reinterpret_cast<const uint4*>(k_h + (size_t)(k_base + tk) * (size_t)DH + d);
         }
+#if RAD_ROCM_IS_GFX12
+        #pragma unroll
+        for (int it = 0; it < (DH * 4) / 256; ++it) {
+            int idx8 = it * 256 + tid;
+            int d = idx8 >> 2, c4 = idx8 & 3, t8 = c4 << 3;
+            uint4 raw = *reinterpret_cast<const uint4*>(vh_h + (size_t)k_base * (size_t)DH + (size_t)d * 32u + t8);
+            const _Float16* vp = reinterpret_cast<const _Float16*>(&raw);
+            float vf[8];
+            float am = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                vf[j] = (float)vp[j];
+                am = fmaxf(am, fabsf(vf[j]));
+            }
+            am = fmaxf(am, __shfl_xor(am, 1, 32));
+            am = fmaxf(am, __shfl_xor(am, 2, 32));
+            float inv = (am > 1e-8f) ? (448.0f / am) : 0.0f;
+            if (c4 == 0) sm_vsc[buf][d] = (am > 1e-8f) ? (am * (1.0f / 448.0f)) : 0.0f;
+            int32_t p0 = rad_pack4_fp8(vf[0] * inv, vf[1] * inv, vf[2] * inv, vf[3] * inv);
+            int32_t p1 = rad_pack4_fp8(vf[4] * inv, vf[5] * inv, vf[6] * inv, vf[7] * inv);
+            sm_vt_fp8[buf][d][c4] = make_uint2((uint32_t)p0, (uint32_t)p1);
+        }
+#else
         #pragma unroll
         for (int it = 0; it < (DH * 4) / 256; ++it) {
             int idx8 = it * 256 + tid;
@@ -212,6 +240,7 @@ __global__ __launch_bounds__(256) void rad_flux_bidir_attn_sage_i8_t(
             *reinterpret_cast<uint4*>(&sm_vt[buf][d][t8]) =
                 *reinterpret_cast<const uint4*>(vh_h + (size_t)k_base * (size_t)DH + (size_t)d * 32u + t8);
         }
+#endif
     };
 
     int k_lim = is_causal ? min(kv_len, q_blk + 128) : kv_len;
@@ -254,6 +283,51 @@ __global__ __launch_bounds__(256) void rad_flux_bidir_attn_sage_i8_t(
         float m_new = fmaxf(m_q, tile_max);
         bool need_rescale = (m_q > -1e29f && m_new > m_q);
         float alpha = (m_q > -1e29f) ? (need_rescale ? exp2f(m_q - m_new) : 1.0f) : 0.0f;
+#if RAD_ROCM_IS_GFX12
+        float p0v[8], p1v[8];
+        float local_sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            p0v[i] = (sc0[i] > -1e20f) ? exp2f(sc0[i] - m_new) : 0.0f;
+            p1v[i] = (sc1[i] > -1e20f) ? exp2f(sc1[i] - m_new) : 0.0f;
+            local_sum += p0v[i] + p1v[i];
+        }
+        wmma_i2_v p0_fp8 = {
+            rad_pack4_fp8(p0v[0] * 256.0f, p0v[1] * 256.0f, p0v[2] * 256.0f, p0v[3] * 256.0f),
+            rad_pack4_fp8(p0v[4] * 256.0f, p0v[5] * 256.0f, p0v[6] * 256.0f, p0v[7] * 256.0f)
+        };
+        wmma_i2_v p1_fp8 = {
+            rad_pack4_fp8(p1v[0] * 256.0f, p1v[1] * 256.0f, p1v[2] * 256.0f, p1v[3] * 256.0f),
+            rad_pack4_fp8(p1v[4] * 256.0f, p1v[5] * 256.0f, p1v[6] * 256.0f, p1v[7] * 256.0f)
+        };
+        l_q = l_q * alpha + local_sum + __shfl_xor(local_sum, 16, 32);
+        m_q = m_new;
+        if (alpha != 1.0f) {
+            #pragma unroll
+            for (int db = 0; db < DB; ++db) o_acc[db] *= alpha;
+        }
+        #pragma unroll
+        for (int db = 0; db < DB; ++db) {
+            int d_row = db * 16 + col;
+            uint2 v0u = sm_vt_fp8[cur][d_row][half];
+            uint2 v1u = sm_vt_fp8[cur][d_row][2 + half];
+            wmma_f8_v pv_t = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            pv_t = rad_wmma_f32_16x16x16_fp8(wmma_i2_v{(int32_t)v0u.x, (int32_t)v0u.y}, p0_fp8, pv_t);
+            if (n_kv_big > 16) {
+                pv_t = rad_wmma_f32_16x16x16_fp8(wmma_i2_v{(int32_t)v1u.x, (int32_t)v1u.y}, p1_fp8, pv_t);
+            }
+            const float4* vsp = reinterpret_cast<const float4*>(&sm_vsc[cur][db * 16 + half * 8]);
+            float4 vs0 = vsp[0], vs1 = vsp[1];
+            o_acc[db][0] = fmaf(pv_t[0], vs0.x, o_acc[db][0]);
+            o_acc[db][1] = fmaf(pv_t[1], vs0.y, o_acc[db][1]);
+            o_acc[db][2] = fmaf(pv_t[2], vs0.z, o_acc[db][2]);
+            o_acc[db][3] = fmaf(pv_t[3], vs0.w, o_acc[db][3]);
+            o_acc[db][4] = fmaf(pv_t[4], vs1.x, o_acc[db][4]);
+            o_acc[db][5] = fmaf(pv_t[5], vs1.y, o_acc[db][5]);
+            o_acc[db][6] = fmaf(pv_t[6], vs1.z, o_acc[db][6]);
+            o_acc[db][7] = fmaf(pv_t[7], vs1.w, o_acc[db][7]);
+        }
+#else
         wmma_h8_v p0_reg, p1_reg;
         float local_sum = 0.0f;
         #pragma unroll
@@ -282,10 +356,15 @@ __global__ __launch_bounds__(256) void rad_flux_bidir_attn_sage_i8_t(
             o_acc[db] = rad_wmma_f32_16x16x16_f16(vt0, p0_reg, o_acc[db]);
             if (n_kv_big > 16) o_acc[db] = rad_wmma_f32_16x16x16_f16(vt1, p1_reg, o_acc[db]);
         }
+#endif
         if (tile + 1 < n_tiles) __syncthreads();
     }
     if (vq) {
+#if RAD_ROCM_IS_GFX12
+        float inv_l = l_q > 0.0f ? (1.0f / (256.0f * l_q)) : 0.0f;
+#else
         float inv_l = l_q > 0.0f ? (1.0f / l_q) : 0.0f;
+#endif
         float* oh = out + (size_t)q_idx * stride_tok + (size_t)h * (size_t)DH;
         #pragma unroll
         for (int db = 0; db < DB; ++db) for (int i = 0; i < 8; ++i) oh[db * 16 + half * 8 + i] = o_acc[db][i] * inv_l;
@@ -297,7 +376,9 @@ extern "C" int rad_rocm_flux_sage_enabled() {
     if (en < 0) {
         const char* no_s = getenv("RAD_NO_SAGE");
         const char* en_s = getenv("RAD_FLUX_SAGE");
-        en = (no_s && no_s[0] != '0') ? 0 : ((en_s && en_s[0] != '0') ? 1 : 0);
+        if (no_s && no_s[0] != '0') en = 0;
+        else if (en_s && en_s[0]) en = (en_s[0] != '0') ? 1 : 0;
+        else en = rad_rocm_device_is_gfx12() ? 1 : 0;
     }
     return en;
 }

@@ -173,7 +173,7 @@ impl StandardLlm {
             if let Some(ref m) = self.multi {
                 return Ok(m.max_seqs);
             }
-            let cap = want_seqs.min(if self.tt_muse().is_some() { 16 } else { 8 });
+            let cap = want_seqs.min(16);
             let mut extra = Vec::with_capacity(cap - 1);
             for _ in 1..cap {
                 extra.push(StdSeqSlot {
@@ -576,31 +576,27 @@ impl StandardLlm {
         tokens: &[i32],
         start_pos: usize,
         checkpoint_pos: Option<usize>,
+        on_first: F,
+    ) -> Result<(i32, Option<(crate::StdPrefixSnap, crate::dstreamer::DStreamerRingSnap)>)>
+    where
+        F: FnMut(&mut Self, i32) -> i32,
+    {
+        self.prefill_dstreamer_ring_seq_with_embeds(seq, ds, tokens, &[], start_pos, checkpoint_pos, on_first)
+    }
+
+    pub fn prefill_dstreamer_ring_seq_with_embeds<F>(
+        &mut self,
+        seq: usize,
+        ds: &mut crate::DStreamerDrafter,
+        tokens: &[i32],
+        img_spans: &[(usize, &[f32])],
+        start_pos: usize,
+        checkpoint_pos: Option<usize>,
         mut on_first: F,
     ) -> Result<(i32, Option<(crate::StdPrefixSnap, crate::dstreamer::DStreamerRingSnap)>)>
     where
         F: FnMut(&mut Self, i32) -> i32,
     {
-        if let Some(tt) = self.tt_muse() {
-            let total = tokens.len();
-            if tokens.is_empty() || start_pos >= total {
-                anyhow::bail!("invalid prefill range start_pos={start_pos} total={total}");
-            }
-            if start_pos == 0 {
-                let _ = tt.reset_seq(seq);
-                ds.reset_ring_seq(seq);
-            }
-            let slice = &tokens[start_pos..];
-            let tok = tt.prefill(seq, slice, start_pos).map_err(|e| anyhow::anyhow!("{e}"))?;
-            if seq == 0 {
-                self.pos = total;
-            } else if let Some(ref mut m) = self.multi {
-                if let Some(slot) = m.extra.get_mut(seq - 1) {
-                    slot.pos = total;
-                }
-            }
-            return Ok((on_first(self, tok), None));
-        }
         if let Some(tt) = self.tt_qwen4.clone() {
             let total = tokens.len();
             if tokens.is_empty() || start_pos >= total {
@@ -613,7 +609,12 @@ impl StandardLlm {
             }
             let slice = &tokens[start_pos..];
             let ple_emb = self.tt_gather_ple_seq(seq, slice);
-            let tok = tt.prefill(seq, slice, &ple_emb, start_pos).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let tok = if img_spans.is_empty() {
+                tt.prefill(seq, slice, &ple_emb, start_pos).map_err(|e| anyhow::anyhow!("{e}"))?
+            } else {
+                let (img_pos, img_emb) = Self::tt_flatten_img_spans(self.cfg.n_embd, start_pos, total, img_spans);
+                tt.prefill_embeds(seq, slice, &ple_emb, start_pos, &img_pos, &img_emb).map_err(|e| anyhow::anyhow!("{e}"))?
+            };
             if seq == 0 {
                 self.pos = total;
             } else if let Some(ref mut m) = self.multi {
@@ -624,9 +625,31 @@ impl StandardLlm {
             self.tt_advance_ple_prev(seq, slice);
             return Ok((on_first(self, tok), None));
         }
+        if img_spans.is_empty() {
+            if let Some(tt) = self.tt_muse() {
+                let total = tokens.len();
+                if tokens.is_empty() || start_pos >= total {
+                    anyhow::bail!("invalid prefill range start_pos={start_pos} total={total}");
+                }
+                if start_pos == 0 {
+                    let _ = tt.reset_seq(seq);
+                    ds.reset_ring_seq(seq);
+                }
+                let slice = &tokens[start_pos..];
+                let tok = tt.prefill(seq, slice, start_pos).map_err(|e| anyhow::anyhow!("{e}"))?;
+                if seq == 0 {
+                    self.pos = total;
+                } else if let Some(ref mut m) = self.multi {
+                    if let Some(slot) = m.extra.get_mut(seq - 1) {
+                        slot.pos = total;
+                    }
+                }
+                return Ok((on_first(self, tok), None));
+            }
+        }
         let tail_window = ds.tap_ring_window();
         if tail_window == 0 || self.anchor_tap_layers.is_empty() {
-            let tok = self.prefill_seq(seq, tokens)?;
+            let tok = self.prefill_seq_with_embeds(seq, tokens, img_spans, None)?;
             return Ok((on_first(self, tok), None));
         }
         let total = tokens.len();
@@ -671,6 +694,7 @@ impl StandardLlm {
                     }
                 }
                 let pos_ids: Vec<i32> = (off..off + chunk).map(|i| i as i32).collect();
+                self.stage_embed_patches_for_chunk(off, chunk, img_spans);
                 let is_last = off + chunk == total;
                 let need_sink = keep_sinks > 0 && off < keep_sinks;
                 let need_tail = off + chunk > tail_start;

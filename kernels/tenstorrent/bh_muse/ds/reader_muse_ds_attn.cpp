@@ -223,6 +223,7 @@ void kernel_main() {
     constexpr tt::CBIndex cb_v_blk = tt::CBIndex::c_9;
     constexpr tt::CBIndex cb_mask = tt::CBIndex::c_10;
     constexpr tt::CBIndex cb_ctrl = tt::CBIndex::c_28;
+    constexpr tt::CBIndex cb_pt = tt::CBIndex::c_29;
     constexpr tt::CBIndex cb_rcache = tt::CBIndex::c_31;
 
     const uint32_t l1_ctrl = get_write_ptr(cb_ctrl);
@@ -280,12 +281,51 @@ void kernel_main() {
     if (k_len == 0u) k_len = 1u;
     if (k_len > 32u) k_len = 32u;
     const uint32_t ring_cap = ring_tiles << 5;
-    uint32_t ring_len = hdr->kv_len;
-    if (ring_len > ring_cap) ring_len = ring_cap;
-    const uint32_t n_ring_blks = (ring_len + 31u) >> 5;
+
+    uint32_t n_users = 0u;
+    uint32_t u_seq[16];
+    uint32_t u_r0[16];
+    uint32_t u_r1[16];
+    uint32_t u_ring_len[16];
+    uint32_t u_n_blks[16];
+    uint32_t total_ring_blks = 0u;
+    const uint32_t* ds_pt = nullptr;
+
+    if constexpr (MODE == 2u) {
+        const uint32_t l1_pt = get_write_ptr(cb_pt);
+        noc_async_read_page(vr_addr, s_kr, l1_pt);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        ds_pt = reinterpret_cast<const uint32_t*>(l1_pt);
+
+        uint32_t r = 0u;
+        while (r < k_len && n_users < 16u) {
+            uint32_t su = hdr->row_seq[r] & 15u;
+            uint32_t r0 = r;
+            while (r < k_len && (hdr->row_seq[r] & 15u) == su) {
+                ++r;
+            }
+            uint32_t rlen = hdr->row_kv_len[r0];
+            if (rlen > ring_cap) rlen = ring_cap;
+            uint32_t nb = (rlen + 31u) >> 5;
+            u_seq[n_users] = su;
+            u_r0[n_users] = r0;
+            u_r1[n_users] = r;
+            u_ring_len[n_users] = rlen;
+            u_n_blks[n_users] = nb;
+            total_ring_blks += nb;
+            ++n_users;
+        }
+    } else {
+        uint32_t ring_len = hdr->kv_len;
+        if (ring_len > ring_cap) ring_len = ring_cap;
+        total_ring_blks = (ring_len + 31u) >> 5;
+        u_ring_len[0] = ring_len;
+        u_n_blks[0] = total_ring_blks;
+    }
 
     volatile uint32_t* sp = reinterpret_cast<volatile uint32_t*>(sync_l1_addr);
-    sp[1] = n_ring_blks;
+    sp[1] = total_ring_blks;
     sp[16] = 0u;
     sp[32] = 0u;
     sp[48] = 0u;
@@ -330,6 +370,77 @@ void kernel_main() {
     cb_push_back(cb_cs, 4u);
 
     constexpr uint16_t NEG_INF_BF16 = 0xCF00u;
+
+    if constexpr (MODE == 2u) {
+        uint64_t door[8];
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            door[b] = get_noc_addr_from_bank_id<true>(b, 0u);
+        }
+        for (uint32_t u = 0u; u < n_users; ++u) {
+            const uint32_t su = u_seq[u];
+            const uint32_t r0 = u_r0[u];
+            const uint32_t r1 = u_r1[u];
+            const uint32_t rlen = u_ring_len[u];
+            const uint32_t nb = u_n_blks[u];
+            const uint32_t kr_u = ds_pt[su];
+            const uint32_t vr_u = ds_pt[16u + su];
+            for (uint32_t bi = 0u; bi < nb; ++bi) {
+                uint32_t blk_pos0 = bi << 5;
+                uint32_t valid_k = (blk_pos0 + 32u <= rlen) ? 32u : (rlen - blk_pos0);
+                cb_reserve_back(cb_k_blk, 4u);
+                cb_reserve_back(cb_v_blk, 4u);
+                cb_reserve_back(cb_mask, 1u);
+                uint32_t l_kb = get_write_ptr(cb_k_blk);
+                uint32_t l_vb = get_write_ptr(cb_v_blk);
+                uint32_t l_mk = get_write_ptr(cb_mask);
+                uint32_t pbase = bi * kv_nt + (kh << 2);
+                for (uint32_t d = 0u; d < 4u; ++d) {
+                    uint32_t pg = pbase + d;
+                    uint64_t off = (pg >> 3) << 11;
+                    noc_async_read_one_packet(door[pg & 7u] + kr_u + off, l_kb + (d << 11), 2048u);
+                    noc_async_read_one_packet(door[pg & 7u] + vr_u + off, l_vb + (d << 11), 2048u);
+                }
+                mda_fill_bf16(l_mk, NEG_INF_BF16);
+                uint16_t* dst = reinterpret_cast<uint16_t*>(l_mk);
+                for (uint32_t r = r0; r < r1; ++r) {
+                    for (uint32_t c = 0u; c < valid_k; ++c) {
+                        dst[mda_tile_off(r, c)] = 0u;
+                    }
+                }
+                mda_fence(l_mk + 508u);
+                mda_fence(l_mk + 1020u);
+                mda_fence(l_mk + 1532u);
+                mda_fence(l_mk + 2044u);
+                asm volatile("fence rw, rw" ::: "memory");
+                noc_async_read_barrier();
+                cb_push_back(cb_k_blk, 4u);
+                cb_push_back(cb_v_blk, 4u);
+                cb_push_back(cb_mask, 1u);
+            }
+        }
+        cb_reserve_back(cb_mask, 1u);
+        uint32_t l_mk_cur = get_write_ptr(cb_mask);
+        mda_fill_bf16(l_mk_cur, NEG_INF_BF16);
+        uint16_t* dst = reinterpret_cast<uint16_t*>(l_mk_cur);
+        for (uint32_t r = 0u; r < k_len; ++r) {
+            uint64_t am = hdr->anc_mask[r];
+            for (uint32_t c = 0u; c < k_len; ++c) {
+                if (((am >> c) & 1ULL) != 0ULL) {
+                    dst[mda_tile_off(r, c)] = 0u;
+                }
+            }
+        }
+        mda_fence(l_mk_cur + 508u);
+        mda_fence(l_mk_cur + 1020u);
+        mda_fence(l_mk_cur + 1532u);
+        mda_fence(l_mk_cur + 2044u);
+        asm volatile("fence rw, rw" ::: "memory");
+        cb_push_back(cb_mask, 1u);
+        return;
+    }
+
+    const uint32_t ring_len = u_ring_len[0];
+    const uint32_t n_ring_blks = u_n_blks[0];
     for (uint32_t bi = 0u; bi < n_ring_blks; ++bi) {
         uint32_t blk_pos0 = bi << 5;
         uint32_t valid_k = (blk_pos0 + 32u <= ring_len) ? 32u : (ring_len - blk_pos0);

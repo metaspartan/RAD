@@ -38,24 +38,54 @@ inline uint64_t row_mcast_noc_addr(uint32_t first_idx, uint32_t last_idx, uint32
         ? get_noc_multicast_addr(a.x, a.y, b.x, b.y, addr)
         : get_noc_multicast_addr(b.x, b.y, a.x, a.y, addr);
 }
+inline void reset_trids() {
+    noc_async_read_set_trid(0);
+    noc_async_write_set_trid(0);
+}
+inline void write_chunked(uint32_t src_l1, uint64_t dst_noc, uint32_t nbytes) {
+    constexpr uint32_t MAX_BURST = 8192u;
+    uint32_t off = 0u;
+    while (off < nbytes) {
+        const uint32_t rem = nbytes - off;
+        const uint32_t chunk = (rem < MAX_BURST) ? rem : MAX_BURST;
+        noc_async_write_one_packet(src_l1 + off, dst_noc + off, chunk);
+        off += chunk;
+    }
+}
+inline void mcast_safe(uint32_t src_l1, uint64_t mcast_dst, uint32_t nbytes, uint32_t num_dests) {
+    constexpr uint32_t MAX_BURST = 8192u;
+    uint32_t off = 0u;
+    while (off < nbytes) {
+        const uint32_t rem = nbytes - off;
+        const uint32_t chunk = (rem < MAX_BURST) ? rem : MAX_BURST;
+        noc_async_write_multicast(src_l1 + off, mcast_dst + off, chunk, num_dests, false, false);
+        off += chunk;
+    }
+}
 }
 #endif
 
 namespace bh_ccl {
 
-constexpr uint32_t BH_CCL_CARDS = 2;
-constexpr uint32_t BH_CCL_LINKS = 1;
-constexpr uint32_t BH_CCL_LANES = 2;
-constexpr uint32_t BH_CCL_PLACES = 1;
-constexpr uint32_t BH_CCL_STAMP_BYTES = 64;
-constexpr uint32_t BH_CCL_FULL_READY = 128;
-constexpr uint32_t BH_CCL_HEAD_WORDS = 304;
-constexpr uint32_t BH_CCL_ALIGN_BYTES = 64;
+constexpr uint32_t BH_CCL_CARDS = 2u;
+constexpr uint32_t BH_CCL_LINKS = 1u;
+constexpr uint32_t BH_CCL_MAX_LANES = 8u;
+constexpr uint32_t BH_CCL_DEFAULT_LANES = 4u;
+constexpr uint32_t BH_CCL_LANES = BH_CCL_DEFAULT_LANES;
+constexpr uint32_t BH_CCL_PLACES = 1u;
+constexpr uint32_t BH_CCL_STAMP_BYTES = 64u;
+constexpr uint32_t BH_CCL_FULL_READY = 128u;
+constexpr uint32_t BH_CCL_HEAD_WORDS = 304u;
+constexpr uint32_t BH_CCL_ALIGN_BYTES = 64u;
+constexpr uint32_t BH_CCL_MAX_NOC_BURST = 8192u;
 
 enum AreaWords : uint32_t {
     AREA_ME = 0,
     AREA_PLACE0 = 1,
     AREA_PLACE1 = 2,
+    AREA_ACTIVE_LANES = 3,
+    AREA_MAIL_ADDR_LO = 5,
+    AREA_MAIL_ADDR_HI = 6,
     AREA_WAY = 8,
     AREA_COUNT = 64,
     AREA_LEFT = 76,
@@ -77,7 +107,13 @@ enum WayFields : uint32_t {
     WAY_HOP_S = 5,
     WAY_PLACE = 6,
     WAY_CHAN0 = 7,
-    WAY_CHAN1 = 8
+    WAY_CHAN1 = 8,
+    WAY_CHAN2 = 9,
+    WAY_CHAN3 = 10,
+    WAY_CHAN4 = 11,
+    WAY_CHAN5 = 12,
+    WAY_CHAN6 = 13,
+    WAY_CHAN7 = 14
 };
 
 enum CommonArgs : uint32_t {
@@ -93,11 +129,27 @@ enum CommonArgs : uint32_t {
     CARG_TOGETHER = 9,
     CARG_ACROSS = 10,
     CARG_SHARE = 11,
-    CARG_CORE_BYTES = 12
+    CARG_CORE_BYTES = 12,
+    CARG_ACTIVE_LANES = 13
 };
+
+inline uint32_t clamp_lanes(uint32_t raw) {
+    if (raw >= 8u) return 8u;
+    if (raw >= 4u) return 4u;
+    if (raw >= 2u) return 2u;
+    return BH_CCL_DEFAULT_LANES;
+}
 
 inline l1_word* area_word(uint32_t area_addr, uint32_t word_off) {
     return words(area_addr) + word_off;
+}
+
+inline uint32_t active_lanes(uint32_t area_addr, uint32_t fallback_lanes) {
+    const uint32_t stored = *area_word(area_addr, AREA_ACTIVE_LANES);
+    if (stored == 2u || stored == 4u || stored == 8u) {
+        return stored;
+    }
+    return clamp_lanes(fallback_lanes);
 }
 
 inline uint32_t next_sum_id(uint32_t area_addr, uint32_t proc_slot) {

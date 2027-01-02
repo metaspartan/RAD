@@ -65,6 +65,7 @@ void kernel_main() {
     constexpr tt::CBIndex cb_ctrl = tt::CBIndex::c_0;
     constexpr tt::CBIndex cb_src = tt::CBIndex::c_1;
     constexpr tt::CBIndex cb_dst = tt::CBIndex::c_2;
+    constexpr tt::CBIndex cb_pt = tt::CBIndex::c_3;
 
     const uint32_t l1_ctrl = get_write_ptr(cb_ctrl);
     const uint32_t l1_src = get_write_ptr(cb_src);
@@ -81,9 +82,75 @@ void kernel_main() {
     if (count == 0u) {
         return;
     }
-    const uint32_t pos0 = hdr->pos0;
     const uint32_t ring_cap = ring_tiles << 5;
 
+    if constexpr (USE_PATH == 2u) {
+        const uint32_t dl = get_arg_val<uint32_t>(7);
+        const uint32_t is_v = get_arg_val<uint32_t>(8);
+        const uint32_t l1_pt = get_write_ptr(cb_pt);
+        noc_async_read_page(dl, s_dst, l1_pt);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        const uint32_t* ring_addrs = reinterpret_cast<const uint32_t*>(l1_pt) + (is_v ? 16u : 0u);
+        uint64_t door[8];
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            door[b] = get_noc_addr_from_bank_id<true>(b, 0u);
+        }
+        auto rd_ring = [&](uint32_t seq_s, uint32_t page, uint32_t l1_addr) {
+            noc_async_read_one_packet(door[page & 7u] + ring_addrs[seq_s] + ((page >> 3) << 11), l1_addr, 2048u);
+        };
+        auto wr_ring = [&](uint32_t seq_s, uint32_t page, uint32_t l1_addr) {
+            noc_async_write_one_packet(l1_addr, door[page & 7u] + ring_addrs[seq_s] + ((page >> 3) << 11), 2048u);
+        };
+
+        for (uint32_t ci = 0u; ci < num_cols; ++ci) {
+            const uint32_t td = start_col + ci;
+            if (td >= kv_nt) {
+                break;
+            }
+            noc_async_read_page(td, s_src, l1_src);
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+
+            uint32_t open_seq = 0xFFFFFFFFu;
+            uint32_t open_dblk = 0xFFFFFFFFu;
+            for (uint32_t step = 0u; step < count; ++step) {
+                uint32_t src_tok = static_cast<uint32_t>(hdr->parent[step]) & 31u;
+                uint32_t seq_s = hdr->row_seq[step] & 15u;
+                uint32_t abs_pos = hdr->row_kv_len[step];
+                uint32_t slot = mds_ring_slot(abs_pos, ring_cap);
+                uint32_t d_blk = slot >> 5;
+                uint32_t d_r = slot & 31u;
+                if (seq_s != open_seq || d_blk != open_dblk) {
+                    if (open_dblk != 0xFFFFFFFFu) {
+                        mds_fence(l1_dst + 2044u);
+                        asm volatile("fence rw, rw" ::: "memory");
+                        wr_ring(open_seq, open_dblk * kv_nt + td, l1_dst);
+                        noc_async_write_barrier();
+                    }
+                    open_seq = seq_s;
+                    open_dblk = d_blk;
+                    if (d_r == 0u && abs_pos < 32u) {
+                        mds_zero_tile(l1_dst);
+                    } else {
+                        rd_ring(seq_s, d_blk * kv_nt + td, l1_dst);
+                        noc_async_read_barrier();
+                        invalidate_l1_cache();
+                    }
+                }
+                mds_copy_row(reinterpret_cast<const uint16_t*>(l1_src), src_tok, reinterpret_cast<uint16_t*>(l1_dst), d_r);
+            }
+            if (open_dblk != 0xFFFFFFFFu) {
+                mds_fence(l1_dst + 2044u);
+                asm volatile("fence rw, rw" ::: "memory");
+                wr_ring(open_seq, open_dblk * kv_nt + td, l1_dst);
+                noc_async_write_barrier();
+            }
+        }
+        return;
+    }
+
+    const uint32_t pos0 = hdr->pos0;
     for (uint32_t ci = 0u; ci < num_cols; ++ci) {
         const uint32_t td = start_col + ci;
         if (td >= kv_nt) {

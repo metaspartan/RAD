@@ -9,6 +9,80 @@ use std::path::Path;
 use std::sync::Mutex;
 use tokenizers::Tokenizer;
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn rad_mtl_audio_bias_add(s: HipStream, x: *mut f32, bias: *const f32, t: i32, c: i32, act_mode: i32) -> i32;
+    fn rad_mtl_audio_haru_conv1d_ct(s: HipStream, x: *const f32, w: *const f32, b: *const f32, out: *mut f32, c_in: i32, t_in: i32, c_out: i32, k: i32, stride: i32) -> i32;
+    fn rad_mtl_audio_haru_conv_tr1d_ct(s: HipStream, x: *const f32, w: *const f32, b: *const f32, out: *mut f32, c_in: i32, t_in: i32, c_out: i32, k: i32, stride: i32) -> i32;
+    fn rad_mtl_audio_haru_convnext_dw_ct(s: HipStream, x: *const f32, inv_rms: *mut f32, norm_w: *const f32, conv_w: *const f32, conv_b: *const f32, gamma: *const f32, out: *mut f32, c: i32, len: i32, k: i32) -> i32;
+    fn rad_mtl_audio_haru_ct_rmsnorm_to_tc(s: HipStream, x_ct: *const f32, norm_w: *const f32, out_tc: *mut f32, c: i32, len: i32) -> i32;
+    fn rad_mtl_audio_haru_tc_scale_add_to_ct(s: HipStream, x_ct: *mut f32, h_tc: *const f32, gamma: *const f32, c: i32, len: i32) -> i32;
+    fn rad_mtl_audio_haru_ct_to_tc(s: HipStream, x_ct: *const f32, out_tc: *mut f32, c: i32, len: i32) -> i32;
+    fn rad_mtl_audio_haru_up_col_to_ct(s: HipStream, cols: *const f32, b: *const f32, out_ct: *mut f32, t_in: i32, c_out: i32, k: i32, stride: i32) -> i32;
+}
+
+fn haru_ensure_buf(slot: &mut Option<DevBuf>, bytes: usize) -> Result<&mut DevBuf> {
+    let need = bytes.max(4);
+    let realloc = slot.as_ref().map(|b| b.len < need).unwrap_or(true);
+    if realloc {
+        *slot = Some(dev_alloc(need)?);
+    }
+    Ok(slot.as_mut().unwrap())
+}
+
+#[cfg(target_os = "macos")]
+struct HaruCodecGpuScratch {
+    cur: Option<DevBuf>,
+    tmp: Option<DevBuf>,
+    inv_rms: Option<DevBuf>,
+    tc_in: Option<DevBuf>,
+    tc_mid: Option<DevBuf>,
+    tc_out: Option<DevBuf>,
+    d_xq: Option<DevBuf>,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for HaruCodecGpuScratch {}
+
+#[cfg(target_os = "macos")]
+impl HaruCodecGpuScratch {
+    fn new() -> Self {
+        Self { cur: None, tmp: None, inv_rms: None, tc_in: None, tc_mid: None, tc_out: None, d_xq: None }
+    }
+}
+
+struct MeanFlowScratch {
+    d_xq: DevBuf,
+    d_z: DevBuf,
+    d_c_in: Option<DevBuf>,
+    d_cond_proj: DevBuf,
+    d_x: DevBuf,
+    d_c: DevBuf,
+    d_sin: DevBuf,
+    d_tmid: DevBuf,
+    d_tout: DevBuf,
+    d_ada_out: DevBuf,
+    d_xn: DevBuf,
+    d_xm: DevBuf,
+    d_gate: DevBuf,
+    d_up: DevBuf,
+    d_act: DevBuf,
+    d_down: DevBuf,
+    d_fa: DevBuf,
+    d_vel: DevBuf,
+}
+
+unsafe impl Send for MeanFlowScratch {}
+
+struct AudioProjScratch {
+    d_in: DevBuf,
+    d_m: DevBuf,
+    d_m2: DevBuf,
+    d_o: DevBuf,
+}
+
+unsafe impl Send for AudioProjScratch {}
+
 pub const HARU_SAMPLE_RATE: u32 = 24000;
 pub const HARU_FRAME_SAMPLES: usize = 3200;
 pub const HARU_PAD_TOKEN_ID: i32 = 248076;
@@ -212,6 +286,26 @@ struct ConvNeXtBlock1d {
     channels: usize,
     hidden: usize,
     kernel: usize,
+    #[cfg(target_os = "macos")]
+    d_conv_w: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_conv_b: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_norm_w: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_ffn_norm_w: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_fc1_w: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_fc1_b: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_fc2_w: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_fc2_b: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_gamma: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_ffn_gamma: Option<DevBuf>,
 }
 
 impl ConvNeXtBlock1d {
@@ -260,6 +354,19 @@ impl ConvNeXtBlock1d {
         };
         let gamma = src.load_f32(&format!("{prefix}.gamma")).unwrap_or_else(|_| vec![1.0; channels]);
         let ffn_gamma = src.load_f32(&format!("{prefix}.ffn_gamma")).unwrap_or_else(|_| vec![1.0; channels]);
+        #[cfg(target_os = "macos")]
+        let (d_conv_w, d_conv_b, d_norm_w, d_ffn_norm_w, d_fc1_w, d_fc1_b, d_fc2_w, d_fc2_b, d_gamma, d_ffn_gamma) = (
+            upload_f32(&conv_w).ok(),
+            upload_f32(&conv_b).ok(),
+            upload_f32(&norm_w).ok(),
+            upload_f32(&ffn_norm_w).ok(),
+            if fc1_gpu.is_none() && !fc1_w.is_empty() { upload_f32(&fc1_w).ok() } else { None },
+            if fc1_gpu.is_none() && !fc1_b.is_empty() { upload_f32(&fc1_b).ok() } else { None },
+            if fc2_gpu.is_none() && !fc2_w.is_empty() { upload_f32(&fc2_w).ok() } else { None },
+            if fc2_gpu.is_none() && !fc2_b.is_empty() { upload_f32(&fc2_b).ok() } else { None },
+            upload_f32(&gamma).ok(),
+            upload_f32(&ffn_gamma).ok(),
+        );
         Some(Self {
             conv_w,
             conv_b,
@@ -276,7 +383,79 @@ impl ConvNeXtBlock1d {
             channels,
             hidden,
             kernel,
+            #[cfg(target_os = "macos")]
+            d_conv_w,
+            #[cfg(target_os = "macos")]
+            d_conv_b,
+            #[cfg(target_os = "macos")]
+            d_norm_w,
+            #[cfg(target_os = "macos")]
+            d_ffn_norm_w,
+            #[cfg(target_os = "macos")]
+            d_fc1_w,
+            #[cfg(target_os = "macos")]
+            d_fc1_b,
+            #[cfg(target_os = "macos")]
+            d_fc2_w,
+            #[cfg(target_os = "macos")]
+            d_fc2_b,
+            #[cfg(target_os = "macos")]
+            d_gamma,
+            #[cfg(target_os = "macos")]
+            d_ffn_gamma,
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn forward_gpu(&self, s: HipStream, sc: &mut HaruCodecGpuScratch, len: usize) -> Result<bool> {
+        let c = self.channels;
+        if len == 0 {
+            return Ok(true);
+        }
+        let (Some(ref cw), Some(ref cb), Some(ref nw), Some(ref fnw), Some(ref gm), Some(ref fgm)) =
+            (&self.d_conv_w, &self.d_conv_b, &self.d_norm_w, &self.d_ffn_norm_w, &self.d_gamma, &self.d_ffn_gamma)
+        else {
+            return Ok(false);
+        };
+        let bytes = c * len * 4;
+        let inv_ptr = haru_ensure_buf(&mut sc.inv_rms, len * 4)?.ptr as *mut f32;
+        let tmp_ptr = haru_ensure_buf(&mut sc.tmp, bytes)?.ptr as *mut f32;
+        let cur_ptr = sc.cur.as_ref().unwrap().ptr as *const f32;
+        unsafe {
+            rad_mtl_audio_haru_convnext_dw_ct(
+                s, cur_ptr, inv_ptr, nw.ptr as *const f32, cw.ptr as *const f32, cb.ptr as *const f32, gm.ptr as *const f32, tmp_ptr, c as i32, len as i32, self.kernel as i32,
+            );
+        }
+        std::mem::swap(&mut sc.cur, &mut sc.tmp);
+        let cur_mut = sc.cur.as_ref().unwrap().ptr as *mut f32;
+        let tc_in_ptr = haru_ensure_buf(&mut sc.tc_in, bytes)?.ptr as *mut f32;
+        let tc_mid_ptr = haru_ensure_buf(&mut sc.tc_mid, len * self.hidden * 4)?.ptr as *mut f32;
+        let tc_out_ptr = haru_ensure_buf(&mut sc.tc_out, bytes)?.ptr as *mut f32;
+        unsafe {
+            rad_mtl_audio_haru_ct_rmsnorm_to_tc(s, cur_mut as *const f32, fnw.ptr as *const f32, tc_in_ptr, c as i32, len as i32);
+        }
+        if let (Some(ref g1), Some(ref g2)) = (&self.fc1_gpu, &self.fc2_gpu) {
+            let max_k = c.max(self.hidden);
+            let xq_ptr = haru_ensure_buf(&mut sc.d_xq, len * ((max_k + 31) / 32) * 40)?.ptr;
+            g1.matmul(s, tc_in_ptr as *const f32, xq_ptr, tc_mid_ptr, len)?;
+            unsafe { ops::rad_gelu_f32(s, tc_mid_ptr, len * self.hidden); }
+            g2.matmul(s, tc_mid_ptr as *const f32, xq_ptr, tc_out_ptr, len)?;
+            unsafe {
+                rad_mtl_audio_haru_tc_scale_add_to_ct(s, cur_mut, tc_out_ptr as *const f32, fgm.ptr as *const f32, c as i32, len as i32);
+            }
+            return Ok(true);
+        }
+        if let (Some(ref w1), Some(ref b1), Some(ref w2), Some(ref b2)) = (&self.d_fc1_w, &self.d_fc1_b, &self.d_fc2_w, &self.d_fc2_b) {
+            unsafe {
+                ops::rad_gemm_f32(s, w1.ptr as *const f32, tc_in_ptr as *const f32, tc_mid_ptr, self.hidden as i32, c as i32, len as i32);
+                rad_mtl_audio_bias_add(s, tc_mid_ptr, b1.ptr as *const f32, len as i32, self.hidden as i32, 1);
+                ops::rad_gemm_f32(s, w2.ptr as *const f32, tc_mid_ptr as *const f32, tc_out_ptr, c as i32, self.hidden as i32, len as i32);
+                rad_mtl_audio_bias_add(s, tc_out_ptr, b2.ptr as *const f32, len as i32, c as i32, 0);
+                rad_mtl_audio_haru_tc_scale_add_to_ct(s, cur_mut, tc_out_ptr as *const f32, fgm.ptr as *const f32, c as i32, len as i32);
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn forward(&self, s: HipStream, x: &mut [f32], len: usize, d_xq: &mut DevBuf) -> Result<()> {
@@ -439,6 +618,10 @@ struct UpsampleConv1d {
     c_out: usize,
     kernel: usize,
     stride: usize,
+    #[cfg(target_os = "macos")]
+    d_w: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_b: Option<DevBuf>,
 }
 
 impl UpsampleConv1d {
@@ -473,7 +656,55 @@ impl UpsampleConv1d {
             None
         };
         let keep_w = if gpu_w.is_some() { Vec::new() } else { w };
-        Some(Self { gpu_w, w: keep_w, b, c_in, c_out, kernel, stride })
+        #[cfg(target_os = "macos")]
+        let d_w = if gpu_w.is_none() && !keep_w.is_empty() { upload_f32(&keep_w).ok() } else { None };
+        #[cfg(target_os = "macos")]
+        let d_b = upload_f32(&b).ok();
+        Some(Self {
+            gpu_w,
+            w: keep_w,
+            b,
+            c_in,
+            c_out,
+            kernel,
+            stride,
+            #[cfg(target_os = "macos")]
+            d_w,
+            #[cfg(target_os = "macos")]
+            d_b,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn forward_gpu(&self, s: HipStream, sc: &mut HaruCodecGpuScratch, t_in: usize) -> Result<bool> {
+        let Some(ref db) = self.d_b else { return Ok(false); };
+        let t_out = t_in * self.stride;
+        let out_ptr = haru_ensure_buf(&mut sc.tmp, self.c_out * t_out * 4)?.ptr as *mut f32;
+        if let Some(ref gw) = self.gpu_w {
+            let tc_in_ptr = haru_ensure_buf(&mut sc.tc_in, t_in * self.c_in * 4)?.ptr as *mut f32;
+            let n_col = self.c_out * self.kernel;
+            let cols_ptr = haru_ensure_buf(&mut sc.tc_mid, t_in * n_col * 4)?.ptr as *mut f32;
+            let xq_ptr = haru_ensure_buf(&mut sc.d_xq, t_in * ((self.c_in + 31) / 32) * 40)?.ptr;
+            let cur_ptr = sc.cur.as_ref().unwrap().ptr as *const f32;
+            unsafe {
+                rad_mtl_audio_haru_ct_to_tc(s, cur_ptr, tc_in_ptr, self.c_in as i32, t_in as i32);
+            }
+            gw.matmul(s, tc_in_ptr as *const f32, xq_ptr, cols_ptr, t_in)?;
+            unsafe {
+                rad_mtl_audio_haru_up_col_to_ct(s, cols_ptr as *const f32, db.ptr as *const f32, out_ptr, t_in as i32, self.c_out as i32, self.kernel as i32, self.stride as i32);
+            }
+            std::mem::swap(&mut sc.cur, &mut sc.tmp);
+            return Ok(true);
+        }
+        if let Some(ref dw) = self.d_w {
+            let cur_ptr = sc.cur.as_ref().unwrap().ptr as *const f32;
+            unsafe {
+                rad_mtl_audio_haru_conv_tr1d_ct(s, cur_ptr, dw.ptr as *const f32, db.ptr as *const f32, out_ptr, self.c_in as i32, t_in as i32, self.c_out as i32, self.kernel as i32, self.stride as i32);
+            }
+            std::mem::swap(&mut sc.cur, &mut sc.tmp);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn forward(&self, s: HipStream, x: &[f32], t_in: usize, d_xq: &mut DevBuf) -> Result<Vec<f32>> {
@@ -529,6 +760,10 @@ struct DownsampleConv1d {
     c_out: usize,
     kernel: usize,
     stride: usize,
+    #[cfg(target_os = "macos")]
+    d_w: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_b: Option<DevBuf>,
 }
 
 impl DownsampleConv1d {
@@ -546,7 +781,20 @@ impl DownsampleConv1d {
         let kernel = sh[2];
         let w = src.load_f32(&wn).ok()?;
         let b = src.load_f32(&format!("{prefix}.bias")).unwrap_or_else(|_| vec![0.0; c_out]);
-        Some(Self { w, b, c_in, c_out, kernel, stride })
+        #[cfg(target_os = "macos")]
+        let (d_w, d_b) = (upload_f32(&w).ok(), upload_f32(&b).ok());
+        Some(Self {
+            w,
+            b,
+            c_in,
+            c_out,
+            kernel,
+            stride,
+            #[cfg(target_os = "macos")]
+            d_w,
+            #[cfg(target_os = "macos")]
+            d_b,
+        })
     }
 }
 
@@ -575,6 +823,24 @@ struct HaruCodec {
     dec_head_b: Vec<f32>,
     dec_head_c_in: usize,
     dec_head_k: usize,
+    #[cfg(target_os = "macos")]
+    d_enc_stem_w: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_enc_stem_b: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_enc_head_w: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_enc_head_b: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_dec_stem_w: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_dec_stem_b: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_dec_head_w: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    d_dec_head_b: Option<DevBuf>,
+    #[cfg(target_os = "macos")]
+    gpu_sc: Mutex<HaruCodecGpuScratch>,
 }
 
 impl HaruCodec {
@@ -650,6 +916,18 @@ impl HaruCodec {
             .filter(|v| v.is_finite())
             .unwrap_or(0.0);
 
+        #[cfg(target_os = "macos")]
+        let (d_enc_stem_w, d_enc_stem_b, d_enc_head_w, d_enc_head_b, d_dec_stem_w, d_dec_stem_b, d_dec_head_w, d_dec_head_b) = (
+            if !enc_stem_w.is_empty() { upload_f32(&enc_stem_w).ok() } else { None },
+            if !enc_stem_b.is_empty() { upload_f32(&enc_stem_b).ok() } else { None },
+            if !enc_head_w.is_empty() { upload_f32(&enc_head_w).ok() } else { None },
+            if !enc_head_b.is_empty() { upload_f32(&enc_head_b).ok() } else { None },
+            if !dec_stem_w.is_empty() { upload_f32(&dec_stem_w).ok() } else { None },
+            if !dec_stem_b.is_empty() { upload_f32(&dec_stem_b).ok() } else { None },
+            if !dec_head_w.is_empty() { upload_f32(&dec_head_w).ok() } else { None },
+            if !dec_head_b.is_empty() { upload_f32(&dec_head_b).ok() } else { None },
+        );
+
         let mut codec = Self {
             latent_dim,
             latent_scale,
@@ -675,6 +953,24 @@ impl HaruCodec {
             dec_head_b,
             dec_head_c_in,
             dec_head_k,
+            #[cfg(target_os = "macos")]
+            d_enc_stem_w,
+            #[cfg(target_os = "macos")]
+            d_enc_stem_b,
+            #[cfg(target_os = "macos")]
+            d_enc_head_w,
+            #[cfg(target_os = "macos")]
+            d_enc_head_b,
+            #[cfg(target_os = "macos")]
+            d_dec_stem_w,
+            #[cfg(target_os = "macos")]
+            d_dec_stem_b,
+            #[cfg(target_os = "macos")]
+            d_dec_head_w,
+            #[cfg(target_os = "macos")]
+            d_dec_head_b,
+            #[cfg(target_os = "macos")]
+            gpu_sc: Mutex::new(HaruCodecGpuScratch::new()),
         };
         let sil_pcm = vec![0.0f32; 4 * HARU_FRAME_SAMPLES];
         if let Ok(frames) = codec.encode_pcm_raw(stream, &sil_pcm) {
@@ -689,6 +985,127 @@ impl HaruCodec {
         raw.iter().map(|&v| (v + self.latent_bias) * self.latent_scale).collect()
     }
 
+    #[cfg(target_os = "macos")]
+    fn encode_pcm_raw_gpu(&self, s: HipStream, x: &[f32], pad_len: usize) -> Result<Option<Vec<Vec<f32>>>> {
+        let (Some(ref sw), Some(ref sb), Some(ref hw), Some(ref hb)) =
+            (&self.d_enc_stem_w, &self.d_enc_stem_b, &self.d_enc_head_w, &self.d_enc_head_b)
+        else {
+            return Ok(None);
+        };
+        let mut sc_guard = self.gpu_sc.lock().map_err(|_| anyhow!("haru codec scratch poisoned"))?;
+        let sc = &mut *sc_guard;
+        {
+            let b = haru_ensure_buf(&mut sc.tmp, pad_len * 4)?;
+            let raw = unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, pad_len * 4) };
+            dev_copy_from(b, raw, Some(s))?;
+        }
+        let mut cur_t = pad_len;
+        let mut cur_c = self.enc_stem_c_out;
+        let out_ptr = haru_ensure_buf(&mut sc.cur, cur_c * cur_t * 4)?.ptr as *mut f32;
+        let in_ptr = sc.tmp.as_ref().unwrap().ptr as *const f32;
+        unsafe {
+            rad_mtl_audio_haru_conv1d_ct(s, in_ptr, sw.ptr as *const f32, sb.ptr as *const f32, out_ptr, 1, pad_len as i32, cur_c as i32, self.enc_stem_k as i32, 1);
+        }
+        for (si, stage) in self.enc_stages.iter().enumerate() {
+            for blk in stage {
+                if blk.channels == cur_c {
+                    if !blk.forward_gpu(s, sc, cur_t)? {
+                        return Ok(None);
+                    }
+                }
+            }
+            if let Some(dn) = self.enc_downs.get(si) {
+                if dn.c_in == cur_c {
+                    let (Some(ref dw), Some(ref db)) = (&dn.d_w, &dn.d_b) else { return Ok(None); };
+                    let nt = (cur_t + dn.stride - 1) / dn.stride;
+                    let dst_ptr = haru_ensure_buf(&mut sc.tmp, dn.c_out * nt * 4)?.ptr as *mut f32;
+                    let src_ptr = sc.cur.as_ref().unwrap().ptr as *const f32;
+                    unsafe {
+                        rad_mtl_audio_haru_conv1d_ct(s, src_ptr, dw.ptr as *const f32, db.ptr as *const f32, dst_ptr, dn.c_in as i32, cur_t as i32, dn.c_out as i32, dn.kernel as i32, dn.stride as i32);
+                    }
+                    std::mem::swap(&mut sc.cur, &mut sc.tmp);
+                    cur_c = dn.c_out;
+                    cur_t = nt;
+                }
+            }
+        }
+        if cur_c != self.enc_head_c_in {
+            return Ok(None);
+        }
+        let dst_ptr = haru_ensure_buf(&mut sc.tmp, self.latent_dim * cur_t * 4)?.ptr as *mut f32;
+        let src_ptr = sc.cur.as_ref().unwrap().ptr as *const f32;
+        unsafe {
+            rad_mtl_audio_haru_conv1d_ct(s, src_ptr, hw.ptr as *const f32, hb.ptr as *const f32, dst_ptr, cur_c as i32, cur_t as i32, self.latent_dim as i32, self.enc_head_k as i32, 1);
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut out_ct = vec![0.0f32; self.latent_dim * cur_t];
+        let raw = unsafe { std::slice::from_raw_parts_mut(out_ct.as_mut_ptr() as *mut u8, out_ct.len() * 4) };
+        dev_copy_to_host(sc.tmp.as_ref().unwrap(), raw)?;
+        let mut frames = Vec::with_capacity(cur_t);
+        for t in 0..cur_t {
+            let mut f = vec![0.0f32; self.latent_dim];
+            for c in 0..self.latent_dim {
+                f[c] = out_ct[c * cur_t + t];
+            }
+            frames.push(f);
+        }
+        Ok(Some(frames))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn decode_frames_gpu(&self, s: HipStream, lat: &[f32], n_frames: usize) -> Result<Option<Vec<f32>>> {
+        let (Some(ref sw), Some(ref sb), Some(ref hw), Some(ref hb)) =
+            (&self.d_dec_stem_w, &self.d_dec_stem_b, &self.d_dec_head_w, &self.d_dec_head_b)
+        else {
+            return Ok(None);
+        };
+        let mut sc_guard = self.gpu_sc.lock().map_err(|_| anyhow!("haru codec scratch poisoned"))?;
+        let sc = &mut *sc_guard;
+        {
+            let b = haru_ensure_buf(&mut sc.tmp, lat.len() * 4)?;
+            let raw = unsafe { std::slice::from_raw_parts(lat.as_ptr() as *const u8, lat.len() * 4) };
+            dev_copy_from(b, raw, Some(s))?;
+        }
+        let mut cur_t = n_frames;
+        let mut cur_c = self.dec_stem_c_out;
+        let out_ptr = haru_ensure_buf(&mut sc.cur, cur_c * cur_t * 4)?.ptr as *mut f32;
+        let in_ptr = sc.tmp.as_ref().unwrap().ptr as *const f32;
+        unsafe {
+            rad_mtl_audio_haru_conv1d_ct(s, in_ptr, sw.ptr as *const f32, sb.ptr as *const f32, out_ptr, self.latent_dim as i32, n_frames as i32, cur_c as i32, self.dec_stem_k as i32, 1);
+        }
+        for (si, stage) in self.dec_stages.iter().enumerate() {
+            for blk in stage {
+                if blk.channels == cur_c {
+                    if !blk.forward_gpu(s, sc, cur_t)? {
+                        return Ok(None);
+                    }
+                }
+            }
+            if let Some(up) = self.dec_ups.get(si) {
+                if up.c_in == cur_c {
+                    if !up.forward_gpu(s, sc, cur_t)? {
+                        return Ok(None);
+                    }
+                    cur_c = up.c_out;
+                    cur_t *= up.stride;
+                }
+            }
+        }
+        if cur_c != self.dec_head_c_in {
+            return Ok(None);
+        }
+        let dst_ptr = haru_ensure_buf(&mut sc.tmp, cur_t * 4)?.ptr as *mut f32;
+        let src_ptr = sc.cur.as_ref().unwrap().ptr as *const f32;
+        unsafe {
+            rad_mtl_audio_haru_conv1d_ct(s, src_ptr, hw.ptr as *const f32, hb.ptr as *const f32, dst_ptr, cur_c as i32, cur_t as i32, 1, self.dec_head_k as i32, 1);
+            rad_hip::hipStreamSynchronize(s);
+        }
+        let mut pcm = vec![0.0f32; cur_t];
+        let raw = unsafe { std::slice::from_raw_parts_mut(pcm.as_mut_ptr() as *mut u8, cur_t * 4) };
+        dev_copy_to_host(sc.tmp.as_ref().unwrap(), raw)?;
+        Ok(Some(pcm))
+    }
+
     fn encode_pcm_raw(&self, s: HipStream, pcm_24k: &[f32]) -> Result<Vec<Vec<f32>>> {
         if pcm_24k.is_empty() || self.enc_stem_w.is_empty() || self.enc_downs.is_empty() || self.enc_head_w.is_empty() {
             let n = ((pcm_24k.len() + HARU_FRAME_SAMPLES - 1) / HARU_FRAME_SAMPLES).max(1);
@@ -698,6 +1115,14 @@ impl HaruCodec {
         let pad_len = n_frames * HARU_FRAME_SAMPLES;
         let mut x = vec![0.0f32; pad_len];
         x[..pcm_24k.len()].copy_from_slice(pcm_24k);
+        #[cfg(target_os = "macos")]
+        {
+            if std::env::var("RAD_AUDIO_GPU_CODEC").map(|v| v != "0").unwrap_or(true) {
+                if let Some(frames) = self.encode_pcm_raw_gpu(s, &x, pad_len)? {
+                    return Ok(frames);
+                }
+            }
+        }
         let (mut cur, mut cur_t) = conv1d_causal(&x, 1, pad_len, &self.enc_stem_w, &self.enc_stem_b, self.enc_stem_c_out, self.enc_stem_k, 1);
         let mut cur_c = self.enc_stem_c_out;
         let mut d_xq = dev_alloc(64 * 1024)?;
@@ -762,38 +1187,50 @@ impl HaruCodec {
         if self.dec_stem_w.is_empty() || self.dec_ups.is_empty() {
             return Ok(vec![0.0f32; n_frames * HARU_FRAME_SAMPLES]);
         }
-        let (mut cur, mut cur_t) = conv1d_causal(
-            &lat,
-            self.latent_dim,
-            n_frames,
-            &self.dec_stem_w,
-            &self.dec_stem_b,
-            self.dec_stem_c_out,
-            self.dec_stem_k,
-            1,
-        );
-        let mut cur_c = self.dec_stem_c_out;
-        let mut d_xq = dev_alloc(64 * 1024)?;
-
-        for (si, stage) in self.dec_stages.iter().enumerate() {
-            for blk in stage {
-                if blk.channels == cur_c && cur.len() == cur_c * cur_t {
-                    blk.forward(s, &mut cur, cur_t, &mut d_xq)?;
-                }
-            }
-            if let Some(up) = self.dec_ups.get(si) {
-                if up.c_in == cur_c {
-                    cur = up.forward(s, &cur, cur_t, &mut d_xq)?;
-                    cur_c = up.c_out;
-                    cur_t *= up.stride;
-                }
-            }
-        }
-
-        let mut pcm = if !self.dec_head_w.is_empty() && cur_c == self.dec_head_c_in {
-            conv1d_causal(&cur, cur_c, cur_t, &self.dec_head_w, &self.dec_head_b, 1, self.dec_head_k, 1).0
+        #[cfg(target_os = "macos")]
+        let gpu_pcm = if std::env::var("RAD_AUDIO_GPU_CODEC").map(|v| v != "0").unwrap_or(true) {
+            self.decode_frames_gpu(s, &lat, n_frames)?
         } else {
-            vec![0.0f32; cur_t]
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let gpu_pcm: Option<Vec<f32>> = None;
+        let mut pcm = if let Some(p) = gpu_pcm {
+            p
+        } else {
+            let (mut cur, mut cur_t) = conv1d_causal(
+                &lat,
+                self.latent_dim,
+                n_frames,
+                &self.dec_stem_w,
+                &self.dec_stem_b,
+                self.dec_stem_c_out,
+                self.dec_stem_k,
+                1,
+            );
+            let mut cur_c = self.dec_stem_c_out;
+            let mut d_xq = dev_alloc(64 * 1024)?;
+
+            for (si, stage) in self.dec_stages.iter().enumerate() {
+                for blk in stage {
+                    if blk.channels == cur_c && cur.len() == cur_c * cur_t {
+                        blk.forward(s, &mut cur, cur_t, &mut d_xq)?;
+                    }
+                }
+                if let Some(up) = self.dec_ups.get(si) {
+                    if up.c_in == cur_c {
+                        cur = up.forward(s, &cur, cur_t, &mut d_xq)?;
+                        cur_c = up.c_out;
+                        cur_t *= up.stride;
+                    }
+                }
+            }
+
+            if !self.dec_head_w.is_empty() && cur_c == self.dec_head_c_in {
+                conv1d_causal(&cur, cur_c, cur_t, &self.dec_head_w, &self.dec_head_b, 1, self.dec_head_k, 1).0
+            } else {
+                vec![0.0f32; cur_t]
+            }
         };
         let mut peak = 0.0f32;
         for v in &mut pcm {
@@ -879,6 +1316,7 @@ struct MeanFlowHead {
     interval_embed: f32,
     num_steps: usize,
     norm_eps: f32,
+    scratch: Mutex<Option<MeanFlowScratch>>,
 }
 
 impl MeanFlowHead {
@@ -935,6 +1373,7 @@ impl MeanFlowHead {
             interval_embed,
             num_steps: num_steps.max(1),
             norm_eps,
+            scratch: Mutex::new(None),
         }
     }
 
@@ -947,34 +1386,45 @@ impl MeanFlowHead {
         let max_ff = self.layers.iter().map(|l| l.w_gate.n_out).max().unwrap_or(dim * 4);
         let max_sin = self.t_embed.fc1.as_ref().map(|f| f.n_in).unwrap_or(dim).max(dim);
         let max_tmid = self.t_embed.fc1.as_ref().map(|f| f.n_out).unwrap_or(dim).max(dim);
-        let d_xq = dev_alloc(((max_ff.max(dim) + 31) / 32) * 40)?;
-        let d_z = upload_f32(&z)?;
-        let d_cond_proj = if let Some(ref cp) = self.cond_proj {
-            let d_c_in = upload_f32(cond)?;
-            let d_co = dev_alloc(dim * 4)?;
-            cp.matmul(s, d_c_in.ptr as *const f32, d_xq.ptr, d_co.ptr as *mut f32, 1)?;
-            d_co
+        let mut guard = self.scratch.lock().map_err(|_| anyhow!("meanflow scratch poisoned"))?;
+        if guard.is_none() {
+            *guard = Some(MeanFlowScratch {
+                d_xq: dev_alloc(((max_ff.max(dim) + 31) / 32) * 40)?,
+                d_z: dev_alloc(self.latent_dim * 4)?,
+                d_c_in: None,
+                d_cond_proj: dev_alloc(dim * 4)?,
+                d_x: dev_alloc(dim * 4)?,
+                d_c: dev_alloc(dim * 4)?,
+                d_sin: dev_alloc(max_sin * 4)?,
+                d_tmid: dev_alloc(max_tmid * 4)?,
+                d_tout: dev_alloc(dim * 4)?,
+                d_ada_out: dev_alloc(dim * 3 * 4)?,
+                d_xn: dev_alloc(dim * 4)?,
+                d_xm: dev_alloc(dim * 4)?,
+                d_gate: dev_alloc(max_ff * 4)?,
+                d_up: dev_alloc(max_ff * 4)?,
+                d_act: dev_alloc(max_ff * 4)?,
+                d_down: dev_alloc(dim * 4)?,
+                d_fa: dev_alloc(dim * 2 * 4)?,
+                d_vel: dev_alloc(self.latent_dim * 4)?,
+            });
+        }
+        let sc = guard.as_mut().unwrap();
+        let raw_z_in = unsafe { std::slice::from_raw_parts(z.as_ptr() as *const u8, self.latent_dim * 4) };
+        dev_copy_from(&mut sc.d_z, raw_z_in, Some(s))?;
+        if let Some(ref cp) = self.cond_proj {
+            let d_cin = haru_ensure_buf(&mut sc.d_c_in, cond.len() * 4)?;
+            let raw_c = unsafe { std::slice::from_raw_parts(cond.as_ptr() as *const u8, cond.len() * 4) };
+            dev_copy_from(d_cin, raw_c, Some(s))?;
+            cp.matmul(s, d_cin.ptr as *const f32, sc.d_xq.ptr, sc.d_cond_proj.ptr as *mut f32, 1)?;
         } else {
             let mut cv = vec![0.0f32; dim];
             for i in 0..dim.min(cond.len()) {
                 cv[i] = cond[i];
             }
-            upload_f32(&cv)?
-        };
-        let d_x = dev_alloc(dim * 4)?;
-        let d_c = dev_alloc(dim * 4)?;
-        let mut d_sin = dev_alloc(max_sin * 4)?;
-        let d_tmid = dev_alloc(max_tmid * 4)?;
-        let d_tout = dev_alloc(dim * 4)?;
-        let d_ada_out = dev_alloc(dim * 3 * 4)?;
-        let d_xn = dev_alloc(dim * 4)?;
-        let d_xm = dev_alloc(dim * 4)?;
-        let d_gate = dev_alloc(max_ff * 4)?;
-        let d_up = dev_alloc(max_ff * 4)?;
-        let d_act = dev_alloc(max_ff * 4)?;
-        let d_down = dev_alloc(dim * 4)?;
-        let d_fa = dev_alloc(dim * 2 * 4)?;
-        let d_vel = dev_alloc(self.latent_dim * 4)?;
+            let raw_c = unsafe { std::slice::from_raw_parts(cv.as_ptr() as *const u8, dim * 4) };
+            dev_copy_from(&mut sc.d_cond_proj, raw_c, Some(s))?;
+        }
 
         let steps = self.num_steps.max(1);
         let h = 1.0 / (steps as f32);
@@ -982,75 +1432,75 @@ impl MeanFlowHead {
         for i in 0..steps {
             let t = (i as f32) * h;
             if let Some(ref lp) = self.latent_proj {
-                lp.matmul(s, d_z.ptr as *const f32, d_xq.ptr, d_x.ptr as *mut f32, 1)?;
+                lp.matmul(s, sc.d_z.ptr as *const f32, sc.d_xq.ptr, sc.d_x.ptr as *mut f32, 1)?;
             } else {
-                unsafe { ops::rad_zero_f32(s, d_x.ptr as *mut f32, dim as i32); }
+                unsafe { ops::rad_zero_f32(s, sc.d_x.ptr as *mut f32, dim as i32); }
             }
             unsafe {
-                ops::rad_copy_f32(s, d_cond_proj.ptr as *const f32, d_c.ptr as *mut f32, dim as i32);
+                ops::rad_copy_f32(s, sc.d_cond_proj.ptr as *const f32, sc.d_c.ptr as *mut f32, dim as i32);
             }
-            self.t_embed.forward_add_dev(s, t, &d_xq, &mut d_sin, &d_tmid, &d_tout, &d_c, dim)?;
-            self.dt_embed.forward_add_dev(s, self.interval_embed, &d_xq, &mut d_sin, &d_tmid, &d_tout, &d_c, dim)?;
-            self.h_embed.forward_add_dev(s, h, &d_xq, &mut d_sin, &d_tmid, &d_tout, &d_c, dim)?;
-            self.omega_embed.forward_add_dev(s, omega, &d_xq, &mut d_sin, &d_tmid, &d_tout, &d_c, dim)?;
+            self.t_embed.forward_add_dev(s, t, &sc.d_xq, &mut sc.d_sin, &sc.d_tmid, &sc.d_tout, &sc.d_c, dim)?;
+            self.dt_embed.forward_add_dev(s, self.interval_embed, &sc.d_xq, &mut sc.d_sin, &sc.d_tmid, &sc.d_tout, &sc.d_c, dim)?;
+            self.h_embed.forward_add_dev(s, h, &sc.d_xq, &mut sc.d_sin, &sc.d_tmid, &sc.d_tout, &sc.d_c, dim)?;
+            self.omega_embed.forward_add_dev(s, omega, &sc.d_xq, &mut sc.d_sin, &sc.d_tmid, &sc.d_tout, &sc.d_c, dim)?;
             unsafe {
-                ops_ext::rad_flux_silu(s, d_c.ptr as *const f32, d_c.ptr as *mut f32, dim as i32);
+                ops_ext::rad_flux_silu(s, sc.d_c.ptr as *const f32, sc.d_c.ptr as *mut f32, dim as i32);
             }
             for layer in &self.layers {
                 unsafe {
-                    ops_ext::rad_llm_rmsnorm(s, d_x.ptr as *const f32, layer.norm_w.ptr as *const f32, d_xn.ptr as *mut f32, dim as i32, 1, self.norm_eps, 0.0);
+                    ops_ext::rad_llm_rmsnorm(s, sc.d_x.ptr as *const f32, layer.norm_w.ptr as *const f32, sc.d_xn.ptr as *mut f32, dim as i32, 1, self.norm_eps, 0.0);
                 }
                 if let Some(ref ada) = layer.ada {
-                    ada.matmul(s, d_c.ptr as *const f32, d_xq.ptr, d_ada_out.ptr as *mut f32, 1)?;
+                    ada.matmul(s, sc.d_c.ptr as *const f32, sc.d_xq.ptr, sc.d_ada_out.ptr as *mut f32, 1)?;
                     unsafe {
-                        ops_ext::rad_flux_adaln_mod(s, d_xn.ptr as *const f32, d_ada_out.ptr as *const f32, d_xm.ptr as *mut f32, dim as i32, 1, self.norm_eps, 3);
+                        ops_ext::rad_flux_adaln_mod(s, sc.d_xn.ptr as *const f32, sc.d_ada_out.ptr as *const f32, sc.d_xm.ptr as *mut f32, dim as i32, 1, self.norm_eps, 3);
                     }
                 } else {
                     unsafe {
-                        ops::rad_copy_f32(s, d_xn.ptr as *const f32, d_xm.ptr as *mut f32, dim as i32);
+                        ops::rad_copy_f32(s, sc.d_xn.ptr as *const f32, sc.d_xm.ptr as *mut f32, dim as i32);
                     }
                 }
-                layer.w_gate.matmul(s, d_xm.ptr as *const f32, d_xq.ptr, d_gate.ptr as *mut f32, 1)?;
-                layer.w_up.matmul(s, d_xm.ptr as *const f32, d_xq.ptr, d_up.ptr as *mut f32, 1)?;
+                layer.w_gate.matmul(s, sc.d_xm.ptr as *const f32, sc.d_xq.ptr, sc.d_gate.ptr as *mut f32, 1)?;
+                layer.w_up.matmul(s, sc.d_xm.ptr as *const f32, sc.d_xq.ptr, sc.d_up.ptr as *mut f32, 1)?;
                 let n_ff = layer.w_gate.n_out as i32;
                 unsafe {
-                    ops_ext::rad_llm_act_mul_q8(s, d_gate.ptr as *const f32, d_up.ptr as *const f32, d_act.ptr as *mut f32, d_xq.ptr, n_ff, 1, 0, 0);
+                    ops_ext::rad_llm_act_mul_q8(s, sc.d_gate.ptr as *const f32, sc.d_up.ptr as *const f32, sc.d_act.ptr as *mut f32, sc.d_xq.ptr, n_ff, 1, 0, 0);
                 }
-                layer.w_down.matmul(s, d_act.ptr as *const f32, d_xq.ptr, d_down.ptr as *mut f32, 1)?;
+                layer.w_down.matmul(s, sc.d_act.ptr as *const f32, sc.d_xq.ptr, sc.d_down.ptr as *mut f32, 1)?;
                 if layer.ada.is_some() {
                     unsafe {
-                        let gate_ptr = (d_ada_out.ptr as *const f32).add(2 * dim);
-                        ops_ext::rad_flux_gated_res_add(s, d_x.ptr as *mut f32, d_down.ptr as *const f32, std::ptr::null(), gate_ptr, dim as i32, 1);
+                        let gate_ptr = (sc.d_ada_out.ptr as *const f32).add(2 * dim);
+                        ops_ext::rad_flux_gated_res_add(s, sc.d_x.ptr as *mut f32, sc.d_down.ptr as *const f32, std::ptr::null(), gate_ptr, dim as i32, 1);
                     }
                 } else {
                     unsafe {
-                        ops_ext::rad_llm_res_add_batch(s, d_x.ptr as *mut f32, d_down.ptr as *const f32, dim as i32, 1);
+                        ops_ext::rad_llm_res_add_batch(s, sc.d_x.ptr as *mut f32, sc.d_down.ptr as *const f32, dim as i32, 1);
                     }
                 }
             }
             unsafe {
-                ops_ext::rad_llm_rmsnorm(s, d_x.ptr as *const f32, self.ones_norm.ptr as *const f32, d_xn.ptr as *mut f32, dim as i32, 1, self.norm_eps, 0.0);
+                ops_ext::rad_llm_rmsnorm(s, sc.d_x.ptr as *const f32, self.ones_norm.ptr as *const f32, sc.d_xn.ptr as *mut f32, dim as i32, 1, self.norm_eps, 0.0);
             }
             if let Some(ref fa) = self.final_ada {
-                fa.matmul(s, d_c.ptr as *const f32, d_xq.ptr, d_fa.ptr as *mut f32, 1)?;
+                fa.matmul(s, sc.d_c.ptr as *const f32, sc.d_xq.ptr, sc.d_fa.ptr as *mut f32, 1)?;
                 unsafe {
-                    ops_ext::rad_flux_adaln_mod(s, d_xn.ptr as *const f32, d_fa.ptr as *const f32, d_xm.ptr as *mut f32, dim as i32, 1, self.norm_eps, 3);
+                    ops_ext::rad_flux_adaln_mod(s, sc.d_xn.ptr as *const f32, sc.d_fa.ptr as *const f32, sc.d_xm.ptr as *mut f32, dim as i32, 1, self.norm_eps, 3);
                 }
             } else {
                 unsafe {
-                    ops::rad_copy_f32(s, d_xn.ptr as *const f32, d_xm.ptr as *mut f32, dim as i32);
+                    ops::rad_copy_f32(s, sc.d_xn.ptr as *const f32, sc.d_xm.ptr as *mut f32, dim as i32);
                 }
             }
             if let Some(ref fp) = self.final_proj {
-                fp.matmul(s, d_xm.ptr as *const f32, d_xq.ptr, d_vel.ptr as *mut f32, 1)?;
+                fp.matmul(s, sc.d_xm.ptr as *const f32, sc.d_xq.ptr, sc.d_vel.ptr as *mut f32, 1)?;
                 unsafe {
-                    ops_ext::rad_flux_euler_step(s, d_z.ptr as *mut f32, d_vel.ptr as *const f32, h, self.latent_dim as i32);
+                    ops_ext::rad_flux_euler_step(s, sc.d_z.ptr as *mut f32, sc.d_vel.ptr as *const f32, h, self.latent_dim as i32);
                 }
             }
         }
         unsafe { rad_hip::hipStreamSynchronize(s); }
         let raw_z = unsafe { std::slice::from_raw_parts_mut(z.as_mut_ptr() as *mut u8, self.latent_dim * 4) };
-        dev_copy_to_host(&d_z, raw_z)?;
+        dev_copy_to_host(&sc.d_z, raw_z)?;
         Ok(z)
     }
 }
@@ -1059,6 +1509,7 @@ struct AudioProj {
     fc1: GpuLinear,
     fc2: GpuLinear,
     norm_w: DevBuf,
+    scratch: Mutex<Option<AudioProjScratch>>,
 }
 
 impl AudioProj {
@@ -1067,24 +1518,32 @@ impl AudioProj {
         let fc2 = src.load_linear_gpu(&format!("{prefix}.fc2.weight"), Some(&format!("{prefix}.fc2.bias")), LinearFormat::F32).ok()?;
         let nw_v = src.load_f32(&format!("{prefix}.norm.weight")).unwrap_or_else(|_| vec![1.0; dim]);
         let norm_w = upload_f32(&nw_v).ok()?;
-        Some(Self { fc1, fc2, norm_w })
+        Some(Self { fc1, fc2, norm_w, scratch: Mutex::new(None) })
     }
 
     fn forward(&self, s: HipStream, lat_norm: &[f32], d_xq: &DevBuf) -> Result<Vec<f32>> {
         let dim = self.fc2.n_out;
-        let d_in = upload_f32(lat_norm)?;
-        let d_m = dev_alloc(self.fc1.n_out * 4)?;
-        let d_m2 = dev_alloc(self.fc1.n_out * 4)?;
-        let d_o = dev_alloc(dim * 4)?;
-        self.fc1.matmul(s, d_in.ptr as *const f32, d_xq.ptr, d_m.ptr as *mut f32, 1)?;
-        unsafe {
-            ops_ext::rad_llm_rmsnorm(s, d_m.ptr as *const f32, self.norm_w.ptr as *const f32, d_m2.ptr as *mut f32, self.fc1.n_out as i32, 1, 1e-6, 0.0);
+        let mut guard = self.scratch.lock().map_err(|_| anyhow!("audio proj scratch poisoned"))?;
+        if guard.is_none() {
+            *guard = Some(AudioProjScratch {
+                d_in: dev_alloc(self.fc1.n_in.max(lat_norm.len()) * 4)?,
+                d_m: dev_alloc(self.fc1.n_out * 4)?,
+                d_m2: dev_alloc(self.fc1.n_out * 4)?,
+                d_o: dev_alloc(dim * 4)?,
+            });
         }
-        self.fc2.matmul(s, d_m2.ptr as *const f32, d_xq.ptr, d_o.ptr as *mut f32, 1)?;
+        let sc = guard.as_mut().unwrap();
+        let raw_in = unsafe { std::slice::from_raw_parts(lat_norm.as_ptr() as *const u8, lat_norm.len() * 4) };
+        dev_copy_from(&mut sc.d_in, raw_in, Some(s))?;
+        self.fc1.matmul(s, sc.d_in.ptr as *const f32, d_xq.ptr, sc.d_m.ptr as *mut f32, 1)?;
+        unsafe {
+            ops_ext::rad_llm_rmsnorm(s, sc.d_m.ptr as *const f32, self.norm_w.ptr as *const f32, sc.d_m2.ptr as *mut f32, self.fc1.n_out as i32, 1, 1e-6, 0.0);
+        }
+        self.fc2.matmul(s, sc.d_m2.ptr as *const f32, d_xq.ptr, sc.d_o.ptr as *mut f32, 1)?;
         unsafe { rad_hip::hipStreamSynchronize(s); }
         let mut out = vec![0.0f32; dim];
         let raw_o = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, dim * 4) };
-        dev_copy_to_host(&d_o, raw_o)?;
+        dev_copy_to_host(&sc.d_o, raw_o)?;
         Ok(out)
     }
 }

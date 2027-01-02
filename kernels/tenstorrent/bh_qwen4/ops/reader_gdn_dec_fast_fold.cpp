@@ -111,12 +111,14 @@ void kernel_main() {
         return;
     }
 
+    constexpr tt::CBIndex cb_s_in = tt::CBIndex::c_0;
+    const uint32_t s_tb = get_tile_size(cb_s_in);
+
     const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
-    const auto s_ss = TensorAccessor(s_ss_args, ss_addr);
+    const auto s_ss = TensorAccessor(s_ss_args, ss_addr, s_tb);
     const auto s_win_ke = TensorAccessor(s_win_ke_args, win_ke_addr);
     const auto s_win_g = TensorAccessor(s_win_g_args, win_g_addr);
 
-    constexpr tt::CBIndex cb_s_in = tt::CBIndex::c_0;
     constexpr tt::CBIndex cb_k_win = tt::CBIndex::c_1;
     constexpr tt::CBIndex cb_e_win = tt::CBIndex::c_2;
     constexpr tt::CBIndex cb_scal = tt::CBIndex::c_3;
@@ -179,7 +181,7 @@ void kernel_main() {
         }
         if (has_s0 != 0u) {
             for (uint32_t j = 0u; j < 16u; ++j) {
-                noc_async_read_page(s_base + j, s_ss, l_si + (j << 11));
+                noc_async_read_one_packet(s_ss.get_noc_addr(s_base + j), l_si + j * s_tb, s_tb);
             }
         }
         noc_async_read_barrier();

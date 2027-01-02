@@ -26,9 +26,10 @@ FORCE_INLINE uint64_t core_noc_addr(uint32_t xy, uint32_t l1_addr) {
     return get_noc_addr(xy >> 8, xy & 0xFFu, l1_addr);
 }
 
-FORCE_INLINE void zero_tile_bf16(uint32_t l1_addr) {
+FORCE_INLINE void zero_tile_bytes(uint32_t l1_addr, uint32_t bytes) {
     uint32_t* p = reinterpret_cast<uint32_t*>(l1_addr);
-    for (uint32_t i = 0u; i < 512u; ++i) {
+    const uint32_t n_words = bytes >> 2;
+    for (uint32_t i = 0u; i < n_words; ++i) {
         p[i] = 0u;
     }
 }
@@ -88,8 +89,9 @@ void kernel_main() {
         maker_xy[m] = get_arg_val<uint32_t>(11u + m);
     }
 
+    const uint32_t s_tb = get_tile_size(CB_S_IN);
     const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
-    const auto s_ss = TensorAccessor(s_ss_args, ss_addr, 2048u);
+    const auto s_ss = TensorAccessor(s_ss_args, ss_addr, s_tb);
 
     const uint32_t l_ctrl = get_write_ptr(CB_CTRL_RD);
     noc_async_read(s_ctrl.get_noc_addr(0u), l_ctrl, 64u);
@@ -126,7 +128,7 @@ void kernel_main() {
             cb_reserve_back(CB_S_IN, 4u);
             const uint32_t l_si = get_write_ptr(CB_S_IN);
             for (uint32_t ri = 0u; ri < 4u; ++ri) {
-                noc_async_read_page(s_base + (ri << 2) + cj, s_ss, l_si + (ri << 11));
+                noc_async_read_page(s_base + (ri << 2) + cj, s_ss, l_si + ri * s_tb);
             }
             noc_async_read_barrier();
             cb_push_back(CB_S_IN, 4u);
@@ -136,9 +138,9 @@ void kernel_main() {
         cb_reserve_back(CB_S_IN, 4u);
         const uint32_t l_si = get_write_ptr(CB_S_IN);
         for (uint32_t j = 0u; j < 4u; ++j) {
-            zero_tile_bf16(l_si + (j << 11));
+            zero_tile_bytes(l_si + j * s_tb, s_tb);
         }
-        l1_fence_word(l_si + (3u << 11) + 2044u);
+        l1_fence_word(l_si + 4u * s_tb - 4u);
         cb_push_back(CB_S_IN, 4u);
     }
 

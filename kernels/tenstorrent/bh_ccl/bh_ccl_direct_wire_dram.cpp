@@ -5,16 +5,18 @@
 
 namespace bh_wire {
 
-constexpr uint32_t LANES = 2u;
 constexpr uint32_t TOGETHER = 2u;
 constexpr uint32_t MAX_PIECE_BYTES = 2048u;
-constexpr uint32_t PKT_BYTES = TOGETHER * MAX_PIECE_BYTES;
+constexpr uint32_t MAX_NOC_BURST = 8192u;
+constexpr uint32_t DRAM_ISOLATED_VC = 3u;
+constexpr uint32_t DRAM_USUAL_VC = 1u;
 
 enum Mode : uint32_t {
     MODE_ALLREDUCE = 0u,
     MODE_REDUCE_SCATTER = 1u,
     MODE_ALLGATHER = 2u,
-    MODE_RING_ATTN = 3u
+    MODE_RING_ATTN = 3u,
+    MODE_EP2_ALLTOALL = 4u
 };
 
 struct DramPlace {
@@ -28,6 +30,7 @@ struct DramPlace {
 
 class LanePieces {
     const DramPlace place;
+    uint32_t n_lanes;
     uint32_t row;
     uint32_t idx;
 
@@ -39,7 +42,8 @@ class LanePieces {
     }
 
 public:
-    LanePieces(const DramPlace& p, uint32_t lane) : place(p), row(p.start_row), idx(lane) {
+    LanePieces(const DramPlace& p, uint32_t lane, uint32_t lanes)
+        : place(p), n_lanes(lanes), row(p.start_row), idx(lane) {
         fold();
     }
 
@@ -47,7 +51,7 @@ public:
         const uint32_t bank_id = row % NUM_DRAM_BANKS;
         const uint32_t addr = place.buf_addr + (row / NUM_DRAM_BANKS) * place.page_bytes + place.first_off + idx * place.piece_bytes;
         const uint64_t noc_addr = get_noc_addr_from_bank_id<true>(bank_id, addr, noc);
-        idx += LANES;
+        idx += n_lanes;
         fold();
         return noc_addr;
     }
@@ -61,6 +65,26 @@ inline void set_read_vc(uint32_t vc) {
         NOC_CTRL,
         NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(vc)
     );
+}
+
+inline void set_write_vc(uint32_t vc) {
+    while (!noc_cmd_buf_ready(noc_index, write_cmd_buf)) {}
+    NOC_CMD_BUF_WRITE_REG(
+        noc_index,
+        write_cmd_buf,
+        NOC_CTRL,
+        NOC_CMD_CPY | NOC_CMD_WR | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(vc)
+    );
+}
+
+inline void read_piece_safe(uint64_t src_noc, uint32_t dst_l1, uint32_t nbytes) {
+    uint32_t off = 0u;
+    while (off < nbytes) {
+        const uint32_t rem = nbytes - off;
+        const uint32_t burst = (rem < MAX_NOC_BURST) ? rem : MAX_NOC_BURST;
+        noc_async_read_one_packet(src_noc + off, dst_l1 + off, burst);
+        off += burst;
+    }
 }
 
 inline void raise_flag(
@@ -113,7 +137,7 @@ void kernel_main() {
     using namespace bh_wire;
     const uint32_t src_dram_addr = get_arg_val<uint32_t>(0);
     const uint32_t dst_dram_addr = get_arg_val<uint32_t>(1);
-    const uint32_t piece_bytes = get_arg_val<uint32_t>(2);
+    const uint32_t piece_bytes_raw = get_arg_val<uint32_t>(2);
     const uint32_t page_bytes = get_arg_val<uint32_t>(3);
     const uint32_t pieces_per_page = get_arg_val<uint32_t>(4);
     const uint32_t total_pieces = get_arg_val<uint32_t>(5);
@@ -130,8 +154,11 @@ void kernel_main() {
     const uint32_t src_start_row = get_arg_val<uint32_t>(16);
     const uint32_t dst_start_row = get_arg_val<uint32_t>(17);
     const uint32_t mode = get_arg_val<uint32_t>(18);
+    const uint32_t active_lanes_arg = get_arg_val<uint32_t>(19);
     (void)mode;
 
+    const uint32_t n_lanes = (active_lanes_arg >= 8u) ? 8u : ((active_lanes_arg >= 4u) ? 4u : ((active_lanes_arg >= 2u) ? 2u : 4u));
+    const uint32_t piece_bytes = (piece_bytes_raw > MAX_PIECE_BYTES) ? MAX_PIECE_BYTES : piece_bytes_raw;
     const uint64_t remote_flag = (static_cast<uint64_t>(flag_noc_hi) << 32) | static_cast<uint64_t>(flag_noc_lo);
 
     const auto* table = reinterpret_cast<tt_l1_ptr tensix_fabric_connections_l1_info_t*>(FABRIC_CONNECTIONS_BASE);
@@ -164,24 +191,27 @@ void kernel_main() {
         }
         router.close();
         noc_async_write_barrier();
+        noc_async_read_set_trid(0);
+        noc_async_write_set_trid(0);
         return;
     }
 
     const DramPlace src_place{piece_bytes, src_dram_addr, page_bytes, pieces_per_page, 0u, src_start_row};
     const DramPlace dst_place{piece_bytes, dst_dram_addr, page_bytes, pieces_per_page, 0u, dst_start_row};
-    LanePieces src_iter(src_place, lane);
-    LanePieces dst_iter(dst_place, lane);
+    LanePieces src_iter(src_place, lane, n_lanes);
+    LanePieces dst_iter(dst_place, lane, n_lanes);
 
-    set_read_vc(3u);
+    set_read_vc(DRAM_ISOLATED_VC);
+    set_write_vc(DRAM_ISOLATED_VC);
     uint32_t buf_toggle = 0u;
-    for (uint32_t i = lane; i < total_pieces; i += LANES * TOGETHER) {
+    for (uint32_t i = lane; i < total_pieces; i += n_lanes * TOGETHER) {
         const uint32_t l1_slot = scratch_l1_addr + buf_toggle * (2u * piece_bytes);
-        const bool has_b = (i + LANES) < total_pieces;
-        const bool is_last = (i + LANES * TOGETHER) >= total_pieces;
+        const bool has_b = (i + n_lanes) < total_pieces;
+        const bool is_last = (i + n_lanes * TOGETHER) >= total_pieces;
 
-        noc_async_read_one_packet(src_iter.next(noc_index), l1_slot, piece_bytes);
+        read_piece_safe(src_iter.next(noc_index), l1_slot, piece_bytes);
         if (has_b) {
-            noc_async_read_one_packet(src_iter.next(noc_index), l1_slot + piece_bytes, piece_bytes);
+            read_piece_safe(src_iter.next(noc_index), l1_slot + piece_bytes, piece_bytes);
         }
         noc_async_read_barrier();
 
@@ -190,8 +220,11 @@ void kernel_main() {
         post_packet(router, header, l1_slot, static_cast<uint16_t>(piece_bytes), dst_a, dst_b, is_last ? remote_flag : 0ULL);
         buf_toggle ^= 1u;
     }
-    set_read_vc(1u);
+    set_read_vc(DRAM_USUAL_VC);
+    set_write_vc(DRAM_USUAL_VC);
 
     router.close();
     noc_async_write_barrier();
+    noc_async_read_set_trid(0);
+    noc_async_write_set_trid(0);
 }

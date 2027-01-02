@@ -945,12 +945,14 @@ void kernel_main() {
     const uint32_t sp7 = sp[7];
     const uint32_t my_r = sp7 >> 16;
     const uint32_t my_sub = sp7 & 0xFFFFu;
-    uint32_t unit_off[8];
-    uint32_t unit_k[8];
+    uint32_t unit_off[16];
+    uint32_t unit_k[16];
+    uint32_t unit_seq[16];
     uint32_t row_unit[32];
     if constexpr (PAIR_MODE == 2u) {
         for (uint32_t u = 0u; u < n_units; ++u) {
-            uint32_t pk = sp[8u + u];
+            uint32_t pk = (u < 8u) ? sp[8u + u] : sp[33u + (u - 8u)];
+            unit_seq[u] = (pk >> 16) & 0xFu;
             unit_off[u] = (pk >> 8) & 0xFFu;
             unit_k[u] = pk & 0xFFu;
             for (uint32_t st = 0u; st < unit_k[u]; ++st) {
@@ -964,19 +966,21 @@ void kernel_main() {
         for (uint32_t u = 0u; u < n_units; ++u) {
             unit_off[u] = u << 1;
             unit_k[u] = 2u;
+            unit_seq[u] = 0u;
         }
     } else {
         for (uint32_t u = 0u; u < n_units; ++u) {
             unit_off[u] = u;
             unit_k[u] = 1u;
+            unit_seq[u] = 0u;
         }
     }
-    uint32_t row_n_act[8];
+    uint32_t row_n_act[16];
     if (is_multi_seq == 0u) {
         row_n_act[0] = sp7;
     } else {
         for (uint32_t r = 0u; r < n_units; ++r) {
-            row_n_act[r] = sp[20u + r];
+            row_n_act[r] = (r < 8u) ? sp[20u + r] : sp[49u + (r - 8u)];
         }
     }
     sp[64] = 1u;
@@ -1032,11 +1036,11 @@ void kernel_main() {
         }
     }
 
-    uint32_t ms_slab_addrs[8];
-    uint32_t ms_local_blks[8];
-    uint32_t ms_dst_rows[8];
-    uint32_t ms_slab1_addrs[8];
-    uint32_t ms_local1_blks[8];
+    uint32_t ms_slab_addrs[16];
+    uint32_t ms_local_blks[16];
+    uint32_t ms_dst_rows[16];
+    uint32_t ms_slab1_addrs[16];
+    uint32_t ms_local1_blks[16];
     if (s == 8u || s == 9u) {
         const uint32_t is_v = (s == 9u) ? 1u : 0u;
         if constexpr (KV_MODE == 3u) {
@@ -1079,16 +1083,31 @@ void kernel_main() {
             }
         }
         if (is_multi_seq != 0u) {
+            auto unit_dst_xy = [&](uint32_t si) -> uint32_t {
+                return (si < 8u) ? red_xy[si] : gdw_packed_xy_from_s_w(kh, 10u + (si - 8u), gx, half_y, px_lut, py_lut);
+            };
             if constexpr (KV_MODE == 3u) {
                 const uint32_t l1_tmp = l1_kvcur + blk_bytes;
                 if constexpr (PAIR_MODE == 2u) {
-                    for (uint32_t si = 0u; si < n_units; ++si) {
-                        copy_bytes_u32_w(l1_kvcur + unit_off[si] * 100u, l1_tmp + si * 448u, unit_k[si] * 100u);
-                    }
-                    gdw_fence(l1_tmp + (n_units - 1u) * 448u + unit_k[n_units - 1u] * 100u - 4u);
-                    for (uint32_t si = 0u; si < n_units; ++si) {
-                        uint32_t sz = (unit_k[si] * 100u + 31u) & ~31u;
-                        noc_async_write(l1_tmp + si * 448u, gdw_core_noc(red_xy[si], l1_kvcur + dst_off), sz);
+                    for (uint32_t si0 = 0u; si0 < n_units; si0 += 8u) {
+                        uint32_t batch_n = n_units - si0;
+                        if (batch_n > 8u) {
+                            batch_n = 8u;
+                        }
+                        for (uint32_t j = 0u; j < batch_n; ++j) {
+                            uint32_t si = si0 + j;
+                            copy_bytes_u32_w(l1_kvcur + unit_off[si] * 100u, l1_tmp + j * 448u, unit_k[si] * 100u);
+                        }
+                        uint32_t last_si = si0 + batch_n - 1u;
+                        gdw_fence(l1_tmp + (batch_n - 1u) * 448u + unit_k[last_si] * 100u - 4u);
+                        for (uint32_t j = 0u; j < batch_n; ++j) {
+                            uint32_t si = si0 + j;
+                            uint32_t sz = (unit_k[si] * 100u + 31u) & ~31u;
+                            noc_async_write(l1_tmp + j * 448u, gdw_core_noc(unit_dst_xy(si), l1_kvcur + dst_off), sz);
+                        }
+                        if (si0 + batch_n < n_units) {
+                            noc_async_writes_flushed();
+                        }
                     }
                 } else if constexpr (PAIR_MODE == 1u) {
                     for (uint32_t si = 0u; si < n_units; ++si) {
@@ -1108,7 +1127,7 @@ void kernel_main() {
                     }
                 }
             } else {
-                if (n_units > 1u && n_units <= gx) {
+                if (n_units > 1u && n_units <= 8u && n_units <= gx) {
                     uint32_t y0 = red_xy[0] & 0xFFu;
                     uint32_t min_x = red_xy[0] >> 8;
                     uint32_t max_x = min_x;
@@ -1134,26 +1153,26 @@ void kernel_main() {
                         gdw_mcast_write_w(l1_kvcur, gdw_mcast_noc_w(min_x, y0, max_x, y0, l1_kvcur + dst_off), blk_bytes, n_units);
                     } else {
                         for (uint32_t si = 0u; si < n_units; ++si) {
-                            noc_async_write(l1_kvcur, gdw_core_noc(red_xy[si], l1_kvcur + dst_off), blk_bytes);
+                            noc_async_write(l1_kvcur, gdw_core_noc(unit_dst_xy(si), l1_kvcur + dst_off), blk_bytes);
                         }
                     }
                 } else {
                     for (uint32_t si = 0u; si < n_units; ++si) {
-                        noc_async_write(l1_kvcur, gdw_core_noc(red_xy[si], l1_kvcur + dst_off), blk_bytes);
+                        noc_async_write(l1_kvcur, gdw_core_noc(unit_dst_xy(si), l1_kvcur + dst_off), blk_bytes);
                     }
                 }
             }
             noc_async_write_barrier();
             for (uint32_t si = 0u; si < n_units; ++si) {
-                noc_semaphore_inc(gdw_core_noc(red_xy[si], sem_kv_cur_addr), 1u);
+                noc_semaphore_inc(gdw_core_noc(unit_dst_xy(si), sem_kv_cur_addr), 1u);
             }
             noc_async_atomic_barrier();
 
             const uint32_t l1_kvpt_w = get_write_ptr(cb_kvpt);
-            uint32_t widx_arr[8];
-            uint32_t widx1_arr[8];
+            uint32_t widx_arr[16];
+            uint32_t widx1_arr[16];
             for (uint32_t si = 0u; si < n_units; ++si) {
-                const uint32_t seq_r = hdr->row_seq[si];
+                const uint32_t seq_r = (PAIR_MODE == 2u) ? unit_seq[si] : hdr->row_seq[si];
                 int32_t p = hdr->pos_ids[unit_off[si]];
                 uint32_t abs_p = (p > 0) ? static_cast<uint32_t>(p) : 0u;
                 uint32_t slot = (max_ctx > 0u) ? (abs_p % max_ctx) : abs_p;
@@ -1177,7 +1196,7 @@ void kernel_main() {
                     widx1_arr[si] = widx1;
                     if (ms_dst_rows[si] + ku > 32u) {
                         uint32_t byte_off1 = (widx1 << 2) & ~63u;
-                        noc_async_read(s_kvpt.get_noc_addr(seq_r * n_gqa_layers + gqa_li) + byte_off1, l1_kvpt_w + 512u + (si << 6), 64u);
+                        noc_async_read(s_kvpt.get_noc_addr(seq_r * n_gqa_layers + gqa_li) + byte_off1, l1_kvpt_w + 1024u + (si << 6), 64u);
                     }
                 }
             }
@@ -1188,7 +1207,7 @@ void kernel_main() {
                 ms_slab_addrs[si] = chunk[widx_arr[si] & 15u];
                 if constexpr (PAIR_MODE != 0u) {
                     if (ms_dst_rows[si] + unit_k[si] > 32u) {
-                        const uint32_t* chunk1 = reinterpret_cast<const uint32_t*>(l1_kvpt_w + 512u + (si << 6));
+                        const uint32_t* chunk1 = reinterpret_cast<const uint32_t*>(l1_kvpt_w + 1024u + (si << 6));
                         ms_slab1_addrs[si] = chunk1[widx1_arr[si] & 15u];
                     } else {
                         ms_slab1_addrs[si] = ms_slab_addrs[si];

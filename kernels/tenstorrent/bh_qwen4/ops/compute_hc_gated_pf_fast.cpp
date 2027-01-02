@@ -46,13 +46,13 @@ constexpr uint32_t CB_ACC4 = tt::CBIndex::c_27;
 
 template <BroadcastType ACROSS>
 ALWI void hc_mul_acc_init(uint32_t cb_a, uint32_t cb_b) {
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, ACROSS, MathFidelity::HiFi3>(cb_a, cb_b, true)));
+    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, ACROSS, MathFidelity::HiFi2>(cb_a, cb_b, true)));
     UNPACK((llk_unpack_AB_init<ACROSS>(cb_a, cb_b)));
 }
 
 template <BroadcastType ACROSS>
 ALWI void hc_mul_acc(uint32_t cb_a, uint32_t cb_b, uint32_t i, uint32_t j, uint32_t dst_idx) {
-    MATH((llk_math_eltwise_binary<EltwiseBinaryType::ELWMUL, ACROSS, DST_ACCUM_MODE, MathFidelity::HiFi3, EltwiseBinaryReuseDestType::NONE>(cb_a, cb_b, dst_idx, true)));
+    MATH((llk_math_eltwise_binary<EltwiseBinaryType::ELWMUL, ACROSS, DST_ACCUM_MODE, MathFidelity::HiFi2, EltwiseBinaryReuseDestType::NONE>(cb_a, cb_b, dst_idx, true)));
     UNPACK((llk_unpack_AB<ACROSS>(cb_a, cb_b, i, j)));
 }
 

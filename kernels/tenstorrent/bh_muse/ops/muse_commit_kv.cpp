@@ -73,7 +73,7 @@ static inline uint64_t mck_swa_kv_noc(
     uint32_t tbytes
 ) {
     uint32_t bank_id = (kh << 2) + d;
-    uint32_t off = (ring_blk & 63u) * tbytes;
+    uint32_t off = (ring_blk & 127u) * tbytes;
     return get_noc_addr_from_bank_id<true>(bank_id, ring_addr + off);
 }
 

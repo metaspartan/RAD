@@ -231,10 +231,10 @@ static inline void mlm_scan_block_top16(
     }
 }
 
-template <uint32_t TOP1_ONLY, uint32_t TALL>
+template <uint32_t TOP1_ONLY, uint32_t TALL, uint32_t TWO_STAGE>
 static inline void run_writer_muse_lm_head() {
     static_assert(TALL == 8u || TALL == 16u || TALL == 32u);
-    constexpr uint32_t W_TABLE_OFF = 15u;
+    constexpr uint32_t W_TABLE_OFF = (TWO_STAGE != 0u) ? 17u : 15u;
 
     const uint32_t b_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t kt = get_common_arg_val<uint32_t>(1);
@@ -250,6 +250,9 @@ static inline void run_writer_muse_lm_head() {
     const uint32_t c0_x = c0_sem_pk & 0xFFu;
     const uint32_t c0_y = (c0_sem_pk >> 8) & 0xFFu;
     const uint32_t sem_done_id = (c0_sem_pk >> 16) & 0xFFu;
+    const uint32_t b_lo_addr = (TWO_STAGE != 0u) ? get_common_arg_val<uint32_t>(15) : 0u;
+    const uint32_t kt_hi = (TWO_STAGE != 0u) ? get_common_arg_val<uint32_t>(16) : kt;
+    const uint32_t kt_lo = kt - kt_hi;
 
     const uint32_t lx = get_absolute_logical_x();
     const uint32_t ly = get_absolute_logical_y();
@@ -278,10 +281,11 @@ static inline void run_writer_muse_lm_head() {
     }
 
     constexpr uint32_t out_page_bytes = static_cast<uint32_t>(sizeof(MuseLmHeadOut));
-    constexpr auto o_args = TensorAccessorArgs<2u>();
+    constexpr auto o_args = TensorAccessorArgs<3u>();
     const auto o_acc = TensorAccessor(o_args, out_addr, out_page_bytes);
 
     constexpr tt::CBIndex cb_w1 = tt::CBIndex::c_2;
+    constexpr tt::CBIndex cb_w1_lo = tt::CBIndex::c_4;
     constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
     constexpr tt::CBIndex cb_top = tt::CBIndex::c_17;
     constexpr tt::CBIndex cb_gather = tt::CBIndex::c_18;
@@ -306,18 +310,46 @@ static inline void run_writer_muse_lm_head() {
     volatile tt_l1_ptr uint32_t* sem_done_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_done_addr);
 
     const uint32_t b_tile_bytes = get_tile_size(cb_w1);
-    const uint32_t b_bank_off = local_t * kt * b_tile_bytes;
+    const uint32_t b_lo_tbytes = (TWO_STAGE != 0u) ? 320u : b_tile_bytes;
+    const uint32_t b_bank_off = local_t * kt_hi * b_tile_bytes;
+    const uint32_t b_lo_bank_off = (TWO_STAGE != 0u) ? (local_t * kt_lo * b_lo_tbytes) : 0u;
     const uint32_t slot_tiles = block_k * sub_w;
     const uint32_t slot_bytes = slot_tiles * b_tile_bytes;
+    const uint32_t slot_lo_bytes = slot_tiles * b_lo_tbytes;
     const uint32_t w_base = get_write_ptr(cb_w1);
+    const uint32_t w_lo_base = (TWO_STAGE != 0u) ? get_write_ptr(cb_w1_lo) : 0u;
     const uint32_t k_step = block_k << 1;
     const uint32_t out_total = (n_tiles > 0u) ? ((n_tiles + sub_w - 1u) / sub_w) : 0u;
 
     uint32_t blk_boff = b_bank_off;
+    uint32_t blk_lo_boff = b_lo_bank_off;
     uint32_t started = 0u;
     uint32_t handed = 0u;
-    uint32_t slot = 0u;
+    uint32_t slot_hi = 0u;
+    uint32_t slot_lo = 0u;
+    uint32_t inflight_hi = 0u;
+    uint32_t inflight_lo = 0u;
+    uint8_t q_is_lo[4] = {};
     uint32_t out_scanned = 0u;
+
+    auto try_hand = [&]() {
+        if (handed < started && noc_cmd_buf_ready(noc_index, read_cmd_buf) &&
+            ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1u + (handed % 12u))) {
+            if constexpr (TWO_STAGE != 0u) {
+                if (q_is_lo[handed & 3u] != 0u) {
+                    cb_push_back(cb_w1_lo, slot_tiles);
+                    --inflight_lo;
+                } else {
+                    cb_push_back(cb_w1, slot_tiles);
+                    --inflight_hi;
+                }
+            } else {
+                cb_push_back(cb_w1, slot_tiles);
+                --inflight_hi;
+            }
+            ++handed;
+        }
+    };
 
     auto drain_one_out = [&]() {
         invalidate_l1_cache();
@@ -337,49 +369,67 @@ static inline void run_writer_muse_lm_head() {
     uint32_t blk_idx = 0u;
     for (uint32_t ni = 0u; ni < n_tiles; ni += sub_w, ++blk_idx) {
         while (blk_idx >= out_scanned + 2u) {
-            if (handed < started && noc_cmd_buf_ready(noc_index, read_cmd_buf) &&
-                ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1u + (handed % 12u))) {
-                cb_push_back(cb_w1, slot_tiles);
-                ++handed;
-            }
+            try_hand();
             if (out_scanned < out_total && cb_pages_available_at_front(cb_out, sub_w)) {
                 drain_one_out();
             }
         }
         uint32_t cur_w = (ni + sub_w <= n_tiles) ? sub_w : (n_tiles - ni);
-        uint32_t row_bytes = cur_w * b_tile_bytes;
         for (uint32_t k0 = block_k; k0 < kt; k0 += k_step) {
+            const bool is_lo = (TWO_STAGE != 0u) && (k0 >= kt_hi);
+            const tt::CBIndex target_cb = is_lo ? cb_w1_lo : cb_w1;
             uint32_t cur_k = (k0 + block_k <= kt) ? block_k : (kt - k0);
-            while ((started - handed) >= 2u ||
-                   !cb_pages_reservable_at_back(cb_w1, (started - handed + 1u) * slot_tiles)) {
-                if (handed < started && noc_cmd_buf_ready(noc_index, read_cmd_buf) &&
-                    ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1u + (handed % 12u))) {
-                    cb_push_back(cb_w1, slot_tiles);
-                    ++handed;
+            if constexpr (TWO_STAGE != 0u) {
+                if (!is_lo && k0 + cur_k > kt_hi) {
+                    cur_k = kt_hi - k0;
                 }
+            }
+            while ((started - handed) >= 2u ||
+                   !cb_pages_reservable_at_back(target_cb, ((is_lo ? inflight_lo : inflight_hi) + 1u) * slot_tiles)) {
+                try_hand();
                 if (out_scanned < blk_idx && cb_pages_available_at_front(cb_out, sub_w)) {
                     drain_one_out();
                 }
             }
             while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
             }
-            uint32_t dst = w_base + slot * slot_bytes;
-            uint32_t bytes = cur_k * row_bytes;
-            uint64_t b_noc = get_noc_addr_from_bank_id<true>(bank_id, b_addr + blk_boff + k0 * row_bytes);
             noc_async_read_set_trid(1u + (started % 12u));
-            noc_async_read(b_noc, dst, bytes);
-            slot ^= 1u;
+            if constexpr (TWO_STAGE != 0u) {
+                if (is_lo) {
+                    uint32_t row_bytes = cur_w * b_lo_tbytes;
+                    uint32_t dst = w_lo_base + slot_lo * slot_lo_bytes;
+                    uint64_t b_noc = get_noc_addr_from_bank_id<true>(bank_id, b_lo_addr + blk_lo_boff + (k0 - kt_hi) * row_bytes);
+                    noc_async_read(b_noc, dst, cur_k * row_bytes);
+                    slot_lo ^= 1u;
+                    q_is_lo[started & 3u] = 1u;
+                    ++inflight_lo;
+                } else {
+                    uint32_t row_bytes = cur_w * b_tile_bytes;
+                    uint32_t dst = w_base + slot_hi * slot_bytes;
+                    uint64_t b_noc = get_noc_addr_from_bank_id<true>(bank_id, b_addr + blk_boff + k0 * row_bytes);
+                    noc_async_read(b_noc, dst, cur_k * row_bytes);
+                    slot_hi ^= 1u;
+                    q_is_lo[started & 3u] = 0u;
+                    ++inflight_hi;
+                }
+            } else {
+                uint32_t row_bytes = cur_w * b_tile_bytes;
+                uint32_t dst = w_base + slot_hi * slot_bytes;
+                uint64_t b_noc = get_noc_addr_from_bank_id<true>(bank_id, b_addr + blk_boff + k0 * row_bytes);
+                noc_async_read(b_noc, dst, cur_k * row_bytes);
+                slot_hi ^= 1u;
+                ++inflight_hi;
+            }
             ++started;
         }
-        blk_boff += kt * row_bytes;
+        blk_boff += kt_hi * cur_w * b_tile_bytes;
+        if constexpr (TWO_STAGE != 0u) {
+            blk_lo_boff += kt_lo * cur_w * b_lo_tbytes;
+        }
     }
 
     while (handed < started || out_scanned < out_total) {
-        if (handed < started && noc_cmd_buf_ready(noc_index, read_cmd_buf) &&
-            ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1u + (handed % 12u))) {
-            cb_push_back(cb_w1, slot_tiles);
-            ++handed;
-        }
+        try_hand();
         if (out_scanned < out_total && cb_pages_available_at_front(cb_out, sub_w)) {
             drain_one_out();
         }
@@ -478,5 +528,6 @@ static inline void run_writer_muse_lm_head() {
 void kernel_main() {
     constexpr uint32_t top1_only = get_compile_time_arg_val(0);
     constexpr uint32_t tall = get_compile_time_arg_val(1);
-    run_writer_muse_lm_head<top1_only, tall>();
+    constexpr uint32_t two_stage = get_compile_time_arg_val(2);
+    run_writer_muse_lm_head<top1_only, tall, two_stage>();
 }

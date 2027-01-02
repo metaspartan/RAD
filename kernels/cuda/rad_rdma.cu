@@ -1,3 +1,4 @@
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <errno.h>
 #include <infiniband/verbs.h>
@@ -68,7 +69,7 @@ typedef struct {
     uint64_t seq;
     uint64_t last_sig_seq;
     uint64_t completed_seq;
-    uint64_t slot_seq[4];
+    uint64_t slot_seq[6];
     uint32_t recv_pending;
     uint32_t recv_ring_idx;
     uint32_t pending_sig;
@@ -124,6 +125,8 @@ __device__ __forceinline__ uint64_t rad_rdma_dev_slot_off(const RadRdmaRingCtrl*
     if (slot == 1u) return ctrl->buf_bytes;
     if (slot == 2u) return ctrl->buf_bytes * 2ULL;
     if (slot == 3u) return ctrl->buf_bytes * 2ULL + 524288ULL;
+    if (slot == 4u) return 1048576ULL;
+    if (slot == 5u) return ctrl->buf_bytes + 1048576ULL;
     return 0ULL;
 }
 
@@ -135,7 +138,7 @@ __device__ __forceinline__ void rad_rdma_gpu_submit_and_wait(
 ) {
     const uint64_t tag = next ^ 0xA55A5AA513579BDFULL;
     const uint64_t off = rad_rdma_dev_slot_off(ctrl, slot);
-    const uint64_t max_bytes = (slot >= 2u) ? 524288ULL : ctrl->buf_bytes;
+    const uint64_t max_bytes = (slot == 2u || slot == 3u) ? 524288ULL : ((slot >= 4u) ? (ctrl->buf_bytes - 1048576ULL) : ctrl->buf_bytes);
     const uint32_t foff = (nbytes + 7u) & ~7u;
     const int inline_f = ((uint64_t)foff + 8ULL <= max_bytes) ? 1 : 0;
     const int use_dual = (ctrl->n_rails == 2u && nbytes >= ctrl->dual_thresh) ? 1 : 0;
@@ -383,6 +386,158 @@ __global__ void __launch_bounds__(NT, 1) rad_rdma_ring_xchg_inline_k(
     }
 }
 
+__global__ void __launch_bounds__(256, 4) k_rdma_pack_b32_i8(
+    const half* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    int n_blk
+) {
+    int wid = ((int)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    int stride = ((int)gridDim.x * blockDim.x) >> 5;
+    for (int b = wid; b < n_blk; b += stride) {
+        float v = __half2float(src[(size_t)b * 32ULL + lane]);
+        float am = fabsf(v);
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, s));
+        }
+        float sc = (am > 1e-12f) ? (am * (1.0f / 127.0f)) : 0.0f;
+        float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        int q = __float2int_rn(fminf(fmaxf(v * inv, -127.0f), 127.0f));
+        uint8_t* out = dst + (size_t)b * 36ULL;
+        if (lane == 0) {
+            *reinterpret_cast<half*>(out) = __float2half(sc);
+            *reinterpret_cast<uint16_t*>(out + 2) = 0u;
+        }
+        out[4 + lane] = (uint8_t)(int8_t)q;
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_rdma_unpack_b32_i8(
+    const uint8_t* __restrict__ src,
+    half* __restrict__ dst,
+    int n_blk
+) {
+    int wid = ((int)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    int stride = ((int)gridDim.x * blockDim.x) >> 5;
+    for (int b = wid; b < n_blk; b += stride) {
+        const uint8_t* in = src + (size_t)b * 36ULL;
+        float sc = 0.0f;
+        if (lane == 0) {
+            uint16_t sh = __ldcv(reinterpret_cast<const uint16_t*>(in));
+            sc = __half2float(*reinterpret_cast<const half*>(&sh));
+        }
+        sc = __shfl_sync(0xFFFFFFFFu, sc, 0);
+        int8_t q = (int8_t)__ldcv(in + 4 + lane);
+        dst[(size_t)b * 32ULL + lane] = __float2half((float)q * sc);
+    }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(NT, 1) rad_rdma_ring_xchg_inline_b32_i8_k(
+    RadRdmaRingCtrl* __restrict__ ctrl,
+    uint8_t* __restrict__ send_slot,
+    const uint8_t* __restrict__ recv_slot,
+    const half* __restrict__ src_f16,
+    half* __restrict__ dst_f16,
+    uint32_t slot,
+    uint32_t n_blk,
+    uint32_t comp_bytes
+) {
+    uint32_t gp = ctrl->gpu_poll;
+    uint32_t dyn_slot = slot;
+    uint32_t byte_off = 0u;
+    uint64_t next = 0ULL;
+    if (gp != 0u) {
+        if (threadIdx.x == 0) {
+            next = ctrl->dev_seq + 1ULL;
+        }
+        uint32_t next_lo = rad_bcast_u32_0<NT>((uint32_t)next);
+        dyn_slot = 2u + (next_lo & 1u);
+        byte_off = (dyn_slot == 3u) ? 524288u : 0u;
+    }
+    uint8_t* s_dst = send_slot + byte_off;
+    const uint8_t* r_src = recv_slot + byte_off;
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t n_warps = (uint32_t)NT >> 5;
+    for (uint32_t b = warp; b < n_blk; b += n_warps) {
+        float v = __half2float(src_f16[(size_t)b * 32ULL + lane]);
+        float am = fabsf(v);
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, s));
+        }
+        float sc = (am > 1e-12f) ? (am * (1.0f / 127.0f)) : 0.0f;
+        float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        int q = __float2int_rn(fminf(fmaxf(v * inv, -127.0f), 127.0f));
+        uint8_t* out = s_dst + (size_t)b * 36ULL;
+        if (lane == 0u) {
+            *reinterpret_cast<half*>(out) = __float2half(sc);
+            *reinterpret_cast<uint16_t*>(out + 2) = 0u;
+        }
+        out[4 + lane] = (uint8_t)(int8_t)q;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (gp != 0u) {
+            ctrl->dev_seq = next;
+            rad_rdma_gpu_submit_and_wait(ctrl, dyn_slot, comp_bytes, next);
+        } else {
+            next = ctrl->dev_seq + 1ULL;
+            ctrl->dev_seq = next;
+            ctrl->gpu_slot = slot;
+            ctrl->gpu_nbytes = comp_bytes;
+            __threadfence_system();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
+#else
+            ctrl->gpu_ready_seq = next;
+            __threadfence_system();
+#endif
+            uint32_t spins = 0u;
+            for (;;) {
+                uint64_t done = 0ULL;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
+#else
+                done = ctrl->cpu_done_seq;
+                __threadfence_system();
+#endif
+                if (done >= next) break;
+                if ((spins & 63u) == 0u) {
+                    uint32_t flt = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(flt) : "l"(&ctrl->fault) : "memory");
+#else
+                    flt = ctrl->fault;
+#endif
+                    if (flt != 0u) break;
+                }
+                if (++spins >= 120000000u) {
+                    atomicOr_system((uint32_t*)&ctrl->fault, 1u);
+                    __threadfence_system();
+                    break;
+                }
+                if (spins > 8192u) __nanosleep(32u);
+            }
+        }
+    }
+    __syncthreads();
+    for (uint32_t b = warp; b < n_blk; b += n_warps) {
+        const uint8_t* in = r_src + (size_t)b * 36ULL;
+        float sc = 0.0f;
+        if (lane == 0u) {
+            uint16_t sh = __ldcv(reinterpret_cast<const uint16_t*>(in));
+            sc = __half2float(*reinterpret_cast<const half*>(&sh));
+        }
+        sc = __shfl_sync(0xFFFFFFFFu, sc, 0);
+        int8_t q = (int8_t)__ldcv(in + 4 + lane);
+        dst_f16[(size_t)b * 32ULL + lane] = __float2half((float)q * sc);
+    }
+}
+
 static int find_roce_v2_gid(struct ibv_context* ctx, uint8_t port, union ibv_gid* out_gid) {
     int fallback = -1;
     union ibv_gid fb_gid;
@@ -572,6 +727,8 @@ static inline size_t rdma_slot_offset(const RadRdmaCtx* r, int slot) {
     if (slot == 1) return r->buf_bytes;
     if (slot == 2) return r->buf_bytes * 2;
     if (slot == 3) return r->buf_bytes * 2 + 524288;
+    if (slot == 4) return 1048576ULL;
+    if (slot == 5) return r->buf_bytes + 1048576ULL;
     return 0;
 }
 
@@ -740,8 +897,8 @@ static int rad_rdma_post_gpu_poll_rail(
 }
 
 static int rad_rdma_post_gpu_poll(RadRdmaCtx* r, int n_bytes, int slot, uint64_t next) {
-    size_t max_bytes = (slot >= 2) ? 524288 : r->buf_bytes;
-    if (!r || slot < 0 || slot >= 4 || n_bytes < 0 || (size_t)n_bytes > max_bytes) return -1;
+    size_t max_bytes = (slot == 2 || slot == 3) ? 524288 : ((slot >= 4) ? (r->buf_bytes - 1048576) : r->buf_bytes);
+    if (!r || slot < 0 || slot >= 6 || n_bytes < 0 || (size_t)n_bytes > max_bytes) return -1;
     uint64_t tag = next ^ 0xA55A5AA513579BDFULL;
     size_t off = rdma_slot_offset(r, slot);
     size_t foff = ((size_t)n_bytes + 7ULL) & ~7ULL;
@@ -1023,6 +1180,39 @@ int rad_rdma_ring_active(void* handle) {
 void rad_rdma_ring_enqueue(void* handle, int slot, int n_bytes, cudaStream_t stream) {
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
     if (!r || !r->ring_active || !r->ring_ctrl_dptr) return;
+    static int ring_i8_min = -1;
+    if (ring_i8_min < 0) {
+        const char* en = getenv("RAD_RDMA_RING_I8");
+        if (en != NULL && atoi(en) != 0) {
+            const char* mv = getenv("RAD_RDMA_RING_I8_MIN");
+            ring_i8_min = (mv && mv[0]) ? atoi(mv) : 163840;
+            if (ring_i8_min < 4096) ring_i8_min = 4096;
+        } else {
+            ring_i8_min = 1 << 30;
+        }
+    }
+    if ((slot == 0 || slot == 1)
+        && n_bytes >= ring_i8_min
+        && (n_bytes & 63) == 0
+        && r->buf_bytes >= 2097152ULL
+        && (size_t)n_bytes <= 1048576ULL) {
+        int n_blk = n_bytes >> 6;
+        int comp_bytes = ((n_blk * 36) + 63) & ~63;
+        int cslot = slot + 4;
+        size_t raw_off = rdma_slot_offset(r, slot);
+        size_t cmp_off = rdma_slot_offset(r, cslot);
+        const half* s_raw = (const half*)((const uint8_t*)r->send_dptr + raw_off);
+        uint8_t* s_cmp = (uint8_t*)r->send_dptr + cmp_off;
+        const uint8_t* r_cmp = (const uint8_t*)r->recv_dptr + cmp_off;
+        half* r_raw = (half*)((uint8_t*)r->recv_dptr + raw_off);
+        int grid = (n_blk + 7) / 8;
+        if (grid > 192) grid = 192;
+        if (grid < 1) grid = 1;
+        k_rdma_pack_b32_i8<<<grid, 256, 0, stream>>>(s_raw, s_cmp, n_blk);
+        rad_rdma_ring_exchange_k<<<1, 32, 0, stream>>>(r->ring_ctrl_dptr, (uint32_t)cslot, (uint32_t)comp_bytes);
+        k_rdma_unpack_b32_i8<<<grid, 256, 0, stream>>>(r_cmp, r_raw, n_blk);
+        return;
+    }
     rad_rdma_ring_exchange_k<<<1, 32, 0, stream>>>(r->ring_ctrl_dptr, (uint32_t)slot, (uint32_t)n_bytes);
 }
 
@@ -1036,6 +1226,32 @@ void rad_rdma_ring_exchange_inline(
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
     if (!r || !r->ring_active || !r->ring_ctrl_dptr || n_bytes <= 0) return;
     size_t off = rdma_slot_offset(r, 2);
+    static int inline_i8_min = -1;
+    if (inline_i8_min < 0) {
+        const char* en = getenv("RAD_RDMA_INLINE_I8");
+        if (en != NULL && atoi(en) != 0) {
+            inline_i8_min = 163840;
+        } else {
+            inline_i8_min = 1 << 30;
+        }
+    }
+    if (n_bytes >= inline_i8_min && (n_bytes & 63) == 0 && n_bytes <= 524288) {
+        uint32_t n_blk = (uint32_t)(n_bytes >> 6);
+        uint32_t comp_bytes = ((n_blk * 36u) + 63u) & ~63u;
+        uint8_t* s_slot = (uint8_t*)r->send_dptr + off;
+        const uint8_t* r_slot = (const uint8_t*)r->recv_dptr + off;
+        rad_rdma_ring_xchg_inline_b32_i8_k<256><<<1, 256, 0, stream>>>(
+            r->ring_ctrl_dptr,
+            s_slot,
+            r_slot,
+            (const half*)src_dptr,
+            (half*)dst_dptr,
+            2u,
+            n_blk,
+            comp_bytes
+        );
+        return;
+    }
     uint32_t* s_slot = (uint32_t*)((uint8_t*)r->send_dptr + off);
     const uint32_t* r_slot = (const uint32_t*)((const uint8_t*)r->recv_dptr + off);
     if (n_bytes >= 4096) {
@@ -1115,7 +1331,7 @@ int rad_rdma_drain_send(void* handle) {
 
 int rad_rdma_drain_slot(void* handle, int slot) {
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
-    if (!r || slot < 0 || slot >= 4) return 0;
+    if (!r || slot < 0 || slot >= 6) return 0;
     rad_rdma_sync_proxy(r);
     for (int i = 0; i < r->n_rails; ++i) {
         int rc = rail_drain_until(&r->rails[i], r->rails[i].slot_seq[slot]);
@@ -1126,8 +1342,8 @@ int rad_rdma_drain_slot(void* handle, int slot) {
 
 int rad_rdma_exchange_mapped_slot_impl(void* handle, int n_bytes, int slot, int do_barrier) {
     RadRdmaCtx* r = (RadRdmaCtx*)handle;
-    size_t max_bytes = (slot >= 2) ? 524288 : r->buf_bytes;
-    if (!r || slot < 0 || slot >= 4 || n_bytes < 0 || (size_t)n_bytes > max_bytes) return -1;
+    size_t max_bytes = (slot == 2 || slot == 3) ? 524288 : ((slot >= 4) ? (r->buf_bytes - 1048576) : r->buf_bytes);
+    if (!r || slot < 0 || slot >= 6 || n_bytes < 0 || (size_t)n_bytes > max_bytes) return -1;
     if (do_barrier) rad_rdma_sync_proxy(r);
 
     size_t off = rdma_slot_offset(r, slot);
@@ -1892,6 +2108,24 @@ int rad_uring_read_fixed_stream(
         }
     }
     return err;
+}
+
+void* rad_cuda_event_create(void) {
+    cudaEvent_t ev = NULL;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) return NULL;
+    return (void*)ev;
+}
+
+void rad_cuda_event_destroy(void* ev) {
+    if (ev) cudaEventDestroy((cudaEvent_t)ev);
+}
+
+void rad_cuda_event_record(void* ev, cudaStream_t stream) {
+    if (ev) cudaEventRecord((cudaEvent_t)ev, stream);
+}
+
+void rad_cuda_stream_wait_event(cudaStream_t stream, void* ev) {
+    if (ev) cudaStreamWaitEvent(stream, (cudaEvent_t)ev, 0);
 }
 
 }

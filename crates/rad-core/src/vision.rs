@@ -423,22 +423,109 @@ fn fnv1a64(data: &[u8]) -> u64 {
     h
 }
 
+struct StreamSyncGuard(HipStream);
+
+impl Drop for StreamSyncGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = rad_hip::hipStreamSynchronize(self.0);
+            }
+        }
+    }
+}
+
+fn fold_temporal_patch_weight(raw: &[f32], n_embd: usize, patch_size: usize, c_first: bool) -> Vec<f32> {
+    let p2 = patch_size * patch_size;
+    let patch_dim = 3 * p2;
+    if raw.len() != n_embd * patch_dim * 2 {
+        return raw.to_vec();
+    }
+    let mut summed = vec![0.0f32; n_embd * patch_dim];
+    for r in 0..n_embd {
+        let srow = &raw[r * patch_dim * 2..(r + 1) * patch_dim * 2];
+        let drow = &mut summed[r * patch_dim..(r + 1) * patch_dim];
+        if c_first {
+            for c in 0..3 {
+                let t0 = (c * 2) * p2;
+                let t1 = (c * 2 + 1) * p2;
+                let db = c * p2;
+                for j in 0..p2 {
+                    drow[db + j] = srow[t0 + j] + srow[t1 + j];
+                }
+            }
+        } else {
+            for j in 0..patch_dim {
+                drow[j] = srow[j] + srow[patch_dim + j];
+            }
+        }
+    }
+    summed
+}
+
+pub fn qwen3vl_grid_dims(
+    orig_w: u32,
+    orig_h: u32,
+    patch_size: usize,
+    merge_size: usize,
+    min_pixels: usize,
+    max_pixels: usize,
+) -> (usize, usize, usize, usize, usize, usize) {
+    let ps = patch_size.max(1);
+    let ms = merge_size.max(1);
+    let factor = ps * ms;
+    let max_px = max_pixels.max(factor * factor);
+    let min_px = min_pixels.min(max_px);
+    let (tw, th) = smart_resize_qwen3vl(orig_w, orig_h, factor, min_px, max_px);
+    let nx = tw / ps;
+    let ny = th / ps;
+    let bx_n = nx / ms;
+    let by_n = ny / ms;
+    (tw, th, nx, ny, bx_n, by_n)
+}
+
 fn smart_resize_qwen3vl(orig_w: u32, orig_h: u32, factor: usize, min_pixels: usize, max_pixels: usize) -> (usize, usize) {
+    let factor = factor.max(1);
+    let max_px = max_pixels.max(factor * factor);
+    let min_px = min_pixels.min(max_px);
     let w = (orig_w as f64).max(1.0);
     let h = (orig_h as f64).max(1.0);
     let f = factor as f64;
     let mut h_bar = ((h / f).round() as isize).max(1) as usize * factor;
     let mut w_bar = ((w / f).round() as isize).max(1) as usize * factor;
-    if h_bar * w_bar > max_pixels {
-        let beta = (h * w / (max_pixels as f64)).sqrt();
+    if h_bar.saturating_mul(w_bar) > max_px {
+        let beta = (h * w / (max_px as f64)).sqrt();
         h_bar = ((h / beta / f).floor() as isize).max(1) as usize * factor;
         w_bar = ((w / beta / f).floor() as isize).max(1) as usize * factor;
-    } else if h_bar * w_bar < min_pixels {
-        let beta = ((min_pixels as f64) / (h * w)).sqrt();
+    } else if h_bar.saturating_mul(w_bar) < min_px {
+        let beta = ((min_px as f64) / (h * w)).sqrt();
         h_bar = ((h * beta / f).ceil() as isize).max(1) as usize * factor;
         w_bar = ((w * beta / f).ceil() as isize).max(1) as usize * factor;
     }
-    (w_bar.max(factor), h_bar.max(factor))
+    w_bar = w_bar.max(factor);
+    h_bar = h_bar.max(factor);
+    while w_bar.saturating_mul(h_bar) > max_px {
+        if w_bar >= h_bar && w_bar > factor {
+            w_bar -= factor;
+        } else if h_bar > factor {
+            h_bar -= factor;
+        } else {
+            break;
+        }
+    }
+    (w_bar, h_bar)
+}
+
+impl Drop for VisionEncoder {
+    fn drop(&mut self) {
+        if !self.stream.is_null() {
+            unsafe {
+                let _ = rad_hip::hipStreamSynchronize(self.stream);
+                let _ = rad_hip::hipStreamDestroy(self.stream);
+            }
+            self.stream = std::ptr::null_mut();
+        }
+    }
 }
 
 unsafe impl Send for VisionEncoder {}
@@ -500,17 +587,23 @@ impl VisionEncoder {
         let proj_dim = g
             .kv_u64("clip.vision.projection_dim")
             .unwrap_or(if is_muse_glimmer { 6656 } else if is_qwen3vl { 2048 } else { 2304 }) as usize;
-        let merge_size = g.kv_u64("clip.vision.spatial_merge_size").unwrap_or(2) as usize;
+        let merge_size = g.kv_u64("clip.vision.spatial_merge_size").unwrap_or(2).max(1) as usize;
         let eps = g
             .kv_f32("clip.vision.attention.layer_norm_epsilon")
             .unwrap_or(if is_qwen3vl { 1e-6 } else { 1e-5 });
         let rope_theta = g.kv_f32("clip.vision.rope.freq_base").unwrap_or(10000.0);
         let sparse_factor = g.kv_u64("clip.vision.muse_glimmer_sparse_factor").unwrap_or(4).max(1) as usize;
+        if patch_size == 0 || n_head == 0 || n_embd == 0 || n_embd % n_head != 0 {
+            return Err(anyhow!("invalid vision dimensions patch_size={patch_size} n_embd={n_embd} n_head={n_head}"));
+        }
         let grid_size = image_size / patch_size;
         let n_patches = grid_size * grid_size;
         let n_tokens = if is_qwen3vl || is_muse_glimmer { n_patches } else { n_patches + 1 };
         let out_tokens = (grid_size / merge_size) * (grid_size / merge_size);
         let dh = n_embd / n_head;
+        if (is_qwen3vl || is_muse_glimmer) && (dh < 4 || (dh % 4) != 0) {
+            return Err(anyhow!("invalid vision head dim dh={dh} for 2d rope"));
+        }
 
         let mean = g
             .kv_f32_arr("clip.vision.image_mean")
@@ -594,7 +687,7 @@ impl VisionEncoder {
                 let pe_host = load_tensor_f32_host(&g, "v.position_embd.weight")?;
                 let n_pos_orig = pe_host.len() / n_embd;
                 let gs_orig = (n_pos_orig as f64).sqrt().round() as usize;
-                if gs_orig * gs_orig != n_pos_orig {
+                if gs_orig == 0 || gs_orig * gs_orig != n_pos_orig {
                     return Err(anyhow!("non-square muse_glimmer position_embd rows={n_pos_orig}"));
                 }
                 let mm0_dim = g
@@ -623,7 +716,7 @@ impl VisionEncoder {
                 let pe_host = load_tensor_f32_host(&g, "v.position_embd.weight")?;
                 let n_pos_orig = pe_host.len() / n_embd;
                 let gs_orig = (n_pos_orig as f64).sqrt().round() as usize;
-                if gs_orig * gs_orig != n_pos_orig {
+                if gs_orig == 0 || gs_orig * gs_orig != n_pos_orig {
                     return Err(anyhow!("non-square qwen3vl position_embd rows={n_pos_orig}"));
                 }
                 (
@@ -729,7 +822,13 @@ impl VisionEncoder {
         let n_ff = vm.intermediate_size;
         let n_layers = vm.n_layers;
         let n_head = vm.n_heads.max(1);
+        if n_embd == 0 || n_embd % n_head != 0 {
+            return Err(anyhow!("invalid rad vision dimensions n_embd={n_embd} n_head={n_head}"));
+        }
         let dh = n_embd / n_head;
+        if dh < 4 || (dh % 4) != 0 {
+            return Err(anyhow!("invalid rad vision head dim dh={dh} for 2d rope"));
+        }
         let patch_size = vm.patch_size.max(1);
         let merge_size = vm.spatial_merge_size.max(1);
         let image_size = vm.image_size.max(patch_size);
@@ -862,12 +961,20 @@ impl VisionEncoder {
             });
         }
 
-        let patch_f = rad.load_f32("v.patch.weight")?;
+        let patch_raw = rad.load_f32("v.patch.weight")?;
+        let patch_c_first = rad
+            .entry("v.patch.weight")
+            .map(|e| !(e.shape.len() == 5 && e.shape[1] == 2 && e.shape[2] == 3))
+            .unwrap_or(true);
+        let patch_f = fold_temporal_patch_weight(&patch_raw, n_embd, patch_size, patch_c_first);
         let patch_embd = upload_f16_from_f32(&patch_f)?;
         let patch_bias = load_rad_f32_dev_opt("v.patch.bias")?;
         let pos_embd_host = rad.load_f32("v.pos.weight")?;
         let n_pos_orig = pos_embd_host.len() / n_embd.max(1);
         let pos_grid_orig = (n_pos_orig as f64).sqrt().round() as usize;
+        if pos_grid_orig == 0 || pos_grid_orig * pos_grid_orig != n_pos_orig {
+            return Err(anyhow!("non-square rad vision position_embd rows={n_pos_orig}"));
+        }
         let grid_size = image_size / patch_size;
         let n_patches = grid_size * grid_size;
         let n_tokens = n_patches;
@@ -992,12 +1099,15 @@ impl VisionEncoder {
             "vision_projection"
         };
 
-        let patch_size = vc.get("patch_size").and_then(|v| v.as_u64()).unwrap_or(14) as usize;
+        let patch_size = vc.get("patch_size").and_then(|v| v.as_u64()).unwrap_or(14).max(1) as usize;
         let n_embd = vc.get("hidden_size").and_then(|v| v.as_u64()).unwrap_or(1536) as usize;
         let n_ff = vc.get("intermediate_size").and_then(|v| v.as_u64()).unwrap_or(8960) as usize;
         let n_layers = vc.get("num_hidden_layers").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-        let n_head = vc.get("num_attention_heads").and_then(|v| v.as_u64()).unwrap_or(16) as usize;
-        let merge_size = vc.get("merge_size").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+        let n_head = vc.get("num_attention_heads").and_then(|v| v.as_u64()).unwrap_or(16).max(1) as usize;
+        let merge_size = vc.get("merge_size").and_then(|v| v.as_u64()).unwrap_or(2).max(1) as usize;
+        if n_embd == 0 || n_embd % n_head != 0 || (n_embd / n_head) < 4 || ((n_embd / n_head) % 4) != 0 {
+            return Err(anyhow!("invalid hf vision dimensions n_embd={n_embd} n_head={n_head}"));
+        }
         let eps = vc.get("layer_norm_eps").and_then(|v| v.as_f64()).unwrap_or(1e-5) as f32;
         let rope_theta = vc
             .get("rope_parameters")
@@ -1109,21 +1219,15 @@ impl VisionEncoder {
             });
         }
 
-        let patch_dim = 3 * patch_size * patch_size;
-        let pw_raw = src.load_f32(&format!("{vp}patch_embedder.patch_embedding.weight"))?;
-        let patch_embd = if pw_raw.len() == n_embd * patch_dim * 2 {
-            let mut summed = vec![0.0f32; n_embd * patch_dim];
-            for r in 0..n_embd {
-                let srow = &pw_raw[r * patch_dim * 2..(r + 1) * patch_dim * 2];
-                let drow = &mut summed[r * patch_dim..(r + 1) * patch_dim];
-                for j in 0..patch_dim {
-                    drow[j] = srow[j] + srow[patch_dim + j];
-                }
-            }
-            upload_f16_from_f32(&summed)?
-        } else {
-            upload_f16_from_f32(&pw_raw)?
-        };
+        let pw_name = format!("{vp}patch_embedder.patch_embedding.weight");
+        let pw_raw = src.load_f32(&pw_name)?;
+        let pw_c_first = src
+            .tensor_shape(&pw_name)
+            .ok()
+            .map(|sh| !(sh.len() == 5 && sh[1] == 2 && sh[2] == 3))
+            .unwrap_or(true);
+        let pw_folded = fold_temporal_patch_weight(&pw_raw, n_embd, patch_size, pw_c_first);
+        let patch_embd = upload_f16_from_f32(&pw_folded)?;
         let patch_bias = load_f32_src_opt(&format!("{vp}patch_embedder.patch_embedding.bias"))?;
         let pre_ln_w = load_f32_src_opt(&format!("{vp}ln_pre.weight"))?;
         let pre_ln_b = load_f32_src_opt(&format!("{vp}ln_pre.bias"))?;
@@ -1341,6 +1445,7 @@ impl VisionEncoder {
 
     fn encode_inkling_patches(&mut self, patches: &[f32]) -> Result<Vec<f32>> {
         let mut sc = self.alloc_scratch(self.n_tokens, 4)?;
+        let _sync_guard = StreamSyncGuard(self.stream);
         let e = self.n_embd as i32;
         let nt = self.n_tokens as i32;
         let np = self.n_patches as i32;
@@ -1410,7 +1515,10 @@ impl VisionEncoder {
             vit_gemm_bias(self.stream, &self.mm1, std::ptr::null(), sc.merged.ptr as *const f32, sc.xq_buf.ptr, sc.proj_mid.ptr as *mut f32, merged_dim, merged_dim, self.out_tokens as i32);
             ops::rad_gelu_f32(self.stream, sc.proj_mid.ptr as *mut f32, self.out_tokens * (merged_dim as usize));
             vit_gemm_bias(self.stream, &self.mm2, std::ptr::null(), sc.proj_mid.ptr as *const f32, sc.xq_buf.ptr, sc.proj_out.ptr as *mut f32, self.proj_dim as i32, merged_dim, self.out_tokens as i32);
-            rad_hip::hipStreamSynchronize(self.stream);
+            let sync_rc = rad_hip::hipStreamSynchronize(self.stream);
+            if sync_rc != rad_hip::HIP_SUCCESS {
+                return Err(he(sync_rc));
+            }
         }
 
         let total_f32 = self.out_tokens * self.proj_dim;
@@ -1435,17 +1543,13 @@ impl VisionEncoder {
             .unwrap_or(1_048_576)
             .clamp(factor * factor, 4_194_304);
         let min_pixels = (factor * factor * 4).min(max_pixels);
-        let (tw, th) = smart_resize_qwen3vl(decoded.width(), decoded.height(), factor, min_pixels, max_pixels);
+        let (tw, th, nx, ny, bx_n, by_n) = qwen3vl_grid_dims(decoded.width(), decoded.height(), ps, ms, min_pixels, max_pixels);
         let img = if decoded.width() == tw as u32 && decoded.height() == th as u32 {
             decoded.to_rgb8()
         } else {
             decoded.resize_exact(tw as u32, th as u32, FilterType::CatmullRom).to_rgb8()
         };
         let raw = img.as_raw();
-        let nx = tw / ps;
-        let ny = th / ps;
-        let bx_n = nx / ms;
-        let by_n = ny / ms;
         let n_pos = nx * ny;
         let n_out = bx_n * by_n;
         let patch_dim = 3 * ps * ps;
@@ -1455,6 +1559,7 @@ impl VisionEncoder {
         let quarter_d = dh / 4;
 
         let mut sc = self.alloc_scratch(n_pos, 4)?;
+        let _sync_guard = StreamSyncGuard(self.stream);
 
         let lut = self.make_norm_lut();
         let mut patches = vec![0.0f32; n_pos * patch_dim];
@@ -1602,7 +1707,10 @@ impl VisionEncoder {
 
                 ops::rad_layernorm_f32(self.stream, sc.x.ptr as *const f32, l.ln2_w.ptr as *const f32, l.ln2_b.ptr as *const f32, sc.h.ptr as *mut f32, ei, nti, self.eps);
                 vit_gemm_bias(self.stream, &l.ffn_up_w, l.ffn_up_b.ptr as *const f32, sc.h.ptr as *const f32, sc.xq_buf.ptr, sc.ff_mid.ptr as *mut f32, self.n_ff as i32, ei, nti);
-                ops::rad_gelu_f32(self.stream, sc.ff_mid.ptr as *mut f32, n_pos * self.n_ff);
+                let grc = ops_ext::rad_3d_gelu(self.stream, sc.ff_mid.ptr as *const f32, sc.ff_mid.ptr as *mut f32, (n_pos * self.n_ff) as i32, 1);
+                if grc != 0 {
+                    return Err(anyhow!("vision rad_3d_gelu failed rc={grc}"));
+                }
                 vit_gemm_bias(self.stream, &l.ffn_dn_w, l.ffn_dn_b.ptr as *const f32, sc.ff_mid.ptr as *const f32, sc.xq_buf.ptr, sc.o_out.ptr as *mut f32, ei, self.n_ff as i32, nti);
                 if let Some(ref ls2) = l.ls2_w {
                     ops::rad_ls_res_add_f32(self.stream, sc.x.ptr as *mut f32, sc.o_out.ptr as *const f32, ls2.ptr as *const f32, ei, nti);
@@ -1620,7 +1728,10 @@ impl VisionEncoder {
             vit_gemm_bias(self.stream, &self.mm1, b1, sc.x.ptr as *const f32, sc.xq_buf.ptr, sc.proj_mid.ptr as *mut f32, merged_dim, merged_dim, n_out as i32);
             ops::rad_gelu_f32(self.stream, sc.proj_mid.ptr as *mut f32, n_out * (merged_dim as usize));
             vit_gemm_bias(self.stream, &self.mm2, b2, sc.proj_mid.ptr as *const f32, sc.xq_buf.ptr, sc.proj_out.ptr as *mut f32, self.proj_dim as i32, merged_dim, n_out as i32);
-            rad_hip::hipStreamSynchronize(self.stream);
+            let sync_rc = rad_hip::hipStreamSynchronize(self.stream);
+            if sync_rc != rad_hip::HIP_SUCCESS {
+                return Err(he(sync_rc));
+            }
         }
 
         let total_f32 = n_out * self.proj_dim;
@@ -1646,18 +1757,14 @@ impl VisionEncoder {
             .unwrap_or(default_max)
             .clamp(factor * factor, 4_194_304);
         let min_pixels = (factor * factor * 4).min(max_pixels);
-        let (tw, th) = smart_resize_qwen3vl(decoded.width(), decoded.height(), factor, min_pixels, max_pixels);
+        let (tw, th, grid_w, grid_h, out_w, out_h) = qwen3vl_grid_dims(decoded.width(), decoded.height(), ps, ms, min_pixels, max_pixels);
         let img = if decoded.width() == tw as u32 && decoded.height() == th as u32 {
             decoded.to_rgb8()
         } else {
             decoded.resize_exact(tw as u32, th as u32, FilterType::CatmullRom).to_rgb8()
         };
         let raw = img.as_raw();
-        let grid_w = tw / ps;
-        let grid_h = th / ps;
         let n_pos = grid_w * grid_h;
-        let out_w = grid_w / ms;
-        let out_h = grid_h / ms;
         let n_out = out_w * out_h;
         let patch_dim = 3 * ps * ps;
         let e = self.n_embd;
@@ -1693,6 +1800,7 @@ impl VisionEncoder {
         }
         let n_win = (cu_seq_win.len() - 1) as i32;
         let mut sc = self.alloc_scratch(n_pos, cu_seq_win.len())?;
+        let _sync_guard = StreamSyncGuard(self.stream);
         let mut inv_perm = vec![0usize; n_pos];
         for (i, &orig) in sp_perm.iter().enumerate() {
             inv_perm[orig] = i;
@@ -1866,7 +1974,10 @@ impl VisionEncoder {
             if let (Some(ref pw), Some(ref pb2)) = (&self.post_ln_w, &self.post_ln_b) {
                 ops::rad_layernorm_f32(self.stream, sc.x.ptr as *const f32, pw.ptr as *const f32, pb2.ptr as *const f32, sc.x.ptr as *mut f32, ei, nti, self.eps);
             }
-            rad_hip::hipStreamSynchronize(self.stream);
+            let sync_rc = rad_hip::hipStreamSynchronize(self.stream);
+            if sync_rc != rad_hip::HIP_SUCCESS {
+                return Err(he(sync_rc));
+            }
         }
 
         let mut x_host = vec![0.0f32; n_pos * e];
@@ -1917,7 +2028,10 @@ impl VisionEncoder {
                 return Err(anyhow!("vision mm1 gelu failed rc={g1}"));
             }
             vit_gemm_bias(self.stream, &self.mm2, b2, sc.proj_mid2.ptr as *const f32, sc.xq_buf.ptr, sc.proj_out.ptr as *mut f32, self.proj_dim as i32, mm0_d, n_out_i);
-            rad_hip::hipStreamSynchronize(self.stream);
+            let sync_rc = rad_hip::hipStreamSynchronize(self.stream);
+            if sync_rc != rad_hip::HIP_SUCCESS {
+                return Err(he(sync_rc));
+            }
         }
 
         let total_f32 = n_out * self.proj_dim;
@@ -1929,5 +2043,118 @@ impl VisionEncoder {
             return Err(he(rc));
         }
         Ok((out, n_out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smart_resize_invariants_across_resolutions() {
+        let cases: &[(u32, u32)] = &[
+            (512, 512),
+            (640, 384),
+            (768, 608),
+            (784, 616),
+            (768, 612),
+            (1024, 816),
+            (5120, 4080),
+            (1920, 1080),
+            (3840, 2160),
+            (1, 1),
+            (15, 17),
+            (50000, 16),
+            (16, 50000),
+        ];
+        for &(ps, ms, max_px) in &[(16usize, 2usize, 1_048_576usize), (14usize, 2usize, 896usize * 896usize)] {
+            let factor = ps * ms;
+            let min_px = (factor * factor * 4).min(max_px);
+            for &(w, h) in cases {
+                let (tw, th, nx, ny, bx_n, by_n) = qwen3vl_grid_dims(w, h, ps, ms, min_px, max_px);
+                assert!(tw >= factor && th >= factor, "({w}x{h}) ps={ps} -> {tw}x{th}");
+                assert_eq!(tw % factor, 0, "({w}x{h}) tw={tw} not div by {factor}");
+                assert_eq!(th % factor, 0, "({w}x{h}) th={th} not div by {factor}");
+                assert!(tw * th <= max_px, "({w}x{h}) {tw}x{th} exceeds max_px={max_px}");
+                assert_eq!(nx % ms, 0, "odd merge grid nx={nx} for ({w}x{h})");
+                assert_eq!(ny % ms, 0, "odd merge grid ny={ny} for ({w}x{h})");
+                assert_eq!(bx_n * ms, nx);
+                assert_eq!(by_n * ms, ny);
+                assert!(bx_n >= 1 && by_n >= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn fold_temporal_patch_weight_layouts() {
+        let ps = 2usize;
+        let p2 = ps * ps;
+        let patch_dim = 3 * p2;
+        let n_embd = 2usize;
+        let mut raw_c_first = vec![0.0f32; n_embd * patch_dim * 2];
+        for r in 0..n_embd {
+            for c in 0..3 {
+                for t in 0..2 {
+                    for j in 0..p2 {
+                        raw_c_first[r * 2 * patch_dim + (c * 2 + t) * p2 + j] =
+                            (r * 100 + c * 10 + j) as f32 + if t == 0 { 1.0 } else { 2.0 };
+                    }
+                }
+            }
+        }
+        let folded_cf = fold_temporal_patch_weight(&raw_c_first, n_embd, ps, true);
+        assert_eq!(folded_cf.len(), n_embd * patch_dim);
+        for r in 0..n_embd {
+            for c in 0..3 {
+                for j in 0..p2 {
+                    let expected = 2.0 * (r * 100 + c * 10 + j) as f32 + 3.0;
+                    assert_eq!(folded_cf[r * patch_dim + c * p2 + j], expected);
+                }
+            }
+        }
+
+        let mut raw_t_first = vec![0.0f32; n_embd * patch_dim * 2];
+        for r in 0..n_embd {
+            for t in 0..2 {
+                for c in 0..3 {
+                    for j in 0..p2 {
+                        raw_t_first[r * 2 * patch_dim + t * patch_dim + c * p2 + j] =
+                            (r * 100 + c * 10 + j) as f32 + if t == 0 { 1.0 } else { 2.0 };
+                    }
+                }
+            }
+        }
+        let folded_tf = fold_temporal_patch_weight(&raw_t_first, n_embd, ps, false);
+        assert_eq!(folded_tf, folded_cf);
+
+        let unchanged = fold_temporal_patch_weight(&folded_cf, n_embd, ps, true);
+        assert_eq!(unchanged, folded_cf);
+    }
+
+    #[test]
+    fn permute_rope2d_rows_and_bytes_match() {
+        let n_head = 2usize;
+        let dh = 8usize;
+        let cols = 4usize;
+        let mut wf = vec![0.0f32; n_head * dh * cols];
+        for r in 0..(n_head * dh) {
+            for c in 0..cols {
+                wf[r * cols + c] = (r * 10 + c) as f32;
+            }
+        }
+        let pf = permute_rope2d_norm_rows(&wf, n_head, dh, cols);
+        let row_bytes = cols * 4;
+        let wb: Vec<u8> = wf.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let pb = permute_rope2d_norm_row_bytes(&wb, n_head, dh, row_bytes);
+        let pf_bytes: Vec<u8> = pf.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(pb, pf_bytes);
+        assert_eq!(pf[0 * cols], wf[0 * cols]);
+        assert_eq!(pf[1 * cols], wf[2 * cols]);
+        assert_eq!(pf[2 * cols], wf[4 * cols]);
+        assert_eq!(pf[3 * cols], wf[6 * cols]);
+        assert_eq!(pf[4 * cols], wf[1 * cols]);
+        assert_eq!(pf[5 * cols], wf[3 * cols]);
+        assert_eq!(pf[6 * cols], wf[5 * cols]);
+        assert_eq!(pf[7 * cols], wf[7 * cols]);
     }
 }

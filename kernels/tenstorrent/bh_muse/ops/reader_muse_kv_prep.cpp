@@ -180,14 +180,13 @@ void kernel_main() {
     const uint32_t fwht_addr = get_common_arg_val<uint32_t>(5);
     const uint32_t mt_total = get_common_arg_val<uint32_t>(6);
     const uint32_t rect_w = get_common_arg_val<uint32_t>(7);
+    const uint32_t n_workers = get_common_arg_val<uint32_t>(8);
 
     const uint32_t cid = get_absolute_logical_y() * rect_w + get_absolute_logical_x();
     const uint32_t total_jobs = mt_total * 2u;
-    if (cid >= total_jobs) {
+    if (cid >= n_workers || cid >= total_jobs) {
         return;
     }
-    const uint32_t kh = cid & 1u;
-    const uint32_t tm = cid >> 1;
 
     const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
     const auto s_k = TensorAccessor(s_k_args, k_addr);
@@ -209,27 +208,9 @@ void kernel_main() {
     for (uint32_t p = 0u; p < MUSE_CTRL_PAGES; ++p) {
         noc_async_read_page(p, s_ctrl, l1_ctrl + (p << 12));
     }
-    noc_async_read_barrier();
-    invalidate_l1_cache();
-
-    const MuseCtrlHeader* hdr = reinterpret_cast<const MuseCtrlHeader*>(l1_ctrl);
-    uint32_t m_tokens = hdr->m_tokens;
-    if (m_tokens == 0u) m_tokens = 1u;
-    if (m_tokens > MUSE_MAX_M_PF) m_tokens = MUSE_MAX_M_PF;
-    uint32_t base_t = tm << 5;
-    uint32_t rows = (base_t < m_tokens) ? (m_tokens - base_t) : 0u;
-    if (rows > 32u) rows = 32u;
-
-    cb_reserve_back(cb_k_raw, 4u);
-    cb_reserve_back(cb_v_raw, 4u);
     cb_reserve_back(cb_kn, 4u);
-    uint32_t l_k = get_write_ptr(cb_k_raw);
-    uint32_t l_v = get_write_ptr(cb_v_raw);
     uint32_t l_kn = get_write_ptr(cb_kn);
-    uint32_t kv_base = tm * 8u + (kh << 2);
     for (uint32_t d = 0u; d < 4u; ++d) {
-        noc_async_read_page(kv_base + d, s_k, l_k + (d << 11));
-        noc_async_read_page(kv_base + d, s_v, l_v + (d << 11));
         noc_async_read_page(d, s_kn, l_kn + (d << 11));
     }
     if constexpr (KV_MODE == 4u) {
@@ -239,16 +220,41 @@ void kernel_main() {
         noc_async_read_page(1u, s_fwht, l_fw + 2048u);
     }
     noc_async_read_barrier();
-    cb_push_back(cb_k_raw, 4u);
-    cb_push_back(cb_v_raw, 4u);
+    invalidate_l1_cache();
     cb_push_back(cb_kn, 4u);
     if constexpr (KV_MODE == 4u) {
         cb_push_back(cb_fwht, 2u);
     }
 
-    if constexpr (IS_SWA != 0u) {
-        cb_reserve_back(cb_cs, 4u);
-        mkp_load_rope_32x32(hdr->pos_ids + base_t, rows, l1_rcache, get_write_ptr(cb_cs), s_rope);
-        cb_push_back(cb_cs, 4u);
+    const MuseCtrlHeader* hdr = reinterpret_cast<const MuseCtrlHeader*>(l1_ctrl);
+    uint32_t m_tokens = hdr->m_tokens;
+    if (m_tokens == 0u) m_tokens = 1u;
+    if (m_tokens > MUSE_MAX_M_PF) m_tokens = MUSE_MAX_M_PF;
+
+    for (uint32_t job = cid; job < total_jobs; job += n_workers) {
+        const uint32_t kh = job & 1u;
+        const uint32_t tm = job >> 1;
+        uint32_t base_t = tm << 5;
+        uint32_t rows = (base_t < m_tokens) ? (m_tokens - base_t) : 0u;
+        if (rows > 32u) rows = 32u;
+
+        cb_reserve_back(cb_k_raw, 4u);
+        cb_reserve_back(cb_v_raw, 4u);
+        uint32_t l_k = get_write_ptr(cb_k_raw);
+        uint32_t l_v = get_write_ptr(cb_v_raw);
+        uint32_t kv_base = tm * 8u + (kh << 2);
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            noc_async_read_page(kv_base + d, s_k, l_k + (d << 11));
+            noc_async_read_page(kv_base + d, s_v, l_v + (d << 11));
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_k_raw, 4u);
+        cb_push_back(cb_v_raw, 4u);
+
+        if constexpr (IS_SWA != 0u) {
+            cb_reserve_back(cb_cs, 4u);
+            mkp_load_rope_32x32(hdr->pos_ids + base_t, rows, l1_rcache, get_write_ptr(cb_cs), s_rope);
+            cb_push_back(cb_cs, 4u);
+        }
     }
 }

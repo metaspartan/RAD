@@ -207,8 +207,8 @@ static inline void run_reader_dense_dec_wide() {
                     uint32_t off = 0u;
                     while (off < a_bytes) {
                         uint32_t chk = a_bytes - off;
-                        if (chk > 16384u) {
-                            chk = 16384u;
+                        if (chk > NOC_MAX_BURST_SIZE) {
+                            chk = NOC_MAX_BURST_SIZE;
                         }
                         noc_async_write_one_packet(l1_a_base + off, get_noc_addr(rx0, ry0, l1_a_base + off), chk);
                         off += chk;
@@ -217,8 +217,8 @@ static inline void run_reader_dense_dec_wide() {
                     uint32_t off = 0u;
                     while (off < a_bytes) {
                         uint32_t chk = a_bytes - off;
-                        if (chk > 16384u) {
-                            chk = 16384u;
+                        if (chk > NOC_MAX_BURST_SIZE) {
+                            chk = NOC_MAX_BURST_SIZE;
                         }
                         bh_dw_mcast_write(
                             l1_a_base + off,

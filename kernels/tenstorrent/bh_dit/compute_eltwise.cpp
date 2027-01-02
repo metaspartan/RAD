@@ -3,6 +3,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_unary/activations.h"
+#include "api/compute/eltwise_unary/gelu.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 
 void kernel_main() {

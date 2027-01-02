@@ -134,6 +134,10 @@ impl StandardLlm {
             Some(h) => h,
             None => return false,
         };
+        let w_fmt = match self.lm_head_screen_fmt() {
+            Some(f) => f,
+            None => return false,
+        };
         let xq_p = if cfg!(target_os = "macos") {
             std::ptr::null()
         } else {
@@ -143,7 +147,7 @@ impl StandardLlm {
             ops_ext::rad_llm_lm_head_screen_sample(
                 s,
                 head.w.ptr as *const u8,
-                8,
+                w_fmt,
                 xq_p,
                 hidden_f32,
                 self.cfg.vocab_size as i32,
@@ -181,6 +185,10 @@ impl StandardLlm {
             Some(h) => h,
             None => return false,
         };
+        let w_fmt = match self.lm_head_screen_fmt() {
+            Some(f) => f,
+            None => return false,
+        };
         let xq_p = if cfg!(target_os = "macos") {
             std::ptr::null()
         } else {
@@ -191,7 +199,7 @@ impl StandardLlm {
             ops_ext::rad_llm_lm_head_screen_sample(
                 s,
                 head.w.ptr as *const u8,
-                8,
+                w_fmt,
                 xq_p,
                 hidden_f32,
                 self.cfg.vocab_size as i32,
@@ -243,13 +251,17 @@ impl StandardLlm {
             unsafe { ops::rad_quantize_q8_1(s, hidden_f32, self.xq_buf.ptr, self.cfg.n_embd as i32, n_rows as i32); }
             self.xq_buf.ptr as *const std::ffi::c_void
         };
+        let w_fmt = match self.lm_head_screen_fmt() {
+            Some(f) => f,
+            None => return Ok(None),
+        };
         let (temp, top_k, top_p, min_p, seed) = sample_cfg.unwrap_or((0.0, 0, 1.0, 0.0, 0));
         let st = self.tree_state.as_ref().unwrap();
         let ok = unsafe {
             ops_ext::rad_llm_lm_head_screen_sample(
                 s,
                 head.w.ptr as *const u8,
-                8,
+                w_fmt,
                 xq_p,
                 hidden_f32,
                 self.cfg.vocab_size as i32,
@@ -281,12 +293,16 @@ impl StandardLlm {
         if !self.can_screen_lm_head(1) {
             return;
         }
+        let w_fmt = match self.lm_head_screen_fmt() {
+            Some(f) => f,
+            None => return,
+        };
         if let Some(ref head) = self.lm_head {
             unsafe {
                 let _ = ops_ext::rad_llm_lm_head_screen_sample(
                     self.stream,
                     head.w.ptr as *const u8,
-                    8,
+                    w_fmt,
                     std::ptr::null(),
                     std::ptr::null(),
                     self.cfg.vocab_size as i32,
@@ -308,6 +324,18 @@ impl StandardLlm {
         }
     }
 
+    pub(crate) fn lm_head_screen_fmt(&self) -> Option<i32> {
+        let h = self.lm_head.as_ref()?;
+        if h.bias.is_some() {
+            return None;
+        }
+        match h.fmt {
+            LinearFormat::Q8_0 => Some(8),
+            LinearFormat::Q4_0 if !cfg!(target_os = "macos") => Some(4),
+            _ => None,
+        }
+    }
+
     pub fn can_screen_lm_head(&self, b: usize) -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let en = *ENABLED.get_or_init(|| std::env::var("RAD_SCREEN_LM_HEAD").map(|v| v != "0").unwrap_or(true));
@@ -315,7 +343,7 @@ impl StandardLlm {
         if !en || b == 0 || b > max_screen_b || self.cfg.vocab_size < 65536 || (self.cfg.n_embd & 31) != 0 {
             return false;
         }
-        matches!(self.lm_head.as_ref(), Some(h) if h.fmt == LinearFormat::Q8_0 && h.bias.is_none())
+        self.lm_head_screen_fmt().is_some()
     }
 
     pub fn pack_q2u_draft_subset(&self, d_sub_ids: *const i32, n_sub: usize, start_idx: usize) -> Result<bool> {
@@ -387,13 +415,17 @@ impl StandardLlm {
             Some(h) => h,
             None => return false,
         };
+        let w_fmt = match self.lm_head_screen_fmt() {
+            Some(f) => f,
+            None => return false,
+        };
         let (temp, top_k, top_p, min_p, seed) = sample_cfg.unwrap_or((0.0, 0, 1.0, 0.0, 0));
         let head_x_ptr = self.verify_head_x_ptr();
         unsafe {
             ops_ext::rad_llm_lm_head_screen_sample(
                 s,
                 head.w.ptr as *const u8,
-                8,
+                w_fmt,
                 self.xq_buf.ptr,
                 head_x_ptr,
                 self.cfg.vocab_size as i32,
@@ -438,12 +470,16 @@ impl StandardLlm {
                 self.xq_buf.ptr as *const std::ffi::c_void
             }
         };
+        let w_fmt = match self.lm_head_screen_fmt() {
+            Some(f) => f,
+            None => return false,
+        };
         let (temp, top_k, top_p, min_p, seed) = sample_cfg.unwrap_or((0.0, 0, 1.0, 0.0, 0));
         unsafe {
             ops_ext::rad_llm_lm_head_screen_sample(
                 s,
                 head.w.ptr as *const u8,
-                8,
+                w_fmt,
                 xq_p,
                 hidden_f32,
                 self.cfg.vocab_size as i32,
@@ -482,6 +518,10 @@ impl StandardLlm {
             Some(h) => h,
             None => return false,
         };
+        let w_fmt = match self.lm_head_screen_fmt() {
+            Some(f) => f,
+            None => return false,
+        };
         let vocab = self.cfg.vocab_size as i32;
         let n_embd = self.cfg.n_embd;
         let n_embd_i = n_embd as i32;
@@ -504,7 +544,7 @@ impl StandardLlm {
                 let row_seed = seed0 ^ ((r_off as u64).wrapping_mul(0x9e3779b97f4a7c15));
                 let rc = unsafe {
                     ops_ext::rad_llm_lm_head_screen_sample(
-                        s, head.w.ptr as *const u8, 8, xq_p, row_x,
+                        s, head.w.ptr as *const u8, w_fmt, xq_p, row_x,
                         vocab, n_embd_i, take as i32, 0, 0,
                         self.cfg.final_logit_softcap, temp, top_k, top_p, min_p, row_seed,
                         d_out_ptr.add(r_off), std::ptr::null_mut(),
@@ -522,7 +562,7 @@ impl StandardLlm {
             let xq_p = self.xq_buf.ptr as *const core::ffi::c_void;
             let base_ok = unsafe {
                 ops_ext::rad_llm_lm_head_screen_sample(
-                    s, head.w.ptr as *const u8, 8, xq_p, head_x_ptr,
+                    s, head.w.ptr as *const u8, w_fmt, xq_p, head_x_ptr,
                     vocab, n_embd_i, b as i32, 0, 0,
                     self.cfg.final_logit_softcap, 0.0, 0, 1.0, 0.0, 0,
                     d_out_ptr, std::ptr::null_mut(),
@@ -537,7 +577,7 @@ impl StandardLlm {
                             let ku = lengths[u];
                             let rc = unsafe {
                                 ops_ext::rad_llm_lm_head_screen_sample(
-                                    s, head.w.ptr as *const u8, 8, xq_p, std::ptr::null(),
+                                    s, head.w.ptr as *const u8, w_fmt, xq_p, std::ptr::null(),
                                     vocab, n_embd_i, ku as i32, -1, off as i32,
                                     self.cfg.final_logit_softcap, temp, top_k, top_p, min_p, seed,
                                     d_out_ptr.add(off), std::ptr::null_mut(),
@@ -564,7 +604,7 @@ impl StandardLlm {
                 };
                 let rc = unsafe {
                     ops_ext::rad_llm_lm_head_screen_sample(
-                        s, head.w.ptr as *const u8, 8, xq_p, row_x,
+                        s, head.w.ptr as *const u8, w_fmt, xq_p, row_x,
                         vocab, n_embd_i, ku as i32, 0, 0,
                         self.cfg.final_logit_softcap, temp, top_k, top_p, min_p, seed,
                         d_out_ptr.add(off), std::ptr::null_mut(),

@@ -29,6 +29,7 @@ static __device__ __forceinline__ float qm_block_sum256(float v, float* sm) {
     if (lane == 0) sm[wid] = v;
     __syncthreads();
     float wv = (lane < 8) ? sm[lane] : 0.0f;
+    __syncthreads();
     wv += __shfl_xor(wv, 4, 32);
     wv += __shfl_xor(wv, 2, 32);
     wv += __shfl_xor(wv, 1, 32);
@@ -3715,13 +3716,30 @@ __global__ void rad_rocm_ple_mix_k(
             raw_dot = fmaf(kv * nkp[i], qv * nqp[i], raw_dot);
         }
     }
-    __shared__ float sm[8];
-    float tk = qm_block_sum256(ss_k, sm);
-    float tq = qm_block_sum256(ss_q, sm);
-    float tv = qm_block_sum256(ss_v, sm);
-    float td = qm_block_sum256(raw_dot, sm);
+    __shared__ float sm[4][8];
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    float wk = w_warp_sum32(ss_k);
+    float wq = w_warp_sum32(ss_q);
+    float wv = w_warp_sum32(ss_v);
+    float wd = w_warp_sum32(raw_dot);
+    if (lane == 0) {
+        sm[0][wid] = wk;
+        sm[1][wid] = wq;
+        sm[2][wid] = wv;
+        sm[3][wid] = wd;
+    }
+    __syncthreads();
     __shared__ float sc[2];
     if (tid == 0) {
+        float tk = 0.0f, tq = 0.0f, tv = 0.0f, td = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            tk += sm[0][w];
+            tq += sm[1][w];
+            tv += sm[2][w];
+            td += sm[3][w];
+        }
         float inv_e = 1.0f / (float)n_embd;
         float inv_k = rsqrtf(tk * inv_e + eps);
         float inv_q = rsqrtf(tq * inv_e + eps);

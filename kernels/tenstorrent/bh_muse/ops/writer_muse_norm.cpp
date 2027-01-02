@@ -3,6 +3,8 @@
 
 namespace {
 
+constexpr uint32_t MNW_WR_VC = 3u;
+
 FORCE_INLINE void mnw_fence(uint32_t addr) {
     const uint32_t v = *reinterpret_cast<const volatile uint32_t*>(addr);
     asm volatile("addi zero, %0, 0" :: "r"(v) : "memory");
@@ -80,9 +82,6 @@ void kernel_main() {
     constexpr uint32_t MODE = get_compile_time_arg_val(0);
     constexpr uint32_t N_PARTS = get_compile_time_arg_val(1);
     constexpr uint32_t Y_TILE_BYTES = get_compile_time_arg_val(2);
-    constexpr auto s_xo_args = TensorAccessorArgs<3>();
-    constexpr auto s_yo_args = TensorAccessorArgs<s_xo_args.next_compile_time_args_offset()>();
-    constexpr auto s_tap_args = TensorAccessorArgs<s_yo_args.next_compile_time_args_offset()>();
 
     const uint32_t xo_addr = get_arg_val<uint32_t>(0);
     const uint32_t yo_addr = get_arg_val<uint32_t>(1);
@@ -107,16 +106,24 @@ void kernel_main() {
         }
     }
 
-    const auto s_xo = TensorAccessor(s_xo_args, xo_addr);
-    const auto s_yo = TensorAccessor(s_yo_args, yo_addr, Y_TILE_BYTES);
-    const auto s_tap = TensorAccessor(s_tap_args, tap_addr);
-
     constexpr tt::CBIndex cb_xout = tt::CBIndex::c_16;
     constexpr tt::CBIndex cb_yout = tt::CBIndex::c_17;
 
     if (tm_cnt == 0u || n_local == 0u) {
         return;
     }
+
+    uint64_t door[8];
+    for (uint32_t b = 0u; b < 8u; ++b) {
+        door[b] = get_noc_addr_from_bank_id<true>(b, 0u);
+    }
+
+    auto wr_bf16 = [&](uint32_t addr, uint32_t page, uint32_t l1_src) {
+        noc_async_write_one_packet(l1_src, door[page & 7u] + addr + ((page >> 3) << 11), 2048u, noc_index, MNW_WR_VC);
+    };
+    auto wr_y = [&](uint32_t addr, uint32_t page, uint32_t l1_src) {
+        noc_async_write_one_packet(l1_src, door[page & 7u] + addr + (page >> 3) * Y_TILE_BYTES, Y_TILE_BYTES, noc_index, MNW_WR_VC);
+    };
 
     for (uint32_t m = 0u; m < tm_cnt; ++m) {
         uint32_t base = (tm_start + m) * total_tiles + t_start;
@@ -126,9 +133,9 @@ void kernel_main() {
                 cb_wait_front(cb_xout, n_local);
                 uint32_t l_xo = get_read_ptr(cb_xout);
                 for (uint32_t j = 0u; j < n_local; ++j) {
-                    noc_async_write_page(base + j, s_xo, l_xo + (j << 11));
+                    wr_bf16(xo_addr, base + j, l_xo + (j << 11));
                     if constexpr (MODE == 2u) {
-                        noc_async_write_page(tap_tile_off + base + j, s_tap, l_xo + (j << 11));
+                        wr_bf16(tap_addr, tap_tile_off + base + j, l_xo + (j << 11));
                     }
                 }
                 noc_async_writes_flushed();
@@ -139,9 +146,9 @@ void kernel_main() {
                     cb_wait_front(cb_xout, cur);
                     uint32_t l_xo = get_read_ptr(cb_xout);
                     for (uint32_t j = 0u; j < cur; ++j) {
-                        noc_async_write_page(base + t0 + j, s_xo, l_xo + (j << 11));
+                        wr_bf16(xo_addr, base + t0 + j, l_xo + (j << 11));
                         if constexpr (MODE == 2u) {
-                            noc_async_write_page(tap_tile_off + base + t0 + j, s_tap, l_xo + (j << 11));
+                            wr_bf16(tap_addr, tap_tile_off + base + t0 + j, l_xo + (j << 11));
                         }
                     }
                     noc_async_writes_flushed();
@@ -156,7 +163,7 @@ void kernel_main() {
             cb_wait_front(cb_yout, n_local);
             uint32_t l_yo = get_read_ptr(cb_yout);
             for (uint32_t j = 0u; j < n_local; ++j) {
-                noc_async_write_page(base + j, s_yo, l_yo + j * Y_TILE_BYTES);
+                wr_y(yo_addr, base + j, l_yo + j * Y_TILE_BYTES);
             }
             noc_async_writes_flushed();
             cb_pop_front(cb_yout, n_local);
@@ -166,7 +173,7 @@ void kernel_main() {
                 cb_wait_front(cb_yout, cur);
                 uint32_t l_yo = get_read_ptr(cb_yout);
                 for (uint32_t j = 0u; j < cur; ++j) {
-                    noc_async_write_page(base + t0 + j, s_yo, l_yo + j * Y_TILE_BYTES);
+                    wr_y(yo_addr, base + t0 + j, l_yo + j * Y_TILE_BYTES);
                 }
                 noc_async_writes_flushed();
                 cb_pop_front(cb_yout, cur);

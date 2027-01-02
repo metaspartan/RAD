@@ -125,4 +125,5 @@ void kernel_main() {
 
     router.close();
     noc_async_write_barrier();
+    reset_trids();
 }

@@ -1115,9 +1115,9 @@ void kernel_main() {
     const uint32_t my_r = sp7 >> 16;
     const uint32_t my_sub = sp7 & 0xFFFFu;
     uint32_t row_masks[8];
-    uint32_t row_n_act[8];
-    uint32_t unit_off[8];
-    uint32_t unit_k[8];
+    uint32_t row_n_act[16];
+    uint32_t unit_off[16];
+    uint32_t unit_k[16];
     uint32_t row_unit[32];
     if constexpr (PAIR_MODE == 0u) {
         for (uint32_t r = 0u; r < m_tokens; ++r) {
@@ -1125,7 +1125,7 @@ void kernel_main() {
         }
     } else if constexpr (PAIR_MODE == 2u) {
         for (uint32_t u = 0u; u < n_units; ++u) {
-            uint32_t pk = sp[8u + u];
+            uint32_t pk = (u < 8u) ? sp[8u + u] : sp[33u + (u - 8u)];
             unit_off[u] = (pk >> 8) & 0xFFu;
             unit_k[u] = pk & 0xFFu;
             for (uint32_t st = 0u; st < unit_k[u]; ++st) {
@@ -1143,7 +1143,7 @@ void kernel_main() {
     }
     if (is_multi_seq != 0u) {
         for (uint32_t r = 0u; r < n_units; ++r) {
-            row_n_act[r] = sp[20u + r];
+            row_n_act[r] = (r < 8u) ? sp[20u + r] : sp[49u + (r - 8u)];
         }
     }
 #if defined(TRISC_UNPACK)

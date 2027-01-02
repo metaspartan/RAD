@@ -963,12 +963,16 @@ extern "C" int rad_moe_down_q8_0(hipStream_t s, const uint8_t* W, const float* s
     return 0;
 }
 
+extern "C" void rad_rocm_invalidate_xi8(const void* xq);
+
 extern "C" int rad_vec_add(hipStream_t s, const float* a, const float* b, float* y, int n) {
+    rad_rocm_invalidate_xi8(y);
     vec_add_k<<<dim3((n + 255) / 256), dim3(256), 0, s>>>(a, b, y, n);
     return 0;
 }
 
 extern "C" int rad_copy_f32(hipStream_t s, const float* src, float* dst, int n) {
+    rad_rocm_invalidate_xi8(dst);
     copy_f32_k<<<dim3((n + 255) / 256), dim3(256), 0, s>>>(src, dst, n);
     return 0;
 }

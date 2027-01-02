@@ -203,13 +203,35 @@ impl Dsv41Engine {
         rope_precomputed: bool,
         stream: CudaStream,
     ) {
+        self.enqueue_attn_half_multi_off(l, m, 0, slot_ctx, dsa_mode, prev_mix, branch_dst, comm, rope_precomputed, true, stream);
+    }
+
+    unsafe fn enqueue_attn_half_multi_off(
+        &self,
+        l: usize,
+        m: usize,
+        row_off: usize,
+        slot_ctx: usize,
+        dsa_mode: usize,
+        prev_mix: Option<(*const c_void, *const c_void)>,
+        branch_dst: *mut c_void,
+        comm: &Tp2Comm,
+        rope_precomputed: bool,
+        allow_shard_dsa: bool,
+        stream: CudaStream,
+    ) {
         let tc = &self.cfg.text_config;
         let d = tc.hidden_size;
         let mi = m as i32;
         let n_heads_local = tc.num_attention_heads / self.world;
         let attn_scale = 1.0f32 / (tc.head_dim as f32).sqrt();
-        let d_bases = self.d_multi_bases.ptr as *const i32;
-        let d_pos = self.d_multi_pos.ptr as *const i32;
+        let streams_ptr = (self.d_streams.ptr as *mut u8).add(row_off * 4 * d * 2) as *mut c_void;
+        let normed_ptr = (self.d_normed.ptr as *mut u8).add(row_off * d * 2) as *mut c_void;
+        let h_coeff_ptr = (self.d_h_coeff.ptr as *mut u8).add(row_off * 24 * 4) as *mut c_void;
+        let pre_a_ptr = (self.d_pre_a.ptr as *mut u8).add(row_off * 4 * 4) as *mut c_void;
+        let pre_b_ptr = (self.d_pre_b.ptr as *mut u8).add(row_off * 4 * 4) as *mut c_void;
+        let d_bases = (self.d_multi_bases.ptr as *const i32).add(row_off);
+        let d_pos = (self.d_multi_pos.ptr as *const i32).add(row_off);
         let lw = &self.layers[l];
         let has_engram = self.engram_layers.iter().any(|e| e.layer_id == l);
         let fuse_attn_i8 = prev_mix.is_some()
@@ -224,14 +246,14 @@ impl Dsv41Engine {
         if let Some((b_self_p, b_peer_p)) = prev_mix {
             if fuse_attn_i8 {
                 cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_i8(
-                    self.d_streams.ptr,
+                    streams_ptr,
                     b_self_p,
                     b_peer_p,
-                    self.d_h_coeff.ptr as *const f32,
-                    self.d_pre_b.ptr,
+                    h_coeff_ptr as *const f32,
+                    pre_b_ptr,
                     lw.attn_norm.ptr,
-                    self.d_normed.ptr,
-                    self.d_pre_a.ptr,
+                    normed_ptr,
+                    pre_a_ptr,
                     mi,
                     d as i32,
                     tc.hc_sinkhorn_iters as i32,
@@ -242,13 +264,13 @@ impl Dsv41Engine {
                 );
             } else {
                 cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_only(
-                    self.d_streams.ptr,
+                    streams_ptr,
                     b_self_p,
                     b_peer_p,
-                    self.d_h_coeff.ptr as *const f32,
-                    self.d_pre_b.ptr,
+                    h_coeff_ptr as *const f32,
+                    pre_b_ptr,
                     lw.attn_norm.ptr,
-                    self.d_normed.ptr,
+                    normed_ptr,
                     mi,
                     d as i32,
                     tc.hc_sinkhorn_iters as i32,
@@ -269,13 +291,14 @@ impl Dsv41Engine {
         let mut comp_gate_precomputed = false;
         let aux = self.aux_stream.stream;
         if l > 0 && !has_engram {
-            let dual_ok = self.qkv_a_dual_proj_prequant(self.d_normed.ptr, lw, self.d_q_lora.ptr, self.d_kv.ptr, mi, fuse_attn_i8, stream);
+            let dual_ok = self.qkv_a_dual_proj_prequant(normed_ptr, lw, self.d_q_lora.ptr, self.d_kv.ptr, mi, fuse_attn_i8, stream);
             self.aux_stream.fork(stream);
             if let Some(ref mtp) = self.mtp {
                 if let Some(slot) = tap_slot_before_layer(l, &tc.dspark_target_layer_ids) {
+                    let tap_dst = (mtp.d_taps_f16.ptr as *mut u8).add(row_off * 3 * d * 2) as *mut c_void;
                     cuda_ops::rad_cuda_mhc_collapse_mean_to_f16(
-                        self.d_streams.ptr,
-                        mtp.d_taps_f16.ptr,
+                        streams_ptr,
+                        tap_dst,
                         mi,
                         d as i32,
                         (3 * d) as i32,
@@ -286,14 +309,14 @@ impl Dsv41Engine {
             }
             if fuse_attn_i8 {
                 cuda_ops::rad_cuda_mhc_coeff_proj_rsqrt_ready(
-                    self.d_streams.ptr,
+                    streams_ptr,
                     lw.hc_attn_fn.ptr,
                     self.hc_fn_i8_ptr(&lw.hc_attn_fn_i8),
                     lw.hc_attn_fn_sc.ptr,
                     lw.hc_attn_base.ptr,
                     lw.hc_attn_scale.ptr,
-                    self.d_h_coeff.ptr,
-                    self.d_pre_a.ptr,
+                    h_coeff_ptr,
+                    pre_a_ptr,
                     mi,
                     d as i32,
                     tc.rms_norm_eps,
@@ -302,14 +325,14 @@ impl Dsv41Engine {
                 );
             } else {
                 cuda_ops::rad_cuda_mhc_coeff_proj_only(
-                    self.d_streams.ptr,
+                    streams_ptr,
                     lw.hc_attn_fn.ptr,
                     self.hc_fn_i8_ptr(&lw.hc_attn_fn_i8),
                     lw.hc_attn_fn_sc.ptr,
                     lw.hc_attn_base.ptr,
                     lw.hc_attn_scale.ptr,
-                    self.d_h_coeff.ptr,
-                    self.d_pre_a.ptr,
+                    h_coeff_ptr,
+                    pre_a_ptr,
                     mi,
                     d as i32,
                     tc.rms_norm_eps,
@@ -318,7 +341,7 @@ impl Dsv41Engine {
                 );
             }
             if !dual_ok {
-                self.exl3_proj_aux(self.d_normed.ptr, &lw.wkv, self.d_kv.ptr, mi, 0, aux);
+                self.exl3_proj_aux(normed_ptr, &lw.wkv, self.d_kv.ptr, mi, 0, aux);
             }
             cuda_ops::rad_cuda_kv_norm_rope_scatter_multi_f16(
                 self.d_kv.ptr,
@@ -337,7 +360,7 @@ impl Dsv41Engine {
                 aux,
             );
             if !dual_ok {
-                self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, stream);
+                self.exl3_proj(normed_ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, stream);
             }
             if fuse_attn_i8 && dual_ok {
                 if let Some(cs_idx) = cs_idx_opt {
@@ -416,9 +439,10 @@ impl Dsv41Engine {
         } else {
             if let Some(ref mtp) = self.mtp {
                 if let Some(slot) = tap_slot_before_layer(l, &tc.dspark_target_layer_ids) {
+                    let tap_dst = (mtp.d_taps_f16.ptr as *mut u8).add(row_off * 3 * d * 2) as *mut c_void;
                     cuda_ops::rad_cuda_mhc_collapse_mean_to_f16(
-                        self.d_streams.ptr,
-                        mtp.d_taps_f16.ptr,
+                        streams_ptr,
+                        tap_dst,
                         mi,
                         d as i32,
                         (3 * d) as i32,
@@ -427,9 +451,9 @@ impl Dsv41Engine {
                     );
                 }
             }
-            let prev_pre = if l == 0 { std::ptr::null() } else { self.d_pre_b.ptr as *const c_void };
+            let prev_pre = if l == 0 { std::ptr::null() } else { pre_b_ptr as *const c_void };
             cuda_ops::rad_cuda_mhc_pre_coeff_rmsnorm(
-                self.d_streams.ptr,
+                streams_ptr,
                 lw.hc_attn_fn.ptr,
                 self.hc_fn_i8_ptr(&lw.hc_attn_fn_i8),
                 lw.hc_attn_fn_sc.ptr,
@@ -437,19 +461,19 @@ impl Dsv41Engine {
                 lw.hc_attn_scale.ptr,
                 prev_pre,
                 lw.attn_norm.ptr,
-                self.d_h_coeff.ptr,
-                self.d_pre_a.ptr,
-                self.d_normed.ptr,
+                h_coeff_ptr,
+                pre_a_ptr,
+                normed_ptr,
                 mi,
                 d as i32,
                 tc.rms_norm_eps,
                 tc.hc_eps,
                 stream,
             );
-            let dual_ok = self.qkv_a_dual_proj(self.d_normed.ptr, lw, self.d_q_lora.ptr, self.d_kv.ptr, mi, stream);
+            let dual_ok = self.qkv_a_dual_proj(normed_ptr, lw, self.d_q_lora.ptr, self.d_kv.ptr, mi, stream);
             self.aux_stream.fork(stream);
             if !dual_ok {
-                self.exl3_proj_aux(self.d_normed.ptr, &lw.wkv, self.d_kv.ptr, mi, 0, aux);
+                self.exl3_proj_aux(normed_ptr, &lw.wkv, self.d_kv.ptr, mi, 0, aux);
             }
             cuda_ops::rad_cuda_kv_norm_rope_scatter_multi_f16(
                 self.d_kv.ptr,
@@ -468,7 +492,7 @@ impl Dsv41Engine {
                 aux,
             );
             if !dual_ok {
-                self.exl3_proj(self.d_normed.ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, stream);
+                self.exl3_proj(normed_ptr, &lw.wq_a, self.d_q_lora.ptr, mi, 0, stream);
             }
             self.q_norm_and_proj_rope(
                 self.d_q_lora.ptr,
@@ -526,7 +550,8 @@ impl Dsv41Engine {
         } else {
             None
         };
-        let shard_dsa = self.world == 2
+        let shard_dsa = allow_shard_dsa
+            && self.world == 2
             && m >= 4
             && comm.rdma_ring_active()
             && ((m + 1) / 2) * tc.index_topk * 4 <= 524288;
@@ -587,7 +612,7 @@ impl Dsv41Engine {
                     && cw_kv.i4_w.is_some()
                     && cw_kv.i4_s.is_some()
                     && cw_kv.i4_r.is_some();
-                self.exl3_proj(self.d_normed.ptr, cw_kv, self.d_kv.ptr, mi, 0, stream);
+                self.exl3_proj(normed_ptr, cw_kv, self.d_kv.ptr, mi, 0, stream);
                 self.d_kv.ptr as *const c_void
             };
             if ratio == 1 {
@@ -633,11 +658,11 @@ impl Dsv41Engine {
                         );
                         self.d_kv_aux.ptr as *const c_void
                     } else {
-                        self.exl3_proj(self.d_normed.ptr, wg, self.d_kv_aux.ptr, mi, 0, stream);
+                        self.exl3_proj(normed_ptr, wg, self.d_kv_aux.ptr, mi, 0, stream);
                         self.d_kv_aux.ptr as *const c_void
                     }
                 } else {
-                    self.exl3_proj(self.d_normed.ptr, wg, self.d_kv_aux.ptr, mi, 0, stream);
+                    self.exl3_proj(normed_ptr, wg, self.d_kv_aux.ptr, mi, 0, stream);
                     self.d_kv_aux.ptr as *const c_void
                 };
                 if m <= COMP_RAW_RING - 16 {
@@ -802,7 +827,7 @@ impl Dsv41Engine {
             if let Some(k_ptr) = idx_k_ptr_opt {
                 let ql_sub = (self.d_q_lora.ptr as *const u8).add(r_beg * tc.q_lora_rank * 2) as *const c_void;
                 let iq_sub = (self.d_idx_q.ptr as *mut u8).add(r_beg * q_row_bytes) as *mut c_void;
-                let np_sub = (self.d_normed.ptr as *const u8).add(r_beg * d * 2) as *const c_void;
+                let np_sub = (normed_ptr as *const u8).add(r_beg * d * 2) as *const c_void;
                 let iw_sub = (self.d_idx_w.ptr as *mut u8).add(r_beg * w_row_bytes) as *mut c_void;
                 if !idx_q_precomputed {
                     self.q_norm_and_proj(ql_sub, lw.q_norm.ptr, &islot.weights.wq_b, iq_sub, r_cnt as i32, stream);
@@ -840,7 +865,7 @@ impl Dsv41Engine {
                 let cand_base_ptr = self
                     .d_idx_cand_blks
                     .as_ref()
-                    .map(|b| b.ptr as *mut i32)
+                    .map(|b| (b.ptr as *mut u8).add(row_off * cand_row_bytes) as *mut i32)
                     .unwrap_or(std::ptr::null_mut());
                 let cand_ok = !cand_base_ptr.is_null() && cand_topk > 0 && comp_ratio == 1 && m <= MAX_DEC_PREFILL;
                 let cand_mode = if !cand_ok {
@@ -1031,88 +1056,242 @@ impl Dsv41Engine {
             && tc.head_dim == 512
             && tc.qk_rope_head_dim == 64
             && tc.rope_scaling.original_max_position_embeddings > 0;
+        static DBO_MIN_M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let dbo_min_m = *DBO_MIN_M.get_or_init(|| {
+            if std::env::var("RAD_DBO").map(|v| v == "1" || v.to_lowercase() == "true").unwrap_or(false) {
+                std::env::var("RAD_DBO_MIN_M")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(16)
+            } else {
+                usize::MAX
+            }
+        });
+        let use_dbo = self.world == 2
+            && m >= dbo_min_m
+            && m <= 48
+            && (m & 1) == 0
+            && !self.dbo_ev_a_ready.0.is_null()
+            && !self.dbo_ev_b_ready.0.is_null()
+            && !self.dbo_ev_a_done.0.is_null()
+            && !self.dbo_ev_b_done.0.is_null();
         let mut g_segs = Vec::with_capacity(segs.len());
         for (si, &(s_beg, s_end, _)) in segs.iter().enumerate() {
             let is_last = si + 1 == segs.len();
             let g = unsafe {
                 CudaCapturedGraph::capture(|gs| {
-                    if use_hoisted_rope {
-                        let has_s0 = (s_beg..s_end).any(|l| tc.compress_ratios.get(l).copied().unwrap_or(0) == 0);
-                        let has_s1 = (s_beg..s_end).any(|l| tc.compress_ratios.get(l).copied().unwrap_or(0) > 0);
-                        if has_s0 {
-                            cuda_ops::rad_cuda_janght_precompute_rope_cs(
-                                mi,
-                                0,
-                                std::ptr::null(),
-                                d_pos_ptr,
-                                tc.qk_rope_head_dim as i32,
-                                tc.rope_theta,
-                                0,
-                                1.0f32,
-                                0,
+                    if use_dbo {
+                        let m_a = m / 2;
+                        let m_b = m - m_a;
+                        let mi_a = m_a as i32;
+                        let mi_b = m_b as i32;
+                        let n_bytes_a = m_a * d * 2;
+                        let n_bytes_b = m_b * d * 2;
+                        let cs = self.comm_stream.stream;
+                        let ev_a_rdy = self.dbo_ev_a_ready.0;
+                        let ev_b_rdy = self.dbo_ev_b_ready.0;
+                        let ev_a_dn = self.dbo_ev_a_done.0;
+                        let ev_b_dn = self.dbo_ev_b_done.0;
+                        let mut a_inflight = false;
+                        let mut b_inflight = false;
+                        for l in s_beg..s_end {
+                            let eng_opt = self.engram_layers.iter().position(|e| e.layer_id == l);
+                            if let Some(e_idx) = eng_opt {
+                                if a_inflight {
+                                    cuda_ops::rad_cuda_stream_wait_event(gs, ev_a_dn);
+                                    a_inflight = false;
+                                }
+                                if b_inflight {
+                                    cuda_ops::rad_cuda_stream_wait_event(gs, ev_b_dn);
+                                    b_inflight = false;
+                                }
+                                if l > 0 {
+                                    let str_b = (self.d_streams.ptr as *mut u8).add(m_a * 4 * d * 2) as *mut c_void;
+                                    let hc_b = (self.d_h_coeff.ptr as *const u8).add(m_a * 24 * 4) as *const f32;
+                                    cuda_ops::rad_cuda_mhc_sinkhorn_mix_f16(
+                                        self.d_streams.ptr,
+                                        rs0 as *const c_void,
+                                        rr0 as *const c_void,
+                                        self.d_h_coeff.ptr as *const f32,
+                                        mi_a,
+                                        d as i32,
+                                        tc.hc_sinkhorn_iters as i32,
+                                        tc.hc_eps,
+                                        gs,
+                                    );
+                                    cuda_ops::rad_cuda_mhc_sinkhorn_mix_f16(
+                                        str_b,
+                                        rs1 as *const c_void,
+                                        rr1 as *const c_void,
+                                        hc_b,
+                                        mi_b,
+                                        d as i32,
+                                        tc.hc_sinkhorn_iters as i32,
+                                        tc.hc_eps,
+                                        gs,
+                                    );
+                                }
+                                self.enqueue_engram_wkv_gate_from(e_idx, self.h_engram_stage[e_idx].ptr, m, comm, true, gs);
+                            }
+                            let has_prev = l > 0 && eng_opt.is_none();
+                            if a_inflight {
+                                cuda_ops::rad_cuda_stream_wait_event(gs, ev_a_dn);
+                            }
+                            let prev_a = if has_prev { Some((rs0 as *const c_void, rr0 as *const c_void)) } else { None };
+                            self.enqueue_attn_half_multi_off(l, m_a, 0, slot_ctx, dsa_mode, prev_a, rs0, comm, false, false, gs);
+                            cuda_ops::rad_cuda_event_record(ev_a_rdy, gs);
+                            cuda_ops::rad_cuda_stream_wait_event(cs, ev_a_rdy);
+                            comm.rdma_ring_enqueue(0, n_bytes_a, cs);
+                            cuda_ops::rad_cuda_event_record(ev_a_dn, cs);
+
+                            if b_inflight {
+                                cuda_ops::rad_cuda_stream_wait_event(gs, ev_b_dn);
+                            }
+                            let prev_b = if has_prev { Some((rs1 as *const c_void, rr1 as *const c_void)) } else { None };
+                            self.enqueue_attn_half_multi_off(l, m_b, m_a, slot_ctx, dsa_mode, prev_b, rs1, comm, false, false, gs);
+                            cuda_ops::rad_cuda_event_record(ev_b_rdy, gs);
+                            cuda_ops::rad_cuda_stream_wait_event(cs, ev_b_rdy);
+                            comm.rdma_ring_enqueue(1, n_bytes_b, cs);
+                            cuda_ops::rad_cuda_event_record(ev_b_dn, cs);
+
+                            cuda_ops::rad_cuda_stream_wait_event(gs, ev_a_dn);
+                            self.enqueue_ffn_half_off(l, mi_a, rs0 as *const c_void, rr0 as *const c_void, rs0, 0, gs);
+                            cuda_ops::rad_cuda_event_record(ev_a_rdy, gs);
+                            cuda_ops::rad_cuda_stream_wait_event(cs, ev_a_rdy);
+                            comm.rdma_ring_enqueue(0, n_bytes_a, cs);
+                            cuda_ops::rad_cuda_event_record(ev_a_dn, cs);
+                            a_inflight = true;
+
+                            cuda_ops::rad_cuda_stream_wait_event(gs, ev_b_dn);
+                            self.enqueue_ffn_half_off(l, mi_b, rs1 as *const c_void, rr1 as *const c_void, rs1, m_a, gs);
+                            cuda_ops::rad_cuda_event_record(ev_b_rdy, gs);
+                            cuda_ops::rad_cuda_stream_wait_event(cs, ev_b_rdy);
+                            comm.rdma_ring_enqueue(1, n_bytes_b, cs);
+                            cuda_ops::rad_cuda_event_record(ev_b_dn, cs);
+                            b_inflight = true;
+                        }
+                        if a_inflight {
+                            cuda_ops::rad_cuda_stream_wait_event(gs, ev_a_dn);
+                        }
+                        if b_inflight {
+                            cuda_ops::rad_cuda_stream_wait_event(gs, ev_b_dn);
+                        }
+                        if is_last {
+                            let str_b = (self.d_streams.ptr as *mut u8).add(m_a * 4 * d * 2) as *mut c_void;
+                            let hc_b = (self.d_h_coeff.ptr as *const u8).add(m_a * 24 * 4) as *const f32;
+                            let pb_b = (self.d_pre_b.ptr as *mut u8).add(m_a * 4 * 4) as *mut c_void;
+                            let norm_b = (self.d_normed.ptr as *mut u8).add(m_a * d * 2) as *mut c_void;
+                            cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_only(
+                                self.d_streams.ptr,
+                                rs0 as *const c_void,
+                                rr0 as *const c_void,
+                                self.d_h_coeff.ptr as *const f32,
+                                self.d_pre_b.ptr,
+                                self.final_norm.ptr,
+                                self.d_normed.ptr,
+                                mi_a,
+                                d as i32,
+                                tc.hc_sinkhorn_iters as i32,
+                                tc.rms_norm_eps,
+                                tc.hc_eps,
                                 gs,
                             );
-                        }
-                        if has_s1 {
-                            cuda_ops::rad_cuda_janght_precompute_rope_cs(
-                                mi,
-                                0,
-                                std::ptr::null(),
-                                d_pos_ptr,
-                                tc.qk_rope_head_dim as i32,
-                                tc.compress_rope_theta,
-                                tc.rope_scaling.original_max_position_embeddings as i32,
-                                1.0f32,
-                                1,
+                            cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_only(
+                                str_b,
+                                rs1 as *const c_void,
+                                rr1 as *const c_void,
+                                hc_b,
+                                pb_b,
+                                self.final_norm.ptr,
+                                norm_b,
+                                mi_b,
+                                d as i32,
+                                tc.hc_sinkhorn_iters as i32,
+                                tc.rms_norm_eps,
+                                tc.hc_eps,
                                 gs,
                             );
+                            self.maybe_tap_final_layer(mi, gs);
                         }
-                    }
-                    for l in s_beg..s_end {
-                        let eng_opt = self.engram_layers.iter().position(|e| e.layer_id == l);
-                        if let Some(e_idx) = eng_opt {
-                            if l > 0 {
-                                cuda_ops::rad_cuda_mhc_sinkhorn_mix_f16(
-                                    self.d_streams.ptr,
-                                    rs1 as *const c_void,
-                                    rr1 as *const c_void,
-                                    self.d_h_coeff.ptr as *const f32,
+                    } else {
+                        if use_hoisted_rope {
+                            let has_s0 = (s_beg..s_end).any(|l| tc.compress_ratios.get(l).copied().unwrap_or(0) == 0);
+                            let has_s1 = (s_beg..s_end).any(|l| tc.compress_ratios.get(l).copied().unwrap_or(0) > 0);
+                            if has_s0 {
+                                cuda_ops::rad_cuda_janght_precompute_rope_cs(
                                     mi,
-                                    d as i32,
-                                    tc.hc_sinkhorn_iters as i32,
-                                    tc.hc_eps,
+                                    0,
+                                    std::ptr::null(),
+                                    d_pos_ptr,
+                                    tc.qk_rope_head_dim as i32,
+                                    tc.rope_theta,
+                                    0,
+                                    1.0f32,
+                                    0,
                                     gs,
                                 );
                             }
-                            self.enqueue_engram_wkv_gate_from(e_idx, self.h_engram_stage[e_idx].ptr, m, comm, true, gs);
+                            if has_s1 {
+                                cuda_ops::rad_cuda_janght_precompute_rope_cs(
+                                    mi,
+                                    0,
+                                    std::ptr::null(),
+                                    d_pos_ptr,
+                                    tc.qk_rope_head_dim as i32,
+                                    tc.compress_rope_theta,
+                                    tc.rope_scaling.original_max_position_embeddings as i32,
+                                    1.0f32,
+                                    1,
+                                    gs,
+                                );
+                            }
                         }
-                        let prev_mix = if l > 0 && eng_opt.is_none() {
-                            Some((rs1 as *const c_void, rr1 as *const c_void))
-                        } else {
-                            None
-                        };
-                        self.enqueue_attn_half_multi(l, m, slot_ctx, dsa_mode, prev_mix, branch_dst0, comm, use_hoisted_rope, gs);
-                        comm.rdma_ring_enqueue(0, n_bytes, gs);
-                        self.enqueue_ffn_half(l, mi, rs0 as *const c_void, rr0 as *const c_void, branch_dst1, gs);
-                        comm.rdma_ring_enqueue(1, n_bytes, gs);
-                    }
-                    if is_last {
-                        cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_only(
-                            self.d_streams.ptr,
-                            rs1 as *const c_void,
-                            rr1 as *const c_void,
-                            self.d_h_coeff.ptr as *const f32,
-                            self.d_pre_b.ptr,
-                            self.final_norm.ptr,
-                            self.d_normed.ptr,
-                            mi,
-                            d as i32,
-                            tc.hc_sinkhorn_iters as i32,
-                            tc.rms_norm_eps,
-                            tc.hc_eps,
-                            gs,
-                        );
-                        self.maybe_tap_final_layer(mi, gs);
+                        for l in s_beg..s_end {
+                            let eng_opt = self.engram_layers.iter().position(|e| e.layer_id == l);
+                            if let Some(e_idx) = eng_opt {
+                                if l > 0 {
+                                    cuda_ops::rad_cuda_mhc_sinkhorn_mix_f16(
+                                        self.d_streams.ptr,
+                                        rs1 as *const c_void,
+                                        rr1 as *const c_void,
+                                        self.d_h_coeff.ptr as *const f32,
+                                        mi,
+                                        d as i32,
+                                        tc.hc_sinkhorn_iters as i32,
+                                        tc.hc_eps,
+                                        gs,
+                                    );
+                                }
+                                self.enqueue_engram_wkv_gate_from(e_idx, self.h_engram_stage[e_idx].ptr, m, comm, true, gs);
+                            }
+                            let prev_mix = if l > 0 && eng_opt.is_none() {
+                                Some((rs1 as *const c_void, rr1 as *const c_void))
+                            } else {
+                                None
+                            };
+                            self.enqueue_attn_half_multi(l, m, slot_ctx, dsa_mode, prev_mix, branch_dst0, comm, use_hoisted_rope, gs);
+                            comm.rdma_ring_enqueue(0, n_bytes, gs);
+                            self.enqueue_ffn_half(l, mi, rs0 as *const c_void, rr0 as *const c_void, branch_dst1, gs);
+                            comm.rdma_ring_enqueue(1, n_bytes, gs);
+                        }
+                        if is_last {
+                            cuda_ops::rad_cuda_mhc_sinkhorn_mix_pre_rmsnorm_only(
+                                self.d_streams.ptr,
+                                rs1 as *const c_void,
+                                rr1 as *const c_void,
+                                self.d_h_coeff.ptr as *const f32,
+                                self.d_pre_b.ptr,
+                                self.final_norm.ptr,
+                                self.d_normed.ptr,
+                                mi,
+                                d as i32,
+                                tc.hc_sinkhorn_iters as i32,
+                                tc.rms_norm_eps,
+                                tc.hc_eps,
+                                gs,
+                            );
+                            self.maybe_tap_final_layer(mi, gs);
+                        }
                     }
                 })
             }

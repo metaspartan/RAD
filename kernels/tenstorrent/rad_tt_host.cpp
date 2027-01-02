@@ -19,6 +19,7 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include "bh_ccl/bh_host_mailbox.hpp"
 #ifndef _WIN32
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -243,6 +244,21 @@ static inline float janght_dot_row(const uint8_t* w_row, const float* x, int k_d
     return acc;
 }
 
+static std::mutex g_tt_mb_mtx;
+static std::unordered_map<int64_t, std::unique_ptr<bh_mailbox::PinnedHostMailbox>> g_tt_mailboxes;
+static int64_t g_tt_next_mb_handle = 1;
+
+static inline uint32_t rad_tt_ccl_resolve_lanes() {
+    const char* env = std::getenv("RAD_TT_CCL_LANES");
+    if (env && env[0]) {
+        int v = std::atoi(env);
+        if (v >= 8) return 8u;
+        if (v >= 4) return 4u;
+        if (v >= 2) return 2u;
+    }
+    return 4u;
+}
+
 #ifdef RAD_WITH_TT_METAL
 #ifndef _WIN32
 #define RAD_TT_IOCTL_MAGIC 0xFA
@@ -272,9 +288,22 @@ static int g_tt_mesh_dev1 = 1;
 static std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> g_tt_fabric_area;
 static std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> g_tt_fabric_stage_in;
 static std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> g_tt_fabric_stage_out;
+static std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> g_tt_fabric_l1_in;
+static std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> g_tt_fabric_l1_out;
+static std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> g_tt_fabric_top16_in;
+static std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> g_tt_fabric_top16_out;
+static std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> g_tt_fabric_top16_tx;
+static std::unique_ptr<tt::tt_metal::distributed::MeshWorkload> g_tt_fabric_l1_wl;
+static std::unique_ptr<tt::tt_metal::distributed::MeshWorkload> g_tt_fabric_wire_wl;
+static std::unique_ptr<tt::tt_metal::distributed::MeshWorkload> g_tt_fabric_top16_wl;
 static uint32_t g_tt_fabric_packet_bytes = 4096u;
 static uint32_t g_tt_fabric_header_bytes = 64u;
+static uint32_t g_tt_fabric_active_lanes = 4u;
+static uint32_t g_tt_fabric_l1_line_cores = 1u;
 static bool g_tt_fabric_routes_ready = false;
+static bool g_tt_fabric_l1_wl_ready = false;
+static bool g_tt_fabric_wire_wl_ready = false;
+static bool g_tt_fabric_top16_wl_ready = false;
 static std::atomic<bool> g_tt_is_idle[8];
 static std::atomic<int64_t> g_tt_last_act_ms[8];
 static std::atomic<int32_t> g_tt_active_ops[8];
@@ -1284,6 +1313,150 @@ static std::shared_ptr<tt::tt_metal::distributed::MeshDevice> rad_tt_get_mesh_1x
     return g_tt_mesh_1x2;
 }
 
+static bool rad_tt_build_fabric_workloads_locked(const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh) {
+    using namespace tt::tt_metal;
+    if (!mesh || !g_tt_fabric_area) return false;
+#if defined(RAD_TT_HAS_FABRIC_API) && !defined(_WIN32)
+    auto grid = mesh->compute_with_storage_grid_size();
+    CoreRange all_cores({0, 0}, {grid.x - 1, grid.y - 1});
+    const uint32_t n_lanes = g_tt_fabric_active_lanes;
+
+    std::string k_rd = rad_tt_kernel_path("bh_ccl/bh_ccl_allreduce_l1_reader.cpp");
+    std::string k_sn = rad_tt_kernel_path("bh_ccl/bh_ccl_allreduce_l1_sender.cpp");
+    std::string k_cp = rad_tt_kernel_path("bh_ccl/bh_ccl_allreduce_l1_compute.cpp");
+    if (access(k_rd.c_str(), R_OK) == 0 && access(k_sn.c_str(), R_OK) == 0 && access(k_cp.c_str(), R_OK) == 0) {
+        try {
+            const uint32_t line_cores = std::min<uint32_t>(static_cast<uint32_t>(grid.x * grid.y), 16u);
+            g_tt_fabric_l1_line_cores = line_cores;
+            const uint32_t tile_bytes = 2048u;
+            distributed::DeviceLocalBufferConfig l1_tile_cfg{.page_size = tile_bytes, .buffer_type = BufferType::L1};
+            g_tt_fabric_l1_in = distributed::MeshBuffer::create(
+                distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(line_cores) * tile_bytes}, l1_tile_cfg, mesh.get());
+            g_tt_fabric_l1_out = distributed::MeshBuffer::create(
+                distributed::ReplicatedBufferConfig{.size = static_cast<uint64_t>(line_cores) * tile_bytes}, l1_tile_cfg, mesh.get());
+
+            Program prog = CreateProgram(*mesh);
+            CreateCircularBuffer(prog, all_cores, CircularBufferConfig(tile_bytes, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_0, tile_bytes));
+            CreateCircularBuffer(prog, all_cores, CircularBufferConfig(tile_bytes, {{tt::CBIndex::c_1, tt::DataFormat::Float16_b}}).set_page_size(tt::CBIndex::c_1, tile_bytes));
+            const uint32_t seat_bytes = g_tt_fabric_header_bytes + g_tt_fabric_packet_bytes;
+            const uint32_t seats = 4u;
+            CreateCircularBuffer(prog, all_cores, CircularBufferConfig(seats * seat_bytes, {{tt::CBIndex::c_2, tt::DataFormat::UInt32}}).set_page_size(tt::CBIndex::c_2, seat_bytes));
+
+            auto rd = CreateKernel(prog, k_rd, all_cores, DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0});
+            auto sn = CreateKernel(prog, k_sn, all_cores, DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1});
+            auto cp = CreateKernel(prog, k_cp, all_cores, ComputeConfig{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = true});
+
+            const uint32_t piece_wide = 1u;
+            const uint32_t together = 1u;
+            const uint32_t across = std::min<uint32_t>(static_cast<uint32_t>(grid.x), line_cores);
+            const uint32_t share = (line_cores + n_lanes - 1u) / n_lanes;
+            std::vector<uint32_t> cargs = {
+                static_cast<uint32_t>(g_tt_fabric_l1_in->address()),
+                static_cast<uint32_t>(g_tt_fabric_area->address()),
+                static_cast<uint32_t>(g_tt_fabric_l1_out->address()),
+                g_tt_fabric_packet_bytes,
+                g_tt_fabric_header_bytes,
+                line_cores,
+                static_cast<uint32_t>(grid.x),
+                1u,
+                piece_wide,
+                together,
+                across,
+                share,
+                tile_bytes,
+                n_lanes
+            };
+            SetCommonRuntimeArgs(prog, rd, cargs);
+            SetCommonRuntimeArgs(prog, sn, cargs);
+            SetCommonRuntimeArgs(prog, cp, cargs);
+
+            g_tt_fabric_l1_wl = std::make_unique<distributed::MeshWorkload>();
+            g_tt_fabric_l1_wl->add_program(distributed::MeshCoordinateRange(mesh->shape()), std::move(prog));
+            g_tt_fabric_l1_wl_ready = true;
+        } catch (const std::exception&) {
+            g_tt_fabric_l1_wl.reset();
+            g_tt_fabric_l1_wl_ready = false;
+        }
+    }
+
+    std::string k_wire = rad_tt_kernel_path("bh_ccl/bh_ccl_direct_wire_dram.cpp");
+    if (access(k_wire.c_str(), R_OK) == 0 && g_tt_fabric_stage_in && g_tt_fabric_stage_out) {
+        try {
+            const uint32_t wire_lanes = std::min<uint32_t>(n_lanes, static_cast<uint32_t>(grid.x));
+            CoreRange sender_cores({0, 0}, {wire_lanes - 1u, 0});
+            Program wprog = CreateProgram(*mesh);
+            auto wk = CreateKernel(wprog, k_wire, sender_cores, DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1});
+            const uint32_t area_addr = static_cast<uint32_t>(g_tt_fabric_area->address());
+            const uint32_t piece_bytes = 2048u;
+            const uint32_t total_pieces = static_cast<uint32_t>(g_tt_fabric_stage_in->size() / piece_bytes);
+            for (uint32_t l = 0u; l < wire_lanes; ++l) {
+                CoreCoord core{l, 0};
+                SetRuntimeArgs(wprog, wk, core, {
+                    static_cast<uint32_t>(g_tt_fabric_stage_in->address()),
+                    static_cast<uint32_t>(g_tt_fabric_stage_out->address()),
+                    piece_bytes,
+                    piece_bytes,
+                    1u,
+                    total_pieces,
+                    l,
+                    1u,
+                    0u,
+                    l,
+                    area_addr + 4u * 112u,
+                    area_addr + 4u * 304u,
+                    area_addr + 4u * 80u,
+                    area_addr + 4u * 84u,
+                    0u,
+                    0u,
+                    0u,
+                    0u,
+                    0u,
+                    wire_lanes
+                });
+            }
+            g_tt_fabric_wire_wl = std::make_unique<distributed::MeshWorkload>();
+            g_tt_fabric_wire_wl->add_program(distributed::MeshCoordinateRange(mesh->shape()), std::move(wprog));
+            g_tt_fabric_wire_wl_ready = true;
+        } catch (const std::exception&) {
+            g_tt_fabric_wire_wl.reset();
+            g_tt_fabric_wire_wl_ready = false;
+        }
+    }
+
+    std::string k_t16 = rad_tt_kernel_path("bh_ccl/bh_ccl_top16_merge.cpp");
+    if (access(k_t16.c_str(), R_OK) == 0) {
+        try {
+            distributed::DeviceLocalBufferConfig t16_cfg{.page_size = 256u, .buffer_type = BufferType::L1};
+            g_tt_fabric_top16_in = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{.size = 256u}, t16_cfg, mesh.get());
+            g_tt_fabric_top16_out = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{.size = 256u}, t16_cfg, mesh.get());
+            g_tt_fabric_top16_tx = distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{.size = 256u}, t16_cfg, mesh.get());
+            Program tprog = CreateProgram(*mesh);
+            CoreRange c0({0, 0}, {0, 0});
+            auto tk = CreateKernel(tprog, k_t16, c0, DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0});
+            auto virt0 = mesh->worker_core_from_logical_core({0, 0});
+            SetRuntimeArgs(tprog, tk, CoreCoord{0, 0}, {
+                static_cast<uint32_t>(g_tt_fabric_top16_in->address()),
+                static_cast<uint32_t>(g_tt_fabric_top16_out->address()),
+                static_cast<uint32_t>(g_tt_fabric_area->address()),
+                static_cast<uint32_t>(g_tt_fabric_top16_tx->address()),
+                g_tt_fabric_packet_bytes,
+                static_cast<uint32_t>(virt0.x),
+                static_cast<uint32_t>(virt0.y)
+            });
+            g_tt_fabric_top16_wl = std::make_unique<distributed::MeshWorkload>();
+            g_tt_fabric_top16_wl->add_program(distributed::MeshCoordinateRange(mesh->shape()), std::move(tprog));
+            g_tt_fabric_top16_wl_ready = true;
+        } catch (const std::exception&) {
+            g_tt_fabric_top16_wl.reset();
+            g_tt_fabric_top16_wl_ready = false;
+        }
+    }
+    return g_tt_fabric_l1_wl_ready || g_tt_fabric_wire_wl_ready;
+#else
+    return false;
+#endif
+}
+
 static bool rad_tt_init_fabric_exchange_locked(const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh) {
     using namespace tt::tt_metal;
     if (!mesh) return false;
@@ -1298,6 +1471,7 @@ static bool rad_tt_init_fabric_exchange_locked(const std::shared_ptr<tt::tt_meta
         if (hdr_bytes < 32u) hdr_bytes = 64u;
         g_tt_fabric_packet_bytes = pkt_bytes;
         g_tt_fabric_header_bytes = hdr_bytes;
+        g_tt_fabric_active_lanes = rad_tt_ccl_resolve_lanes();
 
         uint32_t head_words = 304u;
         uint32_t area_words = head_words + 2u * (pkt_bytes / 4u);
@@ -1319,20 +1493,24 @@ static bool rad_tt_init_fabric_exchange_locked(const std::shared_ptr<tt::tt_meta
         table0[0] = 0u;
         table0[1] = 0xFFFFFFFFu;
         table0[2] = 0u;
+        table0[3] = g_tt_fabric_active_lanes;
         table0[8] = 1u;
         table0[9] = 0u;
         table0[14] = 0u;
-        table0[15] = 0u;
-        table0[16] = 1u;
+        for (uint32_t l = 0u; l < g_tt_fabric_active_lanes && l < 8u; ++l) {
+            table0[15u + l] = l;
+        }
 
         table1[0] = 1u;
         table1[1] = 0u;
         table1[2] = 0xFFFFFFFFu;
+        table1[3] = g_tt_fabric_active_lanes;
         table1[8] = 0u;
         table1[9] = 0u;
         table1[14] = 0u;
-        table1[15] = 0u;
-        table1[16] = 1u;
+        for (uint32_t l = 0u; l < g_tt_fabric_active_lanes && l < 8u; ++l) {
+            table1[15u + l] = l;
+        }
 
         distributed::WriteShard(cq, g_tt_fabric_area, table0, distributed::MeshCoordinate(0, 0), false);
         distributed::WriteShard(cq, g_tt_fabric_area, table1, distributed::MeshCoordinate(0, 1), true);
@@ -1356,7 +1534,14 @@ static bool rad_tt_init_fabric_exchange_locked(const std::shared_ptr<tt::tt_meta
                     g_tt_fabric_packet_bytes,
                     g_tt_fabric_header_bytes,
                     static_cast<uint32_t>(grid.x * grid.y),
-                    static_cast<uint32_t>(grid.x)
+                    static_cast<uint32_t>(grid.x),
+                    1u,
+                    1u,
+                    1u,
+                    static_cast<uint32_t>(grid.x),
+                    1u,
+                    2048u,
+                    g_tt_fabric_active_lanes
                 });
                 distributed::MeshWorkload init_wl;
                 init_wl.add_program(distributed::MeshCoordinateRange(mesh->shape()), std::move(init_prog));
@@ -1366,13 +1551,25 @@ static bool rad_tt_init_fabric_exchange_locked(const std::shared_ptr<tt::tt_meta
         }
 #endif
 #endif
+        rad_tt_build_fabric_workloads_locked(mesh);
         g_tt_fabric_routes_ready = true;
         return true;
     } catch (const std::exception&) {
         g_tt_fabric_area.reset();
         g_tt_fabric_stage_in.reset();
         g_tt_fabric_stage_out.reset();
+        g_tt_fabric_l1_in.reset();
+        g_tt_fabric_l1_out.reset();
+        g_tt_fabric_top16_in.reset();
+        g_tt_fabric_top16_out.reset();
+        g_tt_fabric_top16_tx.reset();
+        g_tt_fabric_l1_wl.reset();
+        g_tt_fabric_wire_wl.reset();
+        g_tt_fabric_top16_wl.reset();
         g_tt_fabric_routes_ready = false;
+        g_tt_fabric_l1_wl_ready = false;
+        g_tt_fabric_wire_wl_ready = false;
+        g_tt_fabric_top16_wl_ready = false;
         return false;
     }
 }
@@ -1386,7 +1583,7 @@ static int rad_tt_tp2_ccl_metalium(
 ) {
     using namespace tt::tt_metal;
     auto mesh = rad_tt_get_mesh_1x2();
-    if (mesh && g_tt_mesh_1x2_active.load(std::memory_order_acquire) && g_tt_fabric_stage_in && g_tt_fabric_stage_out) {
+    if (mesh && g_tt_mesh_1x2_active.load(std::memory_order_acquire)) {
         int d0 = rad_tt_clamp_dev(dev0);
         int d1 = rad_tt_clamp_dev(dev1);
         int lo = std::min(d0, d1);
@@ -1398,34 +1595,60 @@ static int rad_tt_tp2_ccl_metalium(
         rad_tt_ensure_awake_locked(d1);
         try {
             auto& cq = mesh->mesh_command_queue(0);
-            int max_chunk = static_cast<int>(g_tt_fabric_stage_in->size() / sizeof(float));
-            if (max_chunk > 0) {
-                std::vector<float> s0;
-                std::vector<float> s1;
-                std::vector<float> r0;
-                std::vector<float> r1;
-                for (int off = 0; off < count; off += max_chunk) {
-                    int n = std::min(max_chunk, count - off);
-                    s0.assign(static_cast<size_t>(max_chunk), 0.0f);
-                    s1.assign(static_cast<size_t>(max_chunk), 0.0f);
-                    std::memcpy(s0.data(), chip0 + off, static_cast<size_t>(n) * sizeof(float));
-                    std::memcpy(s1.data(), chip1 + off, static_cast<size_t>(n) * sizeof(float));
-                    distributed::WriteShard(cq, g_tt_fabric_stage_in, s0, distributed::MeshCoordinate(0, 0), false);
-                    distributed::WriteShard(cq, g_tt_fabric_stage_in, s1, distributed::MeshCoordinate(0, 1), true);
-                    distributed::ReadShard(cq, r0, g_tt_fabric_stage_in, distributed::MeshCoordinate(0, 0), false);
-                    distributed::ReadShard(cq, r1, g_tt_fabric_stage_in, distributed::MeshCoordinate(0, 1), true);
-                    for (int i = 0; i < n; ++i) {
-                        float sum = r0[i] + r1[i];
-                        s0[i] = sum;
-                        chip0[off + i] = sum;
-                        chip1[off + i] = sum;
-                    }
-                    distributed::WriteShard(cq, g_tt_fabric_stage_out, s0, distributed::MeshCoordinate(0, 0), false);
-                    distributed::WriteShard(cq, g_tt_fabric_stage_out, s0, distributed::MeshCoordinate(0, 1), true);
+            const int l1_cap_elems = static_cast<int>(g_tt_fabric_l1_line_cores * 1024u);
+            if (g_tt_fabric_l1_wl_ready && g_tt_fabric_l1_wl && g_tt_fabric_l1_in && g_tt_fabric_l1_out && count <= l1_cap_elems) {
+                std::vector<uint16_t> b0(static_cast<size_t>(l1_cap_elems), 0u);
+                std::vector<uint16_t> b1(static_cast<size_t>(l1_cap_elems), 0u);
+                for (int i = 0; i < count; ++i) {
+                    b0[i] = f32_to_bf16(chip0[i]);
+                    b1[i] = f32_to_bf16(chip1[i]);
                 }
-                g_tt_last_act_ms[d0].store(rad_tt_now_ms(), std::memory_order_relaxed);
-                g_tt_last_act_ms[d1].store(rad_tt_now_ms(), std::memory_order_relaxed);
-                return 0;
+                distributed::WriteShard(cq, g_tt_fabric_l1_in, b0, distributed::MeshCoordinate(0, 0), false);
+                distributed::WriteShard(cq, g_tt_fabric_l1_in, b1, distributed::MeshCoordinate(0, 1), false);
+                distributed::EnqueueMeshWorkload(cq, *g_tt_fabric_l1_wl, false);
+                std::vector<uint16_t> out0;
+                std::vector<uint16_t> out1;
+                distributed::ReadShard(cq, out0, g_tt_fabric_l1_out, distributed::MeshCoordinate(0, 0), false);
+                distributed::ReadShard(cq, out1, g_tt_fabric_l1_out, distributed::MeshCoordinate(0, 1), true);
+                if (static_cast<int>(out0.size()) >= count && static_cast<int>(out1.size()) >= count) {
+                    for (int i = 0; i < count; ++i) {
+                        chip0[i] = bf16_to_f32(out0[i]);
+                        chip1[i] = bf16_to_f32(out1[i]);
+                    }
+                    g_tt_last_act_ms[d0].store(rad_tt_now_ms(), std::memory_order_relaxed);
+                    g_tt_last_act_ms[d1].store(rad_tt_now_ms(), std::memory_order_relaxed);
+                    return 0;
+                }
+            }
+            if (g_tt_fabric_wire_wl_ready && g_tt_fabric_wire_wl && g_tt_fabric_stage_in && g_tt_fabric_stage_out) {
+                int max_chunk = static_cast<int>(g_tt_fabric_stage_in->size() / sizeof(float));
+                if (max_chunk > 0) {
+                    std::vector<float> s0;
+                    std::vector<float> s1;
+                    std::vector<float> peer0;
+                    std::vector<float> peer1;
+                    for (int off = 0; off < count; off += max_chunk) {
+                        int n = std::min(max_chunk, count - off);
+                        s0.assign(static_cast<size_t>(max_chunk), 0.0f);
+                        s1.assign(static_cast<size_t>(max_chunk), 0.0f);
+                        std::memcpy(s0.data(), chip0 + off, static_cast<size_t>(n) * sizeof(float));
+                        std::memcpy(s1.data(), chip1 + off, static_cast<size_t>(n) * sizeof(float));
+                        distributed::WriteShard(cq, g_tt_fabric_stage_in, s0, distributed::MeshCoordinate(0, 0), false);
+                        distributed::WriteShard(cq, g_tt_fabric_stage_in, s1, distributed::MeshCoordinate(0, 1), false);
+                        distributed::EnqueueMeshWorkload(cq, *g_tt_fabric_wire_wl, false);
+                        distributed::ReadShard(cq, peer0, g_tt_fabric_stage_out, distributed::MeshCoordinate(0, 0), false);
+                        distributed::ReadShard(cq, peer1, g_tt_fabric_stage_out, distributed::MeshCoordinate(0, 1), true);
+                        for (int i = 0; i < n; ++i) {
+                            float sum0 = chip0[off + i] + peer0[i];
+                            float sum1 = chip1[off + i] + peer1[i];
+                            chip0[off + i] = sum0;
+                            chip1[off + i] = sum1;
+                        }
+                    }
+                    g_tt_last_act_ms[d0].store(rad_tt_now_ms(), std::memory_order_relaxed);
+                    g_tt_last_act_ms[d1].store(rad_tt_now_ms(), std::memory_order_relaxed);
+                    return 0;
+                }
             }
         } catch (const std::exception&) {
         }
@@ -1515,7 +1738,22 @@ int rad_tt_close_all() {
         g_tt_fabric_area.reset();
         g_tt_fabric_stage_in.reset();
         g_tt_fabric_stage_out.reset();
+        g_tt_fabric_l1_in.reset();
+        g_tt_fabric_l1_out.reset();
+        g_tt_fabric_top16_in.reset();
+        g_tt_fabric_top16_out.reset();
+        g_tt_fabric_top16_tx.reset();
+        g_tt_fabric_l1_wl.reset();
+        g_tt_fabric_wire_wl.reset();
+        g_tt_fabric_top16_wl.reset();
         g_tt_fabric_routes_ready = false;
+        g_tt_fabric_l1_wl_ready = false;
+        g_tt_fabric_wire_wl_ready = false;
+        g_tt_fabric_top16_wl_ready = false;
+    }
+    {
+        std::lock_guard<std::mutex> mlk(g_tt_mb_mtx);
+        g_tt_mailboxes.clear();
     }
     rad_tt_bridge_shutdown();
     {
@@ -1740,6 +1978,154 @@ int rad_tt_mesh_bench_allreduce_us(int n_elems, int iters, double* out_us) {
     auto t1 = std::chrono::steady_clock::now();
     double total_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
     *out_us = total_us / static_cast<double>(iters);
+    return 0;
+}
+
+int rad_tt_ccl_active_lanes() {
+#ifdef RAD_WITH_TT_METAL
+    return static_cast<int>(g_tt_fabric_active_lanes);
+#else
+    return static_cast<int>(rad_tt_ccl_resolve_lanes());
+#endif
+}
+
+int rad_tt_tp2_top16_merge_dev(
+    int dev0,
+    int dev1,
+    const float* vals0,
+    const int32_t* ids0,
+    const float* vals1,
+    const int32_t* ids1,
+    float* out_vals,
+    int32_t* out_ids
+) {
+    if (!vals0 || !ids0 || !vals1 || !ids1 || !out_vals || !out_ids) return -1;
+#ifdef RAD_WITH_TT_METAL
+    auto mesh = rad_tt_get_mesh_1x2();
+    if (mesh && g_tt_mesh_1x2_active.load(std::memory_order_acquire) && g_tt_fabric_top16_wl_ready && g_tt_fabric_top16_wl) {
+        int d0 = rad_tt_clamp_dev(dev0);
+        int d1 = rad_tt_clamp_dev(dev1);
+        int lo = std::min(d0, d1);
+        int hi = std::max(d0, d1);
+        std::unique_lock<std::mutex> lk0(g_tt_exec_mtx[lo]);
+        std::unique_lock<std::mutex> lk1(g_tt_exec_mtx[hi], std::defer_lock);
+        if (hi != lo) lk1.lock();
+        rad_tt_ensure_awake_locked(d0);
+        rad_tt_ensure_awake_locked(d1);
+        try {
+            auto& cq = mesh->mesh_command_queue(0);
+            std::vector<uint32_t> p0(64u, 0u);
+            std::vector<uint32_t> p1(64u, 0u);
+            for (int i = 0; i < 16; ++i) {
+                uint32_t b0 = 0u, b1 = 0u;
+                std::memcpy(&b0, &vals0[i], 4u);
+                std::memcpy(&b1, &vals1[i], 4u);
+                p0[2 * i] = b0;
+                p0[2 * i + 1] = static_cast<uint32_t>(ids0[i]);
+                p1[2 * i] = b1;
+                p1[2 * i + 1] = static_cast<uint32_t>(ids1[i]);
+            }
+            tt::tt_metal::distributed::WriteShard(cq, g_tt_fabric_top16_in, p0, tt::tt_metal::distributed::MeshCoordinate(0, 0), false);
+            tt::tt_metal::distributed::WriteShard(cq, g_tt_fabric_top16_in, p1, tt::tt_metal::distributed::MeshCoordinate(0, 1), false);
+            tt::tt_metal::distributed::EnqueueMeshWorkload(cq, *g_tt_fabric_top16_wl, false);
+            std::vector<uint32_t> merged;
+            tt::tt_metal::distributed::ReadShard(cq, merged, g_tt_fabric_top16_out, tt::tt_metal::distributed::MeshCoordinate(0, 0), true);
+            if (merged.size() >= 32u) {
+                for (int i = 0; i < 16; ++i) {
+                    float lv = 0.0f;
+                    std::memcpy(&lv, &merged[2 * i], 4u);
+                    out_vals[i] = lv;
+                    out_ids[i] = static_cast<int32_t>(merged[2 * i + 1]);
+                }
+                g_tt_last_act_ms[d0].store(rad_tt_now_ms(), std::memory_order_relaxed);
+                g_tt_last_act_ms[d1].store(rad_tt_now_ms(), std::memory_order_relaxed);
+                return 0;
+            }
+        } catch (const std::exception&) {
+        }
+    }
+#else
+    (void)dev0;
+    (void)dev1;
+#endif
+    struct Pair { float v; int32_t id; };
+    Pair all[32];
+    for (int i = 0; i < 16; ++i) {
+        all[i] = Pair{vals0[i], ids0[i]};
+        all[16 + i] = Pair{vals1[i], ids1[i]};
+    }
+    std::sort(all, all + 32, [](const Pair& a, const Pair& b) {
+        return (a.v != b.v) ? (a.v > b.v) : (a.id < b.id);
+    });
+    for (int i = 0; i < 16; ++i) {
+        out_vals[i] = all[i].v;
+        out_ids[i] = all[i].id;
+    }
+    return 0;
+}
+
+int64_t rad_tt_mailbox_create(int dev_id) {
+    auto mb = std::make_unique<bh_mailbox::PinnedHostMailbox>();
+    if (!mb->init(dev_id)) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lk(g_tt_mb_mtx);
+    int64_t h = g_tt_next_mb_handle++;
+    g_tt_mailboxes[h] = std::move(mb);
+    return h;
+}
+
+int rad_tt_mailbox_destroy(int64_t handle) {
+    std::lock_guard<std::mutex> lk(g_tt_mb_mtx);
+    auto it = g_tt_mailboxes.find(handle);
+    if (it == g_tt_mailboxes.end()) return -1;
+    g_tt_mailboxes.erase(it);
+    return 0;
+}
+
+RadTtMailbox* rad_tt_mailbox_ptr(int64_t handle) {
+    std::lock_guard<std::mutex> lk(g_tt_mb_mtx);
+    auto it = g_tt_mailboxes.find(handle);
+    if (it == g_tt_mailboxes.end()) return nullptr;
+    return it->second->ptr();
+}
+
+int rad_tt_mailbox_dma_addr(int64_t handle, uint64_t* out_dma_addr) {
+    std::lock_guard<std::mutex> lk(g_tt_mb_mtx);
+    auto it = g_tt_mailboxes.find(handle);
+    if (it == g_tt_mailboxes.end()) return -1;
+    if (out_dma_addr) {
+        *out_dma_addr = it->second->dma_addr();
+    }
+    return it->second->is_pinned() ? 1 : 0;
+}
+
+int rad_tt_mailbox_submit_and_wait(
+    int64_t handle,
+    uint32_t op_kind,
+    int batch_size,
+    const int32_t* tok_ids,
+    const int32_t* pos_ids,
+    int32_t* out_pred_toks,
+    uint64_t timeout_us
+) {
+    bh_mailbox::PinnedHostMailbox* mb = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_tt_mb_mtx);
+        auto it = g_tt_mailboxes.find(handle);
+        if (it == g_tt_mailboxes.end()) return -1;
+        mb = it->second.get();
+    }
+    uint64_t seq = mb->submit(op_kind, batch_size, tok_ids, pos_ids);
+    if (seq == 0ULL) return -1;
+    if (!mb->poll_done(seq, timeout_us)) return -2;
+    if (out_pred_toks && batch_size > 0) {
+        int b = std::min<int>(batch_size, static_cast<int>(RAD_TT_MAILBOX_MAX_BATCH));
+        const RadTtMailbox* raw = mb->ptr();
+        for (int i = 0; i < b; ++i) {
+            out_pred_toks[i] = raw->pred_toks[i];
+        }
+    }
     return 0;
 }
 

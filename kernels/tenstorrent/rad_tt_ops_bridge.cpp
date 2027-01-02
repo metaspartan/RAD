@@ -6,7 +6,147 @@
 #include <unistd.h>
 #endif
 
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
+
+static std::atomic<int> g_rad_tt_native_llm_active{0};
+
+int rad_tt_shared_native_llm_active() {
+    return g_rad_tt_native_llm_active.load(std::memory_order_acquire);
+}
+
+void rad_tt_shared_set_native_llm_active(int delta) {
+    g_rad_tt_native_llm_active.fetch_add(delta, std::memory_order_acq_rel);
+}
+
 namespace bh_dit {
+
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx2,fma")))
+static inline float hsum256_avx2(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(s);
+}
+
+__attribute__((target("avx2,fma")))
+static inline void gemm_f32_row4_avx2(
+    const float* w0,
+    const float* w1,
+    const float* w2,
+    const float* w3,
+    float b0,
+    float b1,
+    float b2,
+    float b3,
+    const float* x,
+    float* y,
+    int n,
+    int k,
+    int b,
+    int r_base
+) {
+    int t = 0;
+    for (; t + 1 < b; t += 2) {
+        const float* x0 = x + static_cast<size_t>(t) * k;
+        const float* x1 = x0 + k;
+        __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+        __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+        __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+        __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+        int i = 0;
+        for (; i + 7 < k; i += 8) {
+            __m256 vx0 = _mm256_loadu_ps(x0 + i);
+            __m256 vx1 = _mm256_loadu_ps(x1 + i);
+            __m256 vw0 = _mm256_loadu_ps(w0 + i);
+            __m256 vw1 = _mm256_loadu_ps(w1 + i);
+            __m256 vw2 = _mm256_loadu_ps(w2 + i);
+            __m256 vw3 = _mm256_loadu_ps(w3 + i);
+            c00 = _mm256_fmadd_ps(vw0, vx0, c00);
+            c01 = _mm256_fmadd_ps(vw0, vx1, c01);
+            c10 = _mm256_fmadd_ps(vw1, vx0, c10);
+            c11 = _mm256_fmadd_ps(vw1, vx1, c11);
+            c20 = _mm256_fmadd_ps(vw2, vx0, c20);
+            c21 = _mm256_fmadd_ps(vw2, vx1, c21);
+            c30 = _mm256_fmadd_ps(vw3, vx0, c30);
+            c31 = _mm256_fmadd_ps(vw3, vx1, c31);
+        }
+        float s00 = b0 + hsum256_avx2(c00), s01 = b0 + hsum256_avx2(c01);
+        float s10 = b1 + hsum256_avx2(c10), s11 = b1 + hsum256_avx2(c11);
+        float s20 = b2 + hsum256_avx2(c20), s21 = b2 + hsum256_avx2(c21);
+        float s30 = b3 + hsum256_avx2(c30), s31 = b3 + hsum256_avx2(c31);
+        for (; i < k; ++i) {
+            float xv0 = x0[i], xv1 = x1[i];
+            s00 += w0[i] * xv0; s01 += w0[i] * xv1;
+            s10 += w1[i] * xv0; s11 += w1[i] * xv1;
+            s20 += w2[i] * xv0; s21 += w2[i] * xv1;
+            s30 += w3[i] * xv0; s31 += w3[i] * xv1;
+        }
+        float* y0 = y + static_cast<size_t>(t) * n + r_base;
+        float* y1 = y0 + n;
+        y0[0] = s00; y0[1] = s10; y0[2] = s20; y0[3] = s30;
+        y1[0] = s01; y1[1] = s11; y1[2] = s21; y1[3] = s31;
+    }
+    for (; t < b; ++t) {
+        const float* x0 = x + static_cast<size_t>(t) * k;
+        __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps();
+        __m256 c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
+        int i = 0;
+        for (; i + 7 < k; i += 8) {
+            __m256 vx = _mm256_loadu_ps(x0 + i);
+            c0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + i), vx, c0);
+            c1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + i), vx, c1);
+            c2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + i), vx, c2);
+            c3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + i), vx, c3);
+        }
+        float s0 = b0 + hsum256_avx2(c0), s1 = b1 + hsum256_avx2(c1);
+        float s2 = b2 + hsum256_avx2(c2), s3 = b3 + hsum256_avx2(c3);
+        for (; i < k; ++i) {
+            float xv = x0[i];
+            s0 += w0[i] * xv; s1 += w1[i] * xv; s2 += w2[i] * xv; s3 += w3[i] * xv;
+        }
+        float* y0 = y + static_cast<size_t>(t) * n + r_base;
+        y0[0] = s0; y0[1] = s1; y0[2] = s2; y0[3] = s3;
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static inline void gemm_f32_row1_avx2(
+    const float* w0,
+    float b0,
+    const float* x,
+    float* y,
+    int n,
+    int k,
+    int b,
+    int r_idx
+) {
+    for (int t = 0; t < b; ++t) {
+        const float* x0 = x + static_cast<size_t>(t) * k;
+        __m256 c0 = _mm256_setzero_ps();
+        int i = 0;
+        for (; i + 7 < k; i += 8) {
+            c0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + i), _mm256_loadu_ps(x0 + i), c0);
+        }
+        float s0 = b0 + hsum256_avx2(c0);
+        for (; i < k; ++i) s0 += w0[i] * x0[i];
+        y[static_cast<size_t>(t) * n + r_idx] = s0;
+    }
+}
+#endif
+
+static inline bool cpu_has_avx2_fma() {
+#if defined(__x86_64__) && defined(__GNUC__)
+    static const bool ok = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"));
+    return ok;
+#else
+    return false;
+#endif
+}
 
 static inline bool resolve_q8_alias_locked(const void* xq, int k, int b, const float*& out_src) {
     out_src = nullptr;
@@ -538,10 +678,12 @@ RAD_TT_API int hipStreamCreate(void** s) {
 RAD_TT_API int hipStreamDestroy(void*) { return 0; }
 RAD_TT_API int hipStreamSynchronize(void*) {
 #ifdef RAD_WITH_TT_METAL
-    auto dev = bh_dit::get_dev();
-    if (dev) {
-        std::lock_guard<std::mutex> elk(rad_tt_shared_exec_mutex());
-        tt::tt_metal::distributed::Finish(dev->mesh_command_queue(0));
+    if (bh_dit::bh_active()) {
+        auto dev = bh_dit::get_dev();
+        if (dev) {
+            std::lock_guard<std::mutex> elk(rad_tt_shared_exec_mutex());
+            tt::tt_metal::distributed::Finish(dev->mesh_command_queue(0));
+        }
     }
 #endif
     return 0;
@@ -951,14 +1093,63 @@ RAD_TT_API int rad_gemm_f16_bias(void*, const uint16_t* w, const float* bias, co
     bh_dit::sync_read(w);
     bh_dit::sync_read(bias);
     bh_dit::sync_read(x);
+    const bool use_avx2 = bh_dit::cpu_has_avx2_fma();
     bh_dit::parallel_for_host(n, [&](int r0, int r1) {
-        for (int r = r0; r < r1; ++r) {
-            const uint16_t* wr = w + static_cast<size_t>(r) * k;
-            float bv = bias ? bias[r] : 0.0f;
+        std::vector<float> wf(static_cast<size_t>(4) * static_cast<size_t>(k));
+        float* w0 = wf.data();
+        float* w1 = w0 + k;
+        float* w2 = w1 + k;
+        float* w3 = w2 + k;
+        int r = r0;
+        for (; r + 3 < r1; r += 4) {
+            const uint16_t* wr0 = w + static_cast<size_t>(r) * k;
+            const uint16_t* wr1 = wr0 + k;
+            const uint16_t* wr2 = wr1 + k;
+            const uint16_t* wr3 = wr2 + k;
+            for (int i = 0; i < k; ++i) {
+                w0[i] = bh_dit::f16_to_f32(wr0[i]);
+                w1[i] = bh_dit::f16_to_f32(wr1[i]);
+                w2[i] = bh_dit::f16_to_f32(wr2[i]);
+                w3[i] = bh_dit::f16_to_f32(wr3[i]);
+            }
+            float b0 = bias ? bias[r] : 0.0f;
+            float b1 = bias ? bias[r + 1] : 0.0f;
+            float b2 = bias ? bias[r + 2] : 0.0f;
+            float b3 = bias ? bias[r + 3] : 0.0f;
+#if defined(__x86_64__) && defined(__GNUC__)
+            if (use_avx2) {
+                bh_dit::gemm_f32_row4_avx2(w0, w1, w2, w3, b0, b1, b2, b3, x, y, n, k, b, r);
+                continue;
+            }
+#endif
             for (int t = 0; t < b; ++t) {
                 const float* xt = x + static_cast<size_t>(t) * k;
-                float sum = bv;
-                for (int i = 0; i < k; ++i) sum += bh_dit::f16_to_f32(wr[i]) * xt[i];
+                float s0 = b0, s1 = b1, s2 = b2, s3 = b3;
+                for (int i = 0; i < k; ++i) {
+                    float xv = xt[i];
+                    s0 += w0[i] * xv;
+                    s1 += w1[i] * xv;
+                    s2 += w2[i] * xv;
+                    s3 += w3[i] * xv;
+                }
+                float* yt = y + static_cast<size_t>(t) * n + r;
+                yt[0] = s0; yt[1] = s1; yt[2] = s2; yt[3] = s3;
+            }
+        }
+        for (; r < r1; ++r) {
+            const uint16_t* wr0 = w + static_cast<size_t>(r) * k;
+            for (int i = 0; i < k; ++i) w0[i] = bh_dit::f16_to_f32(wr0[i]);
+            float b0 = bias ? bias[r] : 0.0f;
+#if defined(__x86_64__) && defined(__GNUC__)
+            if (use_avx2) {
+                bh_dit::gemm_f32_row1_avx2(w0, b0, x, y, n, k, b, r);
+                continue;
+            }
+#endif
+            for (int t = 0; t < b; ++t) {
+                const float* xt = x + static_cast<size_t>(t) * k;
+                float sum = b0;
+                for (int i = 0; i < k; ++i) sum += w0[i] * xt[i];
                 y[static_cast<size_t>(t) * n + r] = sum;
             }
         }
@@ -1896,7 +2087,13 @@ RAD_TT_API int rad_vec_add(void*, const float* a, const float* b, float* y, int 
 #endif
     bh_dit::sync_read(a);
     bh_dit::sync_read(b);
-    for (int i = 0; i < n; ++i) y[i] = a[i] + b[i];
+    if (n >= 16384) {
+        bh_dit::parallel_for_host(n, [&](int i0, int i1) {
+            for (int i = i0; i < i1; ++i) y[i] = a[i] + b[i];
+        });
+    } else {
+        for (int i = 0; i < n; ++i) y[i] = a[i] + b[i];
+    }
     bh_dit::mark_write(y);
     return 0;
 }
@@ -1977,7 +2174,13 @@ RAD_TT_API int rad_gelu_f32(void*, float* x, size_t n) {
     }
 #endif
     bh_dit::sync_read(x);
-    for (size_t i = 0; i < n; ++i) x[i] = bh_dit::gelu_h(x[i]);
+    if (n >= 16384u && n <= 0x7FFFFFFFu) {
+        bh_dit::parallel_for_host(static_cast<int>(n), [&](int i0, int i1) {
+            for (int i = i0; i < i1; ++i) x[i] = bh_dit::gelu_h(x[i]);
+        });
+    } else {
+        for (size_t i = 0; i < n; ++i) x[i] = bh_dit::gelu_h(x[i]);
+    }
     bh_dit::mark_write(x);
     return 0;
 }
@@ -2004,9 +2207,18 @@ RAD_TT_API int rad_llm_add_bias(void*, float* y, const float* bias, int n, int b
 #endif
     bh_dit::sync_read(y);
     bh_dit::sync_read(bias);
-    for (int t = 0; t < b; ++t) {
-        float* yt = y + static_cast<size_t>(t) * n;
-        for (int i = 0; i < n; ++i) yt[i] += bias[i];
+    if (b >= 32) {
+        bh_dit::parallel_for_host(b, [&](int t0, int t1) {
+            for (int t = t0; t < t1; ++t) {
+                float* yt = y + static_cast<size_t>(t) * n;
+                for (int i = 0; i < n; ++i) yt[i] += bias[i];
+            }
+        });
+    } else {
+        for (int t = 0; t < b; ++t) {
+            float* yt = y + static_cast<size_t>(t) * n;
+            for (int i = 0; i < n; ++i) yt[i] += bias[i];
+        }
     }
     bh_dit::mark_write(y);
     return 0;

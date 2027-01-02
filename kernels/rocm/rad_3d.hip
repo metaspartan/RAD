@@ -428,7 +428,10 @@ __global__ void rad_3d_pixel_shuffle3d_k(
 
 extern "C" {
 
+void rad_rocm_invalidate_xi8(const void* xq);
+
 int rad_3d_gelu(hipStream_t s, const float* x, float* y, int n, int approx) {
+    rad_rocm_invalidate_xi8(y);
     if (n <= 0) return 0;
     hipLaunchKernelGGL(rad_3d_gelu_k, dim3((n + 255) / 256), dim3(256), 0, s, x, y, n, approx);
     return 0;
@@ -447,6 +450,7 @@ int rad_3d_layernorm_adaln(
     float eps,
     int per_token_mod
 ) {
+    rad_rocm_invalidate_xi8(y);
     if (n_tokens <= 0 || dim <= 0) return 0;
     int tx = dim >= 256 ? 256 : (dim >= 128 ? 128 : 64);
     hipLaunchKernelGGL(rad_3d_layernorm_adaln_k, dim3(n_tokens), dim3(tx), 0, s, x, gamma, beta, shift, scale, y, n_tokens, dim, eps, per_token_mod);
@@ -468,6 +472,8 @@ int rad_3d_qk_rmsnorm_rope3d(
     int order_norm_first,
     int per_head_gamma
 ) {
+    rad_rocm_invalidate_xi8(q);
+    if (k) rad_rocm_invalidate_xi8(k);
     if (n_tokens <= 0 || n_heads <= 0 || dh <= 0) return 0;
     int tx = dh >= 128 ? 128 : 64;
     hipLaunchKernelGGL(rad_3d_qk_rmsnorm_rope3d_k, dim3(n_heads, n_tokens), dim3(tx), 0, s, q, k, q_gamma, k_gamma, coords, n_tokens, n_heads, dh, eps, rope_base, order_norm_first, per_head_gamma);
@@ -485,6 +491,8 @@ int rad_3d_rope2d(
     int n_heads,
     int dh
 ) {
+    rad_rocm_invalidate_xi8(q);
+    rad_rocm_invalidate_xi8(k);
     int n_patch = n_tokens - n_prefix;
     if (n_patch <= 0 || n_heads <= 0 || dh <= 0) return 0;
     int half_d = dh >> 1;
@@ -494,12 +502,14 @@ int rad_3d_rope2d(
 }
 
 int rad_3d_sparse_gather(hipStream_t s, const float* x, const int* nbr_idx, float* out, int n_vox, int c_in, int k_tap) {
+    rad_rocm_invalidate_xi8(out);
     if (n_vox <= 0 || c_in <= 0) return 0;
     hipLaunchKernelGGL(rad_3d_sparse_gather_k, dim3((n_vox + 3) / 4, (c_in + 63) / 64), dim3(4, 64), 0, s, x, nbr_idx, out, n_vox, c_in, k_tap);
     return 0;
 }
 
 int rad_3d_sparse_conv3d(hipStream_t s, const float* x, const float* w, const float* bias, const int* nbr_idx, float* y, int n_vox, int c_in, int c_out) {
+    rad_rocm_invalidate_xi8(y);
     if (n_vox <= 0 || c_in <= 0 || c_out <= 0) return 0;
     hipLaunchKernelGGL(rad_3d_sparse_conv3d_k, dim3((n_vox + 7) / 8, (c_out + 31) / 32), dim3(8, 32), 0, s, x, w, bias, nbr_idx, y, n_vox, c_in, c_out);
     return 0;
@@ -522,12 +532,14 @@ int rad_3d_varlen_attn(
     int head_count
 ) {
     (void)bwd_idx;
+    rad_rocm_invalidate_xi8(out);
     if (n_windows <= 0 || n_tokens <= 0 || head_count <= 0) return 0;
     hipLaunchKernelGGL(rad_3d_varlen_attn_k, dim3(n_tokens, head_count), dim3(32), 0, s, q, k, v, out, fwd_idx, cu_seqlens, n_windows, n_tokens, n_heads, dh, head_offset, head_count);
     return 0;
 }
 
 int rad_3d_strided_gated_add(hipStream_t s, float* h, const float* u, const float* gate_buf, int n_rows, int dim, int gate_stride, int gate_offset) {
+    rad_rocm_invalidate_xi8(h);
     size_t total = (size_t)n_rows * (size_t)dim;
     if (total == 0) return 0;
     hipLaunchKernelGGL(rad_3d_strided_gated_add_k, dim3((unsigned int)((total + 255) / 256)), dim3(256), 0, s, h, u, gate_buf, n_rows, dim, gate_stride, gate_offset);
@@ -535,6 +547,7 @@ int rad_3d_strided_gated_add(hipStream_t s, float* h, const float* u, const floa
 }
 
 int rad_3d_conv3d_dense(hipStream_t s, const float* x, const float* w, const float* bias, float* y, int c_in, int c_out, int d, int h, int w_sp) {
+    rad_rocm_invalidate_xi8(y);
     int spatial = d * h * w_sp;
     if (spatial <= 0 || c_out <= 0) return 0;
     hipLaunchKernelGGL(rad_3d_conv3d_dense_k, dim3((spatial + 63) / 64, (c_out + 3) / 4), dim3(64, 4), 0, s, x, w, bias, y, c_in, c_out, d, h, w_sp);
@@ -542,6 +555,7 @@ int rad_3d_conv3d_dense(hipStream_t s, const float* x, const float* w, const flo
 }
 
 int rad_3d_channel_ln_silu(hipStream_t s, const float* x, const float* gamma, const float* beta, float* y, int c, int spatial, float eps, int do_silu) {
+    rad_rocm_invalidate_xi8(y);
     if (c <= 0 || spatial <= 0) return 0;
     int tx = c >= 256 ? 256 : (c >= 128 ? 128 : 64);
     hipLaunchKernelGGL(rad_3d_channel_ln_silu_k, dim3(spatial), dim3(tx), 0, s, x, gamma, beta, y, c, spatial, eps, do_silu);
@@ -549,6 +563,7 @@ int rad_3d_channel_ln_silu(hipStream_t s, const float* x, const float* gamma, co
 }
 
 int rad_3d_pixel_shuffle3d(hipStream_t s, const float* x, float* y, int c_out, int d, int h, int w_sp) {
+    rad_rocm_invalidate_xi8(y);
     int out_sp = (d * 2) * (h * 2) * (w_sp * 2);
     if (out_sp <= 0 || c_out <= 0) return 0;
     hipLaunchKernelGGL(rad_3d_pixel_shuffle3d_k, dim3((out_sp + 63) / 64, (c_out + 3) / 4), dim3(64, 4), 0, s, x, y, c_out, d, h, w_sp);

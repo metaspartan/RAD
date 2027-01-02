@@ -25,10 +25,12 @@ void kernel_main() {
         return;
     }
 
-    const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
-    const auto s_ss = TensorAccessor(s_ss_args, ss_addr);
-
     constexpr tt::CBIndex cb_s_out = tt::CBIndex::c_16;
+    const uint32_t s_tb = get_tile_size(cb_s_out);
+
+    const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
+    const auto s_ss = TensorAccessor(s_ss_args, ss_addr, s_tb);
+
     constexpr tt::CBIndex cb_wr_ctrl = tt::CBIndex::c_6;
 
     const uint32_t l1_ctrl = get_write_ptr(cb_wr_ctrl);
@@ -49,7 +51,7 @@ void kernel_main() {
             cb_wait_front(cb_s_out, 8u);
             const uint32_t l_sw = get_read_ptr(cb_s_out);
             for (uint32_t j = 0u; j < 8u; ++j) {
-                noc_async_write_page(s_base + b0 + j, s_ss, l_sw + (j << 11));
+                noc_async_write_one_packet(l_sw + j * s_tb, s_ss.get_noc_addr(s_base + b0 + j), s_tb);
             }
             noc_async_writes_flushed();
             cb_pop_front(cb_s_out, 8u);

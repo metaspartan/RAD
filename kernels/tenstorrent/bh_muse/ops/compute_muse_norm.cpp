@@ -341,6 +341,13 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_nw, cb_yout);
     MATH((ckernel::llk_math_sfpu_init_once()));
 
+    if constexpr (N_PARTS > 1u) {
+        if constexpr (MODE != 0u) {
+            cb_wait_front(cb_pw, n_local);
+        }
+        cb_wait_front(cb_nw, n_local);
+    }
+
     for (uint32_t m = 0u; m < tm_cnt; ++m) {
         if constexpr (MODE != 0u) {
             cb_wait_front(cb_d, n_local);
@@ -371,7 +378,6 @@ void kernel_main() {
                 cb_pop_front(cb_d, n_local);
 
                 cb_wait_front(cb_tmp, n_local);
-                cb_wait_front(cb_pw, n_local);
                 UNPACK((ckernel::unpacker::wait_for_idle()));
                 reconfig_full_operand(cb_tmp, cb_pw);
                 mul_init(cb_tmp, cb_pw);
@@ -393,7 +399,6 @@ void kernel_main() {
                 UNPACK((ckernel::unpacker::wait_for_idle()));
                 cb_pop_front(cb_tmp, n_local);
                 mn_cb_reset(cb_tmp, n_local, max_local);
-                cb_pop_front(cb_pw, n_local);
 
                 cb_wait_front(cb_x, n_local);
                 cb_wait_front(cb_xnew, n_local);
@@ -450,7 +455,6 @@ void kernel_main() {
                 mn_cb_reset(cb_tmp, n_local, max_local);
 
                 cb_wait_front(cb_xnew, n_local);
-                cb_wait_front(cb_nw, n_local);
                 UNPACK((ckernel::unpacker::wait_for_idle()));
                 if constexpr (Y_IS_BFP8 != 0u) {
                     pack_reconfig_data_format(cb_yout);
@@ -476,7 +480,6 @@ void kernel_main() {
                 UNPACK((ckernel::unpacker::wait_for_idle()));
                 cb_pop_front(cb_xnew, n_local);
                 mn_cb_reset(cb_xnew, n_local, max_local);
-                cb_pop_front(cb_nw, n_local);
             } else {
                 for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
                     uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
@@ -627,7 +630,6 @@ void kernel_main() {
                 cb_pop_front(cb_x, n_local);
 
                 cb_wait_front(cb_tmp, n_local);
-                cb_wait_front(cb_nw, n_local);
                 UNPACK((ckernel::unpacker::wait_for_idle()));
                 if constexpr (Y_IS_BFP8 != 0u) {
                     pack_reconfig_data_format(cb_yout);
@@ -653,7 +655,6 @@ void kernel_main() {
                 UNPACK((ckernel::unpacker::wait_for_idle()));
                 cb_pop_front(cb_tmp, n_local);
                 mn_cb_reset(cb_tmp, n_local, max_local);
-                cb_pop_front(cb_nw, n_local);
             } else {
                 for (uint32_t t0 = 0u; t0 < n_local; t0 += 4u) {
                     uint32_t cur = (t0 + 4u <= n_local) ? 4u : (n_local - t0);
@@ -703,5 +704,12 @@ void kernel_main() {
                 cb_pop_front(cb_x, n_local);
             }
         }
+    }
+    if constexpr (N_PARTS > 1u) {
+        UNPACK((ckernel::unpacker::wait_for_idle()));
+        if constexpr (MODE != 0u) {
+            cb_pop_front(cb_pw, n_local);
+        }
+        cb_pop_front(cb_nw, n_local);
     }
 }

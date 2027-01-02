@@ -53,20 +53,27 @@ void kernel_main() {
             tt::CBIndex wcb = ((kc & 1u) == 0u) ? cb_w0 : cb_w1;
             if constexpr (CACHE_A == 0u) {
                 cb_wait_front(cb_in0, block_k);
-            }
-            cb_wait_front(wcb, slot_tiles);
-            UNPACK(({
-                for (uint32_t ki = 0u; ki < cur_k; ++ki) {
-                    uint32_t a_idx = (CACHE_A != 0u) ? (k0 + ki) : ki;
-                    llk_unpack_AB_matmul(cb_in0, wcb, a_idx, ki * cur_w, cur_w, 1u, 1u);
-                }
-            }));
-            MATH((llk_math_matmul<MATH_FIDELITY, 0>(0u, cur_w, 1u, cur_k)));
-            UNPACK((ckernel::unpacker::wait_for_idle()));
-            if constexpr (CACHE_A == 0u) {
+                cb_wait_front(wcb, slot_tiles);
+                UNPACK(({
+                    for (uint32_t ki = 0u; ki < cur_k; ++ki) {
+                        llk_unpack_AB_matmul(cb_in0, wcb, ki, ki * cur_w, cur_w, 1u, 1u);
+                    }
+                }));
+                MATH((llk_math_matmul<MATH_FIDELITY, 0>(0u, cur_w, 1u, cur_k)));
+                UNPACK((ckernel::unpacker::wait_for_idle()));
                 cb_pop_front(cb_in0, block_k);
+                cb_pop_front(wcb, slot_tiles);
+            } else {
+                cb_wait_front(wcb, slot_tiles);
+                UNPACK(({
+                    for (uint32_t ki = 0u; ki < cur_k; ++ki) {
+                        llk_unpack_AB_matmul(cb_in0, wcb, k0 + ki, ki * cur_w, cur_w, 1u, 1u);
+                    }
+                }));
+                MATH((llk_math_matmul<MATH_FIDELITY, 0>(0u, cur_w, 1u, cur_k)));
+                UNPACK((ckernel::unpacker::wait_for_idle()));
+                cb_pop_front(wcb, slot_tiles);
             }
-            cb_pop_front(wcb, slot_tiles);
         }
         if constexpr (ACT_MODE == 2u) {
             silu_glu_tile_init();

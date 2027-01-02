@@ -3,7 +3,10 @@
 
 extern "C" {
 
+void rad_mtl_inv_vis_x(const void* dst);
+
 int rad_3d_gelu(hipStream_t s, const float* x, float* y, int n, int approx) {
+    rad_mtl_inv_vis_x(y);
     if (n <= 0) return 0;
     struct { int n; int approx; } p = { n, approx };
     const void* bufs[2] = { x, y };
@@ -26,6 +29,7 @@ int rad_3d_layernorm_adaln(
     float eps,
     int per_token_mod
 ) {
+    rad_mtl_inv_vis_x(y);
     if (n_tokens <= 0 || dim <= 0) return 0;
     int flags = 0;
     if (gamma) flags |= 1;
@@ -62,6 +66,8 @@ int rad_3d_qk_rmsnorm_rope3d(
     int order_norm_first,
     int per_head_gamma
 ) {
+    rad_mtl_inv_vis_x(q);
+    if (k) rad_mtl_inv_vis_x(k);
     if (n_tokens <= 0 || n_heads <= 0 || dh <= 0) return 0;
     int flags = 0;
     if (k) flags |= 1;
@@ -96,6 +102,8 @@ int rad_3d_rope2d(
     int n_heads,
     int dh
 ) {
+    rad_mtl_inv_vis_x(q);
+    rad_mtl_inv_vis_x(k);
     int n_patch = n_tokens - n_prefix;
     if (n_patch <= 0 || n_heads <= 0 || dh <= 0) return 0;
     struct { int n_tokens; int n_prefix; int n_heads; int dh; } p = { n_tokens, n_prefix, n_heads, dh };
@@ -116,6 +124,7 @@ int rad_3d_sparse_gather(
     int c_in,
     int k_tap
 ) {
+    rad_mtl_inv_vis_x(out);
     if (n_vox <= 0 || c_in <= 0) return 0;
     struct { int n_vox; int c_in; int k_tap; } p = { n_vox, c_in, k_tap };
     const void* bufs[3] = { x, nbr_idx, out };
@@ -138,6 +147,7 @@ int rad_3d_sparse_conv3d(
     int c_in,
     int c_out
 ) {
+    rad_mtl_inv_vis_x(y);
     if (n_vox <= 0 || c_in <= 0 || c_out <= 0) return 0;
     struct { int n_vox; int c_in; int c_out; int has_bias; } p = { n_vox, c_in, c_out, bias ? 1 : 0 };
     const void* bufs[5] = { x, w, bias ? bias : x, nbr_idx, y };
@@ -166,6 +176,7 @@ int rad_3d_varlen_attn(
     int head_count
 ) {
     (void)bwd_idx;
+    rad_mtl_inv_vis_x(out);
     if (n_windows <= 0 || head_count <= 0) return 0;
     struct { int n_windows; int n_tokens; int n_heads; int dh; int head_offset; int head_count; } p = {
         n_windows, n_tokens, n_heads, dh, head_offset, head_count
@@ -185,6 +196,7 @@ int rad_3d_strided_gated_add(
     int gate_stride,
     int gate_offset
 ) {
+    rad_mtl_inv_vis_x(h);
     size_t total = (size_t)n_rows * (size_t)dim;
     if (total == 0) return 0;
     struct { int n_rows; int dim; int gate_stride; int gate_offset; } p = {
@@ -209,6 +221,7 @@ int rad_3d_conv3d_dense(
     int h,
     int w_sp
 ) {
+    rad_mtl_inv_vis_x(y);
     int spatial = d * h * w_sp;
     if (spatial <= 0 || c_out <= 0) return 0;
     struct { int c_in; int c_out; int d; int h; int w_sp; int has_bias; } p = {
@@ -234,6 +247,7 @@ int rad_3d_channel_ln_silu(
     float eps,
     int do_silu
 ) {
+    rad_mtl_inv_vis_x(y);
     if (c <= 0 || spatial <= 0) return 0;
     int flags = 0;
     if (gamma) flags |= 1;
@@ -255,6 +269,7 @@ int rad_3d_pixel_shuffle3d(
     int h,
     int w_sp
 ) {
+    rad_mtl_inv_vis_x(y);
     int out_sp = (d * 2) * (h * 2) * (w_sp * 2);
     if (out_sp <= 0 || c_out <= 0) return 0;
     struct { int c_out; int d; int h; int w_sp; } p = { c_out, d, h, w_sp };

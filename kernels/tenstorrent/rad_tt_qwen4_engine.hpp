@@ -179,6 +179,19 @@ int rad_tt_qwen4_prefill(
     int32_t* out_first_tok
 );
 
+int rad_tt_qwen4_prefill_embeds(
+    int64_t handle,
+    int seq_id,
+    const int32_t* tok_ids,
+    const uint16_t* ple_emb_bf16,
+    int n_tok,
+    int pos0,
+    const int32_t* img_pos,
+    const float* img_embeds,
+    int n_img_toks,
+    int32_t* out_first_tok
+);
+
 int rad_tt_qwen4_step_decode(
     int64_t handle,
     int seq_id,
@@ -238,6 +251,24 @@ int rad_tt_qwen4_verify_tree(
     const uint16_t* ple_emb_bf16,
     int pos0,
     int b,
+    int32_t* out_preds
+);
+
+int rad_tt_qwen4_verify_tree_sampled(
+    int64_t handle,
+    int seq_id,
+    const int32_t* tok_ids,
+    const int32_t* parents,
+    const int32_t* depths,
+    const uint64_t* anc_masks,
+    const uint16_t* ple_emb_bf16,
+    int pos0,
+    int b,
+    float temp,
+    int top_k,
+    float top_p,
+    float min_p,
+    uint64_t seed,
     int32_t* out_preds
 );
 

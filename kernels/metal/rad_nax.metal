@@ -1102,7 +1102,7 @@ kernel void mtl_nax_gemm_f16_bias(
             int c = idx & 31;
             int gm = m0 + r;
             int gk = k0 + c;
-            smA[r][c] = (gm < p.B && gk < p.K) ? half(X[ulong(gm) * ulong(p.K) + ulong(gk)]) : half(0.0h);
+            smA[r][c] = (gm < p.B && gk < p.K) ? half(clamp(X[ulong(gm) * ulong(p.K) + ulong(gk)], -65500.0f, 65500.0f)) : half(0.0h);
         }
         for (int idx = int(tid); idx < 64 * 32; idx += 128) {
             int r = idx >> 5;

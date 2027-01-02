@@ -1996,3 +1996,427 @@ kernel void mtl_mix_batch_1(
         ov4[j0] = a0; ov4[j1] = a1; ov4[j2] = a2;
     }
 }
+
+struct AudioTCParams { int t; int c; int p0; int p1; };
+struct AudioIm2ColParams { int t; int c_in; int k; int dilation; };
+struct AudioRopeParams { int t; int n_head; int dh; float theta; };
+struct AudioSwaParams { int t; int n_head; int dh; int window; };
+struct AudioConvOutParams { int t; int c; int k; float bias; };
+struct AudioHaruConvParams { int c_in; int t_in; int c_out; int t_out; int k; int stride; };
+
+kernel void mtl_audio_snake_beta(
+    const device float* x [[buffer(0)]],
+    const device float* a [[buffer(1)]],
+    const device float* ib [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant AudioTCParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.t) * ulong(p.c);
+    if (ulong(gid) >= total) return;
+    int ci = int(ulong(gid) % ulong(p.c));
+    float xv = x[gid];
+    float s = sin(xv * a[ci]);
+    y[gid] = fma(s * s, ib[ci], xv);
+}
+
+kernel void mtl_audio_causal_im2col(
+    const device float* x [[buffer(0)]],
+    device float* col [[buffer(1)]],
+    constant AudioIm2ColParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong kcin = ulong(p.k) * ulong(p.c_in);
+    ulong total = ulong(p.t) * kcin;
+    if (ulong(gid) >= total) return;
+    int ti = int(ulong(gid) / kcin);
+    int rem = int(ulong(gid) - ulong(ti) * kcin);
+    int ki = rem / p.c_in;
+    int ci = rem - ki * p.c_in;
+    int back = (p.k - 1 - ki) * p.dilation;
+    col[gid] = (ti >= back) ? x[ulong(ti - back) * ulong(p.c_in) + ulong(ci)] : 0.0f;
+}
+
+kernel void mtl_audio_bias_add(
+    device float* x [[buffer(0)]],
+    const device float* bias [[buffer(1)]],
+    constant AudioTCParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.t) * ulong(p.c);
+    if (ulong(gid) >= total) return;
+    int ci = int(ulong(gid) % ulong(p.c));
+    float v = x[gid] + (p.p0 != 0 ? bias[ci] : 0.0f);
+    if (p.p1 == 1) {
+        v = 0.5f * v * (1.0f + tanh(0.7978845608f * (v + 0.044715f * v * v * v)));
+    }
+    x[gid] = v;
+}
+
+kernel void mtl_audio_res_scale_add(
+    device float* dst [[buffer(0)]],
+    const device float* src [[buffer(1)]],
+    const device float* scale [[buffer(2)]],
+    constant AudioTCParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.t) * ulong(p.c);
+    if (ulong(gid) >= total) return;
+    int ci = int(ulong(gid) % ulong(p.c));
+    dst[gid] = fma(src[gid], (p.p0 != 0 ? scale[ci] : 1.0f), dst[gid]);
+}
+
+kernel void mtl_audio_swiglu(
+    const device float* gu [[buffer(0)]],
+    device float* act [[buffer(1)]],
+    constant AudioTCParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.t) * ulong(p.c);
+    if (ulong(gid) >= total) return;
+    ulong ti = ulong(gid) / ulong(p.c);
+    ulong ci = ulong(gid) - ti * ulong(p.c);
+    ulong base = ti * ulong(p.c) * 2ul;
+    float g = gu[base + ci];
+    float u = gu[base + ulong(p.c) + ci];
+    act[gid] = (g / (1.0f + exp(-g))) * u;
+}
+
+kernel void mtl_audio_qkv_rope_split(
+    const device float* qkv [[buffer(0)]],
+    device float* q [[buffer(1)]],
+    device float* k [[buffer(2)]],
+    device float* v [[buffer(3)]],
+    constant AudioRopeParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int half_d = p.dh >> 1;
+    ulong total = ulong(p.t) * ulong(p.n_head) * ulong(half_d);
+    if (ulong(gid) >= total) return;
+    int i = int(ulong(gid) % ulong(half_d));
+    ulong tmp = ulong(gid) / ulong(half_d);
+    int h = int(tmp % ulong(p.n_head));
+    int ti = int(tmp / ulong(p.n_head));
+    float ang = float(ti) * pow(p.theta, -float(2 * i) / float(p.dh));
+    float cs = cos(ang);
+    float sn = sin(ang);
+    ulong dim = ulong(p.n_head) * ulong(p.dh);
+    ulong qbase = ulong(ti) * 3ul * dim + ulong(h) * ulong(p.dh);
+    ulong kbase = qbase + dim;
+    ulong vbase = kbase + dim;
+    ulong obase = (ulong(ti) * ulong(p.n_head) + ulong(h)) * ulong(p.dh);
+    float qa = qkv[qbase + ulong(i)];
+    float qb = qkv[qbase + ulong(half_d + i)];
+    q[obase + ulong(i)] = qa * cs - qb * sn;
+    q[obase + ulong(half_d + i)] = qb * cs + qa * sn;
+    float ka = qkv[kbase + ulong(i)];
+    float kb = qkv[kbase + ulong(half_d + i)];
+    k[obase + ulong(i)] = ka * cs - kb * sn;
+    k[obase + ulong(half_d + i)] = kb * cs + ka * sn;
+    v[obase + ulong(i)] = qkv[vbase + ulong(i)];
+    v[obase + ulong(half_d + i)] = qkv[vbase + ulong(half_d + i)];
+}
+
+kernel void mtl_audio_causal_swa_attn(
+    const device float* q [[buffer(0)]],
+    const device float* k [[buffer(1)]],
+    const device float* v [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant AudioSwaParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int hi = int(tgid.x);
+    int qi = int(tgid.y);
+    int d = int(tid);
+    int wid = int(tid >> 5);
+    int lane = int(tid & 31u);
+    int n_sg = (p.dh + 31) >> 5;
+    ulong dim = ulong(p.n_head) * ulong(p.dh);
+    ulong h_off = ulong(hi) * ulong(p.dh);
+    bool active = (d < p.dh);
+    float qv = active ? q[ulong(qi) * dim + h_off + ulong(d)] : 0.0f;
+    int ks = max(0, qi - (p.window - 1));
+    float scale = rsqrt(float(p.dh));
+    float mx = -1e30f;
+    float denom = 0.0f;
+    float acc = 0.0f;
+    threadgroup float sm_sg[8];
+    for (int ki = ks; ki <= qi; ++ki) {
+        ulong kidx = ulong(ki) * dim + h_off + ulong(d);
+        float kv = active ? k[kidx] : 0.0f;
+        float sd = simd_sum(qv * kv);
+        if (lane == 0) sm_sg[wid] = sd;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (int sgi = 0; sgi < n_sg; ++sgi) tot += sm_sg[sgi];
+        float sc = tot * scale;
+        float new_mx = max(mx, sc);
+        float alpha = exp(mx - new_mx);
+        float w = exp(sc - new_mx);
+        denom = denom * alpha + w;
+        float vv = active ? v[kidx] : 0.0f;
+        acc = fma(acc, alpha, w * vv);
+        mx = new_mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (active) {
+        out[ulong(qi) * dim + h_off + ulong(d)] = acc / max(denom, 1e-12f);
+    }
+}
+
+kernel void mtl_audio_causal_dw_conv1d(
+    const device float* x [[buffer(0)]],
+    const device float* w_kc [[buffer(1)]],
+    const device float* b [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant AudioTCParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.t) * ulong(p.c);
+    if (ulong(gid) >= total) return;
+    int ti = int(ulong(gid) / ulong(p.c));
+    int ci = int(ulong(gid) - ulong(ti) * ulong(p.c));
+    int k = p.p0;
+    float acc = b[ci];
+    for (int ki = 0; ki < k; ++ki) {
+        int back = k - 1 - ki;
+        if (ti >= back) {
+            acc = fma(x[ulong(ti - back) * ulong(p.c) + ulong(ci)], w_kc[ulong(ki) * ulong(p.c) + ulong(ci)], acc);
+        }
+    }
+    out[gid] = acc;
+}
+
+kernel void mtl_audio_up_overlap_add(
+    const device float* ya [[buffer(0)]],
+    const device float* yb [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant AudioTCParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.t) * ulong(p.c);
+    if (ulong(gid) >= total) return;
+    int ti = int(ulong(gid) / ulong(p.c));
+    ulong j = ulong(gid) - ulong(ti) * ulong(p.c);
+    float v = ya[gid];
+    if (ti > 0) v += yb[ulong(ti - 1) * ulong(p.c) + j];
+    out[gid] = v;
+}
+
+kernel void mtl_audio_conv_out_tanh(
+    const device float* x [[buffer(0)]],
+    const device float* w_ck [[buffer(1)]],
+    device float* wav [[buffer(2)]],
+    constant AudioConvOutParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int ti = int(gid);
+    if (ti >= p.t) return;
+    float acc = p.bias;
+    for (int ki = 0; ki < p.k; ++ki) {
+        int back = p.k - 1 - ki;
+        if (ti >= back) {
+            ulong base = ulong(ti - back) * ulong(p.c);
+            for (int ci = 0; ci < p.c; ++ci) {
+                acc = fma(x[base + ulong(ci)], w_ck[ulong(ci) * ulong(p.k) + ulong(ki)], acc);
+            }
+        }
+    }
+    wav[ti] = tanh(acc);
+}
+
+kernel void mtl_audio_haru_conv1d_ct(
+    const device float* x [[buffer(0)]],
+    const device float* w [[buffer(1)]],
+    const device float* b [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant AudioHaruConvParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.c_out) * ulong(p.t_out);
+    if (ulong(gid) >= total) return;
+    int co = int(ulong(gid) / ulong(p.t_out));
+    int to = int(ulong(gid) - ulong(co) * ulong(p.t_out));
+    int pad_left = max(0, p.k - p.stride);
+    int base = to * p.stride - pad_left;
+    float acc = b[co];
+    ulong w_co = ulong(co) * ulong(p.c_in) * ulong(p.k);
+    for (int ci = 0; ci < p.c_in; ++ci) {
+        ulong x_ci = ulong(ci) * ulong(p.t_in);
+        ulong w_ci = w_co + ulong(ci) * ulong(p.k);
+        for (int ki = 0; ki < p.k; ++ki) {
+            int ti = base + ki;
+            if (ti >= 0 && ti < p.t_in) {
+                acc = fma(x[x_ci + ulong(ti)], w[w_ci + ulong(ki)], acc);
+            }
+        }
+    }
+    out[gid] = acc;
+}
+
+kernel void mtl_audio_haru_conv_tr1d_ct(
+    const device float* x [[buffer(0)]],
+    const device float* w [[buffer(1)]],
+    const device float* b [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant AudioHaruConvParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.c_out) * ulong(p.t_out);
+    if (ulong(gid) >= total) return;
+    int co = int(ulong(gid) / ulong(p.t_out));
+    int to = int(ulong(gid) - ulong(co) * ulong(p.t_out));
+    float acc = b[co];
+    for (int ki = 0; ki < p.k; ++ki) {
+        int diff = to - ki;
+        if (diff >= 0 && (diff % p.stride) == 0) {
+            int ti = diff / p.stride;
+            if (ti < p.t_in) {
+                for (int ci = 0; ci < p.c_in; ++ci) {
+                    acc = fma(x[ulong(ci) * ulong(p.t_in) + ulong(ti)], w[(ulong(ci) * ulong(p.c_out) + ulong(co)) * ulong(p.k) + ulong(ki)], acc);
+                }
+            }
+        }
+    }
+    out[gid] = acc;
+}
+
+kernel void mtl_audio_haru_inv_rms_ct(
+    const device float* x [[buffer(0)]],
+    device float* inv_rms [[buffer(1)]],
+    constant AudioTCParams& p [[buffer(2)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int t = int(tgid);
+    if (t >= p.t) return;
+    float sq = 0.0f;
+    for (int ch = int(tid); ch < p.c; ch += 256) {
+        float v = x[ulong(ch) * ulong(p.t) + ulong(t)];
+        sq = fma(v, v, sq);
+    }
+    sq = simd_sum(sq);
+    threadgroup float sm[8];
+    if ((tid & 31u) == 0u) sm[tid >> 5] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = sm[0] + sm[1] + sm[2] + sm[3] + sm[4] + sm[5] + sm[6] + sm[7];
+        inv_rms[t] = rsqrt(tot / float(p.c) + 1e-5f);
+    }
+}
+
+kernel void mtl_audio_haru_convnext_dw_ct(
+    const device float* x [[buffer(0)]],
+    const device float* inv_rms [[buffer(1)]],
+    const device float* norm_w [[buffer(2)]],
+    const device float* conv_w [[buffer(3)]],
+    const device float* conv_b [[buffer(4)]],
+    const device float* gamma [[buffer(5)]],
+    device float* out [[buffer(6)]],
+    constant AudioTCParams& p [[buffer(7)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.c) * ulong(p.t);
+    if (ulong(gid) >= total) return;
+    int ch = int(ulong(gid) / ulong(p.t));
+    int t = int(ulong(gid) - ulong(ch) * ulong(p.t));
+    int k = p.p0;
+    int pad_left = max(0, k - 1);
+    float nw = norm_w[ch];
+    float acc = conv_b[ch];
+    ulong x_row = ulong(ch) * ulong(p.t);
+    ulong w_off = ulong(ch) * ulong(k);
+    for (int ki = 0; ki < k; ++ki) {
+        int ti = t + ki - pad_left;
+        if (ti >= 0 && ti < p.t) {
+            float hv = x[x_row + ulong(ti)] * inv_rms[ti] * nw;
+            acc = fma(hv, conv_w[w_off + ulong(ki)], acc);
+        }
+    }
+    out[gid] = fma(acc, gamma[ch], x[gid]);
+}
+
+kernel void mtl_audio_haru_ct_rmsnorm_to_tc(
+    const device float* x_ct [[buffer(0)]],
+    const device float* norm_w [[buffer(1)]],
+    device float* out_tc [[buffer(2)]],
+    constant AudioTCParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int t = int(tgid);
+    if (t >= p.t) return;
+    float sq = 0.0f;
+    for (int ch = int(tid); ch < p.c; ch += 256) {
+        float v = x_ct[ulong(ch) * ulong(p.t) + ulong(t)];
+        sq = fma(v, v, sq);
+    }
+    sq = simd_sum(sq);
+    threadgroup float sm[8];
+    threadgroup float sm_inv;
+    if ((tid & 31u) == 0u) sm[tid >> 5] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = sm[0] + sm[1] + sm[2] + sm[3] + sm[4] + sm[5] + sm[6] + sm[7];
+        sm_inv = rsqrt(tot / float(p.c) + 1e-5f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm_inv;
+    ulong dst_base = ulong(t) * ulong(p.c);
+    for (int ch = int(tid); ch < p.c; ch += 256) {
+        out_tc[dst_base + ulong(ch)] = x_ct[ulong(ch) * ulong(p.t) + ulong(t)] * inv * norm_w[ch];
+    }
+}
+
+kernel void mtl_audio_haru_tc_scale_add_to_ct(
+    device float* x_ct [[buffer(0)]],
+    const device float* h_tc [[buffer(1)]],
+    const device float* gamma [[buffer(2)]],
+    constant AudioTCParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.c) * ulong(p.t);
+    if (ulong(gid) >= total) return;
+    int ch = int(ulong(gid) / ulong(p.t));
+    int t = int(ulong(gid) - ulong(ch) * ulong(p.t));
+    x_ct[gid] = fma(h_tc[ulong(t) * ulong(p.c) + ulong(ch)], gamma[ch], x_ct[gid]);
+}
+
+kernel void mtl_audio_haru_ct_to_tc(
+    const device float* x_ct [[buffer(0)]],
+    device float* out_tc [[buffer(1)]],
+    constant AudioTCParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.c) * ulong(p.t);
+    if (ulong(gid) >= total) return;
+    int ch = int(ulong(gid) / ulong(p.t));
+    int t = int(ulong(gid) - ulong(ch) * ulong(p.t));
+    out_tc[ulong(t) * ulong(p.c) + ulong(ch)] = x_ct[gid];
+}
+
+kernel void mtl_audio_haru_up_col_to_ct(
+    const device float* cols [[buffer(0)]],
+    const device float* b [[buffer(1)]],
+    device float* out_ct [[buffer(2)]],
+    constant AudioHaruConvParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.c_out) * ulong(p.t_out);
+    if (ulong(gid) >= total) return;
+    int co = int(ulong(gid) / ulong(p.t_out));
+    int to = int(ulong(gid) - ulong(co) * ulong(p.t_out));
+    ulong n_col = ulong(p.c_out) * ulong(p.k);
+    float acc = b[co];
+    for (int ki = 0; ki < p.k; ++ki) {
+        int diff = to - ki;
+        if (diff >= 0 && (diff % p.stride) == 0) {
+            int ti = diff / p.stride;
+            if (ti < p.t_in) {
+                acc += cols[ulong(ti) * n_col + ulong(co * p.k + ki)];
+            }
+        }
+    }
+    out_ct[gid] = acc;
+}

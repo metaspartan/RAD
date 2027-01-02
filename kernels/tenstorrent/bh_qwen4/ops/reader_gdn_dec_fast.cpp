@@ -228,8 +228,18 @@ static inline void expand_tile8_to_tile32(uint32_t src_512, uint32_t dst_2048) {
     }
 }
 
+struct BhMultiSeqTableDecFast {
+    uint32_t gdn_conv_addr[16];
+    uint32_t gdn_ssm_addr[16];
+    uint32_t ple_conv_addr[16];
+    uint32_t alt_pad[96];
+    uint32_t gdn_win_ke_addr[16];
+    uint32_t gdn_win_g_addr[16];
+};
+
 void kernel_main() {
-    constexpr auto s_ctrl_args = TensorAccessorArgs<0>();
+    constexpr uint32_t MULTI_MODE = get_compile_time_arg_val(0);
+    constexpr auto s_ctrl_args = TensorAccessorArgs<1>();
     constexpr auto s_raw_args = TensorAccessorArgs<s_ctrl_args.next_compile_time_args_offset()>();
     constexpr auto s_z_args = TensorAccessorArgs<s_raw_args.next_compile_time_args_offset()>();
     constexpr auto s_a_args = TensorAccessorArgs<s_z_args.next_compile_time_args_offset()>();
@@ -259,21 +269,13 @@ void kernel_main() {
     uint32_t gdn_gi = get_common_arg_val<uint32_t>(13);
     uint32_t raw_tile_off = get_common_arg_val<uint32_t>(14);
     uint32_t a_tile_off = get_common_arg_val<uint32_t>(15);
-    uint32_t vh = get_absolute_logical_y() * 8u + get_absolute_logical_x();
-
-    const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
-    const auto s_raw = TensorAccessor(s_raw_args, raw_addr);
-    const auto s_z = TensorAccessor(s_z_args, z_addr);
-    const auto s_a = TensorAccessor(s_a_args, a_addr);
-    const auto s_b = TensorAccessor(s_b_args, b_addr);
-    const auto s_cw = TensorAccessor(s_cw_args, cw_addr);
-    const auto s_cs = TensorAccessor(s_cs_args, cs_addr);
-    const auto s_sn = TensorAccessor(s_sn_args, sn_addr);
-    const auto s_adt = TensorAccessor(s_adt_args, adt_addr);
-    const auto s_ss = TensorAccessor(s_ss_args, ss_addr);
-    const auto s_win_ke = TensorAccessor(s_win_ke_args, win_ke_addr);
-    const auto s_win_g = TensorAccessor(s_win_g_args, win_g_addr);
-    const auto s_cand_g = TensorAccessor(s_cand_g_args, cand_g_addr);
+    uint32_t sem_conv_id = get_common_arg_val<uint32_t>(16);
+    uint32_t px_lut[4];
+    uint32_t py_lut[4];
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        px_lut[i] = get_common_arg_val<uint32_t>(17u + i);
+        py_lut[i] = get_common_arg_val<uint32_t>(21u + i);
+    }
 
     constexpr tt::CBIndex cb_s_lo = tt::CBIndex::c_0;
     constexpr tt::CBIndex cb_k_win = tt::CBIndex::c_2;
@@ -295,6 +297,406 @@ void kernel_main() {
     constexpr tt::CBIndex cb_rhs_e_to_rd = tt::CBIndex::c_21;
     constexpr tt::CBIndex cb_meta = tt::CBIndex::c_22;
     constexpr tt::CBIndex cb_rd_scr = tt::CBIndex::c_23;
+
+    const uint32_t s_tb = get_tile_size(cb_s_lo);
+
+    if constexpr (MULTI_MODE == 1u) {
+        uint32_t grid_x = get_common_arg_val<uint32_t>(25);
+        uint32_t n_lanes = get_common_arg_val<uint32_t>(26);
+        uint32_t idx = get_absolute_logical_y() * grid_x + get_absolute_logical_x();
+        uint32_t lane = idx >> 5;
+        uint32_t vh = idx & 31u;
+        if (lane >= n_lanes) {
+            return;
+        }
+        uint32_t partner_idx = (lane << 5) | (vh & 15u);
+        uint32_t partner_lx = partner_idx % grid_x;
+        uint32_t partner_ly = partner_idx / grid_x;
+        uint32_t partner_x = (px_lut[partner_lx >> 2] >> ((partner_lx & 3u) << 3)) & 0xFFu;
+        uint32_t partner_y = (py_lut[partner_ly >> 2] >> ((partner_ly & 3u) << 3)) & 0xFFu;
+
+        const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
+        const auto s_raw = TensorAccessor(s_raw_args, raw_addr);
+        const auto s_z = TensorAccessor(s_z_args, z_addr);
+        const auto s_a = TensorAccessor(s_a_args, a_addr);
+        const auto s_b = TensorAccessor(s_b_args, b_addr);
+        const auto s_cw = TensorAccessor(s_cw_args, cw_addr);
+        const auto s_sn = TensorAccessor(s_sn_args, sn_addr);
+        const auto s_adt = TensorAccessor(s_adt_args, adt_addr);
+        const auto s_mtbl = TensorAccessor(s_cand_g_args, cand_g_addr);
+
+        const uint32_t scr = get_write_ptr(cb_rd_scr);
+        const uint32_t l1_ctrl = scr;
+        const uint32_t l1_pos = scr + 64u;
+        const uint32_t l1_par = scr + 128u;
+        const uint32_t l1_prev = scr + 192u;
+        const uint32_t l1_mtbl = scr + 256u;
+        const uint32_t l1_adt = scr + 1024u;
+        const uint32_t l1_a = scr + 1280u;
+        const uint32_t l1_b = scr + 1792u;
+        const uint32_t l1_win_g = scr + 2304u;
+        const uint32_t l1_sn_raw = scr + 3072u;
+        const uint32_t l1_raw = scr + 3584u;
+        const uint32_t l1_cw = scr + 9728u;
+        const uint32_t l1_cs_new = scr + 15872u;
+        const uint32_t l1_cs_base = scr + 18944u;
+
+        const uint32_t kh = vh & 15u;
+        const uint32_t ab_face_off = (vh >= 16u) ? 512u : 0u;
+        const uint32_t cs_tile_off = gdn_gi * 256u;
+        const uint32_t head_idx = gdn_gi * 32u + vh;
+
+        uint32_t tds[12];
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            tds[d] = kh * 4u + d;
+            tds[4u + d] = 64u + kh * 4u + d;
+            tds[8u + d] = 128u + vh * 4u + d;
+        }
+
+        const uint64_t ctrl_noc0 = s_ctrl.get_noc_addr(0u);
+        noc_async_read(ctrl_noc0, l1_ctrl, 64u);
+        noc_async_read(ctrl_noc0 + 16416u, l1_pos, 64u);
+        noc_async_read(ctrl_noc0 + 32800u, l1_par, 64u);
+        noc_async_read(ctrl_noc0 + 33184u, l1_prev, 64u);
+        noc_async_read(s_mtbl.get_noc_addr(0u), l1_mtbl, 704u);
+        noc_async_read(s_adt.get_noc_addr(0u) + gdn_gi * 256u, l1_adt, 256u);
+        noc_async_read(s_a.get_noc_addr(a_tile_off) + ab_face_off, l1_a, 512u);
+        noc_async_read(s_b.get_noc_addr(0u) + ab_face_off, l1_b, 512u);
+
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            uint64_t sn_noc = s_sn.get_noc_addr(d);
+            noc_async_read(sn_noc, l1_sn_raw + (d << 7), 64u);
+            noc_async_read(sn_noc + 512u, l1_sn_raw + (d << 7) + 64u, 64u);
+        }
+        for (uint32_t ci = 0u; ci < 12u; ++ci) {
+            uint32_t td = tds[ci];
+            for (uint32_t tap = 0u; tap < 4u; ++tap) {
+                uint64_t cw_noc = s_cw.get_noc_addr(tap * 256u + td);
+                uint32_t cw_dst = l1_cw + ((ci * 4u + tap) << 7);
+                noc_async_read(cw_noc, cw_dst, 64u);
+                noc_async_read(cw_noc + 512u, cw_dst + 64u, 64u);
+            }
+        }
+
+        cb_reserve_back(cb_ones_32, 1u);
+        fill_tile32_bf16(get_write_ptr(cb_ones_32), 0x3F80u);
+        l1_fence_word(get_write_ptr(cb_ones_32) + 2044u);
+        cb_push_back(cb_ones_32, 1u);
+
+        cb_reserve_back(cb_invd_32, 1u);
+        fill_tile32_bf16(get_write_ptr(cb_invd_32), 0x3C00u);
+        l1_fence_word(get_write_ptr(cb_invd_32) + 2044u);
+        cb_push_back(cb_invd_32, 1u);
+
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+
+        const BhCtrlHeaderDecFast* hdr = reinterpret_cast<const BhCtrlHeaderDecFast*>(l1_ctrl);
+        uint32_t m_valid = hdr->m_tokens;
+        if (m_valid > 16u) {
+            m_valid = 16u;
+        }
+        const uint32_t u_start = (m_valid * lane) / n_lanes;
+        const uint32_t u_end = (m_valid * (lane + 1u)) / n_lanes;
+        const uint32_t u_cnt = (u_end > u_start) ? (u_end - u_start) : 0u;
+
+        const int32_t* pos_arr = reinterpret_cast<const int32_t*>(l1_pos);
+        const uint32_t* par_arr = reinterpret_cast<const uint32_t*>(l1_par);
+        const uint32_t* prev_arr = reinterpret_cast<const uint32_t*>(l1_prev);
+        const BhMultiSeqTableDecFast* mtbl = reinterpret_cast<const BhMultiSeqTableDecFast*>(l1_mtbl);
+
+        uint32_t sids[8];
+        uint32_t poss[8];
+        uint32_t wlens[8];
+        uint32_t hs0[8];
+        uint32_t meta_word = u_cnt & 0xFu;
+        for (uint32_t li = 0u; li < u_cnt; ++li) {
+            uint32_t u = u_start + li;
+            sids[li] = (par_arr[u] >> 16) & 0xFu;
+            poss[li] = static_cast<uint32_t>(pos_arr[u]);
+            uint32_t wm = prev_arr[u];
+            wlens[li] = wm & 0x3Fu;
+            if (wlens[li] > 32u) {
+                wlens[li] = 32u;
+            }
+            hs0[li] = (wm >> 6) & 1u;
+            meta_word |= ((hs0[li] & 1u) << (16u + li * 2u));
+            meta_word |= (((wlens[li] > 0u) ? 1u : 0u) << (17u + li * 2u));
+        }
+
+        cb_reserve_back(cb_meta, 1u);
+        uint32_t l_meta = get_write_ptr(cb_meta);
+        *reinterpret_cast<uint32_t*>(l_meta) = meta_word;
+        l1_fence_word(l_meta);
+        cb_push_back(cb_meta, 1u);
+
+        if (u_cnt == 0u) {
+            return;
+        }
+
+        cb_reserve_back(cb_z_8, 4u);
+        const uint32_t l_z = get_write_ptr(cb_z_8);
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            zero_tile8(l_z + (d << 9));
+            uint64_t z_noc = s_z.get_noc_addr(vh * 4u + d);
+            noc_async_read(z_noc + (u_start << 5), l_z + (d << 9), u_cnt << 5);
+            noc_async_read(z_noc + 512u + (u_start << 5), l_z + (d << 9) + 256u, u_cnt << 5);
+        }
+
+        for (uint32_t ci = 0u; ci < 12u; ++ci) {
+            uint32_t raw_dst = l1_raw + (ci << 9);
+            zero_tile8(raw_dst);
+            uint64_t raw_noc = s_raw.get_noc_addr(raw_tile_off + tds[ci]);
+            noc_async_read(raw_noc + (u_start << 5), raw_dst, u_cnt << 5);
+            noc_async_read(raw_noc + 512u + (u_start << 5), raw_dst + 256u, u_cnt << 5);
+        }
+
+        for (uint32_t li = 0u; li < u_cnt; ++li) {
+            uint32_t sid = sids[li];
+            if (poss[li] != 0u) {
+                const auto s_cs_i = TensorAccessor(s_cs_args, mtbl->gdn_conv_addr[sid]);
+                uint32_t cs_base_li = l1_cs_base + li * 3072u;
+                for (uint32_t ci = 0u; ci < 12u; ++ci) {
+                    uint64_t cs_noc = s_cs_i.get_noc_addr(cs_tile_off + tds[ci]);
+                    uint32_t cs_dst = cs_base_li + (ci << 8);
+                    noc_async_read(cs_noc, cs_dst, 128u);
+                    noc_async_read(cs_noc + 512u, cs_dst + 128u, 128u);
+                }
+            }
+            if (wlens[li] > 0u) {
+                const auto s_wg_i = TensorAccessor(s_win_g_args, mtbl->gdn_win_g_addr[sid]);
+                noc_async_read(s_wg_i.get_noc_addr(head_idx), l1_win_g + (li << 7), 128u);
+            }
+        }
+
+        cb_reserve_back(cb_sn_8, 4u);
+        const uint32_t l_sn = get_write_ptr(cb_sn_8);
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            broadcast_row0_128_to_tile8(l1_sn_raw + (d << 7), l_sn + (d << 9));
+        }
+        l1_fence_word(l_sn + 2044u);
+        cb_push_back(cb_sn_8, 4u);
+
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+
+        cb_push_back(cb_z_8, 4u);
+
+        if (vh >= 16u) {
+            uint32_t sem_conv_addr = get_semaphore(sem_conv_id);
+            noc_semaphore_inc(get_noc_addr(partner_x, partner_y, sem_conv_addr), 1u);
+        }
+
+        const float* adt_f = reinterpret_cast<const float*>(l1_adt);
+        const float ssm_a_vh = adt_f[vh];
+        const float ssm_dt_vh = adt_f[32u + vh];
+        const uint16_t* ap = reinterpret_cast<const uint16_t*>(l1_a);
+        const uint16_t* bp = reinterpret_cast<const uint16_t*>(l1_b);
+        const uint32_t col_in_face = vh & 15u;
+
+        float g_log[8];
+        float beta[8];
+        float g_win_last[8];
+        for (uint32_t li = 0u; li < u_cnt; ++li) {
+            uint32_t u = u_start + li;
+            float a_val = bf16_to_f32(ap[(u << 4) + col_in_face]);
+            float b_val = bf16_to_f32(bp[(u << 4) + col_in_face]);
+            g_log[li] = ssm_a_vh * fast_softplus_f32(a_val + ssm_dt_vh);
+            beta[li] = fast_sigmoid_f32(b_val);
+            float* wg_f = reinterpret_cast<float*>(l1_win_g + (li << 7));
+            g_win_last[li] = (wlens[li] > 0u) ? wg_f[wlens[li] - 1u] : 0.0f;
+            if (wlens[li] < 32u) {
+                wg_f[wlens[li]] = g_win_last[li] + g_log[li];
+            }
+            l1_fence_word(l1_win_g + (li << 7) + 124u);
+            const auto s_wg_i = TensorAccessor(s_win_g_args, mtbl->gdn_win_g_addr[sids[li]]);
+            noc_async_write(l1_win_g + (li << 7), s_wg_i.get_noc_addr(head_idx), 128u);
+        }
+
+        cb_reserve_back(cb_scal_8, 1u);
+        const uint32_t l_sc = get_write_ptr(cb_scal_8);
+        zero_tile8(l_sc);
+        for (uint32_t li = 0u; li < u_cnt; ++li) {
+            fill_tile8_row(l_sc, li, f32_to_bf16(beta[li]));
+        }
+        l1_fence_word(l_sc + 508u);
+        cb_push_back(cb_scal_8, 1u);
+
+        for (uint32_t li = 0u; li < u_cnt; ++li) {
+            const auto s_cs_i = TensorAccessor(s_cs_args, mtbl->gdn_conv_addr[sids[li]]);
+            uint32_t cs_base_li = l1_cs_base + li * 3072u;
+            for (uint32_t ci = 8u; ci < 12u; ++ci) {
+                uint32_t cs_old = cs_base_li + (ci << 8);
+                uint32_t raw_c = l1_raw + (ci << 9);
+                uint32_t cs_dst = l1_cs_new + (ci << 8);
+                uint32_t* zp = reinterpret_cast<uint32_t*>(cs_dst);
+                for (uint32_t i = 0u; i < 64u; ++i) {
+                    zp[i] = 0u;
+                }
+                if (poss[li] != 0u) {
+                    copy_cs256_row_to_cs256(cs_old, 1u, cs_dst, 0u);
+                    copy_cs256_row_to_cs256(cs_old, 2u, cs_dst, 1u);
+                }
+                copy_tile8_row_to_cs256(raw_c, li, cs_dst, 2u);
+                l1_fence_word(cs_dst + 252u);
+                uint64_t cs_noc = s_cs_i.get_noc_addr(cs_tile_off + tds[ci]);
+                noc_async_write_one_packet(cs_dst, cs_noc, 128u);
+                noc_async_write_one_packet(cs_dst + 128u, cs_noc + 512u, 128u);
+            }
+            noc_async_writes_flushed();
+        }
+
+        for (uint32_t ci = 0u; ci < 12u; ++ci) {
+            cb_reserve_back(cb_conv_w, 4u);
+            const uint32_t l_cw_dst = get_write_ptr(cb_conv_w);
+            for (uint32_t tap = 0u; tap < 4u; ++tap) {
+                broadcast_row0_128_to_tile8(l1_cw + ((ci * 4u + tap) << 7), l_cw_dst + (tap << 9));
+            }
+            l1_fence_word(l_cw_dst + 2044u);
+            cb_push_back(cb_conv_w, 4u);
+
+            cb_reserve_back(cb_conv_tap, 4u);
+            const uint32_t l_tp = get_write_ptr(cb_conv_tap);
+            const uint32_t raw_c = l1_raw + (ci << 9);
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                if (r < u_cnt) {
+                    uint32_t cs_c = l1_cs_base + r * 3072u + (ci << 8);
+                    for (uint32_t tap = 0u; tap < 3u; ++tap) {
+                        uint32_t dst_t = l_tp + (tap << 9);
+                        if (poss[r] != 0u) {
+                            copy_cs256_row_to_tile8(cs_c, tap, dst_t, r);
+                        } else {
+                            zero_tile8_row(dst_t, r);
+                        }
+                    }
+                    copy_tile8_row_to_tile8(raw_c, r, l_tp + (3u << 9), r);
+                } else {
+                    for (uint32_t tap = 0u; tap < 4u; ++tap) {
+                        zero_tile8_row(l_tp + (tap << 9), r);
+                    }
+                }
+            }
+            l1_fence_word(l_tp + 2044u);
+            cb_push_back(cb_conv_tap, 4u);
+        }
+
+        const uint32_t s_base = gdn_gi * 512u + vh * 16u;
+        const uint32_t wk_base = gdn_gi * 256u + vh * 8u;
+        const uint32_t bank_rot = vh & 7u;
+        for (uint32_t li = 0u; li < u_cnt; ++li) {
+            uint32_t wlen_i = wlens[li];
+            uint32_t hs0_i = hs0[li];
+            if (hs0_i == 0u && wlen_i == 0u) {
+                continue;
+            }
+            uint32_t sid = sids[li];
+            uint32_t l_slo = 0u;
+            uint32_t l_kw = 0u;
+            if (hs0_i != 0u) {
+                cb_reserve_back(cb_s_lo, 8u);
+                l_slo = get_write_ptr(cb_s_lo);
+                const auto s_ss_i = TensorAccessor(s_ss_args, mtbl->gdn_ssm_addr[sid], s_tb);
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    uint32_t jj = (j + bank_rot) & 7u;
+                    noc_async_read_one_packet(s_ss_i.get_noc_addr(s_base + jj), l_slo + jj * s_tb, s_tb);
+                }
+            }
+            if (wlen_i > 0u) {
+                cb_reserve_back(cb_k_win, 4u);
+                l_kw = get_write_ptr(cb_k_win);
+                const auto s_wke_i = TensorAccessor(s_win_ke_args, mtbl->gdn_win_ke_addr[sid]);
+                uint32_t rd_bytes = (wlen_i <= 16u) ? 1024u : 2048u;
+                for (uint32_t d = 0u; d < 4u; ++d) {
+                    noc_async_read_one_packet(s_wke_i.get_noc_addr(wk_base + d), l_kw + (d << 11), rd_bytes);
+                }
+            }
+            cb_reserve_back(cb_gamma_8, 2u);
+            const uint32_t l_gm = get_write_ptr(cb_gamma_8);
+            zero_tile8(l_gm);
+            zero_tile8(l_gm + 512u);
+            if (hs0_i != 0u) {
+                fill_tile8_row(l_gm, li, f32_to_bf16(fast_exp_f32(g_log[li] + g_win_last[li])));
+            }
+            if (wlen_i > 0u) {
+                uint16_t* wd = reinterpret_cast<uint16_t*>(l_gm + 512u);
+                const float* wg_f = reinterpret_cast<const float*>(l1_win_g + (li << 7));
+                for (uint32_t j = 0u; j < wlen_i; ++j) {
+                    wd[tile8_elem_off(li, j)] = f32_to_bf16(fast_exp_f32(g_log[li] + g_win_last[li] - wg_f[j]));
+                }
+            }
+            l1_fence_word(l_gm + 1020u);
+            cb_push_back(cb_gamma_8, 2u);
+
+            noc_async_read_barrier();
+            if (hs0_i != 0u) {
+                cb_push_back(cb_s_lo, 8u);
+            }
+            if (wlen_i > 0u) {
+                if (wlen_i < 32u) {
+                    invalidate_l1_cache();
+                    for (uint32_t d = 0u; d < 4u; ++d) {
+                        zero_tile32_rows_from(l_kw + (d << 11), wlen_i);
+                    }
+                    l1_fence_word(l_kw + (3u << 11) + 2044u);
+                }
+                cb_push_back(cb_k_win, 4u);
+            }
+        }
+
+        if (vh < 16u) {
+            volatile tt_l1_ptr uint32_t* sem_conv_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_conv_id));
+            noc_semaphore_wait(sem_conv_ptr, 1u);
+            noc_semaphore_set(sem_conv_ptr, 0u);
+            for (uint32_t li = 0u; li < u_cnt; ++li) {
+                const auto s_cs_i = TensorAccessor(s_cs_args, mtbl->gdn_conv_addr[sids[li]]);
+                uint32_t cs_base_li = l1_cs_base + li * 3072u;
+                for (uint32_t ci = 0u; ci < 8u; ++ci) {
+                    uint32_t cs_old = cs_base_li + (ci << 8);
+                    uint32_t raw_c = l1_raw + (ci << 9);
+                    uint32_t cs_dst = l1_cs_new + (ci << 8);
+                    uint32_t* zp = reinterpret_cast<uint32_t*>(cs_dst);
+                    for (uint32_t i = 0u; i < 64u; ++i) {
+                        zp[i] = 0u;
+                    }
+                    if (poss[li] != 0u) {
+                        copy_cs256_row_to_cs256(cs_old, 1u, cs_dst, 0u);
+                        copy_cs256_row_to_cs256(cs_old, 2u, cs_dst, 1u);
+                    }
+                    copy_tile8_row_to_cs256(raw_c, li, cs_dst, 2u);
+                    l1_fence_word(cs_dst + 252u);
+                    uint64_t cs_noc = s_cs_i.get_noc_addr(cs_tile_off + tds[ci]);
+                    noc_async_write_one_packet(cs_dst, cs_noc, 128u);
+                    noc_async_write_one_packet(cs_dst + 128u, cs_noc + 512u, 128u);
+                }
+                noc_async_writes_flushed();
+            }
+        }
+
+        noc_async_write_barrier();
+        noc_async_atomic_barrier();
+        return;
+    }
+
+    uint32_t vh = get_absolute_logical_y() * 8u + get_absolute_logical_x();
+    uint32_t partner_vh = vh & 15u;
+    uint32_t partner_lx = partner_vh & 7u;
+    uint32_t partner_ly = partner_vh >> 3;
+    uint32_t partner_x = (px_lut[partner_lx >> 2] >> ((partner_lx & 3u) << 3)) & 0xFFu;
+    uint32_t partner_y = (py_lut[partner_ly >> 2] >> ((partner_ly & 3u) << 3)) & 0xFFu;
+
+    const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
+    const auto s_raw = TensorAccessor(s_raw_args, raw_addr);
+    const auto s_z = TensorAccessor(s_z_args, z_addr);
+    const auto s_a = TensorAccessor(s_a_args, a_addr);
+    const auto s_b = TensorAccessor(s_b_args, b_addr);
+    const auto s_cw = TensorAccessor(s_cw_args, cw_addr);
+    const auto s_cs = TensorAccessor(s_cs_args, cs_addr);
+    const auto s_sn = TensorAccessor(s_sn_args, sn_addr);
+    const auto s_adt = TensorAccessor(s_adt_args, adt_addr);
+    const auto s_ss = TensorAccessor(s_ss_args, ss_addr, s_tb);
+    const auto s_win_ke = TensorAccessor(s_win_ke_args, win_ke_addr);
+    const auto s_win_g = TensorAccessor(s_win_g_args, win_g_addr);
+    const auto s_cand_g = TensorAccessor(s_cand_g_args, cand_g_addr);
 
     const uint32_t scr = get_write_ptr(cb_rd_scr);
     const uint32_t l1_ctrl = scr;
@@ -559,9 +961,14 @@ void kernel_main() {
         invalidate_l1_cache();
     }
 
+    if (is_tree == 0u && vh >= 16u) {
+        uint32_t sem_conv_addr = get_semaphore(sem_conv_id);
+        noc_semaphore_inc(get_noc_addr(partner_x, partner_y, sem_conv_addr), 1u);
+    }
+
+    bool conv_lo_pending = (is_tree == 0u && vh < 16u);
     if (is_tree == 0u) {
-        uint32_t ci_begin = (vh < 16u) ? 0u : 8u;
-        for (uint32_t ci = ci_begin; ci < 12u; ++ci) {
+        for (uint32_t ci = 8u; ci < 12u; ++ci) {
             uint32_t cs_old = l1_cs + (ci << 8);
             uint32_t raw_c = l1_raw + (ci << 9);
             uint32_t cs_dst = l1_cs_new + (ci << 8);
@@ -581,8 +988,8 @@ void kernel_main() {
             }
             l1_fence_word(cs_dst + 252u);
             uint64_t cs_noc = s_cs.get_noc_addr(cs_tile_off + tds[ci]);
-            noc_async_write(cs_dst, cs_noc, 128u);
-            noc_async_write(cs_dst + 128u, cs_noc + 512u, 128u);
+            noc_async_write_one_packet(cs_dst, cs_noc, 128u);
+            noc_async_write_one_packet(cs_dst + 128u, cs_noc + 512u, 128u);
         }
     }
 
@@ -593,8 +1000,10 @@ void kernel_main() {
         cb_reserve_back(cb_s_lo, 8u);
         l_slo = get_write_ptr(cb_s_lo);
         uint32_t s_base = gdn_gi * 512u + vh * 16u;
+        const uint32_t bank_rot = vh & 7u;
         for (uint32_t j = 0u; j < 8u; ++j) {
-            noc_async_read_page(s_base + j, s_ss, l_slo + (j << 11));
+            uint32_t jj = (j + bank_rot) & 7u;
+            noc_async_read_one_packet(s_ss.get_noc_addr(s_base + jj), l_slo + jj * s_tb, s_tb);
         }
     }
     if (win_len > 0u) {
@@ -733,5 +1142,35 @@ void kernel_main() {
         cb_push_back(cb_rhs_e_32, 4u);
     }
 
+    if (conv_lo_pending) {
+        volatile tt_l1_ptr uint32_t* sem_conv_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_conv_id));
+        noc_semaphore_wait(sem_conv_ptr, 1u);
+        noc_semaphore_set(sem_conv_ptr, 0u);
+        for (uint32_t ci = 0u; ci < 8u; ++ci) {
+            uint32_t cs_old = l1_cs + (ci << 8);
+            uint32_t raw_c = l1_raw + (ci << 9);
+            uint32_t cs_dst = l1_cs_new + (ci << 8);
+            uint32_t* zp = reinterpret_cast<uint32_t*>(cs_dst);
+            for (uint32_t i = 0u; i < 64u; ++i) {
+                zp[i] = 0u;
+            }
+            for (uint32_t tap = 0u; tap < 3u; ++tap) {
+                int32_t st = static_cast<int32_t>(m_valid) - 3 + static_cast<int32_t>(tap);
+                if (st < 0) {
+                    if (pos0 != 0u) {
+                        copy_cs256_row_to_cs256(cs_old, static_cast<uint32_t>(st + 3), cs_dst, tap);
+                    }
+                } else {
+                    copy_tile8_row_to_cs256(raw_c, static_cast<uint32_t>(st), cs_dst, tap);
+                }
+            }
+            l1_fence_word(cs_dst + 252u);
+            uint64_t cs_noc = s_cs.get_noc_addr(cs_tile_off + tds[ci]);
+            noc_async_write_one_packet(cs_dst, cs_noc, 128u);
+            noc_async_write_one_packet(cs_dst + 128u, cs_noc + 512u, 128u);
+        }
+    }
+
     noc_async_write_barrier();
+    noc_async_atomic_barrier();
 }

@@ -414,6 +414,21 @@ pub struct IndexKvSlot {
     pub k_cache: Option<CudaBuf>,
 }
 
+pub struct DboEvent(pub *mut c_void);
+
+unsafe impl Send for DboEvent {}
+
+impl Drop for DboEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                cuda_ops::rad_cuda_event_destroy(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
 pub struct Dsv41Engine {
     pub cfg: DeepseekV41Config,
     pub rank: usize,
@@ -427,6 +442,7 @@ pub struct Dsv41Engine {
     pub cert_head_lb: Option<(CudaBuf, CudaBuf)>,
     pub head_screen: Option<(CudaBuf, CudaBuf, CudaBuf)>,
     pub head_i2: Option<(CudaBuf, CudaBuf, CudaBuf, CudaBuf)>,
+    pub head_q4q2: Option<(CudaBuf, CudaBuf, CudaBuf, CudaBuf, CudaBuf)>,
     pub layers: Vec<LayerWeights>,
     pub kv_caches: Vec<KvCacheLayer>,
     pub comp_slots: Vec<CompKvSlot>,
@@ -458,6 +474,11 @@ pub struct Dsv41Engine {
     pub d_xrot: CudaBuf,
     pub d_z_scratch: CudaBuf,
     pub aux_stream: CudaAuxStream,
+    pub comm_stream: CudaAuxStream,
+    pub dbo_ev_a_ready: DboEvent,
+    pub dbo_ev_b_ready: DboEvent,
+    pub dbo_ev_a_done: DboEvent,
+    pub dbo_ev_b_done: DboEvent,
     pub d_xrot_aux: CudaBuf,
     pub d_z_aux: CudaBuf,
     pub d_kv_aux: CudaBuf,
@@ -1576,6 +1597,41 @@ impl Dsv41Engine {
         } else {
             None
         };
+        let want_head_q4q2 = std::env::var("RAD_HEAD_Q4Q2")
+            .map(|v| v != "0" && v.to_lowercase() != "false")
+            .unwrap_or(true);
+        let head_q4q2 = if want_head_q4q2
+            && head.is_affine()
+            && head.k == 5120
+            && (head.affine_bits() == 6 || head.affine_bits() == 8)
+        {
+            let v_pad = (head.n + 7) & !7;
+            let col_perm = CudaBuf::new(head.k * 4).map_err(CudaFail)?;
+            let w_hi4 = CudaBuf::new(v_pad * 512).map_err(CudaFail)?;
+            let s_hi4 = CudaBuf::new(v_pad * 64).map_err(CudaFail)?;
+            let w_lo2 = CudaBuf::new(v_pad * 1024).map_err(CudaFail)?;
+            let s_lo2 = CudaBuf::new(v_pad * 128).map_err(CudaFail)?;
+            unsafe {
+                cuda_ops::rad_cuda_janght_build_head_q4q2(
+                    head.trellis.ptr,
+                    head.suh.ptr,
+                    head.svh.ptr,
+                    col_perm.ptr,
+                    w_hi4.ptr,
+                    s_hi4.ptr,
+                    w_lo2.ptr,
+                    s_lo2.ptr,
+                    head.n as i32,
+                    head.k as i32,
+                    head.affine_bits() as i32,
+                    std::ptr::null_mut(),
+                );
+            }
+            rad_cuda::sync_device().map_err(CudaFail)?;
+            Some((col_perm, w_hi4, s_hi4, w_lo2, s_lo2))
+        } else {
+            None
+        };
         let head_screen = if use_head_screen && (!head.is_affine() || want_i2_sl || cert_head_norms.is_none()) && !head.is_fp8() && !head.is_mxfp8() && (head.k % 128) == 0 && (head.n % 128) == 0 {
             let w_q2 = CudaBuf::new(head.n * (head.k / 4)).map_err(CudaFail)?;
             let s_q2 = CudaBuf::new(head.n * (head.k / 64) * 2).map_err(CudaFail)?;
@@ -1615,6 +1671,11 @@ impl Dsv41Engine {
             None
         };
         let aux_stream = CudaAuxStream::new().map_err(CudaFail)?;
+        let comm_stream = CudaAuxStream::new().map_err(CudaFail)?;
+        let dbo_ev_a_ready = DboEvent(unsafe { cuda_ops::rad_cuda_event_create() });
+        let dbo_ev_b_ready = DboEvent(unsafe { cuda_ops::rad_cuda_event_create() });
+        let dbo_ev_a_done = DboEvent(unsafe { cuda_ops::rad_cuda_event_create() });
+        let dbo_ev_b_done = DboEvent(unsafe { cuda_ops::rad_cuda_event_create() });
         unsafe {
             cuda_ops::rad_cuda_mhc_init_ws();
             cuda_ops::rad_cuda_moe_init_meta();
@@ -1623,6 +1684,7 @@ impl Dsv41Engine {
             cuda_ops::rad_cuda_dsa_warmup();
             if is_janght {
                 cuda_ops::rad_cuda_janght_warmup(aux_stream.stream);
+                cuda_ops::rad_cuda_janght_pin_l2_stream(aux_stream.stream);
             }
         }
         comm.set_nodelay(true);
@@ -1796,6 +1858,7 @@ impl Dsv41Engine {
             cert_head_lb,
             head_screen,
             head_i2,
+            head_q4q2,
             layers,
             kv_caches,
             comp_slots,
@@ -1836,6 +1899,11 @@ impl Dsv41Engine {
             d_xrot: CudaBuf::new(if all_janght { 16 } else { MAX_BATCH * (n_heads_local * tc.head_dim).max(3 * d) * 2 }).map_err(CudaFail)?,
             d_z_scratch: CudaBuf::new(if all_janght { 64 * 1024 * 1024 } else { z_elems * 4 }).map_err(CudaFail)?,
             aux_stream,
+            comm_stream,
+            dbo_ev_a_ready,
+            dbo_ev_b_ready,
+            dbo_ev_a_done,
+            dbo_ev_b_done,
             d_xrot_aux: CudaBuf::new(if all_janght { 16 } else { MAX_BATCH * (3 * d) * 2 }).map_err(CudaFail)?,
             d_z_aux: CudaBuf::new(if all_janght { 16 } else { (MAX_BATCH * d * 4).max(3 * d * d * 2) }).map_err(CudaFail)?,
             d_kv_aux: CudaBuf::new(MAX_BATCH * tc.head_dim * 2).map_err(CudaFail)?,
@@ -3272,6 +3340,36 @@ impl Dsv41Engine {
 
     pub(crate) unsafe fn head_proj_cert_argmax(&self, x: *const c_void, m: i32, comm: &Tp2Comm, stream: CudaStream) {
         if tune_use_cert_head() && m >= 1 && m <= 64 && self.head.is_affine() {
+            if let Some((ref col_perm, ref w_hi4, ref s_hi4, ref w_lo2, ref s_lo2)) = self.head_q4q2 {
+                let bits = self.head.affine_bits() as i32;
+                let mut m0 = 0i32;
+                while m0 < m {
+                    let sub = (m - m0).min(64);
+                    let x_sub = (x as *const u8).add((m0 as usize) * self.head.k * 2) as *const c_void;
+                    let bv_sub = (self.d_best_val.ptr as *mut u8).add((m0 as usize) * 4) as *mut c_void;
+                    let bi_sub = (self.d_best_id.ptr as *mut u8).add((m0 as usize) * 4) as *mut c_void;
+                    cuda_ops::rad_cuda_janght_affine_q4q2_head_argmax_f16(
+                        self.head.trellis.ptr,
+                        self.head.suh.ptr,
+                        self.head.svh.ptr,
+                        col_perm.ptr,
+                        w_hi4.ptr,
+                        s_hi4.ptr,
+                        w_lo2.ptr,
+                        s_lo2.ptr,
+                        x_sub,
+                        bv_sub,
+                        bi_sub,
+                        sub,
+                        self.head.n as i32,
+                        self.head.k as i32,
+                        bits,
+                        stream,
+                    );
+                    m0 += sub;
+                }
+                return;
+            }
             if let (Some(_), Some(_), Some(_)) = (&self.draft_head, &self.cert_head_norms, &self.cert_head_lb) {
                 let mut m0 = 0i32;
                 while m0 < m {

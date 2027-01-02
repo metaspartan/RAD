@@ -75,6 +75,197 @@ static __device__ __forceinline__ float q2u_dot_exact_q8_blk(const uint8_t* bp, 
     return dw * xb.d * (float)(s0 + s1);
 }
 
+static __device__ __forceinline__ float q2u_dot_exact_q4_soa_blk(const uint8_t* rp, int nblk, int bi, const q8_1_blk& xb) {
+    const uint4* wq = reinterpret_cast<const uint4*>(rp);
+    const __half* wd = reinterpret_cast<const __half*>(rp + (size_t)nblk * 16u);
+    return dot_q4_soa_q8_1_blk(wq[bi], __half2float(wd[bi]), xb);
+}
+
+__global__ void rad_q4_0_soa_to_q2u_k(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int n, int nblk) {
+    int row = blockIdx.x;
+    if (row >= n) return;
+    size_t src_rb = q4_soa_row_bytes(nblk);
+    size_t dst_rb = q2u_row_bytes(nblk);
+    const uint8_t* sr = src + (size_t)row * src_rb;
+    const uint4* wq = reinterpret_cast<const uint4*>(sr);
+    const __half* wd = reinterpret_cast<const __half*>(sr + (size_t)nblk * 16u);
+    uint8_t* dr = dst + (size_t)row * dst_rb;
+    uint2* dq = reinterpret_cast<uint2*>(dr);
+    __half* dd = reinterpret_cast<__half*>(dr + (size_t)nblk * 8u);
+    for (int bi = threadIdx.x; bi < nblk; bi += blockDim.x) {
+        uint4 qv = wq[bi];
+        float d4 = __half2float(wd[bi]);
+        uint32_t words[4] = {qv.x, qv.y, qv.z, qv.w};
+        float w[32];
+        float amax = 1e-9f;
+#pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+            uint32_t wrd = words[wi];
+#pragma unroll
+            for (int bj = 0; bj < 4; ++bj) {
+                uint8_t by = (uint8_t)((wrd >> (bj * 8)) & 0xFFu);
+                float v0 = d4 * (float)((int)(by & 0x0Fu) - 8);
+                float v1 = d4 * (float)((int)(by >> 4) - 8);
+                w[wi * 4 + bj] = v0;
+                w[16 + wi * 4 + bj] = v1;
+                amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
+            }
+        }
+        float best_s = amax / 1.5f;
+        float best_e = 1e30f;
+#pragma unroll
+        for (int t = 0; t < 6; ++t) {
+            float s = (amax / 1.5f) * (1.0f - 0.1f * (float)t);
+            float sh = __half2float(__float2half(s));
+            if (sh < 1e-9f) sh = 1e-9f;
+            float e = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                float r = ((float)q2u_level(w[i], sh) - 1.5f) * sh - w[i];
+                e = fmaf(r, r, e);
+            }
+            if (e < best_e) {
+                best_e = e;
+                best_s = s;
+            }
+        }
+        __half hs = __float2half(best_s);
+        float sh = __half2float(hs);
+        if (sh < 1e-9f) sh = 1e-9f;
+        float ww = 0.0f;
+        float wr = 0.0f;
+        uint32_t p0 = 0;
+        uint32_t p1 = 0;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                int i0 = g * 4 + c;
+                int i1 = 16 + i0;
+                int lv0 = q2u_level(w[i0], sh);
+                int lv1 = q2u_level(w[i1], sh);
+                float r0 = ((float)lv0 - 1.5f) * sh;
+                float r1 = ((float)lv1 - 1.5f) * sh;
+                ww = fmaf(w[i0], w[i0], fmaf(w[i1], w[i1], ww));
+                wr = fmaf(w[i0], r0, fmaf(w[i1], r1, wr));
+                p0 |= ((uint32_t)lv0) << (c * 8 + g * 2);
+                p1 |= ((uint32_t)lv1) << (c * 8 + g * 2);
+            }
+        }
+        if (wr > 1e-12f) {
+            hs = __float2half(sh * sqrtf(ww / wr));
+        }
+        dq[bi] = make_uint2(p0, p1);
+        dd[bi] = hs;
+    }
+}
+
+__global__ void rad_q4_0_soa_to_q2u_wmma_k(
+    const uint8_t* __restrict__ src,
+    uint4* __restrict__ q2_q,
+    __half* __restrict__ q2_d,
+    int n, int k_dim)
+{
+    int nb = (int)blockIdx.x;
+    int kb = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    int row = nb * 128 + tid;
+    int wid = tid >> 4;
+    int col = tid & 15;
+    int nblk = k_dim >> 5;
+    int k_chunks = k_dim >> 7;
+    size_t d_idx = ((size_t)nb * (size_t)k_chunks + (size_t)kb) * 128u + (size_t)tid;
+    size_t q_base = (((size_t)nb * (size_t)k_chunks + (size_t)kb) * 8u + (size_t)wid) * 32u;
+    if (row >= n) {
+        q2_d[d_idx] = __float2half(0.0f);
+        q2_q[q_base + col] = make_uint4(0u, 0u, 0u, 0u);
+        q2_q[q_base + 16 + col] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+    const uint8_t* sr = src + (size_t)row * q4_soa_row_bytes(nblk);
+    const uint4* wq = reinterpret_cast<const uint4*>(sr);
+    const __half* wd = reinterpret_cast<const __half*>(sr + (size_t)nblk * 16u);
+    float w[128];
+    float amax = 1e-9f;
+    for (int sb = 0; sb < 4; ++sb) {
+        int bi = kb * 4 + sb;
+        uint4 qv = wq[bi];
+        float d4 = __half2float(wd[bi]);
+        uint32_t words[4] = {qv.x, qv.y, qv.z, qv.w};
+#pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+            uint32_t wrd = words[wi];
+#pragma unroll
+            for (int bj = 0; bj < 4; ++bj) {
+                uint8_t by = (uint8_t)((wrd >> (bj * 8)) & 0xFFu);
+                float v0 = d4 * (float)((int)(by & 0x0Fu) - 8);
+                float v1 = d4 * (float)((int)(by >> 4) - 8);
+                w[sb * 32 + wi * 4 + bj] = v0;
+                w[sb * 32 + 16 + wi * 4 + bj] = v1;
+                amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
+            }
+        }
+    }
+    float best_s = amax / 1.5f;
+    float best_e = 1e30f;
+    for (int t = 0; t < 6; ++t) {
+        float s = (amax / 1.5f) * (1.0f - 0.1f * (float)t);
+        float sh = __half2float(__float2half(s));
+        if (sh < 1e-9f) sh = 1e-9f;
+        float e = 0.0f;
+        for (int i = 0; i < 128; ++i) {
+            float r = ((float)q2u_level(w[i], sh) - 1.5f) * sh - w[i];
+            e = fmaf(r, r, e);
+        }
+        if (e < best_e) {
+            best_e = e;
+            best_s = s;
+        }
+    }
+    __half hs = __float2half(best_s);
+    float sh = __half2float(hs);
+    if (sh < 1e-9f) sh = 1e-9f;
+    uint8_t lv[128];
+    float ww = 0.0f;
+    float wr = 0.0f;
+    for (int i = 0; i < 128; ++i) {
+        int l = q2u_level(w[i], sh);
+        lv[i] = (uint8_t)l;
+        float r = ((float)l - 1.5f) * sh;
+        ww = fmaf(w[i], w[i], ww);
+        wr = fmaf(w[i], r, wr);
+    }
+    if (wr > 1e-12f) {
+        hs = __float2half(sh * sqrtf(ww / wr));
+    }
+    q2_d[d_idx] = hs;
+    for (int half = 0; half < 2; ++half) {
+        uint32_t p0_lo = 0u, p1_lo = 0u, p0_hi = 0u, p1_hi = 0u;
+        int hbase = half * 8;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int shb = j * 8;
+            p0_lo |= ((uint32_t)lv[0 * 16 + hbase + j]
+                    | ((uint32_t)lv[1 * 16 + hbase + j] << 2)
+                    | ((uint32_t)lv[2 * 16 + hbase + j] << 4)
+                    | ((uint32_t)lv[3 * 16 + hbase + j] << 6)) << shb;
+            p1_lo |= ((uint32_t)lv[0 * 16 + hbase + 4 + j]
+                    | ((uint32_t)lv[1 * 16 + hbase + 4 + j] << 2)
+                    | ((uint32_t)lv[2 * 16 + hbase + 4 + j] << 4)
+                    | ((uint32_t)lv[3 * 16 + hbase + 4 + j] << 6)) << shb;
+            p0_hi |= ((uint32_t)lv[4 * 16 + hbase + j]
+                    | ((uint32_t)lv[5 * 16 + hbase + j] << 2)
+                    | ((uint32_t)lv[6 * 16 + hbase + j] << 4)
+                    | ((uint32_t)lv[7 * 16 + hbase + j] << 6)) << shb;
+            p1_hi |= ((uint32_t)lv[4 * 16 + hbase + 4 + j]
+                    | ((uint32_t)lv[5 * 16 + hbase + 4 + j] << 2)
+                    | ((uint32_t)lv[6 * 16 + hbase + 4 + j] << 4)
+                    | ((uint32_t)lv[7 * 16 + hbase + 4 + j] << 6)) << shb;
+        }
+        q2_q[q_base + half * 16 + col] = make_uint4(p0_lo, p1_lo, p0_hi, p1_hi);
+    }
+}
+
 __global__ void rad_q8_0_to_q2u_k(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int n, int nblk) {
     int row = blockIdx.x;
     if (row >= n) return;
@@ -1334,7 +1525,7 @@ __global__ void rad_q2u_rescore_exact_k(
     const int* __restrict__ sub_ids,
     int* __restrict__ tok_out,
     float* __restrict__ conf_out,
-    int n_tiles, int nblk, int target_m,
+    int n_tiles, int nblk, int target_m, int w_fmt,
     float softcap, float temp, int top_k, float top_p, float min_p, uint64_t seed)
 {
     int m = (int)blockIdx.x;
@@ -1461,14 +1652,20 @@ __global__ void rad_q2u_rescore_exact_k(
         return;
     }
 
-    size_t q8_rb = (size_t)nblk * 34u;
+    size_t row_rb = (w_fmt == 4) ? q4_soa_row_bytes(nblk) : ((size_t)nblk * 34u);
     const q8_1_blk* xrow = Xq + (size_t)m * nblk;
     for (int ci = wid; ci < n_cand; ci += 16) {
         int row = sm_cands[ci];
-        const uint8_t* rp = w_exact_q8 + (size_t)row * q8_rb;
+        const uint8_t* rp = w_exact_q8 + (size_t)row * row_rb;
         float acc = 0.0f;
-        for (int bi = lane; bi < nblk; bi += 32) {
-            acc += q2u_dot_exact_q8_blk(rp + (size_t)bi * 34u, xrow[bi]);
+        if (w_fmt == 4) {
+            for (int bi = lane; bi < nblk; bi += 32) {
+                acc += q2u_dot_exact_q4_soa_blk(rp, nblk, bi, xrow[bi]);
+            }
+        } else {
+            for (int bi = lane; bi < nblk; bi += 32) {
+                acc += q2u_dot_exact_q8_blk(rp + (size_t)bi * 34u, xrow[bi]);
+            }
         }
         float val = s_warp_sum32(acc);
         if (lane == 0) {
@@ -1662,7 +1859,7 @@ __global__ void rad_q2u_rescore_exact_multi_k(
     const float* __restrict__ tile_sum,
     const Q2uRowSampleParam* __restrict__ params,
     int* __restrict__ tok_out,
-    int n_tiles, int nblk, float softcap)
+    int n_tiles, int nblk, int w_fmt, float softcap)
 {
     int bi_idx = (int)blockIdx.x;
     Q2uRowSampleParam prm = params[bi_idx];
@@ -1765,14 +1962,20 @@ __global__ void rad_q2u_rescore_exact_multi_k(
         return;
     }
 
-    size_t q8_rb = (size_t)nblk * 34u;
+    size_t row_rb = (w_fmt == 4) ? q4_soa_row_bytes(nblk) : ((size_t)nblk * 34u);
     const q8_1_blk* xrow = Xq + (size_t)m * nblk;
     for (int ci = wid; ci < n_cand; ci += 16) {
         int row = sm_cands[ci];
-        const uint8_t* rp = w_exact_q8 + (size_t)row * q8_rb;
+        const uint8_t* rp = w_exact_q8 + (size_t)row * row_rb;
         float acc = 0.0f;
-        for (int bi = lane; bi < nblk; bi += 32) {
-            acc += q2u_dot_exact_q8_blk(rp + (size_t)bi * 34u, xrow[bi]);
+        if (w_fmt == 4) {
+            for (int bi = lane; bi < nblk; bi += 32) {
+                acc += q2u_dot_exact_q4_soa_blk(rp, nblk, bi, xrow[bi]);
+            }
+        } else {
+            for (int bi = lane; bi < nblk; bi += 32) {
+                acc += q2u_dot_exact_q8_blk(rp + (size_t)bi * 34u, xrow[bi]);
+            }
         }
         float val = s_warp_sum32(acc);
         if (lane == 0) {
@@ -1883,6 +2086,7 @@ struct RocmQ2uCacheEntry {
     __half* q2_wmma_sub_d;
     int n;
     int k;
+    int w_fmt;
     int sub_cap;
     int sub_len;
     int wmma_sub_cap;
@@ -1949,9 +2153,9 @@ static RocmQ2uScratch* q2u_ensure_scratch(hipStream_t s, size_t need_tiles, size
     return &g_q2u_sc;
 }
 
-static RocmQ2uCacheEntry* q2u_get_entry(hipStream_t s, const uint8_t* src, int n, int k) {
+static RocmQ2uCacheEntry* q2u_get_entry(hipStream_t s, const uint8_t* src, int w_fmt, int n, int k) {
     for (int i = 0; i < g_q2u_count; ++i) {
-        if (g_q2u_cache[i].src == src && g_q2u_cache[i].n == n && g_q2u_cache[i].k == k) {
+        if (g_q2u_cache[i].src == src && g_q2u_cache[i].w_fmt == w_fmt && g_q2u_cache[i].n == n && g_q2u_cache[i].k == k) {
             return &g_q2u_cache[i];
         }
     }
@@ -1980,7 +2184,11 @@ static RocmQ2uCacheEntry* q2u_get_entry(hipStream_t s, const uint8_t* src, int n
         size_t q_bytes = (size_t)n_nb * (size_t)k_chunks * 256u * sizeof(uint4);
         size_t d_bytes = (size_t)n_nb * (size_t)k_chunks * 128u * sizeof(__half);
         if (hipMalloc(&wq, q_bytes) == hipSuccess && hipMalloc(&wd, d_bytes) == hipSuccess) {
-            rad_q8_0_to_q2u_wmma_k<<<dim3(n_nb, k_chunks), dim3(128), 0, s>>>(src, wq, wd, n, k);
+            if (w_fmt == 4) {
+                rad_q4_0_soa_to_q2u_wmma_k<<<dim3(n_nb, k_chunks), dim3(128), 0, s>>>(src, wq, wd, n, k);
+            } else {
+                rad_q8_0_to_q2u_wmma_k<<<dim3(n_nb, k_chunks), dim3(128), 0, s>>>(src, wq, wd, n, k);
+            }
         } else {
             if (wq) (void)hipFree(wq);
             if (wd) (void)hipFree(wd);
@@ -1996,7 +2204,11 @@ static RocmQ2uCacheEntry* q2u_get_entry(hipStream_t s, const uint8_t* src, int n
         if (hipMalloc(&dst, bytes) != hipSuccess || !dst) return nullptr;
         int tpb = (nblk < 256) ? ((nblk + 31) & ~31) : 256;
         if (tpb < 32) tpb = 32;
-        rad_q8_0_to_q2u_k<<<dim3(n), dim3(tpb), 0, s>>>(src, dst, n, nblk);
+        if (w_fmt == 4) {
+            rad_q4_0_soa_to_q2u_k<<<dim3(n), dim3(tpb), 0, s>>>(src, dst, n, nblk);
+        } else {
+            rad_q8_0_to_q2u_k<<<dim3(n), dim3(tpb), 0, s>>>(src, dst, n, nblk);
+        }
     }
     (void)hipStreamSynchronize(s);
     int slot = g_q2u_count;
@@ -2012,7 +2224,7 @@ static RocmQ2uCacheEntry* q2u_get_entry(hipStream_t s, const uint8_t* src, int n
         if (g_q2u_cache[0].q2_wmma_sub_q) (void)hipFree(g_q2u_cache[0].q2_wmma_sub_q);
         if (g_q2u_cache[0].q2_wmma_sub_d) (void)hipFree(g_q2u_cache[0].q2_wmma_sub_d);
     }
-    g_q2u_cache[slot] = {src, dst, nullptr, nullptr, wq, wd, nullptr, nullptr, n, k, 0, 0, 0};
+    g_q2u_cache[slot] = {src, dst, nullptr, nullptr, wq, wd, nullptr, nullptr, n, k, w_fmt, 0, 0, 0};
     return &g_q2u_cache[slot];
 }
 
@@ -2176,7 +2388,7 @@ __global__ void rad_q2u_rescore_cands_k(
     const int* __restrict__ cands,
     const int* __restrict__ ncand_arr,
     float* __restrict__ exact_out,
-    int nblk, float softcap)
+    int nblk, int w_fmt, float softcap)
 {
     int bi_idx = (int)blockIdx.y;
     int n_cand = ncand_arr[bi_idx];
@@ -2189,14 +2401,20 @@ __global__ void rad_q2u_rescore_cands_k(
     int g_stride = (int)gridDim.x * 8;
     const int* c_row = cands + (size_t)bi_idx * 512u;
     float* e_row = exact_out + (size_t)bi_idx * 512u;
-    size_t q8_rb = (size_t)nblk * 34u;
+    size_t row_rb = (w_fmt == 4) ? q4_soa_row_bytes(nblk) : ((size_t)nblk * 34u);
     const q8_1_blk* xrow = Xq + (size_t)m * (size_t)nblk;
     for (int ci = g_wid; ci < n_cand; ci += g_stride) {
         int row = c_row[ci];
-        const uint8_t* rp = w_exact_q8 + (size_t)row * q8_rb;
+        const uint8_t* rp = w_exact_q8 + (size_t)row * row_rb;
         float acc = 0.0f;
-        for (int bi = lane; bi < nblk; bi += 32) {
-            acc += q2u_dot_exact_q8_blk(rp + (size_t)bi * 34u, xrow[bi]);
+        if (w_fmt == 4) {
+            for (int bi = lane; bi < nblk; bi += 32) {
+                acc += q2u_dot_exact_q4_soa_blk(rp, nblk, bi, xrow[bi]);
+            }
+        } else {
+            for (int bi = lane; bi < nblk; bi += 32) {
+                acc += q2u_dot_exact_q8_blk(rp + (size_t)bi * 34u, xrow[bi]);
+            }
         }
         float val = s_warp_sum32(acc);
         if (lane == 0) {
@@ -2424,7 +2642,7 @@ __global__ void rad_q2u_sample_cands_k(
 }
 
 static void q2u_launch_rescore_parallel(
-    hipStream_t s, const uint8_t* w_exact, const q8_1_blk* xqb,
+    hipStream_t s, const uint8_t* w_exact, int w_fmt, const q8_1_blk* xqb,
     const float* cand_scores, const int* cand_ids, const float* tile_max, const float* tile_sum,
     const int* sub_ids, const Q2uRowSampleParam* params, int* tok_out, float* conf_out,
     int n_rows, int n_tiles, int nblk, int target_m, float softcap,
@@ -2439,7 +2657,7 @@ static void q2u_launch_rescore_parallel(
             n_tiles, target_m, need_gsum);
         rad_q2u_rescore_cands_k<<<dim3(n_wg, n_rows), dim3(256), 0, s>>>(
             w_exact, xqb, params, g_q2u_sc.res_cands, g_q2u_sc.res_ncand,
-            g_q2u_sc.res_exact, nblk, softcap);
+            g_q2u_sc.res_exact, nblk, w_fmt, softcap);
         rad_q2u_sample_cands_k<<<dim3(n_rows), dim3(512), 0, s>>>(
             g_q2u_sc.res_cands, g_q2u_sc.res_exact, g_q2u_sc.res_ncand,
             g_q2u_sc.res_gmax, g_q2u_sc.res_gsum, params, tok_out, conf_out,
@@ -2448,11 +2666,11 @@ static void q2u_launch_rescore_parallel(
     }
     if (params) {
         rad_q2u_rescore_exact_multi_k<<<dim3(n_rows), dim3(512), 0, s>>>(
-            w_exact, xqb, cand_scores, cand_ids, tile_max, tile_sum, params, tok_out, n_tiles, nblk, softcap);
+            w_exact, xqb, cand_scores, cand_ids, tile_max, tile_sum, params, tok_out, n_tiles, nblk, w_fmt, softcap);
     } else {
         rad_q2u_rescore_exact_k<<<dim3(n_rows), dim3(512), 0, s>>>(
             w_exact, xqb, cand_scores, cand_ids, tile_max, tile_sum, sub_ids, tok_out, conf_out,
-            n_tiles, nblk, target_m, softcap, temp, top_k, top_p, min_p, seed);
+            n_tiles, nblk, target_m, w_fmt, softcap, temp, top_k, top_p, min_p, seed);
     }
 }
 
@@ -2461,7 +2679,14 @@ extern "C" int rad_llm_q2u_subset_pack(
     const int* d_sub_ids, int n_sub, int start_idx)
 {
     if (!w_exact || !d_sub_ids || n_vocab < 65536 || (k_dim & 31) != 0 || n_sub <= 0) return 1;
-    RocmQ2uCacheEntry* e = q2u_get_entry(s, w_exact, n_vocab, k_dim);
+    RocmQ2uCacheEntry* e = nullptr;
+    for (int i = 0; i < g_q2u_count; ++i) {
+        if (g_q2u_cache[i].src == w_exact && g_q2u_cache[i].n == n_vocab && g_q2u_cache[i].k == k_dim) {
+            e = &g_q2u_cache[i];
+            break;
+        }
+    }
+    if (!e) e = q2u_get_entry(s, w_exact, 8, n_vocab, k_dim);
     if (!e) return 1;
     int nblk = k_dim >> 5;
     size_t rb = q2u_row_bytes(nblk);
@@ -2630,7 +2855,7 @@ extern "C" int rad_llm_lm_head_screen_sample(
         const char* ev = getenv("RAD_SCREEN_LM_HEAD");
         enabled = (ev && ev[0] == '0') ? 0 : 1;
     }
-    if (!enabled || w_fmt != 8 || n_vocab < 65536 || (k_dim & 31) != 0 || b < 0 || b > 1024) {
+    if (!enabled || (w_fmt != 8 && w_fmt != 4) || n_vocab < 65536 || (k_dim & 31) != 0 || b < 0 || b > 1024) {
         return 1;
     }
     if (b > 128) {
@@ -2654,7 +2879,7 @@ extern "C" int rad_llm_lm_head_screen_sample(
         return 0;
     }
     if (b == 0) {
-        RocmQ2uCacheEntry* e = q2u_get_entry(s, w_exact, n_vocab, k_dim);
+        RocmQ2uCacheEntry* e = q2u_get_entry(s, w_exact, w_fmt, n_vocab, k_dim);
         if (!e || (!e->q2_full && !(e->q2_wmma_q && e->q2_wmma_d))) return 1;
         size_t full_tiles = (size_t)((n_vocab + 31) / 32);
         size_t need_x = (size_t)128u * (size_t)((k_dim + 127) >> 7);
@@ -2670,11 +2895,11 @@ extern "C" int rad_llm_lm_head_screen_sample(
         const q8_1_blk* xqb = reinterpret_cast<const q8_1_blk*>(xq) + (size_t)n_sub * (size_t)nblk;
         int target_m = (top_k == -16) ? 256 : ((temp > 1e-5f) ? ((top_k > 0 && top_k * 8 > 256) ? min(512, top_k * 8) : 256) : 128);
         q2u_launch_rescore_parallel(
-            s, w_exact, xqb, g_q2u_sc.cand_scores + c_off, g_q2u_sc.cand_ids + c_off, g_q2u_sc.tile_max + t_off, g_q2u_sc.tile_sum + t_off,
+            s, w_exact, w_fmt, xqb, g_q2u_sc.cand_scores + c_off, g_q2u_sc.cand_ids + c_off, g_q2u_sc.tile_max + t_off, g_q2u_sc.tile_sum + t_off,
             nullptr, nullptr, d_tok_out, d_conf_out, b, n_tiles, nblk, target_m, softcap, temp, top_k, top_p, min_p, seed);
         return 0;
     }
-    RocmQ2uCacheEntry* e = q2u_get_entry(s, w_exact, n_vocab, k_dim);
+    RocmQ2uCacheEntry* e = q2u_get_entry(s, w_exact, w_fmt, n_vocab, k_dim);
     if (!e || (!e->q2_full && !(e->q2_wmma_q && e->q2_wmma_d))) return 1;
 
     const uint8_t* w_use = e->q2_full;
@@ -2828,7 +3053,7 @@ extern "C" int rad_llm_lm_head_screen_sample(
     if (top_k == -2) return 0;
     int target_m = (top_k == -16) ? 256 : ((temp > 1e-5f) ? ((top_k > 0 && top_k * 8 > 256) ? min(512, top_k * 8) : 256) : 128);
     q2u_launch_rescore_parallel(
-        s, w_exact, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum,
+        s, w_exact, w_fmt, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum,
         sub_ids, nullptr, d_tok_out, d_conf_out, b, n_tiles, nblk, target_m,
         softcap, temp, top_k, top_p, min_p, seed);
     return 0;
@@ -2840,7 +3065,7 @@ extern "C" int rad_llm_lm_head_screen_sample_multi(
     const int* row_idxs, const float* temps, const int* top_ks, const float* top_ps,
     const float* min_ps, const uint64_t* seeds, int n_rows, int* d_tok_out)
 {
-    if (!w_exact || w_fmt != 8 || !xq || !row_idxs || !d_tok_out || n_rows <= 0 || n_rows > 256 || (k_dim & 31) != 0) return 1;
+    if (!w_exact || (w_fmt != 8 && w_fmt != 4) || !xq || !row_idxs || !d_tok_out || n_rows <= 0 || n_rows > 256 || (k_dim & 31) != 0) return 1;
     int n_tiles = (n_vocab + 31) / 32;
     if (!g_q2u_sc.cand_scores || !g_q2u_sc.cand_ids || !g_q2u_sc.tile_max) return 1;
     int max_row = 0;
@@ -2878,7 +3103,7 @@ extern "C" int rad_llm_lm_head_screen_sample_multi(
     for (int i = 0; i < n_rows; ++i) hp[i] = h_prm[i];
     if (hipMemcpyAsync(g_q2u_sample_params, hp, (size_t)n_rows * sizeof(Q2uRowSampleParam), hipMemcpyHostToDevice, s) != hipSuccess) return 1;
     q2u_launch_rescore_parallel(
-        s, w_exact, reinterpret_cast<const q8_1_blk*>(xq),
+        s, w_exact, w_fmt, reinterpret_cast<const q8_1_blk*>(xq),
         g_q2u_sc.cand_scores, g_q2u_sc.cand_ids, g_q2u_sc.tile_max, g_q2u_sc.tile_sum,
         nullptr, g_q2u_sample_params, d_tok_out, nullptr, n_rows, n_tiles, k_dim >> 5, 256,
         softcap, 0.0f, 0, 1.0f, 0.0f, 0ULL);

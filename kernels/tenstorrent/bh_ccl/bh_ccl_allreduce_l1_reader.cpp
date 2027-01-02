@@ -48,10 +48,12 @@ void kernel_main() {
     const uint32_t across = get_common_arg_val<uint32_t>(CARG_ACROSS);
     const uint32_t share = get_common_arg_val<uint32_t>(CARG_SHARE);
     const uint32_t core_bytes = get_common_arg_val<uint32_t>(CARG_CORE_BYTES);
+    const uint32_t n_lanes = active_lanes(area_addr, get_common_arg_val<uint32_t>(CARG_ACTIVE_LANES));
 
     const uint32_t sum_id = next_sum_id(area_addr, 0u);
     const uint32_t self = core_index(grid_w);
     if (self >= line_cores) {
+        reset_trids();
         return;
     }
 
@@ -72,7 +74,7 @@ void kernel_main() {
 
     uint32_t lane = 0u;
     uint32_t piece = y * across + nth;
-    while (piece >= share && (lane + 1u) < BH_CCL_LANES) {
+    while (piece >= share && (lane + 1u) < n_lanes) {
         piece -= share;
         ++lane;
     }
@@ -87,7 +89,7 @@ void kernel_main() {
     const uint32_t sender_core = *area_word(area_addr, AREA_SENDERS + lane);
     const uint64_t sender_base = core_l1_noc_addr(sender_core, grid_w, 0u);
 
-    noc_async_write_one_packet(src_addr, sender_base + payload_l1 + before * core_bytes, core_bytes);
+    write_chunked(src_addr, sender_base + payload_l1 + before * core_bytes, core_bytes);
 
     if (before == last_in_piece) {
         const uint32_t stamp_src = reinterpret_cast<uint32_t>(area_word(area_addr, AREA_STAMP));
@@ -125,8 +127,9 @@ void kernel_main() {
         wait_stamp_dm(area_addr, sum_id, 0u, packet_bytes);
         const uint32_t piece_l1 = landing_addr(area_addr, sum_id, 0u, packet_bytes, piece_size);
         const uint64_t mcast_dst = row_mcast_noc_addr(self + 1u, self + in_piece - 1u, grid_w, piece_l1);
-        noc_async_write_multicast(piece_l1, mcast_dst, piece_size, in_piece - 1u);
+        mcast_safe(piece_l1, mcast_dst, piece_size, in_piece - 1u);
         noc_async_write_barrier();
     }
     noc_async_atomic_barrier();
+    reset_trids();
 }

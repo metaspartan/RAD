@@ -1,6 +1,8 @@
 use rad_core::{
-    AdaptiveSuffixStats, ArchKind, DStreamerDrafter, MtpPrefixSnap, QwenMtpDrafter, StandardLlm,
-    StdPrefixSnap, SuffixCorpus, SuffixIndex, UBTreeDrafter, UbtPrefixSnap, VisionEncoder,
+    plan_worth_hetero_k, speculative_reject_scalar_fallback, AdaptiveSuffixStats, ArchKind,
+    DStreamerDrafter, HybridArchProfile, HybridDrafter, MtpPrefixSnap, QwenMtpDrafter,
+    RejectOutcome, SpecCostModel, StandardLlm, StdPrefixSnap, SuffixCorpus, SuffixIndex,
+    UBTreeDrafter, UbtPrefixSnap, VisionEncoder, HYBRID_MAX_DRAFT,
 };
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -457,15 +459,26 @@ fn mg_render_content(val: &serde_json::Value, images: &mut Vec<String>) -> Strin
             for part in arr {
                 let pt = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if matches!(pt, "image" | "input_image" | "image_url") {
-                    if let Some(u) = part
+                    let extracted = part
                         .get("image_url")
                         .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(|x| x.as_str())))
                         .or_else(|| part.get("url").and_then(|v| v.as_str()))
                         .or_else(|| part.get("image").and_then(|v| v.as_str()))
-                    {
-                        images.push(u.to_string());
+                        .map(|s| s.to_string())
+                        .or_else(|| {
+                            part.get("source").and_then(|src| {
+                                if let Some(d) = src.get("data").and_then(|v| v.as_str()) {
+                                    let mt = src.get("media_type").and_then(|v| v.as_str()).unwrap_or("image/png");
+                                    Some(format!("data:{mt};base64,{d}"))
+                                } else {
+                                    src.get("url").and_then(|v| v.as_str()).map(|s| s.to_string())
+                                }
+                            })
+                        });
+                    if let Some(u) = extracted {
+                        images.push(u);
+                        out.push_str("<|patch|>");
                     }
-                    out.push_str("<|patch|>");
                 } else if matches!(pt, "video" | "input_video" | "video_url") {
                     out.push_str("<|video|>");
                 } else if matches!(pt, "text" | "input_text" | "output_text") {
@@ -739,6 +752,30 @@ fn format_muse_glimmer_prompt(
     (out, images.clone(), allowed)
 }
 
+pub(crate) fn compute_active_prefill_chunk(
+    prefill_chunk_size: usize,
+    max_batch: usize,
+    active_len: usize,
+    _rem_pf: usize,
+    is_tt: bool,
+) -> usize {
+    let mb = max_batch.max(64);
+    if active_len == 0 {
+        return mb;
+    }
+    if prefill_chunk_size > 0 {
+        return prefill_chunk_size.clamp(64, mb);
+    }
+    let def_chunk = if is_tt {
+        if active_len >= 4 { 512usize } else { 1024usize }
+    } else if active_len >= 4 {
+        256usize
+    } else {
+        512usize
+    };
+    def_chunk.min(mb)
+}
+
 struct StdActiveSlot {
     seq: usize,
     job: GenJob,
@@ -751,6 +788,7 @@ struct StdActiveSlot {
     ubtree_synced: bool,
     mtp_synced: bool,
     suffix: Option<SuffixIndex>,
+    hybrid: Option<HybridDrafter>,
     grammar: Option<JsonGrammarState>,
     recent: Vec<i32>,
     started_at: Instant,
@@ -1158,6 +1196,13 @@ pub(crate) fn run_standard_worker(
     };
     let mut suffix_corpus: Option<SuffixCorpus> = SuffixCorpus::from_env();
     let mut suffix_stats = AdaptiveSuffixStats::new();
+    let mut spec_cost = {
+        let (is_moe, n_exp, k_exp) = loaded
+            .as_ref()
+            .map(|b| (b.engine.cfg.n_expert > 0, b.engine.cfg.n_expert, b.engine.cfg.n_expert_used.max(1)))
+            .unwrap_or((false, 0, 0));
+        SpecCostModel::new(is_moe, n_exp, k_exp)
+    };
     let mut ds_multi_acc_ema: f32 = 2.0;
     let mut ds_multi_rounds: u64 = 0;
     let mut ds_multi_cooldown: u32 = 0;
@@ -1364,6 +1409,10 @@ pub(crate) fn run_standard_worker(
         let mtp = &mut le.mtp;
         let vision = &mut le.vision;
         let suffix_enabled = le.suffix_enabled;
+        let hybrid_profile = HybridArchProfile::from_model_flags(engine.cfg.n_expert > 0, engine.has_gdn());
+        if let Some(ref mut ds) = dstreamer {
+            ds.set_hybrid_profile(hybrid_profile);
+        }
 
         let rt_cfg = ui.get_settings();
         let prefix_cache_enabled = rt_cfg.prefix_cache_enabled && engine.tt_qwen4.is_none() && engine.tt_muse().is_none();
@@ -1511,8 +1560,16 @@ pub(crate) fn run_standard_worker(
                             } else {
                                 None
                             };
+                            let hybrid = if runtime_spec_enabled {
+                                let mut hd = HybridDrafter::new(hybrid_profile);
+                                hd.index_prompt(&job.prompt_ids);
+                                hd.push(cur_tok);
+                                Some(hd)
+                            } else {
+                                None
+                            };
                             let in_thinking = think_open_id.is_some() && job.prompt_ids.last().copied() == think_open_id && Some(cur_tok) != think_close_id;
-                            active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: want_ubt_batch, mtp_synced: false, suffix, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_ema_m: 1.4, spec_ema_t: 2.0, spec_rounds: 0, spec_wide: false, spec_narrow: false, in_thinking, think_toks: 0, first_emitted: false, loop_detector: rad_http::LoopDetector::new(), loop_checked_len: 0 });
+                            active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: want_ubt_batch, mtp_synced: false, suffix, hybrid, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_ema_m: 1.4, spec_ema_t: 2.0, spec_rounds: 0, spec_wide: false, spec_narrow: false, in_thinking, think_toks: 0, first_emitted: false, loop_detector: rad_http::LoopDetector::new(), loop_checked_len: 0 });
                         }
                         metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
                         while let Ok(job) = rx.try_recv() { pending.push(job); }
@@ -1527,7 +1584,7 @@ pub(crate) fn run_standard_worker(
             }
         }
 
-        let mixed_pf_on = std::env::var("RAD_MIXED_PREFILL_DECODE").map(|v| v == "1").unwrap_or(false);
+        let mixed_pf_on = std::env::var("RAD_MIXED_PREFILL_DECODE").map(|v| v != "0").unwrap_or(true);
         let defer_pending_to_mixed = mixed_pf_on
             && prefilling.is_empty()
             && tp_ref.is_none()
@@ -1604,6 +1661,81 @@ pub(crate) fn run_standard_worker(
             if job.echo_logprobs {
                 metrics.requests_prefilling.store(1, Ordering::Relaxed);
                 let tp = Instant::now();
+                if job.endpoint == "/v1/systemone/choice_logits"
+                    && job.max_tokens > 0
+                    && job.prompt_ids.len() > job.max_tokens
+                    && tp_ref.is_none()
+                {
+                    let split = job.prompt_ids.len() - job.max_tokens;
+                    let prefix_ids = &job.prompt_ids[..split];
+                    let cand_ids = &job.prompt_ids[split..];
+                    let mut start_pos = 0usize;
+                    let mut cached_n = 0usize;
+                    if prefix_cache_enabled {
+                        if let Some(hit) = pick_prefix_entry(&sys_snaps, &last_snap, prefix_ids, false, false, job.cache_salt, false) {
+                            if engine.restore_prefix_seq(seq, &hit.target).is_ok() {
+                                start_pos = hit.target.tokens.len();
+                                cached_n = start_pos;
+                                metrics.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                                metrics.prefix_cache_tokens_saved_total.fetch_add(start_pos as u64, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    let pf_res = if start_pos > 0 {
+                        let mut last_r = Ok(0i32);
+                        let mut off = start_pos;
+                        while off < prefix_ids.len() {
+                            let end = (off + engine.max_batch).min(prefix_ids.len());
+                            match engine.prefill_seq_chunk(seq, &prefix_ids[off..end], off, end == prefix_ids.len()) {
+                                Ok(Some(t)) => last_r = Ok(t),
+                                Ok(None) => {}
+                                Err(e) => { last_r = Err(e); break; }
+                            }
+                            off = end;
+                        }
+                        last_r
+                    } else {
+                        engine.prefill_seq(seq, prefix_ids)
+                    };
+                    match pf_res {
+                        Ok(_) => {
+                            if prefix_cache_enabled && seq == 0 && prefix_ids.len() >= 64 && cached_n + 16 < prefix_ids.len() {
+                                if let Ok(snap) = engine.save_prefix_snapshot_ext(prefix_ids, std::ptr::null(), false) {
+                                    last_snap = Some(PrefixEntry { salt: job.cache_salt, target: snap, ubt: None, mtp: None });
+                                }
+                            }
+                            let lg_res = if seq == 0 { engine.copy_logits() } else { engine.copy_logits_multi(0) };
+                            match lg_res {
+                                Ok(logits) => {
+                                    let cand_logits: Vec<f32> = cand_ids
+                                        .iter()
+                                        .map(|&tid| {
+                                            if tid >= 0 && (tid as usize) < logits.len() {
+                                                logits[tid as usize]
+                                            } else {
+                                                -1e9f32
+                                            }
+                                        })
+                                        .collect();
+                                    let pp_ms = tp.elapsed().as_secs_f64() * 1000.0;
+                                    let _ = job.tx.send(GenEvent::Prefill { prompt_n: prefix_ids.len(), cached_n, pp_ms });
+                                    let _ = job.tx.send(GenEvent::PromptLogprobs(cand_logits));
+                                    let _ = job.tx.send(GenEvent::Done { finish_reason: "stop", pred_n: 0, dec_ms: 0.0 });
+                                }
+                                Err(e) => {
+                                    let _ = job.tx.send(GenEvent::Error(format!("choice logits copy error: {e}")));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = job.tx.send(GenEvent::Error(format!("choice logits prefill error: {e}")));
+                        }
+                    }
+                    metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                    engine.reset_seq(seq);
+                    free_seqs.push(seq);
+                    continue;
+                }
                 engine.clear_gpu_in_place_snap();
                 if let Some(ls) = last_snap.take() {
                     if ls.target.kv_in_place {
@@ -1738,32 +1870,58 @@ pub(crate) fn run_standard_worker(
                         last_snap = Some(ls);
                     }
                 }
+                if seq == 0 {
+                    engine.clear_gpu_in_place_snap();
+                    last_ds_ring_snap = None;
+                }
                 let span_refs: Vec<(usize, &[f32])> = img_spans
                     .iter()
                     .map(|&(start, idx)| (start, img_embeds[idx].0.as_slice()))
                     .collect();
-                let can_ubt = runtime_spec_enabled
-                    && !job.json_grammar
-                    && job.max_tokens > 1
-                    && ubtree
-                        .as_ref()
-                        .map(|dr| {
-                            prompt_n + 64 < dr.max_ctx
-                                && (seq == 0 || (engine.supports_multi_spec() && seq < dr.multi_max_seqs()))
-                        })
-                        .unwrap_or(false);
-                let use_dr = if can_ubt { ubtree.as_mut() } else { None };
-                match engine.prefill_seq_with_embeds(seq, &job.prompt_ids, &span_refs, use_dr) {
-                    Ok(t_arg) => {
-                        ubtree_synced = can_ubt;
-                        t_arg
+                if dstreamer.as_ref().map(|d| d.has_tap_ring()).unwrap_or(false) && tp_ref.is_none() {
+                    let ds = dstreamer.as_mut().unwrap();
+                    match engine.prefill_dstreamer_ring_seq_with_embeds(
+                        seq,
+                        ds,
+                        &job.prompt_ids,
+                        &span_refs,
+                        0,
+                        None,
+                        |_, t_arg| t_arg,
+                    ) {
+                        Ok((t_arg, _)) => t_arg,
+                        Err(e) => {
+                            let _ = job.tx.send(GenEvent::Error(format!("multimodal prefill error: {e}")));
+                            metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                            tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq }, || engine.reset_seq(seq));
+                            free_seqs.push(seq);
+                            continue;
+                        }
                     }
-                    Err(e) => {
-                        let _ = job.tx.send(GenEvent::Error(format!("multimodal prefill error: {e}")));
-                        metrics.requests_prefilling.store(0, Ordering::Relaxed);
-                        tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq }, || engine.reset_seq(seq));
-                        free_seqs.push(seq);
-                        continue;
+                } else {
+                    let can_ubt = runtime_spec_enabled
+                        && !job.json_grammar
+                        && job.max_tokens > 1
+                        && ubtree
+                            .as_ref()
+                            .map(|dr| {
+                                prompt_n + 64 < dr.max_ctx
+                                    && (seq == 0 || (engine.supports_multi_spec() && seq < dr.multi_max_seqs()))
+                            })
+                            .unwrap_or(false);
+                    let use_dr = if can_ubt { ubtree.as_mut() } else { None };
+                    match engine.prefill_seq_with_embeds(seq, &job.prompt_ids, &span_refs, use_dr) {
+                        Ok(t_arg) => {
+                            ubtree_synced = can_ubt;
+                            t_arg
+                        }
+                        Err(e) => {
+                            let _ = job.tx.send(GenEvent::Error(format!("multimodal prefill error: {e}")));
+                            metrics.requests_prefilling.store(0, Ordering::Relaxed);
+                            tp_exec_unit(tp_ref, || TpCmd::ResetSeq { seq }, || engine.reset_seq(seq));
+                            free_seqs.push(seq);
+                            continue;
+                        }
                     }
                 }
             } else if seq == 0
@@ -2548,12 +2706,6 @@ pub(crate) fn run_standard_worker(
                     }
                 }
                 let rem = prompt_n.saturating_sub(start_pos);
-                let default_chunk = if engine.max_batch >= 9216 { 9216usize } else if engine.max_batch >= 8192 { 8192usize } else if engine.max_batch >= 4096 { 4096usize } else { 2048usize.min(engine.max_batch) };
-                let chunk_lim = if prefill_chunk_size > 0 {
-                    prefill_chunk_size.clamp(64, engine.max_batch.max(64))
-                } else {
-                    default_chunk
-                };
                 let can_ubt_seq = want_ubt_seq
                     && (start_pos == 0
                         || ubt_restored
@@ -2562,7 +2714,14 @@ pub(crate) fn run_standard_worker(
                             .and_then(|dr| dr.swa_keep_tail())
                             .map(|w| start_pos + w < prompt_n)
                             .unwrap_or(false));
-                let active_chunk_lim = if prefill_chunk_size > 0 { chunk_lim } else { 512.min(chunk_lim) };
+                let is_tt_pf = engine.tt_qwen4.is_some() || engine.tt_muse().is_some();
+                let active_chunk_lim = compute_active_prefill_chunk(
+                    prefill_chunk_size,
+                    engine.max_batch,
+                    active.len().max(1),
+                    rem,
+                    is_tt_pf,
+                );
                 if !active.is_empty() && rem > active_chunk_lim {
                     prefilling.push(StdPrefillSlot {
                         seq,
@@ -2714,6 +2873,14 @@ pub(crate) fn run_standard_worker(
             } else {
                 None
             };
+            let hybrid = if runtime_spec_enabled && grammar.is_none() {
+                let mut hd = HybridDrafter::new(hybrid_profile);
+                hd.index_prompt(&job.prompt_ids);
+                hd.push(cur_tok);
+                Some(hd)
+            } else {
+                None
+            };
             let in_thinking = think_open_id.is_some() && job.prompt_ids.last().copied() == think_open_id && Some(cur_tok) != think_close_id;
             let mut init_recent = Vec::new();
             let mut init_emitted = 0usize;
@@ -2734,6 +2901,7 @@ pub(crate) fn run_standard_worker(
                 ubtree_synced,
                 mtp_synced,
                 suffix,
+                hybrid,
                 grammar,
                 recent: init_recent,
                 started_at: early_decode_start.unwrap_or_else(Instant::now),
@@ -2764,16 +2932,14 @@ pub(crate) fn run_standard_worker(
             let mut pf = prefilling.remove(0);
             let prompt_n = pf.job.prompt_ids.len();
             let rem_pf = prompt_n.saturating_sub(pf.next_pos);
-            let default_pf_chunk = if engine.max_batch >= 9216 && rem_pf > 8192 && rem_pf <= 18432 {
-                (((rem_pf + 1) / 2 + 127) & !127).min(engine.max_batch)
-            } else if engine.max_batch >= 8192 {
-                8192usize
-            } else if engine.max_batch >= 4096 {
-                4096usize
-            } else {
-                2048usize.min(engine.max_batch)
-            };
-            let chunk_lim = if active.is_empty() { engine.max_batch } else { default_pf_chunk };
+            let is_tt_pf = engine.tt_qwen4.is_some() || engine.tt_muse().is_some();
+            let chunk_lim = compute_active_prefill_chunk(
+                prefill_chunk_size,
+                engine.max_batch,
+                active.len(),
+                rem_pf,
+                is_tt_pf,
+            );
             let end = (pf.next_pos + chunk_lim).min(prompt_n);
             let is_last = end == prompt_n;
             metrics.requests_prefilling.store(1, Ordering::Relaxed);
@@ -2815,6 +2981,14 @@ pub(crate) fn run_standard_worker(
                     } else {
                         None
                     };
+                    let hybrid = if runtime_spec_enabled && pf.grammar.is_none() {
+                        let mut hd = HybridDrafter::new(hybrid_profile);
+                        hd.index_prompt(&pf.job.prompt_ids);
+                        hd.push(cur_tok);
+                        Some(hd)
+                    } else {
+                        None
+                    };
                     let in_thinking = think_open_id.is_some() && pf.job.prompt_ids.last().copied() == think_open_id && Some(cur_tok) != think_close_id;
                     active.push(StdActiveSlot {
                         seq: pf.seq,
@@ -2828,6 +3002,7 @@ pub(crate) fn run_standard_worker(
                         ubtree_synced: pf.use_ubt && ubtree.is_some(),
                         mtp_synced: false,
                         suffix,
+                        hybrid,
                         grammar: pf.grammar,
                         recent: Vec::new(),
                         started_at: Instant::now(),
@@ -2938,6 +3113,9 @@ pub(crate) fn run_standard_worker(
                         if let Some(ref mut si) = slot.suffix {
                             si.push(close_id);
                         }
+                        if let Some(ref mut hd) = slot.hybrid {
+                            hd.push(close_id);
+                        }
                     }
                 }
                 rad_http::LoopAction::Stop => {
@@ -3031,7 +3209,7 @@ pub(crate) fn run_standard_worker(
         if mixed_pf_on
             && prefilling.is_empty()
             && tp_ref.is_none()
-            && active.len() >= 4
+            && active.len() >= 1
             && !pending.is_empty()
             && !free_seqs.is_empty()
             && runtime_spec_enabled
@@ -3272,8 +3450,16 @@ pub(crate) fn run_standard_worker(
                             } else {
                                 None
                             };
+                            let hybrid = if runtime_spec_enabled {
+                                let mut hd = HybridDrafter::new(hybrid_profile);
+                                hd.index_prompt(&job.prompt_ids);
+                                hd.push(cur_tok);
+                                Some(hd)
+                            } else {
+                                None
+                            };
                             let in_thinking = think_open_id.is_some() && job.prompt_ids.last().copied() == think_open_id && Some(cur_tok) != think_close_id;
-                            next_active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: true, mtp_synced: false, suffix, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_ema_m: 1.4, spec_ema_t: 2.0, spec_rounds: 0, spec_wide: false, spec_narrow: false, in_thinking, think_toks: 0, first_emitted: false, loop_detector: rad_http::LoopDetector::new(), loop_checked_len: 0 });
+                            next_active.push(StdActiveSlot { seq, job, cur_tok, emitted: 0, prompt_n, cached_n: 0, pp_ms, greedy, ubtree_synced: true, mtp_synced: false, suffix, hybrid, grammar: None, recent: Vec::new(), started_at: Instant::now(), spec_acc_ema: 0.0, spec_ema_m: 1.4, spec_ema_t: 2.0, spec_rounds: 0, spec_wide: false, spec_narrow: false, in_thinking, think_toks: 0, first_emitted: false, loop_detector: rad_http::LoopDetector::new(), loop_checked_len: 0 });
                         }
                         active = next_active;
                         metrics.requests_active.store(active.len() as i64, Ordering::Relaxed);
@@ -3334,7 +3520,7 @@ pub(crate) fn run_standard_worker(
             let wide_n = std::env::var("RAD_WIDE_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if use_dense_adapt { ds.cfg.n_mask.min(8) } else if ds.cfg.n_mask >= 16 { 12 } else { 8 });
             let narrow_n = std::env::var("RAD_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
             let very_narrow_n = std::env::var("RAD_VERY_NARROW_TREE_N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(3);
-            let gdn_narrow_k = std::env::var("RAD_DSTREAMER_GDN_NARROW_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8);
+            let gdn_narrow_k = std::env::var("RAD_DSTREAMER_GDN_NARROW_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if engine.tt_qwen4.is_some() { 8 } else { 4 });
             let (adapt_k, max_k_cap) = if use_gdn_hybrid {
                 if engine.pos >= 16384 {
                     (12usize, 12usize)
@@ -3381,16 +3567,17 @@ pub(crate) fn run_standard_worker(
                 let step_res = (|| -> anyhow::Result<(Vec<i32>, i32, bool)> {
                     let mut used_suffix = false;
                     let is_gdn = engine.has_gdn();
+                    let is_dense = !is_gdn && engine.cfg.n_expert == 0;
                     let is_tt = engine.tt_qwen4.is_some() || engine.tt_muse().is_some();
-                    let suf_default = if is_gdn { 6 } else if use_dense_adapt { 8 } else { 12 };
+                    let suf_default = if is_dense { 31 } else if is_gdn { 15 } else if use_dense_adapt { 15 } else { 15 };
                     let suf_max = std::env::var("RAD_SUFFIX_CAP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(suf_default);
                     let mut suf_cap = eff_k
                         .max(suf_max)
-                        .min(avail_ctx)
-                        .min(rem_tok.max(2))
-                        .saturating_sub(1);
+                        .min(avail_ctx.saturating_sub(1))
+                        .min(rem_tok.saturating_sub(1).max(1));
                     if is_tt {
-                        suf_cap = suf_cap.min(15);
+                        let tt_suf_cap = if is_dense { 31 } else { 15 };
+                        suf_cap = suf_cap.min(tt_suf_cap);
                     }
                     let g_def = if is_tt {
                         if slot.spec_acc_ema >= 4.0f32 { 16 } else { 8 }
@@ -3434,7 +3621,8 @@ pub(crate) fn run_standard_worker(
                         && avail_ctx >= ext_max_n + 2
                         && rem_tok >= 10;
                     let mut used_ext_p2 = false;
-                    let (prop, preds, real_len) = if let Some(mut sp) = if engine.tt_qwen4.is_none() {
+                    let tt_suffix_adapt = std::env::var("RAD_TT_SUFFIX_ADAPT").map(|v| v != "0").unwrap_or(true);
+                    let (prop, preds, real_len) = if let Some(mut sp) = if engine.tt_qwen4.is_none() || tt_suffix_adapt {
                         ds.propose_suffix_adaptive(
                             slot.cur_tok,
                             suffix_corpus.as_ref(),
@@ -3528,6 +3716,7 @@ pub(crate) fn run_standard_worker(
                     let mut extra: Vec<i32> = Vec::with_capacity(prop.tokens.len());
                     path.push(0);
                     let mut cur = 0usize;
+                    let mut rej_seed = slot.job.sampling.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(pos0 as u64);
                     let last_pred;
                     loop {
                         let pred = preds[cur];
@@ -3541,7 +3730,32 @@ pub(crate) fn run_standard_worker(
                             last_pred = pred;
                             break;
                         }
-                        if let Some(ch) = (1..real_len).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
+                        if sample_cfg.is_some() {
+                            let mut accepted_ch: Option<usize> = None;
+                            let mut resampled_tok = pred;
+                            for c in 1..real_len {
+                                if prop.parents[c] != cur as i32 {
+                                    continue;
+                                }
+                                match speculative_reject_scalar_fallback(prop.tokens[c], pred, None, None, &mut rej_seed) {
+                                    RejectOutcome::Accept(_) => {
+                                        accepted_ch = Some(c);
+                                        break;
+                                    }
+                                    RejectOutcome::RejectResample(rt) => {
+                                        resampled_tok = rt;
+                                    }
+                                }
+                            }
+                            if let Some(ch) = accepted_ch {
+                                cur = ch;
+                                path.push(cur as i32);
+                                extra.push(prop.tokens[ch]);
+                            } else {
+                                last_pred = resampled_tok;
+                                break;
+                            }
+                        } else if let Some(ch) = (1..real_len).find(|&c| prop.parents[c] == cur as i32 && prop.tokens[c] == pred) {
                             cur = ch;
                             path.push(cur as i32);
                             extra.push(pred);
@@ -4159,7 +4373,7 @@ pub(crate) fn run_standard_worker(
             } else {
                 base_k
             };
-            let is_tt_q4 = engine.tt_qwen4.is_some();
+            let is_tt_q4 = engine.tt_qwen4.is_some() || engine.tt_muse().is_some();
             let tt_spec_ok = is_tt_q4 && engine.tt_supports_batch_spec();
             let max_k = if is_tt_q4 {
                 if tt_spec_ok {
@@ -4195,7 +4409,7 @@ pub(crate) fn run_standard_worker(
                     }
                 })
                 .collect();
-            let mres = (|| -> anyhow::Result<(Vec<Vec<i32>>, Vec<i32>, Vec<usize>)> {
+            let mres = (|| -> anyhow::Result<(Vec<Vec<i32>>, Vec<i32>, Vec<usize>, Vec<bool>)> {
                 let hetero_on = std::env::var("RAD_HETERO_K").map(|v| v != "0").unwrap_or(true);
                 let env_hmk = std::env::var("RAD_HETERO_MAX_K").ok().and_then(|v| v.parse::<usize>().ok());
                 let def_hmk = if is_tt_q4 { 4usize } else { match n_u { 8 => 5, 7 => 6, _ => 8 } };
@@ -4204,9 +4418,54 @@ pub(crate) fn run_standard_worker(
                 } else {
                     env_hmk.unwrap_or(def_hmk).clamp(4, 16).min(ds.cfg.n_mask)
                 };
-                let hetero_b_c8 = std::env::var("RAD_HETERO_B_C8").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).clamp(16, if is_tt_q4 { 32 } else { 64 });
-                let hetero_b_c7 = std::env::var("RAD_HETERO_B_C7").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if is_tt_q4 { 28 } else { 32 }).clamp(14, if is_tt_q4 { 28 } else { 56 });
-                let hetero_init_k = std::env::var("RAD_HETERO_INIT_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 4);
+                let hetero_init_k = std::env::var("RAD_HETERO_INIT_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 4);
+                let multi_suf_on = std::env::var("RAD_MULTI_SUFFIX_GRAFT")
+                    .map(|v| v != "0")
+                    .unwrap_or(true);
+                let mut stage0_chains: Vec<Option<Vec<i32>>> = vec![None; n_u];
+                let mut copy_hit_lens: Vec<usize> = vec![0usize; n_u];
+                if multi_suf_on {
+                    let mut s0_buf = [0i32; HYBRID_MAX_DRAFT];
+                    for u in 0..n_u {
+                        let avail_c = engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2);
+                        let rem_t = active[u].job.max_tokens.saturating_sub(active[u].emitted).max(1);
+                        let u_lim = avail_c.min(rem_t).min(if is_tt_q4 { 16 } else { 32 });
+                        if u_lim >= 3 {
+                            if let Some(ref mut hd) = active[u].hybrid {
+                                if let Some(meta) = hd.propose_stage0_into(
+                                    anchor_toks[u],
+                                    suffix_corpus.as_ref(),
+                                    &suffix_stats,
+                                    u_lim,
+                                    &mut s0_buf,
+                                ) {
+                                    let take = meta.len.min(u_lim.saturating_sub(1));
+                                    if take >= 2 {
+                                        let mut ch = Vec::with_capacity(1 + take);
+                                        ch.push(anchor_toks[u]);
+                                        ch.extend_from_slice(&s0_buf[..take]);
+                                        copy_hit_lens[u] = ch.len();
+                                        stage0_chains[u] = Some(ch);
+                                    }
+                                }
+                            } else if let Some(ref mut si) = active[u].suffix {
+                                if let Some(sp) = si.propose_adaptive(suffix_corpus.as_ref(), &suffix_stats, u_lim - 1, 3, 0.15, 0.0) {
+                                    let take = sp.tokens.len().min(u_lim - 1);
+                                    if take >= 2 {
+                                        let mut ch = Vec::with_capacity(1 + take);
+                                        ch.push(anchor_toks[u]);
+                                        ch.extend_from_slice(&sp.tokens[..take]);
+                                        copy_hit_lens[u] = ch.len();
+                                        stage0_chains[u] = Some(ch);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let used_stage0: Vec<bool> = stage0_chains.iter().map(|c| c.is_some()).collect();
+                let all_stage0 = used_stage0.iter().all(|&x| x);
+                let any_stage0 = used_stage0.iter().any(|&x| x);
                 let want_hetero = (!is_tt_q4 || tt_spec_ok)
                     && hetero_on
                     && (is_tt_q4 || (ds.has_tap_ring() && ds.has_df2_selector()))
@@ -4215,44 +4474,25 @@ pub(crate) fn run_standard_worker(
                     && n_u >= 2
                     && n_u <= 8
                     && active.iter().any(|s| s.spec_rounds >= 1);
-                let hetero_lens: Option<Vec<usize>> = if want_hetero {
-                    let b_target = if is_tt_q4 {
-                        match n_u {
-                            8 => hetero_b_c8.min(32),
-                            7 => hetero_b_c7.min(28),
-                            _ => (n_u * 4).min(32),
-                        }
-                    } else {
-                        match n_u {
-                            8 => hetero_b_c8,
-                            7 => hetero_b_c7,
-                            6 => 32usize,
-                            5 => 28usize,
-                            4 => 24usize,
-                            3 => 18usize,
-                            2 => 14usize,
-                            _ => n_u * max_k,
-                        }
-                    };
+                let hetero_lens: Option<Vec<usize>> = if want_hetero && !all_stage0 {
                     let straggler_boost = std::env::var("RAD_STRAGGLER_BOOST").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(if n_u >= 2 && n_u <= 7 && pending.is_empty() && !free_seqs.is_empty() { 2.5 } else { 0.0 });
                     let mut caps = Vec::with_capacity(n_u);
                     let mut probs = Vec::with_capacity(n_u);
                     let mut rem_ts = Vec::with_capacity(n_u);
                     let mut est_st = Vec::with_capacity(n_u);
-                    let mut k_vec = Vec::with_capacity(n_u);
-                    let mut sum_k = 0usize;
                     for u in 0..n_u {
                         let avail_c = engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2);
                         let rem_t = active[u].job.max_tokens.saturating_sub(active[u].emitted).max(1);
-                        let cu = hetero_max_k.min(avail_c).min(rem_t).max(1);
+                        let cu = if copy_hit_lens[u] >= 2 {
+                            copy_hit_lens[u].min(avail_c).min(rem_t).max(1)
+                        } else {
+                            hetero_max_k.min(avail_c).min(rem_t).max(1)
+                        };
                         caps.push(cu);
                         rem_ts.push(rem_t);
                         let p = (active[u].spec_ema_m / active[u].spec_ema_t.max(1e-3)).clamp(0.15, 0.96);
                         probs.push(p);
                         est_st.push((rem_t as f32) * (1.0 - p).max(0.08));
-                        let init_k = hetero_init_k.min(cu).max(1);
-                        k_vec.push(init_k);
-                        sum_k += init_k;
                     }
                     let med_steps = if straggler_boost > 1.0 && n_u >= 3 {
                         let mut s_st = est_st.clone();
@@ -4261,31 +4501,26 @@ pub(crate) fn run_standard_worker(
                     } else {
                         f32::INFINITY
                     };
-                    while sum_k < b_target {
-                        let mut best_u: Option<usize> = None;
-                        let mut best_g = -1.0f32;
-                        for u in 0..n_u {
-                            if k_vec[u] < caps[u] {
-                                let sb = if straggler_boost > 1.0 && rem_ts[u] >= 400 && est_st[u] > 1.6 * med_steps && k_vec[u] < 4 { straggler_boost } else { 1.0 };
-                                let g = probs[u].powi(k_vec[u] as i32) * sb;
-                                if g > best_g {
-                                    best_g = g;
-                                    best_u = Some(u);
-                                }
-                            }
-                        }
-                        if let Some(u) = best_u {
-                            k_vec[u] += 1;
-                            sum_k += 1;
-                        } else {
-                            break;
+                    let mut strag_mult = vec![1.0f32; n_u];
+                    for u in 0..n_u {
+                        if straggler_boost > 1.0 && rem_ts[u] >= 400 && est_st[u] > 1.6 * med_steps {
+                            strag_mult[u] = straggler_boost;
                         }
                     }
-                    let max_ku = *k_vec.iter().max().unwrap_or(&2);
-                    let all_ctx_ok = (0..n_u).all(|u| engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2) >= k_vec[u]);
                     let b_lim = if is_tt_q4 { 32 } else { 64 };
-                    if all_ctx_ok && max_ku >= 2 && sum_k <= b_lim {
-                        Some(k_vec)
+                    let plan = plan_worth_hetero_k(
+                        &spec_cost,
+                        &probs,
+                        &caps,
+                        &copy_hit_lens,
+                        &strag_mult,
+                        hetero_init_k,
+                        b_lim,
+                    );
+                    let max_ku = *plan.k_vec.iter().max().unwrap_or(&1);
+                    let all_ctx_ok = (0..n_u).all(|u| engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2) >= plan.k_vec[u]);
+                    if all_ctx_ok && max_ku >= 2 && plan.total_m <= b_lim {
+                        Some(plan.k_vec)
                     } else {
                         None
                     }
@@ -4293,90 +4528,137 @@ pub(crate) fn run_standard_worker(
                     None
                 };
                 let can_chain_dev = !is_tt_q4
+                    && !any_stage0
                     && tp_ref.is_none()
                     && n_u >= 1
                     && !engine.has_ple()
                     && ds.has_df2_selector()
                     && std::env::var("RAD_MULTI_CHAIN_DEV").map(|v| v != "0").unwrap_or(true);
-                let multi_suf_on = std::env::var("RAD_MULTI_SUFFIX_GRAFT")
-                    .map(|v| v != "0")
-                    .unwrap_or(is_tt_q4);
-                let (chains, offsets, preds) = if let Some(ref k_vec) = hetero_lens {
+                let t_draft_start = Instant::now();
+                let mut did_neural_draft = false;
+                let (chains, offsets, preds, verify_ms) = if all_stage0 {
+                    let mut chains = Vec::with_capacity(n_u);
+                    let mut offsets = Vec::with_capacity(n_u);
+                    let mut cur_off = 0usize;
+                    for u in 0..n_u {
+                        let ch = stage0_chains[u].take().unwrap();
+                        offsets.push(cur_off);
+                        cur_off += ch.len();
+                        chains.push(ch);
+                    }
+                    let tv = Instant::now();
+                    let preds = tp_exec(
+                        tp_ref,
+                        || TpCmd::VerifyMulti { seqs: seqs.clone(), chains: chains.clone() },
+                        || engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs),
+                    )?;
+                    (chains, offsets, preds, tv.elapsed().as_secs_f32() * 1000.0)
+                } else if let Some(ref k_vec) = hetero_lens {
                     if is_tt_q4 {
-                        let mut chains = engine.tt_draft_multi_k(&seqs, &anchor_toks, k_vec, None)?;
+                        let neural_idx: Vec<usize> = (0..n_u).filter(|&u| stage0_chains[u].is_none() && k_vec[u] >= 2).collect();
+                        let mut chains: Vec<Vec<i32>> = vec![Vec::new(); n_u];
+                        if !neural_idx.is_empty() {
+                            did_neural_draft = true;
+                            let n_seqs: Vec<usize> = neural_idx.iter().map(|&u| seqs[u]).collect();
+                            let n_ancs: Vec<i32> = neural_idx.iter().map(|&u| anchor_toks[u]).collect();
+                            let n_ks: Vec<usize> = neural_idx.iter().map(|&u| k_vec[u]).collect();
+                            let n_chains = engine.tt_draft_multi_k(&n_seqs, &n_ancs, &n_ks, None)?;
+                            for (&u, ch) in neural_idx.iter().zip(n_chains.into_iter()) {
+                                chains[u] = ch;
+                            }
+                        }
                         let mut offsets = Vec::with_capacity(n_u);
                         let mut cur_off = 0usize;
                         for u in 0..n_u {
-                            let ku = chains[u].len();
-                            if multi_suf_on && ku >= 3 {
-                                if let Some(ref mut si) = active[u].suffix {
-                                    if let Some(sp) = si.propose_adaptive(suffix_corpus.as_ref(), &suffix_stats, ku - 1, 3, 0.15, 0.0) {
-                                        let take = sp.tokens.len().min(ku - 1);
-                                        if take >= 2 {
-                                            chains[u][1..1 + take].copy_from_slice(&sp.tokens[..take]);
-                                        }
-                                    }
-                                }
+                            if let Some(ch) = stage0_chains[u].take() {
+                                chains[u] = ch;
+                            } else if chains[u].is_empty() {
+                                chains[u] = vec![anchor_toks[u]];
                             }
-                            offsets.push(cur_off);
-                            cur_off += ku;
-                        }
-                        let preds = engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs)?;
-                        (chains, offsets, preds)
-                    } else {
-                    let draft_k = (*k_vec.iter().max().unwrap_or(&4)).clamp(2, ds.cfg.n_mask);
-                    if can_chain_dev {
-                        let packed_on = std::env::var("RAD_PACKED_DRAFT").map(|v| v != "0").unwrap_or(true);
-                        let dev_draft = if packed_on {
-                            if let Some(pt) = ds.draft_multi_enqueue_packed(&seqs, &anchor_toks, k_vec, &mut engine)? {
-                                Some((pt, 0usize))
-                            } else {
-                                ds.draft_multi_enqueue(&seqs, &anchor_toks, &mut engine, draft_k)?
-                            }
-                        } else {
-                            ds.draft_multi_enqueue(&seqs, &anchor_toks, &mut engine, draft_k)?
-                        };
-                        if let Some((d_toks, bs)) = dev_draft {
-                            let (ch, pr) = engine.verify_multi_chains_dev_toks_hetero(&seqs, bs, k_vec, d_toks, std::ptr::null_mut(), &[], &sample_cfgs)?;
-                            let mut offs = Vec::with_capacity(n_u);
-                            let mut acc_o = 0usize;
-                            for &ku in k_vec {
-                                offs.push(acc_o);
-                                acc_o += ku;
-                            }
-                            (ch, offs, pr)
-                        } else {
-                            let mut chains = ds.draft_multi(&seqs, &anchor_toks, &mut engine, draft_k)?;
-                            let mut offsets = Vec::with_capacity(n_u);
-                            let mut cur_off = 0usize;
-                            for u in 0..n_u {
-                                let ku = k_vec[u].min(chains[u].len()).max(1);
-                                chains[u].truncate(ku);
-                                offsets.push(cur_off);
-                                cur_off += chains[u].len();
-                            }
-                            let preds = engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs)?;
-                            (chains, offsets, preds)
-                        }
-                    } else {
-                        let mut chains = ds.draft_multi(&seqs, &anchor_toks, &mut engine, draft_k)?;
-                        let mut offsets = Vec::with_capacity(n_u);
-                        let mut cur_off = 0usize;
-                        for u in 0..n_u {
-                            let ku = k_vec[u].min(chains[u].len()).max(1);
-                            chains[u].truncate(ku);
                             offsets.push(cur_off);
                             cur_off += chains[u].len();
                         }
-                        let preds = tp_exec(tp_ref, || TpCmd::VerifyMulti { seqs: seqs.clone(), chains: chains.clone() }, || engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs))?;
-                        (chains, offsets, preds)
-                    }
+                        let tv = Instant::now();
+                        let preds = engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs)?;
+                        (chains, offsets, preds, tv.elapsed().as_secs_f32() * 1000.0)
+                    } else {
+                        let draft_k = (*k_vec.iter().max().unwrap_or(&4)).clamp(2, ds.cfg.n_mask);
+                        if can_chain_dev {
+                            did_neural_draft = true;
+                            let packed_on = std::env::var("RAD_PACKED_DRAFT").map(|v| v != "0").unwrap_or(true);
+                            let dev_draft = if packed_on {
+                                if let Some(pt) = ds.draft_multi_enqueue_packed(&seqs, &anchor_toks, k_vec, &mut engine)? {
+                                    Some((pt, 0usize))
+                                } else {
+                                    ds.draft_multi_enqueue(&seqs, &anchor_toks, &mut engine, draft_k)?
+                                }
+                            } else {
+                                ds.draft_multi_enqueue(&seqs, &anchor_toks, &mut engine, draft_k)?
+                            };
+                            if let Some((d_toks, bs)) = dev_draft {
+                                let tv = Instant::now();
+                                let (ch, pr) = engine.verify_multi_chains_dev_toks_hetero(&seqs, bs, k_vec, d_toks, std::ptr::null_mut(), &[], &sample_cfgs)?;
+                                let vms = tv.elapsed().as_secs_f32() * 1000.0;
+                                let mut offs = Vec::with_capacity(n_u);
+                                let mut acc_o = 0usize;
+                                for &ku in k_vec {
+                                    offs.push(acc_o);
+                                    acc_o += ku;
+                                }
+                                (ch, offs, pr, vms)
+                            } else {
+                                let mut chains = ds.draft_multi(&seqs, &anchor_toks, &mut engine, draft_k)?;
+                                let mut offsets = Vec::with_capacity(n_u);
+                                let mut cur_off = 0usize;
+                                for u in 0..n_u {
+                                    let ku = k_vec[u].min(chains[u].len()).max(1);
+                                    chains[u].truncate(ku);
+                                    offsets.push(cur_off);
+                                    cur_off += chains[u].len();
+                                }
+                                let tv = Instant::now();
+                                let preds = engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs)?;
+                                (chains, offsets, preds, tv.elapsed().as_secs_f32() * 1000.0)
+                            }
+                        } else {
+                            let neural_idx: Vec<usize> = (0..n_u).filter(|&u| stage0_chains[u].is_none() && k_vec[u] >= 2).collect();
+                            let mut chains: Vec<Vec<i32>> = vec![Vec::new(); n_u];
+                            if !neural_idx.is_empty() {
+                                did_neural_draft = true;
+                                let n_seqs: Vec<usize> = neural_idx.iter().map(|&u| seqs[u]).collect();
+                                let n_ancs: Vec<i32> = neural_idx.iter().map(|&u| anchor_toks[u]).collect();
+                                let n_dk = neural_idx.iter().map(|&u| k_vec[u]).max().unwrap_or(2).clamp(2, ds.cfg.n_mask);
+                                let n_chains = ds.draft_multi(&n_seqs, &n_ancs, &mut engine, n_dk)?;
+                                for (&u, mut ch) in neural_idx.iter().zip(n_chains.into_iter()) {
+                                    let ku = k_vec[u].min(ch.len()).max(1);
+                                    ch.truncate(ku);
+                                    chains[u] = ch;
+                                }
+                            }
+                            let mut offsets = Vec::with_capacity(n_u);
+                            let mut cur_off = 0usize;
+                            for u in 0..n_u {
+                                if let Some(ch) = stage0_chains[u].take() {
+                                    chains[u] = ch;
+                                } else if chains[u].is_empty() {
+                                    chains[u] = vec![anchor_toks[u]];
+                                }
+                                offsets.push(cur_off);
+                                cur_off += chains[u].len();
+                            }
+                            let tv = Instant::now();
+                            let preds = tp_exec(tp_ref, || TpCmd::VerifyMulti { seqs: seqs.clone(), chains: chains.clone() }, || engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs))?;
+                            (chains, offsets, preds, tv.elapsed().as_secs_f32() * 1000.0)
+                        }
                     }
                 } else if can_chain_dev && (0..n_u).all(|u| engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2) >= max_k) {
+                    did_neural_draft = true;
                     if let Some((d_toks, bs)) = ds.draft_multi_enqueue(&seqs, &anchor_toks, &mut engine, max_k)? {
+                        let tv = Instant::now();
                         let (ch, pr) = engine.verify_multi_chains_dev_toks(&seqs, bs, d_toks, std::ptr::null_mut(), &[], &sample_cfgs)?;
+                        let vms = tv.elapsed().as_secs_f32() * 1000.0;
                         let offs: Vec<usize> = (0..n_u).map(|u| u * bs).collect();
-                        (ch, offs, pr)
+                        (ch, offs, pr, vms)
                     } else {
                         let mut chains = ds.draft_multi(&seqs, &anchor_toks, &mut engine, max_k)?;
                         let mut offsets = Vec::with_capacity(n_u);
@@ -4388,37 +4670,51 @@ pub(crate) fn run_standard_worker(
                             offsets.push(cur_off);
                             cur_off += chains[u].len();
                         }
+                        let tv = Instant::now();
                         let preds = engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs)?;
-                        (chains, offsets, preds)
+                        (chains, offsets, preds, tv.elapsed().as_secs_f32() * 1000.0)
                     }
                 } else {
-                    let mut chains = ds.draft_multi(&seqs, &anchor_toks, &mut engine, max_k)?;
+                    let neural_idx: Vec<usize> = (0..n_u).filter(|&u| stage0_chains[u].is_none()).collect();
+                    let mut chains: Vec<Vec<i32>> = vec![Vec::new(); n_u];
+                    if !neural_idx.is_empty() {
+                        did_neural_draft = true;
+                        let n_seqs: Vec<usize> = neural_idx.iter().map(|&u| seqs[u]).collect();
+                        let n_ancs: Vec<i32> = neural_idx.iter().map(|&u| anchor_toks[u]).collect();
+                        let n_chains = ds.draft_multi(&n_seqs, &n_ancs, &mut engine, max_k)?;
+                        for (&u, mut ch) in neural_idx.iter().zip(n_chains.into_iter()) {
+                            let avail = engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2).max(1);
+                            let lim = avail.min(ch.len()).max(1);
+                            ch.truncate(lim);
+                            chains[u] = ch;
+                        }
+                    }
                     let mut offsets = Vec::with_capacity(n_u);
                     let mut cur_off = 0usize;
                     for u in 0..n_u {
-                        let avail = engine.slot_max_ctx(seqs[u]).saturating_sub(pos0s[u] + 2).max(1);
-                        let lim = avail.min(chains[u].len()).max(1);
-                        chains[u].truncate(lim);
-                        if multi_suf_on && lim >= 3 {
-                            if let Some(ref mut si) = active[u].suffix {
-                                if let Some(sp) = si.propose_adaptive(suffix_corpus.as_ref(), &suffix_stats, lim - 1, 3, 0.15, 0.0) {
-                                    let take = sp.tokens.len().min(lim - 1);
-                                    if take >= 2 {
-                                        chains[u][1..1 + take].copy_from_slice(&sp.tokens[..take]);
-                                    }
-                                }
-                            }
+                        if let Some(ch) = stage0_chains[u].take() {
+                            chains[u] = ch;
+                        } else if chains[u].is_empty() {
+                            chains[u] = vec![anchor_toks[u]];
                         }
                         offsets.push(cur_off);
                         cur_off += chains[u].len();
                     }
+                    let tv = Instant::now();
                     let preds = tp_exec(
                         tp_ref,
                         || TpCmd::VerifyMulti { seqs: seqs.clone(), chains: chains.clone() },
                         || engine.verify_multi_chains(&seqs, &chains, &[], &sample_cfgs),
                     )?;
-                    (chains, offsets, preds)
+                    (chains, offsets, preds, tv.elapsed().as_secs_f32() * 1000.0)
                 };
+                let total_m: usize = chains.iter().map(|c| c.len()).sum();
+                let total_elapsed_ms = t_draft_start.elapsed().as_secs_f32() * 1000.0;
+                if did_neural_draft {
+                    let est_draft_ms = (total_elapsed_ms - verify_ms).max(0.05);
+                    spec_cost.observe_draft_ms(est_draft_ms);
+                }
+                spec_cost.observe_verify_ms(total_m, verify_ms);
                 let k_used: Vec<usize> = chains.iter().map(|c| c.len()).collect();
                 let mut acc_lens = Vec::with_capacity(n_u);
                 let mut acc_tokens: Vec<Vec<i32>> = Vec::with_capacity(n_u);
@@ -4430,20 +4726,35 @@ pub(crate) fn run_standard_worker(
                     let pr = &preds[u];
                     let mut n_acc = 1usize;
                     let mut ex = Vec::with_capacity(ch.len());
+                    let mut rej_seed = slot.job.sampling.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(pos0s[u] as u64);
+                    let mut override_last: Option<i32> = None;
                     for j in 0..ch.len() - 1 {
                         let p = pr[j];
-                        if p == ch[j + 1]
-                            && (slot.job.ignore_eos || !engine.is_eos(p))
+                        let can_step = (slot.job.ignore_eos || !engine.is_eos(p))
                             && slot.emitted + ex.len() + 1 < slot.job.max_tokens
-                            && pos0s[u] + n_acc + 1 < engine.slot_max_ctx(seqs[u])
-                        {
+                            && pos0s[u] + n_acc + 1 < engine.slot_max_ctx(seqs[u]);
+                        if !can_step {
+                            break;
+                        }
+                        if sample_cfgs[u].is_some() {
+                            match speculative_reject_scalar_fallback(ch[j + 1], p, None, None, &mut rej_seed) {
+                                RejectOutcome::Accept(tok) => {
+                                    ex.push(tok);
+                                    n_acc += 1;
+                                }
+                                RejectOutcome::RejectResample(rt) => {
+                                    override_last = Some(rt);
+                                    break;
+                                }
+                            }
+                        } else if p == ch[j + 1] {
                             ex.push(p);
                             n_acc += 1;
                         } else {
                             break;
                         }
                     }
-                    last_preds.push(pr[n_acc - 1]);
+                    last_preds.push(override_last.unwrap_or(pr[n_acc - 1]));
                     acc_lens.push(n_acc);
                     acc_tokens.push(ch[..n_acc].to_vec());
                     extras.push(ex);
@@ -4459,10 +4770,10 @@ pub(crate) fn run_standard_worker(
                     || engine.commit_multi_chains_async(&seqs, &offsets, &acc_lens, &acc_tokens),
                 )?;
                 ds.inject_ring_accepted_multi_dev(&engine, &seqs, &offsets, &acc_lens, &pos0s)?;
-                Ok((extras, last_preds, k_used))
+                Ok((extras, last_preds, k_used, used_stage0))
             })();
             match mres {
-                Ok((extras, last_preds, k_used)) => {
+                Ok((extras, last_preds, k_used, used_stage0)) => {
                     let mut sum_acc = 0usize;
                     for ex in &extras {
                         sum_acc += ex.len() + 1;
@@ -4478,7 +4789,13 @@ pub(crate) fn run_standard_worker(
                         ds_multi_cooldown = 24;
                     }
                     let mut next_active = Vec::with_capacity(n_u);
-                    for (((mut slot, ex), last_pred), ku) in active.drain(..).zip(extras.into_iter()).zip(last_preds.into_iter()).zip(k_used.into_iter()) {
+                    for ((((mut slot, ex), last_pred), ku), s0) in active
+                        .drain(..)
+                        .zip(extras.into_iter())
+                        .zip(last_preds.into_iter())
+                        .zip(k_used.into_iter())
+                        .zip(used_stage0.into_iter())
+                    {
                         let round_acc = (ex.len() + 1) as u64;
                         slot.spec_acc_ema = if slot.spec_rounds == 0 {
                             round_acc as f32
@@ -4500,6 +4817,13 @@ pub(crate) fn run_standard_worker(
                         if let Some(ref mut si) = slot.suffix {
                             si.extend(&ex);
                             si.push(last_pred);
+                        }
+                        if let Some(ref mut hd) = slot.hybrid {
+                            if s0 {
+                                hd.observe_verdict(&mut suffix_stats, ex.len());
+                            }
+                            hd.extend(&ex);
+                            hd.push(last_pred);
                         }
                         let mut cancelled = false;
                         for tok in ex {
@@ -4871,6 +5195,10 @@ pub(crate) fn run_standard_worker(
                             si.extend(&ex);
                             si.push(last_pred);
                         }
+                        if let Some(ref mut hd) = slot.hybrid {
+                            hd.extend(&ex);
+                            hd.push(last_pred);
+                        }
                         let mut cancelled = false;
                         for tok in ex {
                             if slot.job.tx.send(GenEvent::Token(tok as u32)).is_err() {
@@ -4951,6 +5279,9 @@ pub(crate) fn run_standard_worker(
                     if let Some(ref mut si) = slot.suffix {
                         si.push(slot.cur_tok);
                     }
+                    if let Some(ref mut hd) = slot.hybrid {
+                        hd.push(slot.cur_tok);
+                    }
                 }
                 Err(e) => {
                     let _ = slot.job.tx.send(GenEvent::Error(format!("decode error: {e}")));
@@ -5004,6 +5335,9 @@ pub(crate) fn run_standard_worker(
                             if let Some(ref mut si) = slot.suffix {
                                 si.push(slot.cur_tok);
                             }
+                            if let Some(ref mut hd) = slot.hybrid {
+                                hd.push(slot.cur_tok);
+                            }
                         }
                     } else {
                         let mut gpu_reqs: Vec<(usize, f32, i32, f32, f32, u64)> = Vec::new();
@@ -5037,6 +5371,9 @@ pub(crate) fn run_standard_worker(
                             }
                             if let Some(ref mut si) = slot.suffix {
                                 si.push(slot.cur_tok);
+                            }
+                            if let Some(ref mut hd) = slot.hybrid {
+                                hd.push(slot.cur_tok);
                             }
                         }
                     }
@@ -5088,6 +5425,7 @@ mod tests {
             ubtree_synced: false,
             mtp_synced: false,
             suffix: None,
+            hybrid: None,
             grammar: None,
             recent: Vec::new(),
             started_at: Instant::now(),
@@ -5228,5 +5566,387 @@ mod tests {
         ids.extend(vec![102i32; 20]);
         assert_eq!(find_system_checkpoint(&ids, &[248046]), Some(151));
         assert_eq!(find_turn_checkpoint(&ids, &[248046]), Some(291));
+    }
+
+    #[test]
+    fn chunked_prefill_active_cap_prevents_decode_stall() {
+        assert_eq!(compute_active_prefill_chunk(0, 9216, 0, 16384, false), 9216);
+        assert_eq!(compute_active_prefill_chunk(0, 8192, 1, 32768, false), 512);
+        assert_eq!(compute_active_prefill_chunk(0, 8192, 7, 32768, false), 256);
+        assert_eq!(compute_active_prefill_chunk(0, 8192, 2, 32768, true), 1024);
+        assert_eq!(compute_active_prefill_chunk(0, 8192, 7, 32768, true), 512);
+        assert_eq!(compute_active_prefill_chunk(384, 8192, 7, 32768, false), 384);
+        assert_eq!(compute_active_prefill_chunk(640, 8192, 7, 32768, true), 640);
+    }
+
+    #[test]
+    fn cybara_multi_turn_tool_calling_and_loop_termination_regression() {
+        let tools = vec![
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "exec",
+                    "description": "Execute a shell command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "cmd": { "type": "string" } },
+                        "required": ["cmd"]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "path": { "type": "string" } },
+                        "required": ["path"]
+                    }
+                }
+            }),
+        ];
+        let allowed = vec!["exec".to_string(), "read_file".to_string()];
+
+        let qwen_out = "<think>Check workspace</think><tool_call>\n<function=exec>\n<parameter=cmd>git status</parameter>\n</function>\n</tool_call>";
+        let qwen_parsed = crate::grammar::parse_tool_calls(qwen_out, &allowed);
+        let qwen_single = crate::grammar::parse_single_tool_call(
+            r#"{"name":"exec","arguments":{"cmd":"git status"}}"#,
+            "",
+            &allowed,
+            "cybara_0".to_string(),
+        )
+        .expect("parse json tool call");
+        assert_eq!(qwen_single.name, "exec");
+        assert!(qwen_single.arguments.contains("git status"));
+        let _ = qwen_parsed;
+
+        let distinct_msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: serde_json::json!("Inspect repo"),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: serde_json::json!(""),
+                tool_calls: Some(vec![serde_json::json!({
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "exec", "arguments": "{\"cmd\":\"ls\"}" }
+                })]),
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: serde_json::json!("Cargo.toml"),
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+                name: Some("exec".into()),
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: serde_json::json!(""),
+                tool_calls: Some(vec![serde_json::json!({
+                    "id": "call_2",
+                    "type": "function",
+                    "function": { "name": "read_file", "arguments": "{\"path\":\"Cargo.toml\"}" }
+                })]),
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: serde_json::json!("[workspace]"),
+                tool_calls: None,
+                tool_call_id: Some("call_2".into()),
+                name: Some("read_file".into()),
+                reasoning_content: None,
+            },
+        ];
+        let (rep_distinct, blocked_distinct) = crate::prompt::detect_repeated_tool_loop(&distinct_msgs);
+        assert_eq!(rep_distinct, 0);
+        assert!(blocked_distinct.is_empty());
+
+        let looping_msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: serde_json::json!("Find bug"),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: serde_json::json!(""),
+                tool_calls: Some(vec![serde_json::json!({
+                    "id": "c1",
+                    "type": "function",
+                    "function": { "name": "exec", "arguments": "{\"cmd\":\"rg foo\",\"path\":\"src\"}" }
+                })]),
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: serde_json::json!("src/lib.rs:10"),
+                tool_calls: None,
+                tool_call_id: Some("c1".into()),
+                name: Some("exec".into()),
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: serde_json::json!(""),
+                tool_calls: Some(vec![serde_json::json!({
+                    "id": "c2",
+                    "type": "function",
+                    "function": { "name": "exec", "arguments": "{\"path\":\"src\",\"cmd\":\"rg foo\"}" }
+                })]),
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: serde_json::json!("src/lib.rs:10"),
+                tool_calls: None,
+                tool_call_id: Some("c2".into()),
+                name: Some("exec".into()),
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: serde_json::json!(""),
+                tool_calls: Some(vec![serde_json::json!({
+                    "id": "c3",
+                    "type": "function",
+                    "function": { "name": "exec", "arguments": "{\"cmd\":\"rg foo\",\"path\":\"src\"}" }
+                })]),
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: serde_json::json!("src/lib.rs:10"),
+                tool_calls: None,
+                tool_call_id: Some("c3".into()),
+                name: Some("exec".into()),
+                reasoning_content: None,
+            },
+        ];
+        let (rep_cnt, blocked) = crate::prompt::detect_repeated_tool_loop(&looping_msgs);
+        assert!(rep_cnt >= 2, "expected loop detector to catch 3x identical calls, got {rep_cnt}");
+        assert_eq!(blocked.len(), 1);
+
+        let (mut q4_prompt, _, q4_allowed) = format_prompt_for_arch_with_tools_effort(
+            ArchKind::Qwen4Moe,
+            &looping_msgs,
+            Some(&tools),
+            false,
+            None,
+        );
+        assert_eq!(q4_allowed, allowed);
+        let mut samp = SamplingParams::greedy();
+        crate::prompt::apply_tool_loop_guard(&mut q4_prompt, &mut samp, rep_cnt);
+        assert!(q4_prompt.contains("STOP: You have repeated the same tool calls"));
+        assert!(samp.temperature >= 0.7);
+        assert!(samp.repetition_penalty >= 1.08);
+
+        let (muse_prompt, _, muse_allowed) = format_prompt_for_arch_with_tools_effort(
+            ArchKind::MuseGlimmer,
+            &distinct_msgs,
+            Some(&tools),
+            true,
+            Some("high"),
+        );
+        assert_eq!(muse_allowed, allowed);
+        assert!(muse_prompt.contains("exec"));
+        assert!(muse_prompt.contains("read_file"));
+    }
+
+    #[test]
+    fn vision_multimodal_image_url_and_cybara_vision_tool_regression() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let data_url = format!("data:image/png;base64,{png_b64}");
+        let raw_png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, png_b64)
+            .expect("decode valid base64 png");
+        assert_eq!(&raw_png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "inspect_ui",
+                "description": "Inspect UI coordinates from screenshot",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "element": { "type": "string" } },
+                    "required": ["element"]
+                }
+            }
+        })];
+
+        let vision_tool_msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: serde_json::json!("You are Cybara, a multimodal coding assistant."),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: serde_json::json!([
+                    { "type": "text", "text": "Inspect this screenshot and check the red pixel." },
+                    { "type": "image_url", "image_url": { "url": data_url } }
+                ]),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: serde_json::json!(""),
+                tool_calls: Some(vec![serde_json::json!({
+                    "id": "vcall_1",
+                    "type": "function",
+                    "function": { "name": "inspect_ui", "arguments": "{\"element\":\"red_pixel\"}" }
+                })]),
+                tool_call_id: None,
+                name: None,
+                reasoning_content: Some("Checking screenshot element.".into()),
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: serde_json::json!("{\"rgb\":[255,0,0],\"x\":0,\"y\":0}"),
+                tool_calls: None,
+                tool_call_id: Some("vcall_1".into()),
+                name: Some("inspect_ui".into()),
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: serde_json::json!([
+                    { "type": "text", "text": "Compare with this Anthropic-encoded screenshot." },
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": png_b64
+                        }
+                    }
+                ]),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+            },
+        ];
+
+        for arch in [ArchKind::Qwen4, ArchKind::Qwen4Moe] {
+            let (prompt, imgs, allowed) = format_prompt_for_arch_with_tools_effort(
+                arch,
+                &vision_tool_msgs,
+                Some(&tools),
+                true,
+                Some("high"),
+            );
+            assert_eq!(allowed, vec!["inspect_ui".to_string()]);
+            assert_eq!(imgs.len(), 2, "expected 2 extracted PNG data URLs for {:?}", arch);
+            assert_eq!(imgs[0], data_url);
+            assert_eq!(imgs[1], data_url);
+            assert_eq!(
+                prompt.matches("<|vision_start|><|image_pad|><|vision_end|>").count(),
+                2,
+                "expected 2 Qwen4 vision markers for {:?}",
+                arch
+            );
+            assert!(prompt.contains("<|im_start|>tool\n{\"rgb\":[255,0,0],\"x\":0,\"y\":0}\n<|im_end|>\n"));
+            assert!(prompt.contains("inspect_ui"));
+        }
+
+        let (mg_prompt, mg_imgs, mg_allowed) = format_prompt_for_arch_with_tools_effort(
+            ArchKind::MuseGlimmer,
+            &vision_tool_msgs,
+            Some(&tools),
+            true,
+            Some("high"),
+        );
+        assert_eq!(mg_allowed, vec!["inspect_ui".to_string()]);
+        assert_eq!(mg_imgs.len(), 2, "expected 2 extracted PNG data URLs for MuseGlimmer");
+        assert_eq!(mg_imgs[0], data_url);
+        assert_eq!(mg_imgs[1], data_url);
+        assert_eq!(mg_prompt.matches("<|patch|>").count(), 2);
+        assert!(mg_prompt.contains("inspect_ui"));
+
+        let (ink_prompt, ink_imgs, ink_allowed) = format_prompt_for_arch_with_tools_effort(
+            ArchKind::Inkling2,
+            &vision_tool_msgs,
+            Some(&tools),
+            false,
+            None,
+        );
+        assert_eq!(ink_allowed, vec!["inspect_ui".to_string()]);
+        assert_eq!(ink_imgs.len(), 2);
+        assert_eq!(ink_prompt.matches("<|content_image|>").count(), 2);
+    }
+
+    #[test]
+    fn multimodal_prompt_formats_qwen4_and_muse_glimmer() {
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: serde_json::json!([
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA" } },
+                { "type": "input_image", "url": "data:image/jpeg;base64,BBB" },
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "CCC" } },
+                { "type": "text", "text": "Read the text." }
+            ]),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+        }];
+
+        let (q_prompt, q_imgs, _) = format_prompt_for_arch_with_tools_effort(
+            ArchKind::Qwen4Moe,
+            &msgs,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(q_imgs.len(), 3);
+        assert_eq!(q_imgs[0], "data:image/png;base64,AAA");
+        assert_eq!(q_imgs[1], "data:image/jpeg;base64,BBB");
+        assert_eq!(q_imgs[2], "data:image/png;base64,CCC");
+        assert_eq!(q_prompt.matches("<|vision_start|><|image_pad|><|vision_end|>").count(), 3);
+        assert!(q_prompt.contains("Read the text."));
+
+        let (m_prompt, m_imgs, _) = format_prompt_for_arch_with_tools_effort(
+            ArchKind::MuseGlimmer,
+            &msgs,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(m_imgs.len(), 3);
+        assert_eq!(m_imgs[0], "data:image/png;base64,AAA");
+        assert_eq!(m_imgs[1], "data:image/jpeg;base64,BBB");
+        assert_eq!(m_imgs[2], "data:image/png;base64,CCC");
+        assert_eq!(m_prompt.matches("<|patch|>").count(), 3);
+        assert!(m_prompt.contains("Read the text."));
     }
 }

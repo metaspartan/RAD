@@ -999,6 +999,11 @@ int rad_gemm_q4_0_sudot4(hipStream_t s, const uint8_t* w, const void* xq, float*
                         void* wi8 = nullptr;
                         void* sw = nullptr;
                         if (!get_cached_q4_i8(s, w, n, k, wi8, sw)) {
+                            if (!want_f16_out && g_flux_i8_mode <= 0) {
+                                const void* obufs[4] = {w, xi8_p, y, sx_p};
+                                rad_mtl_dispatch(s, "mtl_nax_gemm_q4_0_tp_i8_pf", 16, cdiv((int)(cdiv(n, 64) * cdiv(b, 64)), 16), 1, 128, 1, 1, obufs, 4, &p, sizeof(p));
+                                return 0;
+                            }
                             rad_mtl_force_barrier(s);
                             size_t n_pad = (size_t)((n + 127) & ~127);
                             wi8 = grow_buf(g_tmp_wh, g_tmp_wh_cap, n_pad * (size_t)k);
@@ -2090,19 +2095,24 @@ int rad_moe_dn_q8_0_batch(hipStream_t s, const uint8_t* w, const float* scales, 
     }
     return 0;
 }
+extern "C" void rad_mtl_inv_vis_x(const void* dst);
+
 int rad_vec_add(hipStream_t s, const float* a, const float* b, float* y, int n) {
+    rad_mtl_inv_vis_x(y);
     const void* bufs[3] = {a, b, y};
     VecNParams p{n};
     rad_mtl_dispatch(s, "mtl_vec_add", cdiv(n, 1024), 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
     return 0;
 }
 int rad_copy_f32(hipStream_t s, const float* src, float* dst, int n) {
+    rad_mtl_inv_vis_x(dst);
     const void* bufs[2] = {src, dst};
     VecNParams p{n};
     rad_mtl_dispatch(s, "mtl_copy_f32", cdiv(n, 1024), 1, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
     return 0;
 }
 int rad_zero_f32(hipStream_t s, float* ptr, int n) {
+    rad_mtl_inv_vis_x(ptr);
     const void* bufs[1] = {ptr};
     VecNParams p{n};
     rad_mtl_dispatch(s, "mtl_zero_f32", cdiv(n, 1024), 1, 1, 256, 1, 1, bufs, 1, &p, sizeof(p));

@@ -27,6 +27,9 @@ struct H2dStaging {
     cap: usize,
     pos: usize,
     inited: bool,
+    ev: HipEvent,
+    last_stream: HipStream,
+    has_pending: bool,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -38,6 +41,9 @@ static H2D_STAGING: std::sync::Mutex<H2dStaging> = std::sync::Mutex::new(H2dStag
     cap: 0,
     pos: 0,
     inited: false,
+    ev: std::ptr::null_mut(),
+    last_stream: std::ptr::null_mut(),
+    has_pending: false,
 });
 
 impl DevBuf {
@@ -69,10 +75,21 @@ impl DevBuf {
                                     st.ptr = p as *mut u8;
                                     st.cap = cap;
                                 }
+                                let mut ev = std::ptr::null_mut();
+                                if unsafe { hipEventCreateWithFlags(&mut ev, 0) } == HIP_SUCCESS {
+                                    st.ev = ev;
+                                }
                             }
                             if !st.ptr.is_null() {
                                 let aligned = (host.len() + 63) & !63;
+                                if st.has_pending && !st.ev.is_null() && st.last_stream != s {
+                                    let _ = unsafe { hipStreamWaitEvent(s, st.ev, 0) };
+                                }
                                 if st.pos + aligned > st.cap {
+                                    if st.has_pending && !st.ev.is_null() {
+                                        let _ = unsafe { hipStreamWaitEvent(s, st.ev, 0) };
+                                    }
+                                    let _ = unsafe { hipStreamSynchronize(s) };
                                     st.pos = 0;
                                 }
                                 let dst = unsafe { st.ptr.add(st.pos) };
@@ -81,6 +98,11 @@ impl DevBuf {
                                 let rc = unsafe {
                                     hipMemcpyAsync(self.ptr, dst as _, host.len(), HIP_MEMCPY_HOST_TO_DEVICE, s)
                                 };
+                                if rc == HIP_SUCCESS && !st.ev.is_null() {
+                                    let _ = unsafe { hipEventRecord(st.ev, s) };
+                                    st.last_stream = s;
+                                    st.has_pending = true;
+                                }
                                 return if rc == HIP_SUCCESS { Ok(()) } else { Err(rc) };
                             }
                         }

@@ -633,8 +633,9 @@ void kernel_main() {
     const CtrlCompactGqa* hdr = reinterpret_cast<const CtrlCompactGqa*>(l1_ctrl);
     uint32_t m_tokens = hdr->m_tokens;
     uint32_t n_units_v = 1u;
-    uint32_t unit_off[8];
-    uint32_t unit_k[8];
+    uint32_t unit_off[16];
+    uint32_t unit_k[16];
+    uint32_t unit_seq[16];
     if constexpr (PAIR_MODE == 2u) {
         if (m_tokens == 0u) {
             m_tokens = 1u;
@@ -646,8 +647,8 @@ void kernel_main() {
         if (n_units_v == 0u) {
             n_units_v = 1u;
         }
-        if (n_units_v > 8u) {
-            n_units_v = 8u;
+        if (n_units_v > 16u) {
+            n_units_v = 16u;
         }
         const int32_t* par_p = reinterpret_cast<const int32_t*>(l1_ctrl + 288u);
         for (uint32_t u = 0u; u < n_units_v; ++u) {
@@ -655,6 +656,7 @@ void kernel_main() {
             unit_off[u] = (pk >> 8) & 0xFFu;
             uint32_t ku = pk & 0xFFu;
             unit_k[u] = (ku == 0u) ? 1u : ((ku > 4u) ? 4u : ku);
+            unit_seq[u] = ((pk >> 16) != 0u || u >= 8u) ? ((pk >> 16) & 0xFu) : (hdr->row_seq[u] & 0xFu);
         }
     } else if constexpr (PAIR_MODE == 1u) {
         if (m_tokens < 2u) {
@@ -668,6 +670,7 @@ void kernel_main() {
         for (uint32_t u = 0u; u < n_units_v; ++u) {
             unit_off[u] = u << 1;
             unit_k[u] = 2u;
+            unit_seq[u] = hdr->row_seq[u] & 0xFu;
         }
     } else {
         if (m_tokens == 0u) {
@@ -680,6 +683,7 @@ void kernel_main() {
         for (uint32_t u = 0u; u < n_units_v; ++u) {
             unit_off[u] = u;
             unit_k[u] = 1u;
+            unit_seq[u] = hdr->row_seq[u] & 0xFu;
         }
     }
     const uint32_t kv_len = hdr->kv_len;
@@ -711,12 +715,12 @@ void kernel_main() {
         }
     }
 
-    uint32_t row_blk_start[8];
-    uint32_t row_blk_end[8];
-    uint32_t row_n_act[8];
-    uint32_t row_rem_past[8];
-    uint32_t row_full_past[8];
-    uint32_t row_col_mask[8];
+    uint32_t row_blk_start[16];
+    uint32_t row_blk_end[16];
+    uint32_t row_n_act[16];
+    uint32_t row_rem_past[16];
+    uint32_t row_full_past[16];
+    uint32_t row_col_mask[16];
     uint32_t total_parts_expected = 0u;
     uint32_t my_any_work = 0u;
     uint32_t my_r = 0u;
@@ -750,7 +754,8 @@ void kernel_main() {
     }
     if (is_multi_seq != 0u) {
         constexpr uint32_t MIN_BLKS_MSEQ = (KV_MODE == 3u) ? 1u : ((KV_MODE == 4u) ? 4u : 2u);
-        uint32_t extra_splits = (S_HALF > 10u) ? ((S_HALF - 10u) / n_units) : 0u;
+        const uint32_t sub0_end = (n_units <= 8u) ? 10u : (10u + (n_units - 8u));
+        uint32_t extra_splits = (S_HALF > sub0_end) ? ((S_HALF - sub0_end) / n_units) : 0u;
         uint32_t max_multi_splits = 1u + extra_splits;
         if (max_multi_splits > 8u) {
             max_multi_splits = 8u;
@@ -766,16 +771,20 @@ void kernel_main() {
             row_n_act[r] = na;
             row_rem_past[r] = rm;
             row_full_past[r] = nf;
-            row_col_mask[r] = (KV_MODE == 3u) ? 1u : (1u << r);
+            row_col_mask[r] = (KV_MODE == 3u) ? 1u : (1u << (r & 7u));
             total_parts_expected += na;
         }
         bool has_slot = false;
-        if (s < n_units) {
+        if (s < 8u && s < n_units) {
             my_r = s;
             my_sub = 0u;
             has_slot = true;
-        } else if (s >= 10u && extra_splits > 0u) {
-            uint32_t idx = s - 10u;
+        } else if (n_units > 8u && s >= 10u && s < sub0_end) {
+            my_r = 8u + (s - 10u);
+            my_sub = 0u;
+            has_slot = true;
+        } else if (s >= sub0_end && extra_splits > 0u) {
+            uint32_t idx = s - sub0_end;
             uint32_t u = idx / extra_splits;
             if (u < n_units) {
                 my_r = u;
@@ -804,12 +813,21 @@ void kernel_main() {
         }
     } else if constexpr (PAIR_MODE == 2u) {
         for (uint32_t u = 0u; u < n_units; ++u) {
-            sp[8u + u] = (unit_off[u] << 8) | unit_k[u];
+            uint32_t pk_w = (unit_seq[u] << 16) | (unit_off[u] << 8) | unit_k[u];
+            if (u < 8u) {
+                sp[8u + u] = pk_w;
+            } else {
+                sp[33u + (u - 8u)] = pk_w;
+            }
         }
     }
     if (is_multi_seq != 0u) {
         for (uint32_t r = 0u; r < n_units; ++r) {
-            sp[20u + r] = row_n_act[r];
+            if (r < 8u) {
+                sp[20u + r] = row_n_act[r];
+            } else {
+                sp[49u + (r - 8u)] = row_n_act[r];
+            }
         }
     }
     sp[16] = 0u;
@@ -981,7 +999,7 @@ void kernel_main() {
         gd_sem_reset0(sem_qb);
     } else {
         if (is_multi_seq != 0u && my_any_work != 0u && my_bs < my_be) {
-            const uint32_t seq_r = hdr->row_seq[my_r];
+            const uint32_t seq_r = unit_seq[my_r];
             const uint32_t max_blk_r = row_full_past[my_r];
             const uint32_t kvpt_need = (((max_blk_r >> 7) + 1u) * 8u + 63u) & ~63u;
             const uint32_t kvpt_bytes = (kvpt_need < BH_KV_PAGE_TABLE_BYTES) ? kvpt_need : BH_KV_PAGE_TABLE_BYTES;
@@ -1111,7 +1129,7 @@ void kernel_main() {
         }
     }
     if (is_multi_seq != 0u && my_any_work != 0u) {
-        const uint32_t seq_r = hdr->row_seq[my_r];
+        const uint32_t seq_r = unit_seq[my_r];
         const bool need_kvpt = (my_bs < my_be) || (my_sub == 0u && row_rem_past[my_r] != 0u);
         if (need_kvpt) {
             const bool already_have_kvpt = (PAIR_MODE == 0u && s == 0u && seq_r == 0u);

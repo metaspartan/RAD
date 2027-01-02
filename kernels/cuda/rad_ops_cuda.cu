@@ -228,7 +228,7 @@ extern "C" __global__ void cu_dequant_q8_0_to_f16_k(const uint8_t* __restrict__ 
 
 extern "C" __global__ void cu_f32_to_f16_k(const float* __restrict__ src, half* __restrict__ dst, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __float2half(src[i]);
+    if (i < n) dst[i] = __float2half(fminf(fmaxf(src[i], -65500.0f), 65500.0f));
 }
 
 extern "C" __global__ void cu_bf16_to_f16_k(const uint16_t* __restrict__ src, half* __restrict__ dst, size_t n) {

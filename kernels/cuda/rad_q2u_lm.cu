@@ -1004,11 +1004,293 @@ extern "C" int rad_llm_lm_head_screen_sample(
             default: return 1;
         }
     }
+    if (top_k == -2) return 0;
     int target_m = (top_k == -16) ? (sub_ids ? 128 : 256) : ((temp > 1e-5f) ? ((top_k > 0 && top_k * 8 > 256) ? (top_k * 8 > 512 ? 512 : top_k * 8) : 256) : 192);
     cu_q2u_rescore_exact_k<<<dim3(b), dim3(256), 0, s>>>(
         w_exact, xqb, sc->cand_scores, sc->cand_ids, sc->tile_max, sc->tile_sum,
         sub_ids, d_tok_out, d_conf_out, n_tiles, n_vocab, nblk, target_m,
         softcap, temp, top_k, top_p, min_p, seed);
+    return 0;
+}
+
+namespace {
+
+struct CuQ2uRowSampleParam {
+    int row_idx;
+    int top_k;
+    float temp;
+    float top_p;
+    float min_p;
+    int target_m;
+    uint64_t seed;
+};
+
+static CuQ2uRowSampleParam* g_cu_q2u_mparams_dev = nullptr;
+static CuQ2uRowSampleParam* g_cu_q2u_mparams_host = nullptr;
+static int g_cu_q2u_mparams_slot = 0;
+
+__global__ void cu_q2u_rescore_exact_multi_k(
+    const uint8_t* __restrict__ w_exact_q8,
+    const q8_1_blk_q2u* __restrict__ xq,
+    const float* __restrict__ cand_scores,
+    const int* __restrict__ cand_ids,
+    const float* __restrict__ tile_max,
+    const CuQ2uRowSampleParam* __restrict__ params,
+    int* __restrict__ tok_out,
+    int n_tiles, int n_vocab, int nblk, float softcap)
+{
+    int bi_item = blockIdx.x;
+    CuQ2uRowSampleParam prm = params[bi_item];
+    int m = prm.row_idx;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float sm_red[8];
+    __shared__ int sm_wid[8];
+    __shared__ float sm_gmax;
+    __shared__ uint32_t sm_hist[256];
+    __shared__ int sm_cut_bin;
+    __shared__ uint32_t sm_cnt;
+    __shared__ int sm_cands[512];
+    __shared__ float sm_exact[512];
+
+    const float* tm_p = tile_max + (size_t)m * (size_t)n_tiles;
+    float lmax = -1e30f;
+    for (int ti = tid; ti < n_tiles; ti += 256) {
+        lmax = fmaxf(lmax, tm_p[ti]);
+    }
+    lmax = cu_q2u_warp_max(lmax);
+    if (lane == 0) sm_red[wid] = lmax;
+    sm_hist[tid] = 0u;
+    if (tid == 0) sm_cnt = 0u;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sm_red[lane] : -1e30f;
+        v = cu_q2u_warp_max(v);
+        if (lane == 0) sm_gmax = v;
+    }
+    __syncthreads();
+    float gmax = sm_gmax;
+
+    int n_cands_in = n_tiles * 2;
+    const float* cs_p = cand_scores + (size_t)m * (size_t)n_cands_in;
+    const int* ci_p = cand_ids + (size_t)m * (size_t)n_cands_in;
+    for (int i = tid; i < n_cands_in; i += 256) {
+        float sc = cs_p[i];
+        int bin = (sc > -1e20f) ? __float2int_rd((gmax - sc) * 8.0f) : 255;
+        if (bin < 0) bin = 0;
+        if (bin > 255) bin = 255;
+        atomicAdd(&sm_hist[bin], 1u);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t acc = 0u;
+        int cb = 255;
+        for (int bi = 0; bi < 256; ++bi) {
+            acc += sm_hist[bi];
+            if ((int)acc >= prm.target_m) { cb = bi; break; }
+        }
+        sm_cut_bin = cb;
+    }
+    __syncthreads();
+    int cut_bin = sm_cut_bin;
+
+    for (int i = tid; i < n_cands_in; i += 256) {
+        float sc = cs_p[i];
+        if (sc <= -1e20f) continue;
+        int bin = __float2int_rd((gmax - sc) * 8.0f);
+        if (bin < 0) bin = 0;
+        if (bin > 255) bin = 255;
+        if (bin < cut_bin) {
+            uint32_t dst = atomicAdd(&sm_cnt, 1u);
+            if (dst < 512u) sm_cands[dst] = ci_p[i];
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < n_cands_in; i += 256) {
+        if (sm_cnt >= 512u) break;
+        float sc = cs_p[i];
+        if (sc <= -1e20f) continue;
+        int bin = __float2int_rd((gmax - sc) * 8.0f);
+        if (bin < 0) bin = 0;
+        if (bin > 255) bin = 255;
+        if (bin == cut_bin) {
+            uint32_t dst = atomicAdd(&sm_cnt, 1u);
+            if (dst < 512u) sm_cands[dst] = ci_p[i];
+        }
+    }
+    __syncthreads();
+
+    int n_cand = (int)sm_cnt;
+    if (n_cand > 504) n_cand = 504;
+    if (n_vocab == 248320) {
+        if (tid == 0) {
+            const int ctrl[7] = {248044, 248045, 248046, 248058, 248059, 248068, 248069};
+            for (int k = 0; k < 7; ++k) {
+                int c = ctrl[k];
+                bool seen = false;
+                for (int j = 0; j < n_cand; ++j) {
+                    if (sm_cands[j] == c) { seen = true; break; }
+                }
+                if (!seen && n_cand < 512) sm_cands[n_cand++] = c;
+            }
+            sm_cnt = (uint32_t)n_cand;
+        }
+        __syncthreads();
+        n_cand = (int)sm_cnt;
+    }
+    if (n_cand <= 0) {
+        if (tid == 0) tok_out[m] = 0;
+        return;
+    }
+
+    size_t q8_rb = (size_t)nblk * 34u;
+    const q8_1_blk_q2u* xrow = xq + (size_t)m * (size_t)nblk;
+    for (int ci = wid; ci < n_cand; ci += 8) {
+        int row = sm_cands[ci];
+        const uint8_t* rp = w_exact_q8 + (size_t)row * q8_rb;
+        float acc = 0.0f;
+        for (int bi = lane; bi < nblk; bi += 32) {
+            q8_1_blk_q2u xb = xrow[bi];
+            acc += cu_q2u_dot_exact_q8_blk(rp + (size_t)bi * 34u, xb);
+        }
+        float val = cu_q2u_warp_sum(acc);
+        if (lane == 0) {
+            if (softcap > 0.0f) val = softcap * tanhf(val / softcap);
+            sm_exact[ci] = val;
+        }
+    }
+    __syncthreads();
+
+    if (prm.temp <= 1e-5f) {
+        float bval = -1e30f;
+        int bid = 0x7fffffff;
+        for (int ci = tid; ci < n_cand; ci += 256) {
+            float v = sm_exact[ci];
+            int rid = sm_cands[ci];
+            if (v > bval || (v == bval && rid < bid)) { bval = v; bid = rid; }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bval, off);
+            int oi = __shfl_xor_sync(0xffffffffu, bid, off);
+            if (ov > bval || (ov == bval && oi < bid)) { bval = ov; bid = oi; }
+        }
+        if (lane == 0) { sm_red[wid] = bval; sm_wid[wid] = bid; }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_red[0];
+            int fi = sm_wid[0];
+            for (int w = 1; w < 8; ++w) {
+                if (sm_red[w] > fv || (sm_red[w] == fv && sm_wid[w] < fi)) { fv = sm_red[w]; fi = sm_wid[w]; }
+            }
+            tok_out[m] = fi;
+        }
+        return;
+    }
+
+    if (tid == 0) {
+        int eff_k = (prm.top_k > 0 && prm.top_k < n_cand) ? prm.top_k : n_cand;
+        if (eff_k > 64) eff_k = 64;
+        float top_v[64];
+        int top_i[64];
+        for (int k = 0; k < eff_k; ++k) { top_v[k] = -1e30f; top_i[k] = -1; }
+        for (int ci = 0; ci < n_cand; ++ci) {
+            float v = sm_exact[ci];
+            int rid = sm_cands[ci];
+            if (v > top_v[eff_k - 1]) {
+                int pos = eff_k - 1;
+                while (pos > 0 && (v > top_v[pos - 1] || (v == top_v[pos - 1] && rid < top_i[pos - 1]))) {
+                    top_v[pos] = top_v[pos - 1];
+                    top_i[pos] = top_i[pos - 1];
+                    --pos;
+                }
+                top_v[pos] = v;
+                top_i[pos] = rid;
+            }
+        }
+        float max_v = top_v[0];
+        float inv_t = 1.0f / prm.temp;
+        float probs[64];
+        float psum = 0.0f;
+        for (int k = 0; k < eff_k; ++k) {
+            if (top_i[k] < 0) { probs[k] = 0.0f; continue; }
+            float pr = expf((top_v[k] - max_v) * inv_t);
+            probs[k] = pr;
+            psum += pr;
+        }
+        float inv_s = (psum > 0.0f) ? (1.0f / psum) : 0.0f;
+        float p0_max = probs[0] * inv_s;
+        float min_thr = (prm.min_p > 0.0f) ? (prm.min_p * p0_max) : 0.0f;
+        float cum = 0.0f;
+        int keep = 0;
+        for (int k = 0; k < eff_k; ++k) {
+            if (top_i[k] < 0) break;
+            float pk = probs[k] * inv_s;
+            if (k > 0 && min_thr > 0.0f && pk < min_thr) break;
+            probs[k] = pk;
+            cum += pk;
+            keep = k + 1;
+            if (prm.top_p > 0.0f && prm.top_p < 1.0f && cum >= prm.top_p) break;
+        }
+        uint64_t row_seed = prm.seed;
+        float best_score = -1.0f;
+        int chosen = top_i[0];
+        for (int k = 0; k < keep; ++k) {
+            if (probs[k] <= 0.0f) continue;
+            float u = cu_q2u_prng_u01(row_seed ^ ((uint64_t)(uint32_t)top_i[k] * 0xbf58476d1ce4e5b9ULL));
+            u = fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
+            float sc = probs[k] / (-logf(u));
+            if (sc > best_score) {
+                best_score = sc;
+                chosen = top_i[k];
+            }
+        }
+        tok_out[m] = chosen;
+    }
+}
+
+}
+
+extern "C" int rad_llm_lm_head_screen_sample_multi(
+    void* s_v, const uint8_t* w_exact, int w_fmt, const void* xq,
+    int n_vocab, int k_dim, float softcap,
+    const int* row_idxs, const float* temps, const int* top_ks, const float* top_ps,
+    const float* min_ps, const uint64_t* seeds, int n_rows, int* d_tok_out)
+{
+    if (!w_exact || w_fmt != 8 || !xq || !row_idxs || !d_tok_out || n_rows <= 0 || n_rows > 256 || (k_dim & 31) != 0) return 1;
+    int n_tiles = (n_vocab + 31) / 32;
+    if (!g_cu_q2u_sc.cand_scores || !g_cu_q2u_sc.cand_ids || !g_cu_q2u_sc.tile_max) return 1;
+    cudaStream_t s = (cudaStream_t)s_v;
+    int max_row = 0;
+    CuQ2uRowSampleParam h_prm[256];
+    for (int i = 0; i < n_rows; ++i) {
+        int r = row_idxs[i];
+        if (r < 0) return 1;
+        if (r > max_row) max_row = r;
+        float t = temps[i];
+        int tk = top_ks[i];
+        int tm = (t > 1e-5f) ? ((tk > 0 && tk * 8 > 256) ? (tk * 8 > 512 ? 512 : tk * 8) : 256) : 192;
+        h_prm[i] = {r, tk, t, top_ps[i], min_ps[i], tm, seeds[i]};
+    }
+    if ((size_t)(max_row + 1) * (size_t)n_tiles > g_cu_q2u_sc.cap_tiles) return 1;
+    if (!g_cu_q2u_mparams_dev || !g_cu_q2u_mparams_host) {
+        if (cu_q2u_is_capturing(s)) return 1;
+        if (!g_cu_q2u_mparams_dev && cudaMalloc(&g_cu_q2u_mparams_dev, 256u * sizeof(CuQ2uRowSampleParam)) != cudaSuccess) return 1;
+        if (!g_cu_q2u_mparams_host && cudaHostAlloc(&g_cu_q2u_mparams_host, 256u * 8u * sizeof(CuQ2uRowSampleParam), cudaHostAllocDefault) != cudaSuccess) return 1;
+        g_cu_q2u_mparams_slot = 0;
+    }
+    int slot = g_cu_q2u_mparams_slot & 7;
+    g_cu_q2u_mparams_slot = (slot + 1) & 7;
+    CuQ2uRowSampleParam* hp = g_cu_q2u_mparams_host + (size_t)slot * 256u;
+    memcpy(hp, h_prm, (size_t)n_rows * sizeof(CuQ2uRowSampleParam));
+    if (cudaMemcpyAsync(g_cu_q2u_mparams_dev, hp, (size_t)n_rows * sizeof(CuQ2uRowSampleParam), cudaMemcpyHostToDevice, s) != cudaSuccess) return 1;
+    cu_q2u_rescore_exact_multi_k<<<dim3(n_rows), dim3(256), 0, s>>>(
+        w_exact, reinterpret_cast<const q8_1_blk_q2u*>(xq),
+        g_cu_q2u_sc.cand_scores, g_cu_q2u_sc.cand_ids, g_cu_q2u_sc.tile_max,
+        g_cu_q2u_mparams_dev, d_tok_out, n_tiles, n_vocab, k_dim >> 5, softcap);
     return 0;
 }
 

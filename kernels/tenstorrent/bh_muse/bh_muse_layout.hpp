@@ -17,7 +17,7 @@ constexpr uint32_t MUSE_KV_SLAB_BLKS = 128u;
 constexpr uint32_t MUSE_MAX_KV_SLABS = 256u;
 constexpr uint32_t MUSE_KV_PAGE_TABLE_BYTES = 4096u;
 constexpr uint32_t MUSE_SWA_WINDOW = 2048u;
-constexpr uint32_t MUSE_SWA_BLKS = 64u;
+constexpr uint32_t MUSE_SWA_BLKS = 128u;
 constexpr uint32_t MUSE_CTRL_FLAG_MULTI_SEQ = 1u;
 constexpr uint32_t MUSE_CTRL_FLAG_PAIR = 2u;
 

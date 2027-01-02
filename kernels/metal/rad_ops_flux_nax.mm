@@ -114,9 +114,9 @@ extern "C" int rad_nax_flux_cross_attn_sage2_dispatch(
     static int env_sage2 = -2;
     if (env_sage2 == -2) {
         const char* e = getenv("RAD_FLUX_SAGE2");
-        env_sage2 = (e == nullptr) ? 0 : ((strcmp(e, "1") == 0) ? 1 : 0);
+        env_sage2 = (e == nullptr) ? 1 : ((strcmp(e, "0") == 0) ? 0 : 1);
     }
-    int use_sage2 = (env_sage2 > 0 && rad_mtl_has_nax() && (q_len >= 1024 || kv_len >= 1024)) ? 1 : 0;
+    int use_sage2 = (env_sage2 > 0 && rad_mtl_has_nax() && (q_len >= 256 || kv_len >= 256)) ? 1 : 0;
     if (!use_sage2 || !rad_mtl_has_nax() || !(dh == 128 || dh == 64) || q_len < 64 || kv_len < 64) {
         if (dh > 128) {
             struct RawAttnP { int q_len; int kv_len; int n_head; int dh; int is_causal; };

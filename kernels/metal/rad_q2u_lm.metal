@@ -121,33 +121,46 @@ kernel void mtl_q8_0_to_q2u(
             }
         }
         half hs = half(best_s);
-        float sh = float(hs);
-        if (sh < 1e-9f) sh = 1e-9f;
-        float ww = 0.0f;
-        float wr = 0.0f;
+        float sh = max(float(hs), 1e-9f);
+        float wq = 0.0f;
+        float qq = 0.0f;
+        uchar lvs[32];
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            int lv = mtl_q2u_level(w[i], sh);
+            lvs[i] = uchar(lv);
+            float q = float(lv) - 1.5f;
+            wq = fma(w[i], q, wq);
+            qq = fma(q, q, qq);
+        }
+        if (qq > 1e-12f && wq > 1e-12f) {
+            hs = half(wq / qq);
+            sh = max(float(hs), 1e-9f);
+            wq = 0.0f;
+            qq = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                int lv = mtl_q2u_level(w[i], sh);
+                lvs[i] = uchar(lv);
+                float q = float(lv) - 1.5f;
+                wq = fma(w[i], q, wq);
+                qq = fma(q, q, qq);
+            }
+            if (qq > 1e-12f && wq > 1e-12f) {
+                hs = half(wq / qq);
+            }
+        }
         uint p0 = 0u;
         uint p1 = 0u;
-        uchar lvs[32];
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 int i0 = g * 4 + c;
                 int i1 = 16 + i0;
-                int lv0 = mtl_q2u_level(w[i0], sh);
-                int lv1 = mtl_q2u_level(w[i1], sh);
-                lvs[i0] = uchar(lv0);
-                lvs[i1] = uchar(lv1);
-                float r0 = (float(lv0) - 1.5f) * sh;
-                float r1 = (float(lv1) - 1.5f) * sh;
-                ww = fma(w[i0], w[i0], fma(w[i1], w[i1], ww));
-                wr = fma(w[i0], r0, fma(w[i1], r1, wr));
-                p0 |= uint(lv0) << (c * 8 + g * 2);
-                p1 |= uint(lv1) << (c * 8 + g * 2);
+                p0 |= uint(lvs[i0]) << (c * 8 + g * 2);
+                p1 |= uint(lvs[i1]) << (c * 8 + g * 2);
             }
-        }
-        if (wr > 1e-12f) {
-            hs = half(sh * sqrt(ww / wr));
         }
         dq[bi] = uint2(p0, p1);
         dd[bi] = hs;
@@ -480,11 +493,14 @@ kernel void mtl_q2u_rescore_exact(
     bool use_exact_bar = (p.has_row_err != 0 && p.temp <= 1e-5f && p.top_k != -16);
     if (use_exact_bar) {
         int top_rid = ci_p[sm_gmax_ti * 2];
+        int top2_rid = ci_p[sm_gmax_ti * 2 + 1];
         int seed1 = p.has_sub_ids ? sub_ids[top_rid] : top_rid;
+        int seed3 = p.has_sub_ids ? sub_ids[top2_rid] : top2_rid;
+        if (seed3 < 0 || seed3 >= p.vocab_n || seed3 == seed1) seed3 = -1;
         int seed2 = -1;
         if (p.has_draft_toks != 0) {
             int dt = draft_toks[m];
-            if (dt >= 0 && dt < p.vocab_n && dt != seed1) seed2 = dt;
+            if (dt >= 0 && dt < p.vocab_n && dt != seed1 && dt != seed3) seed2 = dt;
         }
         float xsq = 0.0f;
         for (int bi = int(tid); bi < p.nblk; bi += 256) {
@@ -501,6 +517,7 @@ kernel void mtl_q2u_rescore_exact(
         if (lane == 0) sm_red[wid] = xsq;
         float s1_val = -1e30f;
         float s2_val = -1e30f;
+        float s3_val = -1e30f;
         if (wid == 0) {
             const device uchar* rp1 = w_exact_q8 + ulong(seed1) * q8_rb;
             float acc = 0.0f;
@@ -517,6 +534,14 @@ kernel void mtl_q2u_rescore_exact(
                 acc += mtl_q2u_dot_exact_q8_blk(rp2 + ulong(bi) * 34ul, xb);
             }
             s2_val = simd_sum(acc);
+        } else if (wid == 2 && seed3 >= 0) {
+            const device uchar* rp3 = w_exact_q8 + ulong(seed3) * q8_rb;
+            float acc = 0.0f;
+            for (int bi = lane; bi < p.nblk; bi += 32) {
+                q8_1_blk xb = xrow[bi];
+                acc += mtl_q2u_dot_exact_q8_blk(rp3 + ulong(bi) * 34ul, xb);
+            }
+            s3_val = simd_sum(acc);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (wid == 0 && lane == 0) {
@@ -534,6 +559,13 @@ kernel void mtl_q2u_rescore_exact(
                 sm_seed_id = seed2;
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (wid == 2 && lane == 0 && seed3 >= 0) {
+            if (s3_val > sm_seed_bar || (s3_val == sm_seed_bar && seed3 < sm_seed_id)) {
+                sm_seed_bar = s3_val;
+                sm_seed_id = seed3;
+            }
+        }
         if (tid == 0) atomic_store_explicit(&sm_cnt, 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -542,6 +574,7 @@ kernel void mtl_q2u_rescore_exact(
         int best_id = sm_seed_id;
         int skip1 = seed1;
         int skip2 = sm_seed2_id;
+        int skip3 = seed3;
         float max_eb = row_err[p.vocab_n] * x_norm;
         float fast_cut = best_bar - max_eb;
 
@@ -550,7 +583,7 @@ kernel void mtl_q2u_rescore_exact(
             if (sc < fast_cut || sc <= -1e20f) continue;
             int rid = ci_p[i];
             int gid = p.has_sub_ids ? sub_ids[rid] : rid;
-            if (gid == skip1 || gid == skip2) continue;
+            if (gid == skip1 || gid == skip2 || gid == skip3) continue;
             if (sc + row_err[gid] * x_norm < best_bar) continue;
             uint dst = atomic_fetch_add_explicit(&sm_cnt, 1u, memory_order_relaxed);
             if (dst < 512u) sm_cands[dst] = gid;

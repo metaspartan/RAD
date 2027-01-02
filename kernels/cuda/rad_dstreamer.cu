@@ -94,6 +94,88 @@ __global__ void rad_dstreamer_attn_f16_d128_k(
     bool causal_blk = (attn_window < 0);
     int eff_win = causal_blk ? -(attn_window + 1) : attn_window;
     int lo = (eff_win > 0 && kv_len > eff_win) ? (kv_len - eff_win) : 0;
+    if (dh == 128) {
+        const float4* qh4 = reinterpret_cast<const float4*>(q + ((size_t)t * n_head + h) * 128u);
+        float4 qv = qh4[lane];
+        qv.x *= scale; qv.y *= scale; qv.z *= scale; qv.w *= scale;
+        float4 ow = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float m_w = -1e30f;
+        float l_w = 0.0f;
+        if (k_cache && v_cache && kv_len > lo) {
+            for (int pos = lo + wid; pos < kv_len; pos += 8) {
+                size_t kv_off = ((size_t)pos * (size_t)n_head_kv + (size_t)kh) * 128u;
+                uint2 kp2 = reinterpret_cast<const uint2*>(k_cache + kv_off)[lane];
+                uint2 vp2 = reinterpret_cast<const uint2*>(v_cache + kv_off)[lane];
+                float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kp2.x));
+                float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kp2.y));
+                float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vp2.x));
+                float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vp2.y));
+                float dot = fmaf(qv.x, k0.x, fmaf(qv.y, k0.y, fmaf(qv.z, k1.x, qv.w * k1.y)));
+                dot = ds_warp_sum(dot);
+                float nm = fmaxf(m_w, dot);
+                float a = (m_w > -1e29f) ? __expf(m_w - nm) : 0.0f;
+                float b = __expf(dot - nm);
+                l_w = l_w * a + b;
+                m_w = nm;
+                ow.x = fmaf(ow.x, a, b * v0.x);
+                ow.y = fmaf(ow.y, a, b * v0.y);
+                ow.z = fmaf(ow.z, a, b * v1.x);
+                ow.w = fmaf(ow.w, a, b * v1.y);
+            }
+        }
+        int j_end = causal_blk ? (t + 1) : blk_len;
+        for (int j = wid; j < j_end; j += 8) {
+            const float4* kp4 = reinterpret_cast<const float4*>(k_blk + ((size_t)j * n_head_kv + kh) * 128u);
+            const float4* vp4 = reinterpret_cast<const float4*>(v_blk + ((size_t)j * n_head_kv + kh) * 128u);
+            float4 kv = kp4[lane];
+            float4 vv = vp4[lane];
+            float dot = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
+            dot = ds_warp_sum(dot);
+            float nm = fmaxf(m_w, dot);
+            float a = (m_w > -1e29f) ? __expf(m_w - nm) : 0.0f;
+            float b = __expf(dot - nm);
+            l_w = l_w * a + b;
+            m_w = nm;
+            ow.x = fmaf(ow.x, a, b * vv.x);
+            ow.y = fmaf(ow.y, a, b * vv.y);
+            ow.z = fmaf(ow.z, a, b * vv.z);
+            ow.w = fmaf(ow.w, a, b * vv.w);
+        }
+        __shared__ float sm_m[8];
+        __shared__ float sm_l[8];
+        __shared__ float4 sm_o4[8][32];
+        if (lane == 0) {
+            sm_m[wid] = m_w;
+            sm_l[wid] = l_w;
+        }
+        sm_o4[wid][lane] = ow;
+        __syncthreads();
+        if (wid == 0) {
+            float mg = sm_m[0];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) mg = fmaxf(mg, sm_m[w]);
+            float ww[8];
+            float denom = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                ww[w] = (sm_l[w] > 0.0f) ? __expf(sm_m[w] - mg) : 0.0f;
+                denom += sm_l[w] * ww[w];
+            }
+            float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                float4 sw = sm_o4[w][lane];
+                acc.x = fmaf(sw.x, ww[w], acc.x);
+                acc.y = fmaf(sw.y, ww[w], acc.y);
+                acc.z = fmaf(sw.z, ww[w], acc.z);
+                acc.w = fmaf(sw.w, ww[w], acc.w);
+            }
+            acc.x *= inv; acc.y *= inv; acc.z *= inv; acc.w *= inv;
+            reinterpret_cast<float4*>(out + ((size_t)t * n_head + h) * 128u)[lane] = acc;
+        }
+        return;
+    }
     int n_iters = (dh + 31) >> 5;
     const float* qh = q + ((size_t)t * n_head + h) * dh;
     float qreg[4];
@@ -840,13 +922,34 @@ __global__ void rad_dstreamer_shortlist_lm_head_k(
 ) {
     int b = blockIdx.x;
     if (b >= batch) return;
-    int wid = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
     int nblk = k_dim >> 5;
     size_t rbytes = ds_q4_soa_row_bytes(nblk);
     const int* cids = cand_ids + (size_t)b * (size_t)n_cand;
     const float* xb_f32 = x_f32 + (size_t)b * (size_t)k_dim;
     const ds_q8_1_blk* xb_q8 = x_q8 + (size_t)b * (size_t)nblk;
+
+    extern __shared__ uint8_t sm_raw[];
+    float* sm_xf = reinterpret_cast<float*>(sm_raw);
+    ds_q8_1_blk* sm_xq = reinterpret_cast<ds_q8_1_blk*>(sm_raw);
+    bool use_sm_f = (!is_q4 && (k_dim & 7) == 0 && k_dim <= 4096);
+    bool use_sm_q = (is_q4 && nblk <= 256);
+    if (use_sm_f) {
+        const float4* src4 = reinterpret_cast<const float4*>(xb_f32);
+        float4* dst4 = reinterpret_cast<float4*>(sm_xf);
+        int n4 = k_dim >> 2;
+        for (int i = tid; i < n4; i += 256) dst4[i] = src4[i];
+        __syncthreads();
+    } else if (use_sm_q) {
+        for (int bi = wid; bi < nblk; bi += 8) {
+            const ds_q8_1_blk& sb = xb_q8[bi];
+            if (lane < 8) sm_xq[bi].q[lane] = sb.q[lane];
+            if (lane == 0) { sm_xq[bi].d = sb.d; sm_xq[bi].s = sb.s; }
+        }
+        __syncthreads();
+    }
 
     float bv0 = -1e30f, bv1 = -1e30f;
     int bi0 = 0, bi1 = 0;
@@ -857,9 +960,10 @@ __global__ void rad_dstreamer_shortlist_lm_head_k(
         if (is_q4) {
             const uint8_t* wrow = w_q4 + (size_t)vid * rbytes;
             const __half* wd = reinterpret_cast<const __half*>(wrow + (size_t)nblk * 16u);
+            const ds_q8_1_blk* xsrc = use_sm_q ? sm_xq : xb_q8;
             for (int bi = lane; bi < nblk; bi += 32) {
                 uint4 q4 = reinterpret_cast<const uint4*>(wrow)[bi];
-                ds_q8_1_blk xb = xb_q8[bi];
+                ds_q8_1_blk xb = xsrc[bi];
                 int32_t s0 = 0, s1 = 0;
                 s0 = __dp4a((int32_t)(q4.x & 0x0F0F0F0Fu), xb.q[0], s0);
                 s1 = __dp4a((int32_t)(q4.y & 0x0F0F0F0Fu), xb.q[1], s1);
@@ -870,6 +974,23 @@ __global__ void rad_dstreamer_shortlist_lm_head_k(
                 s0 = __dp4a((int32_t)((q4.z >> 4) & 0x0F0F0F0Fu), xb.q[6], s0);
                 s1 = __dp4a((int32_t)((q4.w >> 4) & 0x0F0F0F0Fu), xb.q[7], s1);
                 acc = fmaf(__half2float(wd[bi]) * xb.d, (float)((s0 + s1) - 8 * xb.s), acc);
+            }
+        } else if (use_sm_f) {
+            const uint4* wrow4 = reinterpret_cast<const uint4*>(w_bf16 + (size_t)vid * (size_t)k_dim);
+            const float4* x4 = reinterpret_cast<const float4*>(sm_xf);
+            int n8 = k_dim >> 3;
+            for (int i = lane; i < n8; i += 32) {
+                uint4 wv = __ldg(wrow4 + i);
+                float4 xa = x4[i * 2];
+                float4 xb = x4[i * 2 + 1];
+                acc = fmaf(ds_bf16_to_f32((uint16_t)(wv.x & 0xFFFFu)), xa.x, acc);
+                acc = fmaf(ds_bf16_to_f32((uint16_t)(wv.x >> 16)), xa.y, acc);
+                acc = fmaf(ds_bf16_to_f32((uint16_t)(wv.y & 0xFFFFu)), xa.z, acc);
+                acc = fmaf(ds_bf16_to_f32((uint16_t)(wv.y >> 16)), xa.w, acc);
+                acc = fmaf(ds_bf16_to_f32((uint16_t)(wv.z & 0xFFFFu)), xb.x, acc);
+                acc = fmaf(ds_bf16_to_f32((uint16_t)(wv.z >> 16)), xb.y, acc);
+                acc = fmaf(ds_bf16_to_f32((uint16_t)(wv.w & 0xFFFFu)), xb.z, acc);
+                acc = fmaf(ds_bf16_to_f32((uint16_t)(wv.w >> 16)), xb.w, acc);
             }
         } else {
             const uint16_t* wrow = w_bf16 + (size_t)vid * (size_t)k_dim;
@@ -1236,7 +1357,10 @@ int rad_dstreamer_shortlist_lm_head(
         return 0;
     }
     if (n_cand <= 0) return 0;
-    rad_dstreamer_shortlist_lm_head_k<<<batch, 256, 0, (cudaStream_t)s_v>>>(
+    size_t smem = 0;
+    if (!is_q4 && (k_dim & 7) == 0 && k_dim <= 4096) smem = (size_t)k_dim * sizeof(float);
+    else if (is_q4 && (k_dim >> 5) <= 256) smem = (size_t)(k_dim >> 5) * sizeof(ds_q8_1_blk);
+    rad_dstreamer_shortlist_lm_head_k<<<batch, 256, smem, (cudaStream_t)s_v>>>(
         w_q4, w_bf16, is_q4, x_f32, reinterpret_cast<const ds_q8_1_blk*>(x_q8),
         cand_ids, out_top_ids, out_top_vals, batch, n_cand, k_dim, softcap
     );

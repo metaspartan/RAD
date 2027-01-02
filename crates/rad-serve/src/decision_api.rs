@@ -1139,6 +1139,85 @@ struct Needle3GpuState {
     scratch: std::sync::Mutex<Option<Needle3GpuScratch>>,
 }
 
+struct LruEmbInner {
+    entries: HashMap<String, (Vec<f32>, u64)>,
+    clock: u64,
+    cap: usize,
+    hits: u64,
+    misses: u64,
+}
+
+pub(crate) struct LruEmbCache {
+    inner: std::sync::Mutex<LruEmbInner>,
+}
+
+impl LruEmbCache {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(LruEmbInner {
+                entries: HashMap::with_capacity(cap.min(4096)),
+                clock: 0,
+                cap,
+                hits: 0,
+                misses: 0,
+            }),
+        }
+    }
+
+    pub(crate) fn from_env() -> Self {
+        let cap = std::env::var("RAD_DECISION_OPT_CACHE_CAP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4096);
+        Self::new(cap)
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<Vec<f32>> {
+        let mut g = self.inner.lock().ok()?;
+        if g.cap == 0 {
+            return None;
+        }
+        g.clock = g.clock.wrapping_add(1);
+        let clk = g.clock;
+        if let Some((vec_ref, ts)) = g.entries.get_mut(key) {
+            *ts = clk;
+            let out = vec_ref.clone();
+            g.hits = g.hits.saturating_add(1);
+            return Some(out);
+        }
+        g.misses = g.misses.saturating_add(1);
+        None
+    }
+
+    pub(crate) fn put(&self, key: String, val: Vec<f32>) {
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        if g.cap == 0 {
+            return;
+        }
+        g.clock = g.clock.wrapping_add(1);
+        let clk = g.clock;
+        if !g.entries.contains_key(&key) && g.entries.len() >= g.cap {
+            if let Some(evict_k) = g
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                g.entries.remove(&evict_k);
+            }
+        }
+        g.entries.insert(key, (val, clk));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (u64, u64, usize) {
+        let g = self.inner.lock().unwrap();
+        (g.hits, g.misses, g.entries.len())
+    }
+}
+
 struct Needle3Engine {
     tokenizer: Option<Tokenizer>,
     dim: usize,
@@ -1156,6 +1235,7 @@ struct Needle3Engine {
     conf_proj_w: Vec<f32>,
     conf_proj_b: f32,
     gpu: Option<Needle3GpuState>,
+    opt_cache: LruEmbCache,
 }
 
 fn gpu_linear_f32_exact(w_f32: &[f32], bias: Option<&[f32]>, n_out: usize, n_in: usize) -> Option<GpuLinear> {
@@ -1284,6 +1364,7 @@ impl Needle3Engine {
             conf_proj_w,
             conf_proj_b,
             gpu,
+            opt_cache: LruEmbCache::from_env(),
         })
     }
 
@@ -1536,6 +1617,7 @@ struct MirageEngine {
     text_emb: Vec<f32>,
     vocab: usize,
     gpu: Option<MirageGpuState>,
+    opt_cache: LruEmbCache,
 }
 
 impl MirageEngine {
@@ -1587,7 +1669,7 @@ impl MirageEngine {
             vocab,
             gpu.is_some()
         );
-        Ok(Self { dim, body_norms, grn_gamma, grn_beta, text_emb, vocab, gpu })
+        Ok(Self { dim, body_norms, grn_gamma, grn_beta, text_emb, vocab, gpu, opt_cache: LruEmbCache::from_env() })
     }
 
     fn build_input_vec(&self, text: &str, image_b64: Option<&str>) -> (Vec<f32>, usize) {
@@ -1766,6 +1848,7 @@ struct Clef2HeadEngine {
     field_norm_b: Vec<f32>,
     logit_scale: f32,
     gpu: Option<Clef2GpuState>,
+    opt_cache: LruEmbCache,
 }
 
 impl Clef2HeadEngine {
@@ -1809,7 +1892,7 @@ impl Clef2HeadEngine {
             logit_scale,
             gpu.is_some()
         );
-        Ok(Self { width, hidden_size, global_proj, field_norm_w, field_norm_b, logit_scale, gpu })
+        Ok(Self { width, hidden_size, global_proj, field_norm_w, field_norm_b, logit_scale, gpu, opt_cache: LruEmbCache::from_env() })
     }
 
     fn build_bow(&self, text: &str) -> (Vec<f32>, usize) {
@@ -2080,6 +2163,49 @@ fn f16_bits_to_f32(h: u16) -> f32 {
     f32::from_bits(s | ((e + 112) << 23) | (m << 13))
 }
 
+struct Kev4BGpuScratch {
+    cap_b: usize,
+    d_in: DevBuf,
+    d_norm: DevBuf,
+    d_xq: DevBuf,
+    d_h1: DevBuf,
+    d_h2: Option<DevBuf>,
+}
+
+impl Kev4BGpuScratch {
+    fn ensure(
+        slot: &mut Option<Self>,
+        b: usize,
+        dim: usize,
+        fc1_out: usize,
+        fc2_out: usize,
+    ) -> Result<&mut Self, String> {
+        let need = b.max(1);
+        let realloc = match slot {
+            Some(sc) => sc.cap_b < need || (fc2_out > 0 && sc.d_h2.is_none()),
+            None => true,
+        };
+        if realloc {
+            let cap_b = need.max(16);
+            let q8_bytes = cap_b * ((dim.max(fc1_out).div_ceil(32)) * 34).max(64);
+            let d_h2 = if fc2_out > 0 {
+                Some(dev_alloc(cap_b * fc2_out * 4).map_err(|e| format!("{e}"))?)
+            } else {
+                None
+            };
+            *slot = Some(Self {
+                cap_b,
+                d_in: dev_alloc(cap_b * dim * 4).map_err(|e| format!("{e}"))?,
+                d_norm: dev_alloc(cap_b * dim * 4).map_err(|e| format!("{e}"))?,
+                d_xq: dev_alloc(q8_bytes).map_err(|e| format!("{e}"))?,
+                d_h1: dev_alloc(cap_b * fc1_out * 4).map_err(|e| format!("{e}"))?,
+                d_h2,
+            });
+        }
+        Ok(slot.as_mut().unwrap())
+    }
+}
+
 struct Kev4BHead {
     norm_w: Option<Vec<f32>>,
     norm_b: Option<Vec<f32>>,
@@ -2094,6 +2220,7 @@ struct Kev4BHead {
     fc2_b: Option<Vec<f32>>,
     fc2_out: usize,
     fc2_gpu: Option<GpuLinear>,
+    scratch: std::sync::Mutex<Option<Kev4BGpuScratch>>,
     temperature: f32,
 }
 
@@ -2242,6 +2369,10 @@ impl Kev4BHead {
         let fc2_gpu = fc2_w
             .as_ref()
             .and_then(|w2| gpu_linear_f32_exact(w2, fc2_b.as_deref(), fc2_out, fc1_out));
+        let mut init_scratch: Option<Kev4BGpuScratch> = None;
+        if fc1_gpu.is_some() {
+            let _ = Kev4BGpuScratch::ensure(&mut init_scratch, 16, fc1_in, fc1_out, if fc2_gpu.is_some() { fc2_out } else { 0 });
+        }
 
         Ok(Some(Self {
             norm_w,
@@ -2257,6 +2388,7 @@ impl Kev4BHead {
             fc2_b,
             fc2_out,
             fc2_gpu,
+            scratch: std::sync::Mutex::new(init_scratch),
             temperature,
         }))
     }
@@ -2269,44 +2401,49 @@ impl Kev4BHead {
         }
         if let Some(ref fc1_gpu) = self.fc1_gpu {
             let gpu_res = (|| -> Option<Vec<f32>> {
-                let mut d_in = dev_alloc(b * dim * 4).ok()?;
+                let mut guard = self.scratch.lock().ok()?;
+                let sc = Kev4BGpuScratch::ensure(
+                    &mut *guard,
+                    b,
+                    dim,
+                    self.fc1_out,
+                    if self.fc2_gpu.is_some() { self.fc2_out } else { 0 },
+                )
+                .ok()?;
                 let raw_in = unsafe { std::slice::from_raw_parts(hidden_flat.as_ptr() as *const u8, b * dim * 4) };
-                dev_copy_from(&mut d_in, raw_in, Some(stream)).ok()?;
-                let d_norm = dev_alloc(b * dim * 4).ok()?;
+                dev_copy_from(&mut sc.d_in, raw_in, Some(stream)).ok()?;
                 let in_ptr = if let (Some(ref nw), Some(ref nb)) = (&self.d_norm_w, &self.d_norm_b) {
                     unsafe {
                         ops::rad_layernorm_f32(
                             stream,
-                            d_in.ptr as *const f32,
+                            sc.d_in.ptr as *const f32,
                             nw.ptr as *const f32,
                             nb.ptr as *const f32,
-                            d_norm.ptr as *mut f32,
+                            sc.d_norm.ptr as *mut f32,
                             dim as i32,
                             b as i32,
                             1e-5,
                         );
                     }
-                    d_norm.ptr as *const f32
+                    sc.d_norm.ptr as *const f32
                 } else {
-                    d_in.ptr as *const f32
+                    sc.d_in.ptr as *const f32
                 };
-                let d_xq = dev_alloc(b * ((dim.max(self.fc1_out).div_ceil(32)) * 34).max(64)).ok()?;
-                let d_h1 = dev_alloc(b * self.fc1_out * 4).ok()?;
-                fc1_gpu.matmul(stream, in_ptr, d_xq.ptr, d_h1.ptr as *mut f32, b).ok()?;
+                fc1_gpu.matmul(stream, in_ptr, sc.d_xq.ptr, sc.d_h1.ptr as *mut f32, b).ok()?;
                 if let Some(ref fc2_gpu) = self.fc2_gpu {
                     unsafe {
-                        ops::rad_gelu_f32(stream, d_h1.ptr as *mut f32, b * self.fc1_out);
+                        ops::rad_gelu_f32(stream, sc.d_h1.ptr as *mut f32, b * self.fc1_out);
                     }
-                    let d_h2 = dev_alloc(b * self.fc2_out * 4).ok()?;
+                    let d_h2 = sc.d_h2.as_ref()?;
                     fc2_gpu
-                        .matmul(stream, d_h1.ptr as *const f32, d_xq.ptr, d_h2.ptr as *mut f32, b)
+                        .matmul(stream, sc.d_h1.ptr as *const f32, sc.d_xq.ptr, d_h2.ptr as *mut f32, b)
                         .ok()?;
                     unsafe {
                         rad_hip::hipStreamSynchronize(stream);
                     }
                     let mut out = vec![0.0f32; b * self.fc2_out];
                     let raw_out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
-                    dev_copy_to_host(&d_h2, raw_out).ok()?;
+                    dev_copy_to_host(d_h2, raw_out).ok()?;
                     return Some(out);
                 }
                 unsafe {
@@ -2314,7 +2451,7 @@ impl Kev4BHead {
                 }
                 let mut out = vec![0.0f32; b * self.fc1_out];
                 let raw_out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
-                dev_copy_to_host(&d_h1, raw_out).ok()?;
+                dev_copy_to_host(&sc.d_h1, raw_out).ok()?;
                 Some(out)
             })();
             if let Some(v) = gpu_res {
@@ -2792,18 +2929,31 @@ impl DecisionEngineHandle {
                     .iter()
                     .map(|(opt_id, crit)| if crit.is_empty() { opt_id.clone() } else { format!("{opt_id}: {crit}") })
                     .collect();
+                let mut cached_embs: Vec<Option<Vec<f32>>> = Vec::with_capacity(opt_txts.len());
+                let mut miss_indices: Vec<usize> = Vec::new();
                 let mut batch_refs: Vec<&str> = Vec::with_capacity(1 + opt_txts.len());
                 batch_refs.push(&query);
-                for ot in &opt_txts {
-                    batch_refs.push(ot.as_str());
+                for (oi, ot) in opt_txts.iter().enumerate() {
+                    if let Some(v) = eng.opt_cache.get(ot) {
+                        cached_embs.push(Some(v));
+                    } else {
+                        cached_embs.push(None);
+                        miss_indices.push(oi);
+                        batch_refs.push(ot.as_str());
+                    }
                 }
                 let mut embs = eng.encode_batch(&batch_refs);
                 let (mut q_emb, conf, nt) = embs.remove(0);
                 n_tokens = nt;
                 l2_normalize(&mut q_emb);
                 extra_conf = Some(conf);
-                for ((mut o_emb, _, _), opt_txt) in embs.into_iter().zip(opt_txts.iter()) {
+                for ((mut o_emb, _, _), oi) in embs.into_iter().zip(miss_indices.into_iter()) {
                     l2_normalize(&mut o_emb);
+                    eng.opt_cache.put(opt_txts[oi].clone(), o_emb.clone());
+                    cached_embs[oi] = Some(o_emb);
+                }
+                for (o_emb_opt, opt_txt) in cached_embs.into_iter().zip(opt_txts.iter()) {
+                    let o_emb = o_emb_opt.unwrap_or_default();
                     let cos = dot_f32(&q_emb, &o_emb);
                     let lex = lexical_overlap_score(&query, opt_txt);
                     raw_logits.push(cos * 10.0 + lex * 4.5);
@@ -2815,15 +2965,28 @@ impl DecisionEngineHandle {
                     .iter()
                     .map(|(opt_id, crit)| if crit.is_empty() { opt_id.clone() } else { format!("{opt_id}: {crit}") })
                     .collect();
+                let mut cached_embs: Vec<Option<Vec<f32>>> = Vec::with_capacity(opt_txts.len());
+                let mut miss_indices: Vec<usize> = Vec::new();
                 let mut batch_items: Vec<(&str, Option<&str>)> = Vec::with_capacity(1 + opt_txts.len());
                 batch_items.push((&query, image_b64));
-                for ot in &opt_txts {
-                    batch_items.push((ot.as_str(), None));
+                for (oi, ot) in opt_txts.iter().enumerate() {
+                    if let Some(v) = eng.opt_cache.get(ot) {
+                        cached_embs.push(Some(v));
+                    } else {
+                        cached_embs.push(None);
+                        miss_indices.push(oi);
+                        batch_items.push((ot.as_str(), None));
+                    }
                 }
                 let mut embs = eng.encode_batch(&batch_items);
                 let (q_emb, nt) = embs.remove(0);
                 n_tokens = nt;
-                for ((o_emb, _), opt_txt) in embs.into_iter().zip(opt_txts.iter()) {
+                for ((o_emb, _), oi) in embs.into_iter().zip(miss_indices.into_iter()) {
+                    eng.opt_cache.put(opt_txts[oi].clone(), o_emb.clone());
+                    cached_embs[oi] = Some(o_emb);
+                }
+                for (o_emb_opt, opt_txt) in cached_embs.into_iter().zip(opt_txts.iter()) {
+                    let o_emb = o_emb_opt.unwrap_or_default();
                     let cos = dot_f32(&q_emb, &o_emb);
                     let lex = lexical_overlap_score(&query, opt_txt);
                     raw_logits.push(cos * 11.0 + lex * 4.0);
@@ -2835,15 +2998,28 @@ impl DecisionEngineHandle {
                     .iter()
                     .map(|(opt_id, crit)| if crit.is_empty() { opt_id.clone() } else { format!("{opt_id}: {crit}") })
                     .collect();
+                let mut cached_embs: Vec<Option<Vec<f32>>> = Vec::with_capacity(opt_txts.len());
+                let mut miss_indices: Vec<usize> = Vec::new();
                 let mut batch_refs: Vec<&str> = Vec::with_capacity(1 + opt_txts.len());
                 batch_refs.push(&query);
-                for ot in &opt_txts {
-                    batch_refs.push(ot.as_str());
+                for (oi, ot) in opt_txts.iter().enumerate() {
+                    if let Some(v) = eng.opt_cache.get(ot) {
+                        cached_embs.push(Some(v));
+                    } else {
+                        cached_embs.push(None);
+                        miss_indices.push(oi);
+                        batch_refs.push(ot.as_str());
+                    }
                 }
                 let mut embs = eng.project_texts_batch(&batch_refs);
                 let (q_emb, nt) = embs.remove(0);
                 n_tokens = nt;
-                for ((o_emb, _), opt_txt) in embs.into_iter().zip(opt_txts.iter()) {
+                for ((o_emb, _), oi) in embs.into_iter().zip(miss_indices.into_iter()) {
+                    eng.opt_cache.put(opt_txts[oi].clone(), o_emb.clone());
+                    cached_embs[oi] = Some(o_emb);
+                }
+                for (o_emb_opt, opt_txt) in cached_embs.into_iter().zip(opt_txts.iter()) {
+                    let o_emb = o_emb_opt.unwrap_or_default();
                     let cos = dot_f32(&q_emb, &o_emb);
                     let lex = lexical_overlap_score(&query, opt_txt);
                     raw_logits.push(cos * eng.logit_scale + lex * 4.0);
@@ -3097,6 +3273,46 @@ fn value_as_prob(v: &Value) -> Option<f64> {
     })
 }
 
+fn resolve_single_token_choices(
+    tok: &Tokenizer,
+    options: &[(String, String)],
+) -> Option<(Vec<i32>, Vec<String>)> {
+    if options.len() < 2 || options.len() > 26 {
+        return None;
+    }
+    let mut direct_ids: Vec<i32> = Vec::with_capacity(options.len());
+    let mut direct_labels: Vec<String> = Vec::with_capacity(options.len());
+    let mut direct_ok = true;
+    for (oid, _) in options {
+        if let Ok(enc) = tok.encode(oid.as_str(), false) {
+            let ids = enc.get_ids();
+            if ids.len() == 1 && !direct_ids.contains(&(ids[0] as i32)) {
+                direct_ids.push(ids[0] as i32);
+                direct_labels.push(oid.clone());
+                continue;
+            }
+        }
+        direct_ok = false;
+        break;
+    }
+    if direct_ok && direct_ids.len() == options.len() {
+        return Some((direct_ids, direct_labels));
+    }
+    let mut letter_ids: Vec<i32> = Vec::with_capacity(options.len());
+    let mut letter_labels: Vec<String> = Vec::with_capacity(options.len());
+    for i in 0..options.len() {
+        let ch = ((b'A' + i as u8) as char).to_string();
+        let enc = tok.encode(ch.as_str(), false).ok()?;
+        let ids = enc.get_ids();
+        if ids.len() != 1 || letter_ids.contains(&(ids[0] as i32)) {
+            return None;
+        }
+        letter_ids.push(ids[0] as i32);
+        letter_labels.push(ch);
+    }
+    Some((letter_ids, letter_labels))
+}
+
 async fn score_with_active_llm(
     state: &Arc<AppState>,
     state_text: &str,
@@ -3106,6 +3322,124 @@ async fn score_with_active_llm(
     let llm = state.get_llm();
     if llm.workers.is_empty() {
         return Err("no decision model or LLM is currently loaded".to_string());
+    }
+    let fast_logits_on = std::env::var("RAD_DECISION_LLM_FAST_LOGITS")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    if fast_logits_on && !questions.is_empty() {
+        let mut fast_map = serde_json::Map::new();
+        let mut fast_arr = Vec::with_capacity(questions.len());
+        let mut total_prompt_tokens = 0usize;
+        let mut all_fast_ok = true;
+        let state_salt = crate::types::hash_cache_salt(Some(state_text));
+        for q in questions {
+            let Some((cand_ids, cand_labels)) = resolve_single_token_choices(&llm.tokenizer, &q.options) else {
+                all_fast_ok = false;
+                break;
+            };
+            let mut opts_line = String::new();
+            for (idx, ((oid, crit), lbl)) in q.options.iter().zip(cand_labels.iter()).enumerate() {
+                if idx > 0 {
+                    opts_line.push('\n');
+                }
+                if crit.is_empty() {
+                    if lbl == oid {
+                        opts_line.push_str(&format!("- {lbl}"));
+                    } else {
+                        opts_line.push_str(&format!("- {lbl}: {oid}"));
+                    }
+                } else if lbl == oid {
+                    opts_line.push_str(&format!("- {lbl}: {crit}"));
+                } else {
+                    opts_line.push_str(&format!("- {lbl} ({oid}): {crit}"));
+                }
+            }
+            let sys = "You are a calibrated decision classifier. Reply with ONLY the single best option token.";
+            let user = format!(
+                "State:\n{state_text}\n\nQuestion ({}): {}\nOptions:\n{opts_line}\nAnswer with exactly one of [{}]:",
+                q.id,
+                q.instructions,
+                cand_labels.join(", ")
+            );
+            let msgs = vec![
+                crate::types::ChatMessage {
+                    role: "system".to_string(),
+                    content: json!(sys),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    reasoning_content: None,
+                },
+                crate::types::ChatMessage {
+                    role: "user".to_string(),
+                    content: json!(user),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    reasoning_content: None,
+                },
+            ];
+            let (prompt, _, _) = crate::std_worker::format_prompt_for_arch_with_tools(llm.arch_kind, &msgs, None, false);
+            let mut prompt_ids: Vec<i32> = match llm.tokenizer.encode(prompt.as_str(), false) {
+                Ok(enc) => enc.get_ids().iter().map(|&x| x as i32).collect(),
+                Err(_) => {
+                    all_fast_ok = false;
+                    break;
+                }
+            };
+            total_prompt_tokens += prompt_ids.len();
+            let k_cands = cand_ids.len();
+            prompt_ids.extend_from_slice(&cand_ids);
+            let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            let job = crate::types::GenJob {
+                req_uid: crate::types::REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                endpoint: "/v1/systemone/choice_logits",
+                prompt_ids,
+                images: Vec::new(),
+                max_tokens: k_cands,
+                enable_thinking: false,
+                json_grammar: false,
+                ignore_eos: false,
+                cache_salt: state_salt,
+                echo_logprobs: true,
+                sampling: crate::grammar::SamplingParams {
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    top_k: 1,
+                    min_p: 0.0,
+                    repetition_penalty: 1.0,
+                    seed: 42,
+                },
+                tx: ev_tx,
+            };
+            if llm.workers[0].job_tx.send(job).is_err() {
+                all_fast_ok = false;
+                break;
+            }
+            let mut got_logits: Option<Vec<f32>> = None;
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    crate::types::GenEvent::PromptLogprobs(lps) => {
+                        got_logits = Some(lps);
+                    }
+                    crate::types::GenEvent::Done { .. } => break,
+                    crate::types::GenEvent::Error(_) => {
+                        got_logits = None;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(logits) = got_logits.filter(|v| v.len() == k_cands && v.iter().all(|x| x.is_finite())) else {
+                all_fast_ok = false;
+                break;
+            };
+            fast_map.insert(q.id.clone(), build_systemone_answer(q, &logits, alpha, None, None));
+            fast_arr.push(build_openai_answer(q, &logits, alpha, None, None));
+        }
+        if all_fast_ok && fast_arr.len() == questions.len() {
+            return Ok((fast_map, fast_arr, total_prompt_tokens));
+        }
     }
     let mut q_block = String::new();
     let mut schema_ex = serde_json::Map::new();
@@ -4268,5 +4602,86 @@ pub(crate) async fn handle_extract(
         .into_response(),
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{e}") }))).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lru_emb_cache_hit_rate_and_eviction_order() {
+        let cache = LruEmbCache::new(3);
+        let options = vec!["opt_a", "opt_b", "opt_c"];
+        let mut encode_calls = 0usize;
+        for round in 0..4usize {
+            let mut misses = 0usize;
+            for &opt in &options {
+                if cache.get(opt).is_none() {
+                    misses += 1;
+                    cache.put(opt.to_string(), vec![1.0, 2.0, 3.0]);
+                }
+            }
+            encode_calls += 1 + misses;
+            if round == 0 {
+                assert_eq!(misses, 3);
+            } else {
+                assert_eq!(misses, 0);
+            }
+        }
+        assert_eq!(encode_calls, 7);
+        let (hits, misses, len) = cache.stats();
+        assert_eq!(hits, 9);
+        assert_eq!(misses, 3);
+        assert_eq!(len, 3);
+
+        assert!(cache.get("opt_a").is_some());
+        cache.put("opt_d".to_string(), vec![4.0, 5.0, 6.0]);
+        assert!(cache.get("opt_b").is_none());
+        assert!(cache.get("opt_a").is_some());
+        assert!(cache.get("opt_d").is_some());
+
+        let disabled = LruEmbCache::new(0);
+        disabled.put("k".to_string(), vec![1.0]);
+        assert!(disabled.get("k").is_none());
+    }
+
+    #[test]
+    fn resolve_single_token_choices_direct_and_letter_fallback() {
+        let tok_json = r#"{
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "true": 1,
+                    "false": 2,
+                    "A": 3,
+                    "B": 4,
+                    "C": 5,
+                    "yes": 6,
+                    "no": 7,
+                    "[UNK]": 0
+                },
+                "unk_token": "[UNK]"
+            },
+            "pre_tokenizer": { "type": "Whitespace" }
+        }"#;
+        let tok = Tokenizer::from_bytes(tok_json.as_bytes()).expect("build test tokenizer");
+        let bool_opts = vec![
+            ("false".to_string(), "No".to_string()),
+            ("true".to_string(), "Yes".to_string()),
+        ];
+        let (ids, labels) = resolve_single_token_choices(&tok, &bool_opts).expect("direct single-token ids");
+        assert_eq!(ids, vec![2, 1]);
+        assert_eq!(labels, vec!["false".to_string(), "true".to_string()]);
+
+        let multi_opts = vec![
+            ("long option one".to_string(), "desc 1".to_string()),
+            ("long option two".to_string(), "desc 2".to_string()),
+            ("long option three".to_string(), "desc 3".to_string()),
+        ];
+        let (l_ids, l_labels) = resolve_single_token_choices(&tok, &multi_opts).expect("letter fallback ids");
+        assert_eq!(l_ids, vec![3, 4, 5]);
+        assert_eq!(l_labels, vec!["A".to_string(), "B".to_string(), "C".to_string()]);
     }
 }

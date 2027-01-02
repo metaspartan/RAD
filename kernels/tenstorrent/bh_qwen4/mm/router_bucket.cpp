@@ -2,6 +2,28 @@
 #include "api/dataflow/dataflow_api.h"
 #include "../bh_qwen4_layout.hpp"
 
+static FORCE_INLINE void bh_mcast_write(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t dests) {
+    uint32_t off = 0u;
+    while (off < bytes) {
+        uint32_t chk = bytes - off;
+        if (chk > NOC_MAX_BURST_SIZE) {
+            chk = NOC_MAX_BURST_SIZE;
+        }
+        ncrisc_noc_fast_write_any_len<noc_mode>(
+            noc_index, write_cmd_buf, src + off, dst + off, chk,
+            NOC_MULTICAST_WRITE_VC, true, false, dests, false
+        );
+        off += chk;
+    }
+}
+
+static FORCE_INLINE void bh_mcast_flag(uint32_t src, uint64_t dst, uint32_t dests) {
+    ncrisc_noc_fast_write_any_len<noc_mode>(
+        noc_index, write_reg_cmd_buf, src, dst, 4u,
+        NOC_MULTICAST_WRITE_VC, true, false, dests, false
+    );
+}
+
 static inline float bf16_to_f32(uint16_t u) {
     uint32_t bits = static_cast<uint32_t>(u) << 16;
     float f;
@@ -363,19 +385,19 @@ static inline void run_router_bucket() {
                 noc_semaphore_set(sem_in_ptr, 0u);
                 { const uint32_t _sf = *(sem_in_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
                 if (n_dests_a > 0u) {
-                    noc_async_write_multicast(l1_ctrl, get_noc_multicast_addr(ax0, ay0, ax1, ay1, l1_ctrl), 64u, n_dests_a);
-                    noc_async_write_multicast(l1_top8, get_noc_multicast_addr(ax0, ay0, ax1, ay1, l1_top8), n_tm << 10, n_dests_a);
+                    bh_mcast_write(l1_ctrl, get_noc_multicast_addr(ax0, ay0, ax1, ay1, l1_ctrl), 64u, n_dests_a);
+                    bh_mcast_write(l1_top8, get_noc_multicast_addr(ax0, ay0, ax1, ay1, l1_top8), n_tm << 10, n_dests_a);
                 }
                 if (n_dests_b > 0u) {
-                    noc_async_write_multicast(l1_ctrl, get_noc_multicast_addr(bx0, by0, bx1, by1, l1_ctrl), 64u, n_dests_b);
-                    noc_async_write_multicast(l1_top8, get_noc_multicast_addr(bx0, by0, bx1, by1, l1_top8), n_tm << 10, n_dests_b);
+                    bh_mcast_write(l1_ctrl, get_noc_multicast_addr(bx0, by0, bx1, by1, l1_ctrl), 64u, n_dests_b);
+                    bh_mcast_write(l1_top8, get_noc_multicast_addr(bx0, by0, bx1, by1, l1_top8), n_tm << 10, n_dests_b);
                 }
                 noc_async_write_barrier();
                 if (n_dests_a > 0u) {
-                    noc_semaphore_set_multicast(sem_valid_addr, sem_out_mcast_a, n_dests_a);
+                    bh_mcast_flag(sem_valid_addr, sem_out_mcast_a, n_dests_a);
                 }
                 if (n_dests_b > 0u) {
-                    noc_semaphore_set_multicast(sem_valid_addr, sem_out_mcast_b, n_dests_b);
+                    bh_mcast_flag(sem_valid_addr, sem_out_mcast_b, n_dests_b);
                 }
                 noc_async_writes_flushed();
             }
@@ -616,17 +638,17 @@ static inline void run_router_bucket() {
                 const uint32_t f_s0 = sync_u32[256u + (n_workers - 1u) * 4u + 1u];
                 asm volatile("addi zero, %0, 0" :: "r"(f_s0) : "memory");
                 if (n_dests_a > 0u) {
-                    noc_async_write_multicast(l1_sync, get_noc_multicast_addr(ax0, ay0, ax1, ay1, l1_sync), 2048u, n_dests_a);
+                    bh_mcast_write(l1_sync, get_noc_multicast_addr(ax0, ay0, ax1, ay1, l1_sync), 2048u, n_dests_a);
                 }
                 if (n_dests_b > 0u) {
-                    noc_async_write_multicast(l1_sync, get_noc_multicast_addr(bx0, by0, bx1, by1, l1_sync), 2048u, n_dests_b);
+                    bh_mcast_write(l1_sync, get_noc_multicast_addr(bx0, by0, bx1, by1, l1_sync), 2048u, n_dests_b);
                 }
                 noc_async_write_barrier();
                 if (n_dests_a > 0u) {
-                    noc_semaphore_set_multicast(sem_valid_addr, sem_out_mcast_a, n_dests_a);
+                    bh_mcast_flag(sem_valid_addr, sem_out_mcast_a, n_dests_a);
                 }
                 if (n_dests_b > 0u) {
-                    noc_semaphore_set_multicast(sem_valid_addr, sem_out_mcast_b, n_dests_b);
+                    bh_mcast_flag(sem_valid_addr, sem_out_mcast_b, n_dests_b);
                 }
                 noc_async_writes_flushed();
                 noc_semaphore_wait(sem_in_ptr, n_dests);
@@ -844,9 +866,10 @@ static inline void run_router_bucket() {
                 noc_semaphore_wait(sem_in_ptr, n_dests);
                 noc_semaphore_set(sem_in_ptr, 0u);
                 { const uint32_t _sf = *(sem_in_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
-                noc_async_write_multicast(l1_ctrl, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_ctrl), 64u, n_dests);
-                noc_async_write_multicast(l1_logits, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_logits), 8u << 11, n_dests);
-                noc_semaphore_set_multicast(sem_valid_addr, sem_out_mcast, n_dests);
+                bh_mcast_write(l1_ctrl, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_ctrl), 64u, n_dests);
+                bh_mcast_write(l1_logits, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_logits), 8u << 11, n_dests);
+                noc_async_write_barrier();
+                bh_mcast_flag(sem_valid_addr, sem_out_mcast, n_dests);
                 noc_async_writes_flushed();
             }
         } else {
@@ -1050,10 +1073,10 @@ static inline void run_router_bucket() {
                 invalidate_l1_cache();
             }
             if (n_dests > 0u) {
-                noc_async_write_multicast(l1_ctrl, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_ctrl), 64u, n_dests);
-                noc_async_write_multicast(l1_logits, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_logits), 8u << 11, n_dests);
+                bh_mcast_write(l1_ctrl, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_ctrl), 64u, n_dests);
+                bh_mcast_write(l1_logits, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_logits), 8u << 11, n_dests);
                 noc_async_write_barrier();
-                noc_semaphore_set_multicast(sem_valid_addr, sem_out_mcast, n_dests);
+                bh_mcast_flag(sem_valid_addr, sem_out_mcast, n_dests);
                 noc_async_writes_flushed();
             }
         } else {

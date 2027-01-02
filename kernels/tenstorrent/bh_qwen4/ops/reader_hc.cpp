@@ -626,7 +626,7 @@ static inline void run_hc_reader() {
                 if (multi_seq) {
                     const uint32_t* mst_u32 = reinterpret_cast<const uint32_t*>(l1_mst);
                     const uint32_t* ple_addrs = mst_u32 + 32u;
-                    uint32_t nb = (m_tokens > 8u) ? 8u : m_tokens;
+                    uint32_t nb = (m_tokens > 16u) ? 16u : m_tokens;
                     for (uint32_t td = start_td; td < end_td; ++td) {
                         cb_reserve_back(cb_cw, 4);
                         uint32_t l_cw = get_write_ptr(cb_cw);
@@ -657,7 +657,7 @@ static inline void run_hc_reader() {
                         for (uint32_t zi = 0u; zi < 512u; ++zi) so32[zi] = 0u;
 
                         for (uint32_t r = 0u; r < nb; ++r) {
-                            uint32_t seq_r = hdr->tail_pad[r] & 15u;
+                            uint32_t seq_r = (r < 8u) ? (hdr->tail_pad[r] & 15u) : ((static_cast<uint32_t>(hdr->parent[r]) >> 16) & 15u);
                             uint32_t cs_r_addr = ple_addrs[seq_r];
                             const auto s_cs_r = TensorAccessor(s_cs_args, cs_r_addr);
                             if (hdr->pos_ids[r] != 0) {

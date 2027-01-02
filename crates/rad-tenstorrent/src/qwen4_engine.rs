@@ -115,6 +115,9 @@ struct NativeQwen4Ops {
     set_kv_tq_bits: Option<unsafe extern "C" fn(i64, i32) -> i32>,
     reset_seq: unsafe extern "C" fn(i64, i32) -> i32,
     prefill: unsafe extern "C" fn(i64, i32, *const i32, *const u16, i32, i32, *mut i32) -> i32,
+    prefill_embeds: Option<
+        unsafe extern "C" fn(i64, i32, *const i32, *const u16, i32, i32, *const i32, *const f32, i32, *mut i32) -> i32,
+    >,
     step_decode: unsafe extern "C" fn(i64, i32, i32, i32, *const u16, *mut i32) -> i32,
     step_decode_batch: Option<
         unsafe extern "C" fn(i64, *const i32, *const i32, *const i32, *const u16, i32, *mut i32) -> i32,
@@ -150,6 +153,25 @@ struct NativeQwen4Ops {
         i32,
         *mut i32,
     ) -> i32,
+    verify_tree_sampled: Option<
+        unsafe extern "C" fn(
+            i64,
+            i32,
+            *const i32,
+            *const i32,
+            *const i32,
+            *const u64,
+            *const u16,
+            i32,
+            i32,
+            f32,
+            i32,
+            f32,
+            f32,
+            u64,
+            *mut i32,
+        ) -> i32,
+    >,
     commit_tree: unsafe extern "C" fn(i64, i32, *const i32, i32, i32) -> i32,
     dstreamer_draft: unsafe extern "C" fn(i64, i32, i32, i32, i32, *mut i32) -> i32,
     dstreamer_draft_tree: Option<
@@ -215,12 +237,14 @@ fn load_qwen4_ops() -> Option<&'static NativeQwen4Ops> {
                     set_kv_tq_bits: sym(b"rad_tt_qwen4_set_kv_tq_bits\0").map(|p| std::mem::transmute(p)),
                     reset_seq: std::mem::transmute(sym(b"rad_tt_qwen4_reset_seq\0")?),
                     prefill: std::mem::transmute(sym(b"rad_tt_qwen4_prefill\0")?),
+                    prefill_embeds: sym(b"rad_tt_qwen4_prefill_embeds\0").map(|p| std::mem::transmute(p)),
                     step_decode: std::mem::transmute(sym(b"rad_tt_qwen4_step_decode\0")?),
                     step_decode_batch: sym(b"rad_tt_qwen4_step_decode_batch\0").map(|p| std::mem::transmute(p)),
                     step_decode_batch_pair: sym(b"rad_tt_qwen4_step_decode_batch_pair\0").map(|p| std::mem::transmute(p)),
                     commit_batch_pair: sym(b"rad_tt_qwen4_commit_batch_pair\0").map(|p| std::mem::transmute(p)),
                     dstreamer_draft_multi: sym(b"rad_tt_qwen4_dstreamer_draft_multi\0").map(|p| std::mem::transmute(p)),
                     verify_tree: std::mem::transmute(sym(b"rad_tt_qwen4_verify_tree\0")?),
+                    verify_tree_sampled: sym(b"rad_tt_qwen4_verify_tree_sampled\0").map(|p| std::mem::transmute(p)),
                     commit_tree: std::mem::transmute(sym(b"rad_tt_qwen4_commit_tree\0")?),
                     dstreamer_draft: std::mem::transmute(sym(b"rad_tt_qwen4_dstreamer_draft\0")?),
                     dstreamer_draft_tree: sym(b"rad_tt_qwen4_dstreamer_draft_tree\0").map(|p| std::mem::transmute(p)),
@@ -747,6 +771,54 @@ impl TtQwen4Engine {
         }
     }
 
+    pub fn prefill_embeds(
+        &self,
+        seq_id: usize,
+        tok_ids: &[i32],
+        ple_emb_bf16: &[u16],
+        pos0: usize,
+        img_pos: &[i32],
+        img_embeds: &[f32],
+    ) -> Result<i32, String> {
+        if img_pos.is_empty() {
+            return self.prefill(seq_id, tok_ids, ple_emb_bf16, pos0);
+        }
+        #[cfg(unix)]
+        {
+            self.ensure_finalized()?;
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.prefill_embeds else {
+                return Err("rad_tt_qwen4_prefill_embeds unavailable".to_string());
+            };
+            let ple_ptr = if ple_emb_bf16.is_empty() { std::ptr::null() } else { ple_emb_bf16.as_ptr() };
+            let mut out_tok = 0i32;
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    seq_id as i32,
+                    tok_ids.as_ptr(),
+                    ple_ptr,
+                    tok_ids.len() as i32,
+                    pos0 as i32,
+                    img_pos.as_ptr(),
+                    img_embeds.as_ptr(),
+                    img_pos.len() as i32,
+                    &mut out_tok,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_prefill_embeds failed rc={rc} seq={seq_id} n={} vis={}", tok_ids.len(), img_pos.len()));
+            }
+            Ok(out_tok)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_id, tok_ids, ple_emb_bf16, pos0, img_pos, img_embeds);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
     pub fn step_decode(&self, seq_id: usize, tok_id: i32, pos: usize, ple_emb_bf16: &[u16]) -> Result<i32, String> {
         #[cfg(unix)]
         {
@@ -1060,6 +1132,67 @@ impl TtQwen4Engine {
         #[cfg(not(unix))]
         {
             let _ = (seq_id, tok_ids, parents, depths, anc_masks, ple_emb_bf16, pos0);
+            Err("rad_tt_qwen4 unsupported on this platform".to_string())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_tree_sampled(
+        &self,
+        seq_id: usize,
+        tok_ids: &[i32],
+        parents: &[i32],
+        depths: &[i32],
+        anc_masks: &[u64],
+        ple_emb_bf16: &[u16],
+        pos0: usize,
+        temp: f32,
+        top_k: i32,
+        top_p: f32,
+        min_p: f32,
+        seed: u64,
+    ) -> Result<Vec<i32>, String> {
+        if temp <= 1e-5 {
+            return self.verify_tree(seq_id, tok_ids, parents, depths, anc_masks, ple_emb_bf16, pos0);
+        }
+        #[cfg(unix)]
+        {
+            self.ensure_finalized()?;
+            let _g = self.lock.lock().map_err(|_| "tt_qwen4 lock poisoned".to_string())?;
+            let ops = load_qwen4_ops().ok_or_else(|| "rad_tt_qwen4 ops unavailable".to_string())?;
+            let Some(f) = ops.verify_tree_sampled else {
+                return Err("rad_tt_qwen4_verify_tree_sampled unavailable".to_string());
+            };
+            let b = tok_ids.len();
+            let mut preds = vec![0i32; b];
+            let ple_ptr = if ple_emb_bf16.is_empty() { std::ptr::null() } else { ple_emb_bf16.as_ptr() };
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    seq_id as i32,
+                    tok_ids.as_ptr(),
+                    parents.as_ptr(),
+                    depths.as_ptr(),
+                    anc_masks.as_ptr(),
+                    ple_ptr,
+                    pos0 as i32,
+                    b as i32,
+                    temp,
+                    top_k,
+                    top_p,
+                    min_p,
+                    seed,
+                    preds.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("rad_tt_qwen4_verify_tree_sampled failed rc={rc} seq={seq_id} b={b} pos0={pos0}"));
+            }
+            Ok(preds)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_id, tok_ids, parents, depths, anc_masks, ple_emb_bf16, pos0, temp, top_k, top_p, min_p, seed);
             Err("rad_tt_qwen4 unsupported on this platform".to_string())
         }
     }

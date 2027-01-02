@@ -760,6 +760,7 @@ static __attribute__((noinline)) void wy_build_T_and_Vnew(
     tile_regs_release();
 
     cb_wait_front(cb_w, 4);
+    reconfig_full_operand(s_cur, cb_w);
     matmul_init(cb_w, s_cur, 1);
     tile_regs_acquire();
     for (uint32_t ri = 0u; ri < 4u; ++ri) {
@@ -779,6 +780,7 @@ static __attribute__((noinline)) void wy_build_T_and_Vnew(
 
     cb_wait_front(cb_vnew, 4);
     cb_wait_front(cb_mat4, 4);
+    reconfig_full_operand(cb_vnew, cb_mat4);
     sub_init(cb_vnew, cb_mat4);
     tile_regs_acquire();
     for (uint32_t d = 0u; d < 4u; ++d) {
@@ -807,6 +809,8 @@ static __attribute__((noinline)) void wy_update_state(
     tt::CBIndex cb_mat4,
     tt::CBIndex cb_scratch = tt::CBIndex::c_27
 ) {
+    reconfig_full_operand(cb_k_n, cb_scal);
+    pack_reconfig_data_format(cb_mat4);
     mul_bcast_cols_init(cb_k_n, cb_scal);
     tile_regs_acquire();
     for (uint32_t d = 0u; d < 4u; ++d) {
@@ -821,6 +825,8 @@ static __attribute__((noinline)) void wy_update_state(
     cb_push_back(cb_mat4, 4);
     tile_regs_release();
 
+    reconfig_full_operand_srca(cb_vnew);
+    pack_reconfig_data_format(cb_w);
     transpose_init(cb_vnew);
     tile_regs_acquire();
     for (uint32_t d = 0u; d < 4u; ++d) {
@@ -838,7 +844,9 @@ static __attribute__((noinline)) void wy_update_state(
 
     cb_wait_front(cb_w, 4);
     cb_wait_front(cb_mat4, 4);
+    pack_reconfig_data_format(s_next);
     for (uint32_t ri0 = 0u; ri0 < 4u; ri0 += 2u) {
+        reconfig_full_operand(s_cur, cb_scal);
         mul_init(s_cur, cb_scal);
         tile_regs_acquire();
         for (uint32_t dr = 0u; dr < 2u; ++dr) {
@@ -847,6 +855,7 @@ static __attribute__((noinline)) void wy_update_state(
                 mul_tiles(s_cur, cb_scal, ri * 4u + cj, 4, dr * 4u + cj);
             }
         }
+        reconfig_full_operand(cb_mat4, cb_w);
         matmul_block_init(cb_w, cb_mat4, false, 4u, 2u, 1u);
         matmul_block(cb_w, cb_mat4, ri0, 0u, 0u, false, 4u, 2u, 1u);
         tile_regs_commit();
@@ -858,6 +867,8 @@ static __attribute__((noinline)) void wy_update_state(
         cb_push_back(s_next, 8);
         tile_regs_release();
     }
+    pack_reconfig_data_format(cb_mat4);
+    reconfig_full_operand(cb_k_n, cb_scal);
     cb_pop_front(cb_w, 4);
     cb_pop_front(cb_mat4, 4);
 }
@@ -1325,6 +1336,7 @@ static inline void run_gdn_compute() {
                             for (uint32_t k = 0u; k < 8u; ++k) {
                                 mul_tiles(cur_lo_cb, cb_eg_32, k, 0u, k);
                             }
+                            reconfig_full_operand(cb_k_32, cb_vnew_t);
                             matmul_block_init(cb_vnew_t, cb_k_32, false, 4u, 2u, 1u);
                             matmul_block(cb_vnew_t, cb_k_32, 0u, 0u, 0u, false, 4u, 2u, 1u);
                             tile_regs_commit();
@@ -1354,11 +1366,13 @@ static inline void run_gdn_compute() {
                             }
                             tile_regs_release();
 
+                            reconfig_full_operand(cur_hi_cb, cb_eg_32);
                             mul_init(cur_hi_cb, cb_eg_32);
                             tile_regs_acquire();
                             for (uint32_t k = 0u; k < 8u; ++k) {
                                 mul_tiles(cur_hi_cb, cb_eg_32, hi_off + k, 0u, k);
                             }
+                            reconfig_full_operand(cb_k_32, cb_vnew_t);
                             matmul_block_init(cb_vnew_t, cb_k_32, false, 4u, 2u, 1u);
                             matmul_block(cb_vnew_t, cb_k_32, 2u, 0u, 0u, false, 4u, 2u, 1u);
                             tile_regs_commit();
@@ -1828,6 +1842,7 @@ static inline void run_gdn_compute() {
                 cb_wait_front(cb_mat43, 4u);
                 cb_wait_front(cb_s_lo, 8u);
                 cb_wait_front(cb_s_hi, 8u);
+                reconfig_full_operand(cb_s_lo, cb_w3);
                 matmul_init(cb_w3, cb_s_lo, 1u);
                 tile_regs_acquire();
                 for (uint32_t ri = 0u; ri < 2u; ++ri) {
@@ -1868,6 +1883,7 @@ static inline void run_gdn_compute() {
 
                 cb_wait_front(cb_vnew3, 4u);
                 cb_wait_front(cb_mat43, 4u);
+                reconfig_full_operand(cb_vnew3, cb_mat43);
                 sub_init(cb_vnew3, cb_mat43);
                 tile_regs_acquire();
                 for (uint32_t d = 0u; d < 4u; ++d) {
@@ -2041,6 +2057,7 @@ static inline void run_gdn_compute() {
             cb_wait_front(cb_masks, 10);
 
             if constexpr (tree_mode != 1u && tree_mode != 3u) {
+                reconfig_full_operand_srca(cb_s_in);
                 copy_init(cb_s_in);
                 for (uint32_t b0 = 0u; b0 < 16u; b0 += 4u) {
                     cb_wait_front(cb_s_in, 4);
@@ -2059,6 +2076,7 @@ static inline void run_gdn_compute() {
                     tile_regs_release();
                 }
             }
+            reconfig_full_operand(cb_qk_raw, cb_qk_raw);
 
             uint32_t tm_cnt = (m_tokens_rt + 31u) >> 5;
             for (uint32_t tm = 0u; tm < tm_cnt; ++tm) {
@@ -2134,6 +2152,7 @@ static inline void run_gdn_compute() {
                 tile_regs_release();
 
                 cb_wait_front(cb_mat4, 4);
+                reconfig_full_operand(s_cur, cb_mat4);
                 matmul_init(cb_mat4, s_cur, 1);
                 tile_regs_acquire();
                 for (uint32_t ri = 0u; ri < 4u; ++ri) {
@@ -2151,6 +2170,7 @@ static inline void run_gdn_compute() {
                 cb_push_back(cb_w, 4);
                 tile_regs_release();
 
+                reconfig_full_operand(cb_k_n, cb_q_n);
                 matmul_init(cb_q_n, cb_k_n, 1);
                 tile_regs_acquire();
                 for (uint32_t d = 0u; d < 4u; ++d) {
@@ -2331,6 +2351,8 @@ static inline void run_gdn_compute() {
                 if (tm_cnt > 0u) {
                     tt::CBIndex s_final = (tm_cnt & 1u) ? cb_s_pong : cb_s_ping;
                     cb_wait_front(s_final, 16);
+                    reconfig_full_operand_srca(s_final);
+                    pack_reconfig_data_format(cb_s_wr);
                     copy_init(s_final);
                     for (uint32_t b0 = 0u; b0 < 16u; b0 += 4u) {
                         tile_regs_acquire();

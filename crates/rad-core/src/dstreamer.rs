@@ -8,6 +8,7 @@ use crate::arch::standard::StandardLlm;
 use crate::ops;
 use crate::pt_loader::{f32_to_bf16_scalar, PtArchive};
 use crate::safetensors::SafetensorsFile;
+use crate::hybrid_drafter::{HybridArchProfile, HybridDrafter, HYBRID_MAX_DRAFT};
 use crate::suffix_spec::{AdaptiveSuffixStats, SuffixCorpus, SuffixIndex};
 use crate::ubtree::UBTreeProposal;
 use crate::weights::{
@@ -639,6 +640,7 @@ pub struct DStreamerDrafter {
     d_scr_ids: DevBuf,
     d_scr_vals: DevBuf,
     suffix: SuffixIndex,
+    hybrid: HybridDrafter,
     use_suffix: bool,
     copy_mode_active: bool,
     suffix_ramp_stage: usize,
@@ -1823,6 +1825,7 @@ impl DStreamerDrafter {
             d_scr_ids: dev_alloc(n_mask * 16 * 4)?,
             d_scr_vals: dev_alloc(n_mask * 16 * 4)?,
             suffix: SuffixIndex::new(),
+            hybrid: HybridDrafter::new(HybridArchProfile::moe()),
             use_suffix,
             copy_mode_active: false,
             suffix_ramp_stage: 0,
@@ -2542,6 +2545,7 @@ impl DStreamerDrafter {
             d_scr_ids: dev_alloc(n_mask * 16 * 4)?,
             d_scr_vals: dev_alloc(n_mask * 16 * 4)?,
             suffix: SuffixIndex::new(),
+            hybrid: HybridDrafter::new(HybridArchProfile::moe()),
             use_suffix,
             copy_mode_active: false,
             suffix_ramp_stage: 0,
@@ -2897,10 +2901,19 @@ impl DStreamerDrafter {
 
     pub fn reset_suffix(&mut self) {
         self.suffix.reset();
+        self.hybrid.reset();
         self.copy_mode_active = false;
         self.suffix_ramp_stage = 0;
         self.last_suffix_draft_len = 0;
         self.reset_ring_seq(0);
+    }
+
+    pub fn set_hybrid_profile(&mut self, profile: HybridArchProfile) {
+        self.hybrid.set_profile(profile);
+    }
+
+    pub fn hybrid_drafter_mut(&mut self) -> &mut HybridDrafter {
+        &mut self.hybrid
     }
 
     pub fn inject_ring_taps_dev_seq(
@@ -3825,6 +3838,8 @@ impl DStreamerDrafter {
 
     pub fn index_prompt(&mut self, prompt: &[i32], first_tok: i32) {
         self.suffix.reset();
+        self.hybrid.index_prompt(prompt);
+        self.hybrid.push(first_tok);
         self.copy_mode_active = false;
         self.suffix_ramp_stage = 0;
         self.last_suffix_draft_len = 0;
@@ -3834,6 +3849,7 @@ impl DStreamerDrafter {
 
     pub fn observe_tokens(&mut self, toks: &[i32]) {
         self.suffix.extend(toks);
+        self.hybrid.extend(toks);
     }
 
     fn adaptive_suffix_cap(&self, max_len: usize, tt_min_stage: usize) -> usize {
@@ -3952,6 +3968,23 @@ impl DStreamerDrafter {
             return None;
         }
         let cap = max_len.clamp(1, 159);
+        let mut hbuf = [0i32; HYBRID_MAX_DRAFT];
+        if let Some(meta) = self.hybrid.propose_stage0_into(anchor_tok, corpus, stats, cap + 1, &mut hbuf) {
+            let take = meta.len.min(cap);
+            if take >= 2 && (meta.diff_verified || meta.match_len >= 6 || self.copy_mode_active) {
+                self.last_suffix_draft_len = take;
+                let n = 1 + take;
+                let mut tokens = Vec::with_capacity(n);
+                tokens.push(anchor_tok);
+                tokens.extend_from_slice(&hbuf[..take]);
+                let parents: Vec<i32> = (0..n).map(|i| i as i32 - 1).collect();
+                let depths: Vec<i32> = (0..n).map(|i| i as i32).collect();
+                let anc: Vec<u64> = (0..n)
+                    .map(|i| if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 })
+                    .collect();
+                return Some(UBTreeProposal { tokens, parents, depths, anc });
+            }
+        }
         if self.df2_selector.is_some() {
             if let Some(sp) = self.propose_suffix(anchor_tok, cap.min(127), if self.copy_mode_active { 2 } else { 4 }) {
                 return Some(sp);
@@ -4110,6 +4143,27 @@ impl DStreamerDrafter {
             if cap_add < 2 {
                 return;
             }
+            let mut gbuf = [0i32; HYBRID_MAX_DRAFT];
+            let g_len = self.hybrid.propose_graft_into(&path_rev, corpus, stats, cap_add, &mut gbuf);
+            if g_len >= 2 {
+                let mut parent = leaf as i32;
+                let mut depth = prop.depths[leaf];
+                let mut anc = prop.anc[leaf];
+                for &tok in &gbuf[..g_len] {
+                    let idx = prop.tokens.len();
+                    if idx >= 63 {
+                        break;
+                    }
+                    depth += 1;
+                    anc |= 1u64 << (idx as u32);
+                    prop.tokens.push(tok);
+                    prop.parents.push(parent);
+                    prop.depths.push(depth);
+                    prop.anc.push(anc);
+                    parent = idx as i32;
+                }
+                return;
+            }
             let ext_opt = if self.suffix.prompt_len() >= 64 || self.copy_mode_active {
                 let min_m = if self.copy_mode_active { 3 } else { 4 };
                 self.suffix
@@ -4248,6 +4302,7 @@ impl DStreamerDrafter {
         self.update_suffix_ramp(num_accepted);
         self.suffix.observe_prompt_verdict(num_accepted);
         self.suffix.observe_verdict(stats, num_accepted);
+        self.hybrid.observe_verdict(stats, num_accepted);
     }
 
     fn copy_small_h2d(buf: &mut DevBuf, bytes: &[u8], s: HipStream) -> Result<()> {
@@ -6521,47 +6576,54 @@ impl DStreamerDrafter {
         target: &mut StandardLlm,
         max_k: Option<usize>,
     ) -> Result<UBTreeProposal> {
-        if let Some(ref tt) = target.tt_qwen4 {
-            if tt.is_finalized() && tt.has_dstreamer() && tt.supports_commit_and_draft_tree() && !path.is_empty() {
-                let draft_pos0 = target.seq_pos(seq) + path.len();
-                let avail = target.slot_max_ctx(seq).saturating_sub(draft_pos0 + 1).max(1);
-                if seq == 0 {
-                    let suf_max = std::env::var("RAD_TT_DS_SUF_CAP")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(16)
-                        .min(32);
-                    let suf_cap = suf_max.min(avail).saturating_sub(1);
-                    let min_suf = if !self.copy_mode_active { 3 } else { 2 };
-                    if suf_cap >= min_suf {
-                        if let Some(sp) = self.propose_suffix_with_stage(pending_tok, suf_cap, min_suf, 1) {
-                            target.commit_ubtree_async(path)?;
-                            return Ok(sp);
-                        }
+        let can_tt_fused = target
+            .tt_qwen4
+            .as_ref()
+            .map(|tt| tt.is_finalized() && tt.has_dstreamer() && tt.supports_commit_and_draft_tree())
+            .unwrap_or(false)
+            || target
+                .tt_muse()
+                .map(|tt| tt.is_finalized() && tt.has_dstreamer() && tt.supports_commit_and_draft_tree())
+                .unwrap_or(false);
+        if can_tt_fused && !path.is_empty() {
+            let draft_pos0 = target.seq_pos(seq) + path.len();
+            let avail = target.slot_max_ctx(seq).saturating_sub(draft_pos0 + 1).max(1);
+            if seq == 0 {
+                let suf_max = std::env::var("RAD_TT_DS_SUF_CAP")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(16)
+                    .min(32);
+                let suf_cap = suf_max.min(avail).saturating_sub(1);
+                let min_suf = if !self.copy_mode_active { 3 } else { 2 };
+                if suf_cap >= min_suf {
+                    if let Some(sp) = self.propose_suffix_with_stage(pending_tok, suf_cap, min_suf, 1) {
+                        target.commit_ubtree_async(path)?;
+                        return Ok(sp);
                     }
                 }
-                let use_tt_tree = std::env::var("RAD_TT_DS_TREE").map(|v| v != "0").unwrap_or(true);
-                if use_tt_tree {
-                    let tree_b = std::env::var("RAD_TT_DS_TREE_B")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(8)
-                        .clamp(2, 32)
-                        .min(avail)
-                        .max(1);
-                    let ext_max = std::env::var("RAD_TT_DS_EXT_MAX")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(15)
-                        .clamp(2, 32)
-                        .min(avail)
-                        .max(1);
-                    let cap_total = ext_max.max(tree_b).min(avail).max(1);
-                    if let Some((tokens, parents, depths, anc)) =
-                        target.tt_commit_and_draft_tree(seq, path, pending_tok, tree_b, cap_total)?
-                    {
-                        return Ok(UBTreeProposal { tokens, parents, depths, anc });
-                    }
+            }
+            let use_tt_tree = std::env::var("RAD_TT_DS_TREE").map(|v| v != "0").unwrap_or(true);
+            if use_tt_tree {
+                let tree_b = std::env::var("RAD_TT_DS_TREE_B")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(8)
+                    .clamp(2, 32)
+                    .min(avail)
+                    .max(1);
+                let ext_max = std::env::var("RAD_TT_DS_EXT_MAX")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(15)
+                    .clamp(2, 32)
+                    .min(avail)
+                    .max(1);
+                let cap_total = ext_max.max(tree_b).min(avail).max(1);
+                if let Some((tokens, parents, depths, anc)) =
+                    target.tt_commit_and_draft_tree(seq, path, pending_tok, tree_b, cap_total)?
+                {
+                    return Ok(UBTreeProposal { tokens, parents, depths, anc });
                 }
             }
         }
@@ -7997,24 +8059,7 @@ impl DStreamerDrafter {
         if n_u == 0 {
             return Ok(Vec::new());
         }
-        if let Some(tt) = target.tt_muse() {
-            let mut chains = Vec::with_capacity(n_u);
-            if tt.is_finalized() && tt.has_dstreamer() {
-                let seq_i32: Vec<i32> = seqs.iter().map(|&s| s as i32).collect();
-                let pos_i32: Vec<i32> = seqs.iter().map(|&s| target.seq_pos(s) as i32).collect();
-                if let Ok(Some(toks)) = tt.dstreamer_draft_multi_1step(&seq_i32, anchor_toks, &pos_i32) {
-                    for t in toks {
-                        chains.push(vec![t]);
-                    }
-                    return Ok(chains);
-                }
-            }
-            for &tok in anchor_toks {
-                chains.push(vec![tok]);
-            }
-            return Ok(chains);
-        }
-        if target.tt_qwen4.is_some() {
+        if target.tt_qwen4.is_some() || target.tt_muse().is_some() {
             let k_u = max_k.clamp(2, 4);
             let k_lens = vec![k_u; n_u];
             return target.tt_draft_multi_k(seqs, anchor_toks, &k_lens, None);

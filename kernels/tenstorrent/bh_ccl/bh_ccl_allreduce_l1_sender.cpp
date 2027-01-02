@@ -6,13 +6,14 @@ namespace {
 
 class BhCclSender {
     uint32_t area_addr = 0u;
-    uint32_t lane_idx = bh_ccl::BH_CCL_LANES;
+    uint32_t n_lanes = bh_ccl::BH_CCL_DEFAULT_LANES;
+    uint32_t lane_idx = bh_ccl::BH_CCL_MAX_LANES;
     tt::tt_fabric::WorkerToFabricEdmSender router;
 
 public:
-    BhCclSender(uint32_t area, uint32_t grid_w) : area_addr(area) {
+    BhCclSender(uint32_t area, uint32_t grid_w, uint32_t lanes) : area_addr(area), n_lanes(lanes) {
         const uint32_t self = bh_ccl::core_index(grid_w);
-        for (uint32_t l = 0u; l < bh_ccl::BH_CCL_LANES; ++l) {
+        for (uint32_t l = 0u; l < n_lanes; ++l) {
             if (*bh_ccl::area_word(area_addr, bh_ccl::AREA_SENDERS + l) == self) {
                 lane_idx = l;
                 break;
@@ -43,7 +44,7 @@ public:
         router.open();
     }
 
-    bool active() const { return lane_idx < bh_ccl::BH_CCL_LANES; }
+    bool active() const { return lane_idx < n_lanes; }
 
     void run(
         uint32_t packet_bytes,
@@ -122,9 +123,11 @@ void kernel_main() {
     const uint32_t together = get_common_arg_val<uint32_t>(CARG_TOGETHER);
     const uint32_t across = get_common_arg_val<uint32_t>(CARG_ACROSS);
     const uint32_t share = get_common_arg_val<uint32_t>(CARG_SHARE);
+    const uint32_t n_lanes = active_lanes(area_addr, get_common_arg_val<uint32_t>(CARG_ACTIVE_LANES));
 
-    BhCclSender sender(area_addr, grid_w);
+    BhCclSender sender(area_addr, grid_w, n_lanes);
     sender.run(packet_bytes, header_bytes, line_cores, grid_w, piece_wide, together, across, share);
     sender.close();
     noc_async_write_barrier();
+    reset_trids();
 }

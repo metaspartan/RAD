@@ -2605,4 +2605,45 @@ extern "C" {
         add_to_y: i32,
         stream: CudaStream,
     );
+
+    pub fn rad_cuda_janght_build_head_q4q2(
+        weight: *const c_void,
+        scales: *const c_void,
+        biases: *const c_void,
+        out_col_perm: *mut c_void,
+        out_w_hi4: *mut c_void,
+        out_s_hi4: *mut c_void,
+        out_w_lo2: *mut c_void,
+        out_s_lo2: *mut c_void,
+        n: i32,
+        k: i32,
+        bits: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_affine_q4q2_head_argmax_f16(
+        weight: *const c_void,
+        scales: *const c_void,
+        biases: *const c_void,
+        col_perm: *const c_void,
+        w_hi4: *const c_void,
+        s_hi4: *const c_void,
+        w_lo2: *const c_void,
+        s_lo2: *const c_void,
+        x_f16: *const c_void,
+        best_val: *mut c_void,
+        best_id: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+        bits: i32,
+        stream: CudaStream,
+    );
+
+    pub fn rad_cuda_janght_pin_l2_stream(stream: CudaStream);
+
+    pub fn rad_cuda_event_create() -> *mut c_void;
+    pub fn rad_cuda_event_destroy(ev: *mut c_void);
+    pub fn rad_cuda_event_record(ev: *mut c_void, stream: CudaStream);
+    pub fn rad_cuda_stream_wait_event(stream: CudaStream, ev: *mut c_void);
 }

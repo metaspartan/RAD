@@ -103,13 +103,37 @@ struct NativeMuseOps {
         ) -> i32,
     >,
     commit_batch_pair: Option<unsafe extern "C" fn(i64, *const i32, *const i32, i32) -> i32>,
+    commit_batch_spec: Option<unsafe extern "C" fn(i64, *const i32, *const i32, i32) -> i32>,
+    step_decode_batch_spec: Option<
+        unsafe extern "C" fn(i64, *const i32, *const i32, *const i32, *const i32, i32, *mut i32) -> i32,
+    >,
     verify_tree: unsafe extern "C" fn(i64, i32, *const i32, *const i32, *const i32, *const u64, i32, i32, *mut i32) -> i32,
     commit_tree: unsafe extern "C" fn(i64, i32, *const i32, i32, i32) -> i32,
     dstreamer_draft: unsafe extern "C" fn(i64, i32, i32, i32, i32, *mut i32) -> i32,
     dstreamer_draft_tree: Option<
         unsafe extern "C" fn(i64, i32, i32, i32, i32, i32, *mut i32, *mut i32, *mut i32, *mut u64) -> i32,
     >,
+    commit_and_draft_tree: Option<
+        unsafe extern "C" fn(
+            i64,
+            i32,
+            *const i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            *mut i32,
+            *mut i32,
+            *mut i32,
+            *mut u64,
+        ) -> i32,
+    >,
     dstreamer_draft_multi: Option<unsafe extern "C" fn(i64, *const i32, *const i32, *const i32, i32, *mut i32) -> i32>,
+    dstreamer_draft_multi_k: Option<
+        unsafe extern "C" fn(i64, *const i32, *const i32, *const i32, *const i32, i32, *mut i32) -> i32,
+    >,
 }
 
 #[cfg(unix)]
@@ -148,11 +172,15 @@ fn load_muse_ops() -> Option<&'static NativeMuseOps> {
                     step_decode_batch: sym(b"rad_tt_muse_step_decode_batch\0").map(|p| std::mem::transmute(p)),
                     step_decode_batch_pair: sym(b"rad_tt_muse_step_decode_batch_pair\0").map(|p| std::mem::transmute(p)),
                     commit_batch_pair: sym(b"rad_tt_muse_commit_batch_pair\0").map(|p| std::mem::transmute(p)),
+                    commit_batch_spec: sym(b"rad_tt_muse_commit_batch_spec\0").map(|p| std::mem::transmute(p)),
+                    step_decode_batch_spec: sym(b"rad_tt_muse_step_decode_batch_spec\0").map(|p| std::mem::transmute(p)),
                     verify_tree: std::mem::transmute(sym(b"rad_tt_muse_verify_tree\0")?),
                     commit_tree: std::mem::transmute(sym(b"rad_tt_muse_commit_tree\0")?),
                     dstreamer_draft: std::mem::transmute(sym(b"rad_tt_muse_dstreamer_draft\0")?),
                     dstreamer_draft_tree: sym(b"rad_tt_muse_dstreamer_draft_tree\0").map(|p| std::mem::transmute(p)),
+                    commit_and_draft_tree: sym(b"rad_tt_muse_commit_and_draft_tree\0").map(|p| std::mem::transmute(p)),
                     dstreamer_draft_multi: sym(b"rad_tt_muse_dstreamer_draft_multi\0").map(|p| std::mem::transmute(p)),
+                    dstreamer_draft_multi_k: sym(b"rad_tt_muse_dstreamer_draft_multi_k\0").map(|p| std::mem::transmute(p)),
                 })
             }
         })
@@ -287,6 +315,50 @@ impl TtMuseEngine {
 
     pub fn ds_k(&self) -> usize {
         self.ds_k.load(Ordering::Acquire)
+    }
+
+    pub fn supports_batch_spec(&self) -> bool {
+        #[cfg(unix)]
+        {
+            load_muse_ops().map(|o| o.step_decode_batch_spec.is_some()).unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    pub fn supports_dstreamer_draft_multi(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.has_dstreamer() && load_muse_ops().map(|o| o.dstreamer_draft_multi.is_some()).unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    pub fn supports_dstreamer_draft_multi_k(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.has_dstreamer() && load_muse_ops().map(|o| o.dstreamer_draft_multi_k.is_some()).unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    pub fn supports_commit_and_draft_tree(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.has_dstreamer() && load_muse_ops().map(|o| o.commit_and_draft_tree.is_some()).unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     pub fn upload_tok_embd(&self, bf16_rows: &[u16], vocab: usize, n_embd: usize) -> Result<(), String> {
@@ -740,6 +812,78 @@ impl TtMuseEngine {
         }
     }
 
+    pub fn commit_batch_spec(&self, seq_ids: &[i32], acc_lens: &[i32]) -> Result<(), String> {
+        let n = seq_ids.len();
+        if n == 0 || n > 8 || acc_lens.len() != n {
+            return Err(format!("invalid commit_batch_spec args n={n}"));
+        }
+        #[cfg(unix)]
+        {
+            let _g = self.lock.lock().map_err(|_| "tt_muse lock poisoned".to_string())?;
+            let ops = load_muse_ops().ok_or_else(|| "rad_tt_muse ops unavailable".to_string())?;
+            let Some(f) = ops.commit_batch_spec else {
+                return Ok(());
+            };
+            let rc = unsafe { f(self.handle, seq_ids.as_ptr(), acc_lens.as_ptr(), n as i32) };
+            if rc != 0 {
+                return Err(format!("rad_tt_muse_commit_batch_spec failed rc={rc} n={n}"));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_ids, acc_lens);
+            Err("rad_tt_muse unsupported on this platform".to_string())
+        }
+    }
+
+    pub fn step_decode_batch_spec(
+        &self,
+        seq_ids: &[i32],
+        tok_ids: &[i32],
+        pos0s: &[i32],
+        n_toks_per_seq: &[i32],
+    ) -> Result<Vec<i32>, String> {
+        let n = seq_ids.len();
+        if n == 0 || n > 8 || pos0s.len() != n || n_toks_per_seq.len() != n {
+            return Err(format!("invalid step_decode_batch_spec args n={n}"));
+        }
+        let total: usize = n_toks_per_seq.iter().map(|&k| k.max(0) as usize).sum();
+        if total == 0 || total > 32 || tok_ids.len() != total {
+            return Err(format!("invalid step_decode_batch_spec total={total}"));
+        }
+        #[cfg(unix)]
+        {
+            self.ensure_finalized()?;
+            let _g = self.lock.lock().map_err(|_| "tt_muse lock poisoned".to_string())?;
+            let ops = load_muse_ops().ok_or_else(|| "rad_tt_muse ops unavailable".to_string())?;
+            let Some(f) = ops.step_decode_batch_spec else {
+                return Err("rad_tt_muse_step_decode_batch_spec unavailable".to_string());
+            };
+            let mut out = vec![0i32; total];
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    seq_ids.as_ptr(),
+                    tok_ids.as_ptr(),
+                    pos0s.as_ptr(),
+                    n_toks_per_seq.as_ptr(),
+                    n as i32,
+                    out.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("rad_tt_muse_step_decode_batch_spec failed rc={rc} n={n} total={total}"));
+            }
+            Ok(out)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_ids, tok_ids, pos0s, n_toks_per_seq);
+            Err("rad_tt_muse unsupported on this platform".to_string())
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn verify_tree(
         &self,
@@ -909,6 +1053,121 @@ impl TtMuseEngine {
         #[cfg(not(unix))]
         {
             let _ = (seq_ids, anchor_toks, pos0s);
+            Ok(None)
+        }
+    }
+
+    pub fn dstreamer_draft_multi_k(
+        &self,
+        seq_ids: &[i32],
+        anchor_toks: &[i32],
+        pos0s: &[i32],
+        k_lens: &[i32],
+    ) -> Result<Option<Vec<Vec<i32>>>, String> {
+        let n = seq_ids.len();
+        if n == 0 || n > 8 || anchor_toks.len() != n || pos0s.len() != n || k_lens.len() != n {
+            return Err(format!("invalid dstreamer_draft_multi_k args n={n}"));
+        }
+        #[cfg(unix)]
+        {
+            if !self.has_dstreamer() {
+                return Ok(None);
+            }
+            let _g = self.lock.lock().map_err(|_| "tt_muse lock poisoned".to_string())?;
+            let ops = load_muse_ops().ok_or_else(|| "rad_tt_muse ops unavailable".to_string())?;
+            let Some(f) = ops.dstreamer_draft_multi_k else {
+                return Ok(None);
+            };
+            let mut raw = vec![0i32; n * 3];
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    seq_ids.as_ptr(),
+                    anchor_toks.as_ptr(),
+                    pos0s.as_ptr(),
+                    k_lens.as_ptr(),
+                    n as i32,
+                    raw.as_mut_ptr(),
+                )
+            };
+            if rc < 0 {
+                return Err(format!("rad_tt_muse_dstreamer_draft_multi_k failed rc={rc} n={n}"));
+            }
+            let mut chains = Vec::with_capacity(n);
+            for u in 0..n {
+                let ku = (k_lens[u] as usize).clamp(1, 4);
+                let mut ch = Vec::with_capacity(ku);
+                ch.push(anchor_toks[u]);
+                for s in 0..(ku - 1) {
+                    ch.push(raw[u * 3 + s]);
+                }
+                chains.push(ch);
+            }
+            Ok(Some(chains))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_ids, anchor_toks, pos0s, k_lens);
+            Ok(None)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_and_draft_tree(
+        &self,
+        seq_id: usize,
+        path: &[i32],
+        commit_pos0: usize,
+        anchor_tok: i32,
+        draft_pos0: usize,
+        tree_b: usize,
+        max_total: usize,
+    ) -> Result<Option<(Vec<i32>, Vec<i32>, Vec<i32>, Vec<u64>)>, String> {
+        #[cfg(unix)]
+        {
+            if !self.has_dstreamer() || path.is_empty() {
+                return Ok(None);
+            }
+            let _g = self.lock.lock().map_err(|_| "tt_muse lock poisoned".to_string())?;
+            let ops = load_muse_ops().ok_or_else(|| "rad_tt_muse ops unavailable".to_string())?;
+            let Some(f) = ops.commit_and_draft_tree else {
+                return Ok(None);
+            };
+            let cap = max_total.max(tree_b).clamp(1, 32);
+            let mut toks = vec![0i32; cap];
+            let mut parents = vec![0i32; cap];
+            let mut depths = vec![0i32; cap];
+            let mut anc = vec![0u64; cap];
+            let rc = unsafe {
+                f(
+                    self.handle,
+                    seq_id as i32,
+                    path.as_ptr(),
+                    path.len() as i32,
+                    commit_pos0 as i32,
+                    anchor_tok,
+                    draft_pos0 as i32,
+                    tree_b as i32,
+                    cap as i32,
+                    toks.as_mut_ptr(),
+                    parents.as_mut_ptr(),
+                    depths.as_mut_ptr(),
+                    anc.as_mut_ptr(),
+                )
+            };
+            if rc < 0 {
+                return Err(format!("rad_tt_muse_commit_and_draft_tree failed rc={rc}"));
+            }
+            let n = (rc as usize).clamp(1, cap);
+            toks.truncate(n);
+            parents.truncate(n);
+            depths.truncate(n);
+            anc.truncate(n);
+            Ok(Some((toks, parents, depths, anc)))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (seq_id, path, commit_pos0, anchor_tok, draft_pos0, tree_b, max_total);
             Ok(None)
         }
     }

@@ -7,6 +7,344 @@ use std::path::Path;
 use crate::config::{Flux3Config, FluxArch};
 use crate::scheduler::sinusoidal_timestep_embed;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DitCacheMode {
+    Off,
+    Auto,
+    FbCache,
+    TaylorSeer,
+}
+
+impl DitCacheMode {
+    pub fn from_env() -> Self {
+        match std::env::var("RAD_DIT_CACHE")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("0") | Some("off") | Some("none") | Some("false") => Self::Off,
+            Some("fbcache") | Some("fb") => Self::FbCache,
+            Some("taylorseer") | Some("taylor") => Self::TaylorSeer,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DitStepDecision {
+    Compute,
+    TaylorExtrapolate([f32; 3]),
+    FbReuse,
+}
+
+pub fn taylorseer_order2_weights(t0: f32, t1: f32, t2: f32, t: f32) -> [f32; 3] {
+    let d01 = t0 - t1;
+    let d02 = t0 - t2;
+    let d12 = t1 - t2;
+    if d01.abs() > 1e-6 && d02.abs() > 1e-6 && d12.abs() > 1e-6 {
+        let w0 = ((t - t1) * (t - t2)) / (d01 * d02);
+        let w1 = ((t - t0) * (t - t2)) / ((-d01) * d12);
+        let w2 = ((t - t0) * (t - t1)) / ((-d02) * (-d12));
+        if w0.is_finite() && w1.is_finite() && w2.is_finite() && w0.abs() < 8.0 && w1.abs() < 8.0 && w2.abs() < 8.0 {
+            return [w0, w1, w2];
+        }
+    }
+    if d12.abs() > 1e-6 {
+        let w1 = (t - t2) / d12;
+        let w2 = (t - t1) / (-d12);
+        if w1.is_finite() && w2.is_finite() && w1.abs() < 6.0 && w2.abs() < 6.0 {
+            return [0.0, w1, w2];
+        }
+    }
+    [0.0, 0.0, 1.0]
+}
+
+pub fn taylorseer_order2_predict_slice(
+    y0: &[f32],
+    y1: &[f32],
+    y2: &[f32],
+    weights: [f32; 3],
+    out: &mut [f32],
+) {
+    let n = out.len().min(y0.len()).min(y1.len()).min(y2.len());
+    let [w0, w1, w2] = weights;
+    for i in 0..n {
+        out[i] = w0 * y0[i] + w1 * y1[i] + w2 * y2[i];
+    }
+}
+
+pub fn fbcache_rel_l1_delta(cur: &[f32], prev: &[f32]) -> f32 {
+    let n = cur.len().min(prev.len());
+    if n == 0 {
+        return f32::INFINITY;
+    }
+    let mut num = 0.0f64;
+    let mut den = 0.0f64;
+    for i in 0..n {
+        num += (cur[i] - prev[i]).abs() as f64;
+        den += prev[i].abs() as f64;
+    }
+    (num / (den + 1e-6)) as f32
+}
+
+#[derive(Clone, Debug)]
+pub struct DitBranchCache {
+    pub branch_key: usize,
+    pub step_idx: usize,
+    pub est_steps: usize,
+    pub n_hist: usize,
+    pub hist_t: [f32; 3],
+    pub last_step_t: Option<f32>,
+    pub consec_skips: usize,
+    pub skipped_steps: usize,
+    pub computed_steps: usize,
+    pub fbcache_thresh: f32,
+}
+
+impl DitBranchCache {
+    pub fn new(branch_key: usize, fbcache_thresh: f32) -> Self {
+        Self {
+            branch_key,
+            step_idx: 0,
+            est_steps: 0,
+            n_hist: 0,
+            hist_t: [0.0; 3],
+            last_step_t: None,
+            consec_skips: 0,
+            skipped_steps: 0,
+            computed_steps: 0,
+            fbcache_thresh,
+        }
+    }
+
+    pub fn effective_mode(
+        &self,
+        mode: DitCacheMode,
+        flow_map: bool,
+        has_target_t: bool,
+        configured_steps: Option<usize>,
+    ) -> DitCacheMode {
+        if flow_map || has_target_t || mode == DitCacheMode::Off {
+            return DitCacheMode::Off;
+        }
+        let steps = configured_steps.unwrap_or(self.est_steps);
+        if steps > 0 && steps < 12 {
+            return DitCacheMode::Off;
+        }
+        match mode {
+            DitCacheMode::Off => DitCacheMode::Off,
+            DitCacheMode::FbCache => {
+                if steps == 0 || steps >= 12 { DitCacheMode::FbCache } else { DitCacheMode::Off }
+            }
+            DitCacheMode::TaylorSeer => {
+                if steps == 0 || steps >= 12 { DitCacheMode::TaylorSeer } else { DitCacheMode::Off }
+            }
+            DitCacheMode::Auto => {
+                if steps >= 16 {
+                    DitCacheMode::TaylorSeer
+                } else if steps >= 12 {
+                    DitCacheMode::FbCache
+                } else {
+                    DitCacheMode::Off
+                }
+            }
+        }
+    }
+
+    pub fn decide_step(
+        &mut self,
+        timestep: f32,
+        mode: DitCacheMode,
+        flow_map: bool,
+        has_target_t: bool,
+        configured_steps: Option<usize>,
+        fb_delta: Option<f32>,
+    ) -> DitStepDecision {
+        if let Some(prev_t) = self.last_step_t {
+            let dt = (prev_t - timestep).abs();
+            if self.est_steps == 0 && dt > 1e-4 {
+                self.est_steps = (1.0 / dt).round().clamp(1.0, 256.0) as usize;
+            }
+        }
+        self.last_step_t = Some(timestep);
+        let eff = self.effective_mode(mode, flow_map, has_target_t, configured_steps);
+        let steps = configured_steps.unwrap_or(self.est_steps);
+        let near_end = timestep <= 0.06 || (steps >= 4 && self.step_idx + 1 >= steps);
+        let decision = match eff {
+            DitCacheMode::Off => DitStepDecision::Compute,
+            DitCacheMode::TaylorSeer => {
+                let max_consec = if steps >= 28 { 2usize } else { 1usize };
+                if self.step_idx < 3 || self.n_hist < 3 || near_end || self.consec_skips >= max_consec {
+                    DitStepDecision::Compute
+                } else {
+                    let w = taylorseer_order2_weights(self.hist_t[0], self.hist_t[1], self.hist_t[2], timestep);
+                    DitStepDecision::TaylorExtrapolate(w)
+                }
+            }
+            DitCacheMode::FbCache => {
+                let max_consec = 2usize;
+                if self.step_idx < 2 || self.n_hist < 1 || near_end || self.consec_skips >= max_consec {
+                    DitStepDecision::Compute
+                } else if let Some(delta) = fb_delta {
+                    if delta < self.fbcache_thresh {
+                        DitStepDecision::FbReuse
+                    } else {
+                        DitStepDecision::Compute
+                    }
+                } else {
+                    DitStepDecision::FbReuse
+                }
+            }
+            DitCacheMode::Auto => DitStepDecision::Compute,
+        };
+        self.step_idx += 1;
+        match decision {
+            DitStepDecision::Compute => {
+                self.consec_skips = 0;
+                self.computed_steps += 1;
+            }
+            DitStepDecision::TaylorExtrapolate(_) | DitStepDecision::FbReuse => {
+                self.consec_skips += 1;
+                self.skipped_steps += 1;
+            }
+        }
+        decision
+    }
+
+    pub fn record_computed(&mut self, timestep: f32) {
+        if self.n_hist < 3 {
+            self.hist_t[self.n_hist] = timestep;
+            self.n_hist += 1;
+        } else {
+            self.hist_t[0] = self.hist_t[1];
+            self.hist_t[1] = self.hist_t[2];
+            self.hist_t[2] = timestep;
+        }
+    }
+}
+
+struct DitGpuBranchHist {
+    meta: DitBranchCache,
+    out_cap_elems: usize,
+    y_bufs: [DevBuf; 3],
+    prev_temb: Vec<f32>,
+}
+
+impl DitGpuBranchHist {
+    fn new(branch_key: usize, fbcache_thresh: f32) -> Self {
+        let empty = || DevBuf { ptr: std::ptr::null_mut(), len: 0 };
+        Self {
+            meta: DitBranchCache::new(branch_key, fbcache_thresh),
+            out_cap_elems: 0,
+            y_bufs: [empty(), empty(), empty()],
+            prev_temb: Vec::new(),
+        }
+    }
+
+    fn ensure_out_bufs(&mut self, elems: usize) -> Result<()> {
+        if elems <= self.out_cap_elems {
+            return Ok(());
+        }
+        let bytes = elems * 4;
+        for b in &mut self.y_bufs {
+            *b = dev_alloc(bytes)?;
+        }
+        self.out_cap_elems = elems;
+        Ok(())
+    }
+
+    fn push_computed_dev(&mut self, s: HipStream, d_out: &DevBuf, elems: usize, timestep: f32) -> Result<()> {
+        self.ensure_out_bufs(elems)?;
+        let bytes = elems * 4;
+        let slot = if self.meta.n_hist < 3 {
+            self.meta.n_hist
+        } else {
+            self.y_bufs.rotate_left(1);
+            2
+        };
+        let rc = unsafe {
+            rad_hip::hipMemcpyAsync(
+                self.y_bufs[slot].ptr,
+                d_out.ptr as *const core::ffi::c_void,
+                bytes,
+                rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                s,
+            )
+        };
+        if rc != rad_hip::HIP_SUCCESS {
+            anyhow::bail!("hipMemcpyAsync dit step cache store failed rc={rc}");
+        }
+        self.meta.record_computed(timestep);
+        Ok(())
+    }
+
+    fn apply_taylor_dev(&self, s: HipStream, d_out: &mut DevBuf, elems: usize, weights: [f32; 3]) -> Result<()> {
+        if self.meta.n_hist < 3 || elems > self.out_cap_elems {
+            anyhow::bail!("dit taylor history unavailable");
+        }
+        let bytes = elems * 4;
+        let [w0, w1, w2] = weights;
+        let rc = unsafe {
+            rad_hip::hipMemcpyAsync(
+                d_out.ptr,
+                self.y_bufs[2].ptr as *const core::ffi::c_void,
+                bytes,
+                rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                s,
+            )
+        };
+        if rc != rad_hip::HIP_SUCCESS {
+            anyhow::bail!("hipMemcpyAsync dit taylor base failed rc={rc}");
+        }
+        unsafe {
+            if (w2 - 1.0).abs() > 1e-6 {
+                ops_ext::rad_flux_euler_step(s, d_out.ptr as *mut f32, self.y_bufs[2].ptr as *const f32, w2 - 1.0, elems as i32);
+            }
+            if w1.abs() > 1e-6 {
+                ops_ext::rad_flux_euler_step(s, d_out.ptr as *mut f32, self.y_bufs[1].ptr as *const f32, w1, elems as i32);
+            }
+            if w0.abs() > 1e-6 {
+                ops_ext::rad_flux_euler_step(s, d_out.ptr as *mut f32, self.y_bufs[0].ptr as *const f32, w0, elems as i32);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_fbreuse_dev(&self, s: HipStream, d_out: &mut DevBuf, elems: usize) -> Result<()> {
+        if self.meta.n_hist == 0 || elems > self.out_cap_elems {
+            anyhow::bail!("dit fbcache history unavailable");
+        }
+        let last_slot = (self.meta.n_hist - 1).min(2);
+        let bytes = elems * 4;
+        let rc = unsafe {
+            rad_hip::hipMemcpyAsync(
+                d_out.ptr,
+                self.y_bufs[last_slot].ptr as *const core::ffi::c_void,
+                bytes,
+                rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                s,
+            )
+        };
+        if rc != rad_hip::HIP_SUCCESS {
+            anyhow::bail!("hipMemcpyAsync dit fbcache reuse failed rc={rc}");
+        }
+        Ok(())
+    }
+}
+
+fn dit_fused_q8_enabled(dim: usize, offset_subslice: bool) -> bool {
+    if (dim & 31) != 0 || dim > 8192 {
+        return false;
+    }
+    if let Ok(v) = std::env::var("RAD_DIT_FUSED_Q8") {
+        return v != "0";
+    }
+    if offset_subslice && cfg!(target_os = "macos") {
+        return false;
+    }
+    true
+}
+
 struct Flux3Block {
     to_q: GpuLinear,
     to_k: GpuLinear,
@@ -100,6 +438,10 @@ pub struct Flux3DiT {
     step_graph: Option<(([usize; 14], bool), rad_hip::CapturedGraph)>,
     step_graph_warmed: Option<([usize; 14], bool)>,
     step_graph_failed: bool,
+    cache_mode: DitCacheMode,
+    cache_fb_thresh: f32,
+    cache_configured_steps: Option<usize>,
+    cache_branches: Vec<DitGpuBranchHist>,
 }
 
 fn load_block(src: &WeightSource, dif_p: &str, bfl_p: &str, fmt: LinearFormat) -> Result<Flux3Block> {
@@ -507,6 +849,13 @@ impl Flux3DiT {
             step_graph: None,
             step_graph_warmed: None,
             step_graph_failed: false,
+            cache_mode: DitCacheMode::from_env(),
+            cache_fb_thresh: std::env::var("RAD_DIT_FBCACHE_THRESH")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(0.08f32),
+            cache_configured_steps: None,
+            cache_branches: Vec::new(),
             cfg,
         })
     }
@@ -671,7 +1020,8 @@ impl Flux3DiT {
         let txt_ptr = self.buf_states.ptr as *mut f32;
         let img_ptr = unsafe { txt_ptr.add(txt_len * dim) };
         let cond_ptr = unsafe { img_ptr.add(img_len * dim) };
-        let fused_q8 = !cfg!(target_os = "macos") && (dim & 31) == 0 && dim <= 8192;
+        let fused_q8 = dit_fused_q8_enabled(dim, false);
+        let fused_q8_single = dit_fused_q8_enabled(dim, true);
 
         if static_txt_blocks {
             let rc = unsafe {
@@ -797,7 +1147,7 @@ impl Flux3DiT {
 
         for blk in &self.single_blocks {
             unsafe {
-                if fused_q8 {
+                if fused_q8_single {
                     ops_ext::rad_flux_adaln_mod_q8(s, txt_ptr, self.buf_mod_txt_s.ptr as *const f32, norm_txt_ptr, xq_txt_ptr, dim as i32, txt_len as i32, eps, 0, 2);
                     ops_ext::rad_flux_adaln_mod_q8(s, img_ptr, self.buf_mod_img_s.ptr as *const f32, norm_img_ptr, xq_img_ptr, dim as i32, img_len as i32, eps, 0, 2);
                     if cond_len > 0 {
@@ -818,7 +1168,7 @@ impl Flux3DiT {
                 self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
                 self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
                 self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
-                self.buf_xq.ptr, fused_q8,
+                self.buf_xq.ptr, fused_q8_single,
             )?;
             unsafe {
                 ops_ext::rad_flux_gated_res_add(s, txt_ptr, attn_txt_ptr, ff_txt_ptr, txt_gate_s, dim as i32, txt_len as i32);
@@ -834,6 +1184,22 @@ impl Flux3DiT {
         }
         self.proj_out.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, d_out_ptr, img_len)?;
         Ok(())
+    }
+
+    pub fn configure_step_cache(&mut self, total_steps: usize) {
+        self.cache_configured_steps = Some(total_steps);
+        self.cache_branches.clear();
+    }
+
+    fn branch_slot_index(&mut self, branch_key: usize) -> usize {
+        if let Some(pos) = self.cache_branches.iter().position(|b| b.meta.branch_key == branch_key) {
+            return pos;
+        }
+        if self.cache_branches.len() >= 2 {
+            self.cache_branches.remove(0);
+        }
+        self.cache_branches.push(DitGpuBranchHist::new(branch_key, self.cache_fb_thresh));
+        self.cache_branches.len() - 1
     }
 
     pub fn forward(
@@ -856,12 +1222,90 @@ impl Flux3DiT {
         d_joint_sin: &DevBuf,
         d_out: &mut DevBuf,
     ) -> Result<()> {
-        if self.cfg.arch == FluxArch::Flux2 {
-            return self.forward_flux2(
+        let out_elems = img_len * self.cfg.in_channels;
+        let step_cache_eligible = !self.cfg.flow_map && target_timestep.is_none() && self.cache_mode != DitCacheMode::Off;
+        let branch_idx = if step_cache_eligible {
+            let bidx = self.branch_slot_index(d_txt_in.ptr as usize);
+            let cur_sin = sinusoidal_timestep_embed(timestep * 1000.0, self.cfg.timestep_channels);
+            let fb_delta = if !self.cache_branches[bidx].prev_temb.is_empty() {
+                Some(fbcache_rel_l1_delta(&cur_sin, &self.cache_branches[bidx].prev_temb))
+            } else {
+                None
+            };
+            let decision = self.cache_branches[bidx].meta.decide_step(
+                timestep,
+                self.cache_mode,
+                self.cfg.flow_map,
+                target_timestep.is_some(),
+                self.cache_configured_steps,
+                fb_delta,
+            );
+            self.cache_branches[bidx].prev_temb = cur_sin;
+            let s = self.stream;
+            match decision {
+                DitStepDecision::TaylorExtrapolate(weights) => {
+                    if self.cache_branches[bidx].apply_taylor_dev(s, d_out, out_elems, weights).is_ok() {
+                        return Ok(());
+                    }
+                }
+                DitStepDecision::FbReuse => {
+                    if self.cache_branches[bidx].apply_fbreuse_dev(s, d_out, out_elems).is_ok() {
+                        return Ok(());
+                    }
+                }
+                DitStepDecision::Compute => {}
+            }
+            Some(bidx)
+        } else {
+            None
+        };
+        let res = if self.cfg.arch == FluxArch::Flux2 {
+            self.forward_flux2(
                 d_img_in, img_len, d_txt_in, txt_len, d_cond_in, timestep, guidance_scale,
                 d_txt_cos, d_txt_sin, d_joint_cos, d_joint_sin, d_out,
+            )
+        } else {
+            self.forward_flux3_inner(
+                d_img_in, img_len, d_txt_in, txt_len, d_cond_in, timestep, target_timestep, guidance_scale,
+                d_txt_cos, d_txt_sin, d_img_cos, d_img_sin, d_cond_cos, d_cond_sin, d_joint_cos, d_joint_sin, d_out,
+            )
+        };
+        res?;
+        if let Some(bidx) = branch_idx {
+            let eff = self.cache_branches[bidx].meta.effective_mode(
+                self.cache_mode,
+                self.cfg.flow_map,
+                target_timestep.is_some(),
+                self.cache_configured_steps,
             );
+            if eff != DitCacheMode::Off || self.cache_branches[bidx].meta.step_idx <= 3 {
+                let s = self.stream;
+                let _ = self.cache_branches[bidx].push_computed_dev(s, d_out, out_elems, timestep);
+            }
         }
+        Ok(())
+    }
+
+    fn forward_flux3_inner(
+        &mut self,
+        d_img_in: &DevBuf,
+        img_len: usize,
+        d_txt_in: &DevBuf,
+        txt_len: usize,
+        d_cond_in: Option<(&DevBuf, usize)>,
+        timestep: f32,
+        target_timestep: Option<f32>,
+        _guidance_scale: f32,
+        d_txt_cos: &DevBuf,
+        d_txt_sin: &DevBuf,
+        d_img_cos: &DevBuf,
+        d_img_sin: &DevBuf,
+        d_cond_cos: Option<&DevBuf>,
+        d_cond_sin: Option<&DevBuf>,
+        d_joint_cos: &DevBuf,
+        d_joint_sin: &DevBuf,
+        d_out: &mut DevBuf,
+    ) -> Result<()> {
         let cond_len = d_cond_in.map(|(_, l)| l).unwrap_or(0);
         let total_len = txt_len + img_len + cond_len;
         self.ensure_scratch(total_len)?;
@@ -1053,7 +1497,7 @@ impl Flux3DiT {
                     self.txt_ctx_cache_key = Some(txt_key);
                 }
             }
-            let fused_q8 = !cfg!(target_os = "macos") && (dim & 31) == 0 && dim <= 8192;
+            let fused_q8 = dit_fused_q8_enabled(dim, false);
             let txt_gate_e = unsafe { (self.buf_mod_txt_e.ptr as *const f32).add(2 * dim) };
             for blk in &self.txt_blocks {
                 unsafe {
@@ -1096,7 +1540,8 @@ impl Flux3DiT {
             x_cond.matmul(s, c_in.ptr as *const f32, self.buf_xq.ptr, cond_ptr, c_len)?;
         }
 
-        let fused_q8 = !cfg!(target_os = "macos") && (dim & 31) == 0 && dim <= 8192;
+        let fused_q8 = dit_fused_q8_enabled(dim, false);
+        let fused_q8_single = dit_fused_q8_enabled(dim, true);
         let q8_row_b = (dim / 32) * 40;
         let img_gate_e = unsafe { (self.buf_mod_img_e.ptr as *const f32).add(2 * dim) };
         for blk in &self.img_blocks {
@@ -1166,7 +1611,7 @@ impl Flux3DiT {
 
         for blk in &self.single_blocks {
             unsafe {
-                if fused_q8 {
+                if fused_q8_single {
                     ops_ext::rad_flux_adaln_mod_q8(s, txt_ptr, self.buf_mod_txt_s.ptr as *const f32, norm_txt_ptr, xq_txt_ptr, dim as i32, txt_len as i32, eps, 0, 2);
                     ops_ext::rad_flux_adaln_mod_q8(s, img_ptr, self.buf_mod_img_s.ptr as *const f32, norm_img_ptr, xq_img_ptr, dim as i32, img_len as i32, eps, 0, 2);
                     if cond_len > 0 {
@@ -1187,7 +1632,7 @@ impl Flux3DiT {
                 self.buf_q.ptr as *mut f32, self.buf_k.ptr as *mut f32, self.buf_v.ptr as *mut f32,
                 self.buf_attn.ptr as *mut f32, self.buf_q.ptr as *mut f32,
                 self.buf_ff_in.ptr as *mut f32, self.buf_ff_act.ptr as *mut f32, self.buf_k.ptr as *mut f32,
-                self.buf_xq.ptr, fused_q8,
+                self.buf_xq.ptr, fused_q8_single,
             )?;
             unsafe {
                 ops_ext::rad_flux_gated_res_add(s, txt_ptr, attn_txt_ptr, ff_txt_ptr, txt_gate_s, dim as i32, txt_len as i32);
@@ -1212,6 +1657,7 @@ impl Flux3DiT {
         self.txt_blk_cache_key = None;
         self.step_graph = None;
         self.step_graph_warmed = None;
+        self.cache_branches.clear();
     }
 
     pub fn stream(&self) -> HipStream {
@@ -1343,7 +1789,7 @@ impl Flux3DiT {
         let img_cos_ptr = unsafe { (d_joint_cos.ptr as *const f32).add(txt_len * dh) };
         let img_sin_ptr = unsafe { (d_joint_sin.ptr as *const f32).add(txt_len * dh) };
 
-        let fused_q8 = !cfg!(target_os = "macos") && (dim & 31) == 0 && dim <= 8192;
+        let fused_q8 = dit_fused_q8_enabled(dim, false);
         for i in 0..self.img_blocks.len() {
             let ib = &self.img_blocks[i];
             let tb = &self.txt_blocks[i];
@@ -1440,5 +1886,126 @@ impl Flux3DiT {
         }
         self.proj_out.matmul(s, self.buf_norm.ptr as *const f32, self.buf_xq.ptr, d_out.ptr as *mut f32, img_len)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_velocity(t: f32, n: usize) -> Vec<f32> {
+        let mut v = Vec::with_capacity(n);
+        for i in 0..n {
+            let phase = (i as f32) * 0.13;
+            let val = (1.5 * t * t - 0.8 * t + 0.4) * phase.sin() + (0.6 * t - 0.3 * t * t) * phase.cos();
+            v.push(val);
+        }
+        v
+    }
+
+    fn compute_psnr_db(pred: &[f32], reference: &[f32], peak: f32) -> f32 {
+        let n = pred.len().min(reference.len()).max(1);
+        let mse: f64 = pred
+            .iter()
+            .zip(reference.iter())
+            .map(|(&a, &b)| {
+                let d = (a - b) as f64;
+                d * d
+            })
+            .sum::<f64>()
+            / (n as f64);
+        if mse <= 1e-12 {
+            return 99.0;
+        }
+        (10.0 * ((peak as f64 * peak as f64) / mse).log10()) as f32
+    }
+
+    #[test]
+    fn dit_step_cache_auto_bypasses_4step_flow_map() {
+        let mut br = DitBranchCache::new(1, 0.08);
+        for step in 0..4 {
+            let t = 1.0 - (step as f32) / 4.0;
+            let dec = br.decide_step(t, DitCacheMode::Auto, true, true, Some(4), Some(0.01));
+            assert_eq!(dec, DitStepDecision::Compute);
+            br.record_computed(t);
+        }
+        assert_eq!(br.skipped_steps, 0);
+        assert_eq!(br.computed_steps, 4);
+
+        let mut br_short = DitBranchCache::new(2, 0.08);
+        for step in 0..8 {
+            let t = 1.0 - (step as f32) / 8.0;
+            let dec = br_short.decide_step(t, DitCacheMode::Auto, false, false, None, Some(0.01));
+            assert_eq!(dec, DitStepDecision::Compute);
+            br_short.record_computed(t);
+        }
+        assert_eq!(br_short.skipped_steps, 0);
+    }
+
+    #[test]
+    fn dit_taylorseer_order2_16_step_trajectory_psnr() {
+        let steps = 16usize;
+        let elems = 256usize;
+        let mut x_ref = vec![0.5f32; elems];
+        let mut x_cached = vec![0.5f32; elems];
+        let mut br = DitBranchCache::new(100, 0.08);
+        let mut hist_y: Vec<Vec<f32>> = Vec::new();
+        let mut pred_buf = vec![0.0f32; elems];
+        let dt = -1.0f32 / (steps as f32);
+
+        for s in 0..steps {
+            let t = 1.0 - (s as f32) / (steps as f32);
+            let v_exact = synthetic_velocity(t, elems);
+            for i in 0..elems {
+                x_ref[i] += dt * v_exact[i];
+            }
+            let dec = br.decide_step(t, DitCacheMode::Auto, false, false, None, None);
+            match dec {
+                DitStepDecision::Compute => {
+                    for i in 0..elems {
+                        x_cached[i] += dt * v_exact[i];
+                    }
+                    if hist_y.len() < 3 {
+                        hist_y.push(v_exact);
+                    } else {
+                        hist_y.remove(0);
+                        hist_y.push(v_exact);
+                    }
+                    br.record_computed(t);
+                }
+                DitStepDecision::TaylorExtrapolate(w) => {
+                    assert_eq!(hist_y.len(), 3);
+                    taylorseer_order2_predict_slice(&hist_y[0], &hist_y[1], &hist_y[2], w, &mut pred_buf);
+                    for i in 0..elems {
+                        x_cached[i] += dt * pred_buf[i];
+                    }
+                }
+                DitStepDecision::FbReuse => panic!("auto mode at 16 steps must select TaylorSeer"),
+            }
+        }
+        assert!(br.skipped_steps >= 6, "expected >= 6 skipped steps out of 16, got {}", br.skipped_steps);
+        let psnr = compute_psnr_db(&x_cached, &x_ref, 2.0);
+        assert!(psnr > 35.0, "expected TaylorSeer PSNR > 35 dB, got {psnr:.2} dB");
+    }
+
+    #[test]
+    fn dit_fbcache_threshold_and_cfg_isolation() {
+        let mut cond = DitBranchCache::new(10, 0.08);
+        let mut uncond = DitBranchCache::new(20, 0.08);
+        let deltas = [1.0f32, 0.5, 0.03, 0.04, 0.02, 0.15, 0.03, 0.03, 0.03, 0.03, 0.03, 0.03];
+        for (s, &d) in deltas.iter().enumerate() {
+            let t = 1.0 - (s as f32) / (deltas.len() as f32);
+            let dc = cond.decide_step(t, DitCacheMode::FbCache, false, false, Some(12), Some(d));
+            if dc == DitStepDecision::Compute {
+                cond.record_computed(t);
+            }
+            let du = uncond.decide_step(t, DitCacheMode::FbCache, false, false, Some(12), Some(0.5));
+            assert_eq!(du, DitStepDecision::Compute);
+            uncond.record_computed(t);
+        }
+        assert!(cond.skipped_steps >= 4);
+        assert_eq!(uncond.skipped_steps, 0);
+        assert!(dit_fused_q8_enabled(3072, false));
+        assert!(!dit_fused_q8_enabled(3073, false));
     }
 }

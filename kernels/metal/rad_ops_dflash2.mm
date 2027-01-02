@@ -569,6 +569,7 @@ int rad_dspark_add_bias_multi(hipStream_t s, const float* hidden, const float* d
 static void* g_vis_xh = nullptr;
 static size_t g_vis_xh_cap = 0;
 static const void* g_vis_xh_tag = nullptr;
+static hipStream_t g_vis_xh_stream = nullptr;
 static int g_vis_xh_k = 0;
 static int g_vis_xh_b = 0;
 static void* g_vis_xi8 = nullptr;
@@ -576,6 +577,7 @@ static size_t g_vis_xi8_cap = 0;
 static void* g_vis_sx = nullptr;
 static size_t g_vis_sx_cap = 0;
 static const void* g_vis_xi8_tag = nullptr;
+static hipStream_t g_vis_xi8_stream = nullptr;
 static int g_vis_xi8_k = 0;
 static int g_vis_xi8_b = 0;
 static void* g_vis_qkv_h = nullptr;
@@ -584,6 +586,8 @@ struct VisWI8Entry { void* wi8; void* sw; };
 static std::unordered_map<const void*, VisWI8Entry> g_vis_wi8_cache;
 static void* grow_vis_buf(void*& ptr, size_t& cap, size_t need) {
     if (need > cap) {
+        if (ptr == g_vis_xh) { g_vis_xh_tag = nullptr; g_vis_xh_stream = nullptr; }
+        if (ptr == g_vis_xi8 || ptr == g_vis_sx) { g_vis_xi8_tag = nullptr; g_vis_xi8_stream = nullptr; }
         if (ptr) hipFree(ptr);
         size_t alloc = need + (need >> 2) + 4096u;
         hipMalloc(&ptr, alloc);
@@ -592,8 +596,33 @@ static void* grow_vis_buf(void*& ptr, size_t& cap, size_t need) {
     return ptr;
 }
 static inline void inv_vis_x(const void* dst) {
-    if (g_vis_xh_tag == dst) g_vis_xh_tag = nullptr;
-    if (g_vis_xi8_tag == dst) g_vis_xi8_tag = nullptr;
+    if (dst == nullptr || g_vis_xh_tag == dst) { g_vis_xh_tag = nullptr; g_vis_xh_stream = nullptr; }
+    if (dst == nullptr || g_vis_xi8_tag == dst) { g_vis_xi8_tag = nullptr; g_vis_xi8_stream = nullptr; }
+}
+extern "C" void rad_mtl_inv_vis_x(const void* dst) {
+    inv_vis_x(dst);
+}
+extern "C" void rad_mtl_vis_evict_ptr(const void* ptr) {
+    if (!ptr) return;
+    inv_vis_x(ptr);
+    auto it = g_vis_wi8_cache.find(ptr);
+    if (it != g_vis_wi8_cache.end()) {
+        VisWI8Entry ent = it->second;
+        g_vis_wi8_cache.erase(it);
+        if (ent.wi8) hipFree(ent.wi8);
+        if (ent.sw) hipFree(ent.sw);
+    }
+}
+extern "C" void rad_mtl_vis_cache_clear() {
+    g_vis_xh_tag = nullptr;
+    g_vis_xh_stream = nullptr;
+    g_vis_xi8_tag = nullptr;
+    g_vis_xi8_stream = nullptr;
+    for (auto& kv : g_vis_wi8_cache) {
+        if (kv.second.wi8) hipFree(kv.second.wi8);
+        if (kv.second.sw) hipFree(kv.second.sw);
+    }
+    g_vis_wi8_cache.clear();
 }
 static VisWI8Entry get_cached_vis_wi8(hipStream_t s, const uint16_t* w, int n, int k) {
     auto it = g_vis_wi8_cache.find(w);
@@ -624,10 +653,11 @@ int rad_gemm_f16_bias(hipStream_t s, const uint16_t* w, const float* bias, const
         void* sx = grow_vis_buf(g_vis_sx, g_vis_sx_cap, (size_t)b_pad * 4u);
         struct NaxVisGemmParams { int N; int K; int B; int has_bias; int B_pad; };
         NaxVisGemmParams np{n, k, b, bias != nullptr ? 1 : 0, b_pad};
-        if (g_vis_xi8_tag != x || g_vis_xi8_k != k || g_vis_xi8_b != b) {
+        if (g_vis_xi8_stream != s || g_vis_xi8_tag != x || g_vis_xi8_k != k || g_vis_xi8_b != b) {
             const void* qbufs[3] = {x, xi8, sx};
             rad_mtl_dispatch(s, "mtl_nax_f32_to_i8_pad_vis", (uint32_t)b_pad, 1, 1, 256, 1, 1, qbufs, 3, &np, sizeof(np));
             g_vis_xi8_tag = x;
+            g_vis_xi8_stream = s;
             g_vis_xi8_k = k;
             g_vis_xi8_b = b;
         }
@@ -644,14 +674,15 @@ int rad_gemm_f16_bias(hipStream_t s, const uint16_t* w, const float* bias, const
         void* xh = grow_vis_buf(g_vis_xh, g_vis_xh_cap, (size_t)b_pad * (size_t)k * 2u);
         struct NaxVisGemmParams { int N; int K; int B; int has_bias; int B_pad; };
         NaxVisGemmParams np{n, k, b, bias != nullptr ? 1 : 0, b_pad};
-        if (g_vis_xh_tag != x || g_vis_xh_k != k || g_vis_xh_b != b) {
+        if (g_vis_xh_stream != s || g_vis_xh_tag != x || g_vis_xh_k != k || g_vis_xh_b != b) {
             const void* cbufs[2] = {x, xh};
             rad_mtl_dispatch(s, "mtl_nax_f32_to_f16_pad", cdiv(k >> 2, 256), (uint32_t)b_pad, 1, 256, 1, 1, cbufs, 2, &np, sizeof(np));
             g_vis_xh_tag = x;
+            g_vis_xh_stream = s;
             g_vis_xh_k = k;
             g_vis_xh_b = b;
         }
-        const void* gbufs[4] = {w, bias, xh, y};
+        const void* gbufs[4] = {w, bias ? (const void*)bias : (const void*)w, xh, y};
         if ((n & 127) == 0 && b >= 256) {
             uint32_t gx = cdiv(n, 128);
             uint32_t gy = cdiv(b, 128);
@@ -665,7 +696,7 @@ int rad_gemm_f16_bias(hipStream_t s, const uint16_t* w, const float* bias, const
         }
         return 0;
     }
-    const void* bufs[4] = {w, bias, x, y};
+    const void* bufs[4] = {w, bias ? (const void*)bias : (const void*)w, x, y};
     VisGemmParams p{n, k, b, bias != nullptr ? 1 : 0};
     if (b >= 16 && rad_mtl_has_nax() && (k & 15) == 0) {
         rad_mtl_dispatch(s, "mtl_nax_gemm_f16_bias", cdiv(n, 64), cdiv(b, 32), 1, 128, 1, 1, bufs, 4, &p, sizeof(p));

@@ -5211,14 +5211,16 @@ impl StandardLlm {
         self.compute_last_logits_and_argmax(last_chunk_len - 1)
     }
 
-    pub fn stage_embed_patches_for_chunk(
-        &mut self,
+    pub fn collect_embed_patches_for_chunk(
+        n_embd: usize,
         chunk_start: usize,
         chunk_len: usize,
         img_spans: &[(usize, &[f32])],
-    ) {
-        self.pending_embed_patches.clear();
-        let n_embd = self.cfg.n_embd;
+    ) -> Vec<(usize, Vec<f32>)> {
+        let mut out = Vec::new();
+        if n_embd == 0 || chunk_len == 0 {
+            return out;
+        }
         let chunk_end = chunk_start + chunk_len;
         for &(span_start, flat) in img_spans {
             let span_toks = flat.len() / n_embd;
@@ -5232,13 +5234,70 @@ impl StandardLlm {
             let src_row = ov_start - span_start;
             let rows = ov_end - ov_start;
             let slice = flat[src_row * n_embd..(src_row + rows) * n_embd].to_vec();
-            self.pending_embed_patches.push((local_row, slice));
+            out.push((local_row, slice));
         }
+        out
+    }
+
+    pub fn stage_embed_patches_for_chunk(
+        &mut self,
+        chunk_start: usize,
+        chunk_len: usize,
+        img_spans: &[(usize, &[f32])],
+    ) {
+        self.pending_embed_patches = Self::collect_embed_patches_for_chunk(
+            self.cfg.n_embd,
+            chunk_start,
+            chunk_len,
+            img_spans,
+        );
+    }
+
+    pub(super) fn tt_flatten_img_spans(
+        n_embd: usize,
+        start_pos: usize,
+        total: usize,
+        img_spans: &[(usize, &[f32])],
+    ) -> (Vec<i32>, Vec<f32>) {
+        let mut img_pos = Vec::new();
+        let mut img_emb = Vec::new();
+        if n_embd == 0 || start_pos >= total {
+            return (img_pos, img_emb);
+        }
+        for &(span_start, flat) in img_spans {
+            let span_toks = flat.len() / n_embd;
+            let span_end = span_start + span_toks;
+            if span_end <= start_pos || span_start >= total {
+                continue;
+            }
+            let ov_start = span_start.max(start_pos);
+            let ov_end = span_end.min(total);
+            for p in ov_start..ov_end {
+                let src_r = p - span_start;
+                img_pos.push((p - start_pos) as i32);
+                img_emb.extend_from_slice(&flat[src_r * n_embd..(src_r + 1) * n_embd]);
+            }
+        }
+        (img_pos, img_emb)
     }
 
     pub fn prefill_with_embeds(&mut self, tokens: &[i32], img_spans: &[(usize, &[f32])]) -> Result<i32> {
         if tokens.is_empty() { anyhow::bail!("empty prompt"); }
-        if img_spans.is_empty() && (self.tt_muse().is_some() || self.tt_qwen4.is_some()) {
+        if let Some(tt) = self.tt_qwen4.clone() {
+            let _ = tt.reset_seq(0);
+            self.tt_reset_ple_prev(0);
+            let ple_emb = self.tt_gather_ple_seq(0, tokens);
+            let tok = if img_spans.is_empty() {
+                tt.prefill(0, tokens, &ple_emb, 0).map_err(|e| anyhow::anyhow!("{e}"))?
+            } else {
+                let (img_pos, img_emb) = Self::tt_flatten_img_spans(self.cfg.n_embd, 0, tokens.len(), img_spans);
+                tt.prefill_embeds(0, tokens, &ple_emb, 0, &img_pos, &img_emb).map_err(|e| anyhow::anyhow!("{e}"))?
+            };
+            self.pos = tokens.len();
+            self.tt_advance_ple_prev(0, tokens);
+            return Ok(tok);
+        }
+        if img_spans.is_empty() && self.tt_muse().is_some() {
             return self.prefill(tokens);
         }
         self.reset();
@@ -5264,7 +5323,29 @@ impl StandardLlm {
         mut dr: Option<&mut crate::ubtree::UBTreeDrafter>,
     ) -> Result<i32> {
         if tokens.is_empty() { anyhow::bail!("empty prompt"); }
-        if img_spans.is_empty() && dr.is_none() && (self.tt_muse().is_some() || self.tt_qwen4.is_some()) {
+        if dr.is_none() {
+            if let Some(tt) = self.tt_qwen4.clone() {
+                let _ = tt.reset_seq(seq);
+                self.tt_reset_ple_prev(seq);
+                let ple_emb = self.tt_gather_ple_seq(seq, tokens);
+                let tok = if img_spans.is_empty() {
+                    tt.prefill(seq, tokens, &ple_emb, 0).map_err(|e| anyhow::anyhow!("{e}"))?
+                } else {
+                    let (img_pos, img_emb) = Self::tt_flatten_img_spans(self.cfg.n_embd, 0, tokens.len(), img_spans);
+                    tt.prefill_embeds(seq, tokens, &ple_emb, 0, &img_pos, &img_emb).map_err(|e| anyhow::anyhow!("{e}"))?
+                };
+                if seq == 0 {
+                    self.pos = tokens.len();
+                } else if let Some(ref mut m) = self.multi {
+                    if let Some(slot) = m.extra.get_mut(seq - 1) {
+                        slot.pos = tokens.len();
+                    }
+                }
+                self.tt_advance_ple_prev(seq, tokens);
+                return Ok(tok);
+            }
+        }
+        if img_spans.is_empty() && dr.is_none() && self.tt_muse().is_some() {
             return self.prefill_seq(seq, tokens);
         }
         if seq != 0 {
@@ -5330,6 +5411,41 @@ impl StandardLlm {
                     } else {
                         self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, None, None)?;
                         d.set_ctx_len_seq(seq, off + chunk);
+                    }
+                } else if !self.anchor_tap_layers.is_empty() && off + chunk == prompt_n {
+                    let cap_ids: Vec<usize> = self.anchor_tap_layers.iter().map(|&lid| lid + 1).collect();
+                    if self.begin_prefill_dev_cap(&cap_ids, chunk - 1, 1)? {
+                        self.forward_chunk(&tokens[off..off + chunk], &pos_ids, off, None, None)?;
+                        let cap_ptr = self.end_prefill_dev_cap();
+                        if !cap_ptr.is_null() {
+                            if let Some(ref dst) = self.d_anchor_taps {
+                                let bytes = cap_ids.len() * n_embd * 4;
+                                unsafe {
+                                    rad_hip::hipMemcpyAsync(
+                                        dst.ptr,
+                                        cap_ptr as *const core::ffi::c_void,
+                                        bytes,
+                                        rad_hip::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                        self.stream,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        let mut cap: Vec<(usize, Vec<f32>)> = cap_ids.into_iter().map(|id| (id, Vec::new())).collect();
+                        self.forward_chunk_ext(Some(&tokens[off..off + chunk]), None, &pos_ids, off, None, Some(&mut cap), None)?;
+                        let last_r = chunk - 1;
+                        let mut flat = vec![0.0f32; cap.len() * n_embd];
+                        for (ci, (_, buf)) in cap.iter().enumerate() {
+                            if buf.len() >= (last_r + 1) * n_embd {
+                                flat[ci * n_embd..(ci + 1) * n_embd]
+                                    .copy_from_slice(&buf[last_r * n_embd..(last_r + 1) * n_embd]);
+                            }
+                        }
+                        if let Some(ref mut dst) = self.d_anchor_taps {
+                            let fb = unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
+                            dev_copy_from(dst, fb, Some(self.stream))?;
+                        }
                     }
                 } else {
                     self.forward_chunk(&tokens[off..off + chunk], &pos_ids, off, None, None)?;
@@ -5668,5 +5784,33 @@ mod prefill_policy_tests {
         assert!(!mtl_hc_pre_ffn_can_skip_f32(true, 512, 2048, false, 1, false, false, true, true, false, false, true));
         assert!(!mtl_hc_pre_ffn_can_skip_f32(true, 512, 4096, false, 1, false, false, true, false, false, false, true));
         assert!(!mtl_hc_pre_ffn_can_skip_f32(true, 512, 2048, false, 1, false, false, true, false, false, false, false));
+    }
+
+    #[test]
+    fn collect_embed_patches_splits_across_chunks_and_multiple_images() {
+        let d = 3usize;
+        let img1: Vec<f32> = (0..(4 * d)).map(|i| (i + 1) as f32).collect();
+        let img2: Vec<f32> = (0..(2 * d)).map(|i| (100 + i) as f32).collect();
+        let spans: Vec<(usize, &[f32])> = vec![(2, &img1), (9, &img2)];
+
+        let c0 = StandardLlm::collect_embed_patches_for_chunk(d, 0, 4, &spans);
+        assert_eq!(c0.len(), 1);
+        assert_eq!(c0[0].0, 2);
+        assert_eq!(c0[0].1, img1[0..2 * d].to_vec());
+
+        let c1 = StandardLlm::collect_embed_patches_for_chunk(d, 4, 6, &spans);
+        assert_eq!(c1.len(), 2);
+        assert_eq!(c1[0].0, 0);
+        assert_eq!(c1[0].1, img1[2 * d..4 * d].to_vec());
+        assert_eq!(c1[1].0, 5);
+        assert_eq!(c1[1].1, img2[0..1 * d].to_vec());
+
+        let c2 = StandardLlm::collect_embed_patches_for_chunk(d, 10, 4, &spans);
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].0, 0);
+        assert_eq!(c2[0].1, img2[1 * d..2 * d].to_vec());
+
+        let c3 = StandardLlm::collect_embed_patches_for_chunk(d, 14, 4, &spans);
+        assert!(c3.is_empty());
     }
 }

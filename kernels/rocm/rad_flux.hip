@@ -20,7 +20,9 @@ static __device__ __forceinline__ float flux_block_sum256(float v, float* sm) {
         sm[0] = tot;
     }
     __syncthreads();
-    return sm[0];
+    float res = sm[0];
+    __syncthreads();
+    return res;
 }
 
 extern "C" __global__ void rad_flux_adaln_mod_k(

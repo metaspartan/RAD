@@ -1,6 +1,32 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
+namespace {
+
+FORCE_INLINE void bh_mcast_write(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t dests) {
+    uint32_t off = 0u;
+    while (off < bytes) {
+        uint32_t chk = bytes - off;
+        if (chk > NOC_MAX_BURST_SIZE) {
+            chk = NOC_MAX_BURST_SIZE;
+        }
+        ncrisc_noc_fast_write_any_len<noc_mode>(
+            noc_index, write_cmd_buf, src + off, dst + off, chk,
+            NOC_MULTICAST_WRITE_VC, true, false, dests, false
+        );
+        off += chk;
+    }
+}
+
+FORCE_INLINE void bh_mcast_flag(uint32_t src, uint64_t dst, uint32_t dests) {
+    ncrisc_noc_fast_write_any_len<noc_mode>(
+        noc_index, write_reg_cmd_buf, src, dst, 4u,
+        NOC_MULTICAST_WRITE_VC, true, false, dests, false
+    );
+}
+
+}
+
 void kernel_main() {
     uint32_t a_addr = get_arg_val<uint32_t>(0);
     uint32_t m_start = get_arg_val<uint32_t>(1);
@@ -108,18 +134,18 @@ void kernel_main() {
                             noc_semaphore_wait_min(sender_sem_ptr, my_step * n_peers);
                             if (n_left > 0u) {
                                 uint64_t l_dst = get_noc_multicast_addr(lx0, ly0, lx1, ly1, row_dst);
-                                noc_async_write_multicast(row_dst, l_dst, row_bytes, n_left);
+                                bh_mcast_write(row_dst, l_dst, row_bytes, n_left);
                             }
                             if (n_dests > 0u) {
                                 uint64_t r_dst = get_noc_multicast_addr(mx0, my0, mx1, my1, row_dst);
-                                noc_async_write_multicast(row_dst, r_dst, row_bytes, n_dests);
+                                bh_mcast_write(row_dst, r_dst, row_bytes, n_dests);
                             }
                             noc_async_write_barrier();
                             if (n_left > 0u) {
-                                noc_semaphore_set_multicast(valid_sem_addr, left_sem_mcast, n_left);
+                                bh_mcast_flag(valid_sem_addr, left_sem_mcast, n_left);
                             }
                             if (n_dests > 0u) {
-                                noc_semaphore_set_multicast(valid_sem_addr, right_sem_mcast, n_dests);
+                                bh_mcast_flag(valid_sem_addr, right_sem_mcast, n_dests);
                             }
                             noc_async_writes_flushed();
                         }
@@ -191,18 +217,9 @@ void kernel_main() {
                     noc_semaphore_wait(sender_sem_ptr, n_dests);
                     noc_semaphore_set(sender_sem_ptr, 0u);
                     { const uint32_t _sf = *(sender_sem_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
-                    uint32_t off = 0u;
-                    while (off < a_full_bytes) {
-                        uint32_t chunk = a_full_bytes - off;
-                        if (chunk > 32768u) {
-                            chunk = 32768u;
-                        }
-                        uint64_t dst_mcast = get_noc_multicast_addr(mx0, my0, mx1, my1, l1_a + off);
-                        noc_async_write_multicast(l1_a + off, dst_mcast, chunk, n_dests);
-                        off += chunk;
-                    }
+                    bh_mcast_write(l1_a, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_a), a_full_bytes, n_dests);
                     noc_async_write_barrier();
-                    noc_semaphore_set_multicast(valid_sem_addr, recv_sem_mcast, n_dests);
+                    bh_mcast_flag(valid_sem_addr, recv_sem_mcast, n_dests);
                     noc_async_writes_flushed();
                 }
                 cb_push_back(cb_in0, a_full);
@@ -225,14 +242,14 @@ void kernel_main() {
                         uint32_t col = n_start + n0 + wi;
                         if constexpr (cache_a == 2u) {
                             if (col < cut1) {
-                                noc_async_write_page(row_m * nt0 + col, c_acc, l1_c);
+                                noc_async_write_one_packet(l1_c, c_acc.get_noc_addr(row_m * nt0 + col), c_tb, noc_index, 3u);
                             } else if (col < cut2) {
-                                noc_async_write_page(row_m * nt1 + (col - cut1), c1_acc, l1_c);
+                                noc_async_write_one_packet(l1_c, c1_acc.get_noc_addr(row_m * nt1 + (col - cut1)), c_tb, noc_index, 3u);
                             } else {
-                                noc_async_write_page(row_m * nt2 + (col - cut2), c2_acc, l1_c);
+                                noc_async_write_one_packet(l1_c, c2_acc.get_noc_addr(row_m * nt2 + (col - cut2)), c_tb, noc_index, 3u);
                             }
                         } else {
-                            noc_async_write_page(row_m * nt_total + col, c_acc, l1_c);
+                            noc_async_write_one_packet(l1_c, c_acc.get_noc_addr(row_m * nt_total + col), c_tb, noc_index, 3u);
                         }
                         l1_c += c_tb;
                     }
@@ -280,18 +297,9 @@ void kernel_main() {
                 noc_semaphore_wait(sender_sem_ptr, n_dests);
                 noc_semaphore_set(sender_sem_ptr, 0u);
                 { const uint32_t _sf = *(sender_sem_ptr); asm volatile("addi zero, %0, 0" :: "r"(_sf) : "memory"); }
-                uint32_t off = 0u;
-                while (off < a_bytes) {
-                    uint32_t chunk = a_bytes - off;
-                    if (chunk > 32768u) {
-                        chunk = 32768u;
-                    }
-                    uint64_t dst_mcast = get_noc_multicast_addr(mx0, my0, mx1, my1, l1_cur + off);
-                    noc_async_write_multicast(l1_cur + off, dst_mcast, chunk, n_dests);
-                    off += chunk;
-                }
+                bh_mcast_write(l1_cur, get_noc_multicast_addr(mx0, my0, mx1, my1, l1_cur), a_bytes, n_dests);
                 noc_async_write_barrier();
-                noc_semaphore_set_multicast(valid_sem_addr, recv_sem_mcast, n_dests);
+                bh_mcast_flag(valid_sem_addr, recv_sem_mcast, n_dests);
                 noc_async_writes_flushed();
             }
             cb_push_back(cb_in0, a_blk);

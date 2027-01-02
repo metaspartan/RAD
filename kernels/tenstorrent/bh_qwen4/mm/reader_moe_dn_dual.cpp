@@ -6,6 +6,28 @@ static inline constexpr uint32_t sum_word_of(uint32_t k) {
     return 4u * (k / 3u) + 1u + (k % 3u);
 }
 
+static FORCE_INLINE void bh_mcast_write(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t dests) {
+    uint32_t off = 0u;
+    while (off < bytes) {
+        uint32_t chk = bytes - off;
+        if (chk > NOC_MAX_BURST_SIZE) {
+            chk = NOC_MAX_BURST_SIZE;
+        }
+        ncrisc_noc_fast_write_any_len<noc_mode>(
+            noc_index, write_cmd_buf, src + off, dst + off, chk,
+            NOC_MULTICAST_WRITE_VC, true, false, dests, false
+        );
+        off += chk;
+    }
+}
+
+static FORCE_INLINE void bh_mcast_flag(uint32_t src, uint64_t dst, uint32_t dests) {
+    ncrisc_noc_fast_write_any_len<noc_mode>(
+        noc_index, write_reg_cmd_buf, src, dst, 4u,
+        NOC_MULTICAST_WRITE_VC, true, false, dests, false
+    );
+}
+
 void kernel_main() {
     uint32_t route_addr = get_arg_val<uint32_t>(0);
     uint32_t act_addr = get_arg_val<uint32_t>(1);
@@ -95,10 +117,10 @@ void kernel_main() {
                 noc_semaphore_set(sender_sem_ptr, 0u);
                 { const uint32_t f = *sender_sem_ptr; asm volatile("addi zero, %0, 0" :: "r"(f) : "memory"); }
                 uint64_t dst_a = get_noc_multicast_addr(ax0, ay0, ax1, ay1, l1_route);
-                noc_async_write_multicast(l1_route, dst_a, BH_ROUTE_GRP_BYTES, n_dests_a);
+                bh_mcast_write(l1_route, dst_a, BH_ROUTE_GRP_BYTES, n_dests_a);
                 noc_async_write_barrier();
                 uint64_t sem_a = get_noc_multicast_addr(ax0, ay0, ax1, ay1, recv_sem_addr);
-                noc_semaphore_set_multicast(valid_sem_addr, sem_a, n_dests_a);
+                bh_mcast_flag(valid_sem_addr, sem_a, n_dests_a);
                 noc_async_writes_flushed();
             }
         }
@@ -216,11 +238,11 @@ void kernel_main() {
                             uint32_t h_addr = h_base + slot * h_page_bytes;
                             uint32_t n_addr = notes_base + (p_got & 3u) * note_page_bytes;
                             uint32_t pg_addr = pages_base + ((p_got & 3u) << 4);
-                            noc_async_write_multicast(h_addr, get_noc_multicast_addr(ax0, ay0, ax1, ay1, h_addr), h_page_bytes, n_dests_a);
-                            noc_async_write_multicast(n_addr, get_noc_multicast_addr(ax0, ay0, ax1, ay1, n_addr), pending_note_bytes, n_dests_a);
-                            noc_async_write_multicast(pg_addr, get_noc_multicast_addr(ax0, ay0, ax1, ay1, pg_addr), 16u, n_dests_a);
+                            bh_mcast_write(h_addr, get_noc_multicast_addr(ax0, ay0, ax1, ay1, h_addr), h_page_bytes, n_dests_a);
+                            bh_mcast_write(n_addr, get_noc_multicast_addr(ax0, ay0, ax1, ay1, n_addr), pending_note_bytes, n_dests_a);
+                            bh_mcast_write(pg_addr, get_noc_multicast_addr(ax0, ay0, ax1, ay1, pg_addr), 16u, n_dests_a);
                             noc_async_write_barrier();
-                            noc_semaphore_set_multicast(valid_sem_addr, get_noc_multicast_addr(ax0, ay0, ax1, ay1, h_rcv_addr[slot]), n_dests_a);
+                            bh_mcast_flag(valid_sem_addr, get_noc_multicast_addr(ax0, ay0, ax1, ay1, h_rcv_addr[slot]), n_dests_a);
                             noc_async_writes_flushed();
                         }
                         cb_push_back(cb_notes, 1u);

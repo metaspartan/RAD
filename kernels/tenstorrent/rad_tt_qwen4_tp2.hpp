@@ -6,6 +6,23 @@
 #include <cstring>
 #include <vector>
 #include "rad_tt_qwen4_engine.hpp"
+#include "rad_tt_muse_engine.hpp"
+#include "bh_ccl/bh_host_mailbox.hpp"
+
+extern "C" {
+int rad_tt_mesh_init_tp2(int dev0, int dev1);
+int rad_tt_mesh_is_tp2_active();
+int rad_tt_ccl_active_lanes();
+int rad_tt_tp2_allreduce_f32_dev(int dev0, int dev1, float* chip0, float* chip1, int count);
+int rad_tt_tp2_reduce_scatter_f32_dev(int dev0, int dev1, const float* in0, const float* in1, float* out0, float* out1, int total_count);
+int rad_tt_tp2_allgather_f32_dev(int dev0, int dev1, const float* shard0, const float* shard1, float* out0, float* out1, int shard_count);
+int rad_tt_tp2_top16_merge_dev(int dev0, int dev1, const float* vals0, const int32_t* ids0, const float* vals1, const int32_t* ids1, float* out_vals, int32_t* out_ids);
+int64_t rad_tt_mailbox_create(int dev_id);
+int rad_tt_mailbox_destroy(int64_t handle);
+RadTtMailbox* rad_tt_mailbox_ptr(int64_t handle);
+int rad_tt_mailbox_dma_addr(int64_t handle, uint64_t* out_dma_addr);
+int rad_tt_mailbox_submit_and_wait(int64_t handle, uint32_t op_kind, int batch_size, const int32_t* tok_ids, const int32_t* pos_ids, int32_t* out_pred_toks, uint64_t timeout_us);
+}
 
 namespace rad_tt_qwen4_tp2 {
 
@@ -610,5 +627,382 @@ static inline Qwen4Tp2ParityReport verify_loopback_parity(float tol = 1e-4f) {
         && rep.lm_head_max_err < tol;
     return rep;
 }
+
+struct MuseTp2Config {
+    int tp_size = 2;
+    int tp_rank = 0;
+    int active_lanes = 4;
+    bool loopback_mode = false;
+    int n_embd = 5120;
+    int n_ff = 13824;
+    int n_head = 32;
+    int n_head_kv = 4;
+    int head_dim = 128;
+    int vocab_size = 131072;
+};
+
+struct MuseTp2ParityReport {
+    float gqa_gated_max_err = 0.0f;
+    float ffn_max_err = 0.0f;
+    float lm_head_max_err = 0.0f;
+    int32_t ref_top1 = -1;
+    int32_t tp2_top1 = -1;
+    bool top1_match = false;
+    bool passed = false;
+};
+
+static inline ShardKind muse_dense_slot_shard_kind(int32_t slot_id) {
+    switch (slot_id) {
+        case MUSE_SLOT_ATTN_Q:
+        case MUSE_SLOT_ATTN_GATE:
+        case MUSE_SLOT_ATTN_K:
+        case MUSE_SLOT_ATTN_V:
+        case MUSE_SLOT_FFN_GATE:
+        case MUSE_SLOT_FFN_UP:
+            return ShardKind::ColumnSplit;
+        case MUSE_SLOT_ATTN_O:
+        case MUSE_SLOT_FFN_DOWN:
+            return ShardKind::RowSplit;
+        case MUSE_SLOT_LM_HEAD:
+            return ShardKind::VocabColumnSplit;
+        default:
+            return ShardKind::Replicated;
+    }
+}
+
+static inline std::vector<float> slice_muse_dense_f32(
+    int32_t slot_id,
+    const float* src,
+    int n_out,
+    int n_in,
+    const MuseTp2Config& cfg,
+    int& sharded_out,
+    int& sharded_in
+) {
+    sharded_out = n_out;
+    sharded_in = n_in;
+    if (cfg.tp_size <= 1) {
+        return std::vector<float>(src, src + static_cast<size_t>(n_out) * static_cast<size_t>(n_in));
+    }
+    switch (muse_dense_slot_shard_kind(slot_id)) {
+        case ShardKind::ColumnSplit:
+        case ShardKind::VocabColumnSplit:
+            return slice_rows_generic(src, n_out, n_in, cfg.tp_rank, cfg.tp_size, sharded_out);
+        case ShardKind::RowSplit:
+            return slice_cols_generic(src, n_out, n_in, cfg.tp_rank, cfg.tp_size, sharded_in);
+        default:
+            return std::vector<float>(src, src + static_cast<size_t>(n_out) * static_cast<size_t>(n_in));
+    }
+}
+
+static inline std::vector<uint16_t> slice_muse_dense_bf16(
+    int32_t slot_id,
+    const uint16_t* src,
+    int n_out,
+    int n_in,
+    const MuseTp2Config& cfg,
+    int& sharded_out,
+    int& sharded_in
+) {
+    sharded_out = n_out;
+    sharded_in = n_in;
+    if (cfg.tp_size <= 1) {
+        return std::vector<uint16_t>(src, src + static_cast<size_t>(n_out) * static_cast<size_t>(n_in));
+    }
+    switch (muse_dense_slot_shard_kind(slot_id)) {
+        case ShardKind::ColumnSplit:
+        case ShardKind::VocabColumnSplit:
+            return slice_rows_generic(src, n_out, n_in, cfg.tp_rank, cfg.tp_size, sharded_out);
+        case ShardKind::RowSplit:
+            return slice_cols_generic(src, n_out, n_in, cfg.tp_rank, cfg.tp_size, sharded_in);
+        default:
+            return std::vector<uint16_t>(src, src + static_cast<size_t>(n_out) * static_cast<size_t>(n_in));
+    }
+}
+
+static inline int qwen4_ep2_expert_owner(int exp_id, int n_experts, int ep_size) {
+    if (ep_size <= 1) return 0;
+    int per_rank = (n_experts + ep_size - 1) / ep_size;
+    return std::min(ep_size - 1, std::max(0, exp_id / std::max(1, per_rank)));
+}
+
+static inline int qwen4_ep2_local_expert_id(int exp_id, int n_experts, int ep_rank, int ep_size) {
+    if (ep_size <= 1) return exp_id;
+    int per_rank = (n_experts + ep_size - 1) / ep_size;
+    int base = ep_rank * per_rank;
+    int local = exp_id - base;
+    if (local < 0 || local >= per_rank || exp_id >= n_experts) return -1;
+    return local;
+}
+
+static inline std::vector<float> run_muse_gated_gqa_ref(
+    const float* x,
+    const float* wq,
+    const float* wgate,
+    const float* wk,
+    const float* wv,
+    const float* wo,
+    int n_embd,
+    int n_head,
+    int n_head_kv,
+    int head_dim
+) {
+    int q_dim = n_head * head_dim;
+    int kv_dim = n_head_kv * head_dim;
+    std::vector<float> q(static_cast<size_t>(q_dim), 0.0f);
+    std::vector<float> g(static_cast<size_t>(q_dim), 0.0f);
+    std::vector<float> k(static_cast<size_t>(kv_dim), 0.0f);
+    std::vector<float> v(static_cast<size_t>(kv_dim), 0.0f);
+    gemv_ref(wq, x, q.data(), q_dim, n_embd);
+    gemv_ref(wgate, x, g.data(), q_dim, n_embd);
+    gemv_ref(wk, x, k.data(), kv_dim, n_embd);
+    gemv_ref(wv, x, v.data(), kv_dim, n_embd);
+
+    int groups = std::max(1, n_head / std::max(1, n_head_kv));
+    float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    std::vector<float> attn(static_cast<size_t>(q_dim), 0.0f);
+    for (int h = 0; h < n_head; ++h) {
+        int kh = h / groups;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) {
+            dot += q[static_cast<size_t>(h) * head_dim + d] * k[static_cast<size_t>(kh) * head_dim + d];
+        }
+        float w = sigmoid_ref(dot * scale);
+        for (int d = 0; d < head_dim; ++d) {
+            size_t idx = static_cast<size_t>(h) * head_dim + d;
+            attn[idx] = w * v[static_cast<size_t>(kh) * head_dim + d] * sigmoid_ref(g[idx]);
+        }
+    }
+    std::vector<float> out(static_cast<size_t>(n_embd), 0.0f);
+    gemv_ref(wo, attn.data(), out.data(), n_embd, q_dim);
+    return out;
+}
+
+static inline MuseTp2ParityReport verify_muse_tp2_loopback_parity(float tol = 1e-4f) {
+    MuseTp2Config cfg;
+    cfg.tp_size = 2;
+    cfg.loopback_mode = true;
+    cfg.n_embd = 64;
+    cfg.n_ff = 128;
+    cfg.n_head = 8;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 8;
+    cfg.vocab_size = 256;
+
+    auto gen = [](size_t n, float freq, float amp) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) {
+            v[i] = std::sin(static_cast<float>(i + 1) * freq) * amp;
+        }
+        return v;
+    };
+
+    auto x = gen(static_cast<size_t>(cfg.n_embd), 0.11f, 0.5f);
+    int q_dim = cfg.n_head * cfg.head_dim;
+    int kv_dim = cfg.n_head_kv * cfg.head_dim;
+    auto wq = gen(static_cast<size_t>(q_dim) * cfg.n_embd, 0.04f, 0.25f);
+    auto wgate = gen(static_cast<size_t>(q_dim) * cfg.n_embd, 0.08f, 0.25f);
+    auto wk = gen(static_cast<size_t>(kv_dim) * cfg.n_embd, 0.12f, 0.25f);
+    auto wv = gen(static_cast<size_t>(kv_dim) * cfg.n_embd, 0.16f, 0.25f);
+    auto wo = gen(static_cast<size_t>(cfg.n_embd) * q_dim, 0.20f, 0.25f);
+    auto gqa_ref = run_muse_gated_gqa_ref(x.data(), wq.data(), wgate.data(), wk.data(), wv.data(), wo.data(), cfg.n_embd, cfg.n_head, cfg.n_head_kv, cfg.head_dim);
+
+    std::vector<float> gqa_tp2(static_cast<size_t>(cfg.n_embd), 0.0f);
+    for (int r = 0; r < 2; ++r) {
+        MuseTp2Config rc = cfg;
+        rc.tp_rank = r;
+        int so = 0, si = 0;
+        auto sq = slice_muse_dense_f32(MUSE_SLOT_ATTN_Q, wq.data(), q_dim, cfg.n_embd, rc, so, si);
+        auto sg = slice_muse_dense_f32(MUSE_SLOT_ATTN_GATE, wgate.data(), q_dim, cfg.n_embd, rc, so, si);
+        auto sk = slice_muse_dense_f32(MUSE_SLOT_ATTN_K, wk.data(), kv_dim, cfg.n_embd, rc, so, si);
+        auto sv = slice_muse_dense_f32(MUSE_SLOT_ATTN_V, wv.data(), kv_dim, cfg.n_embd, rc, so, si);
+        auto s_o = slice_muse_dense_f32(MUSE_SLOT_ATTN_O, wo.data(), cfg.n_embd, q_dim, rc, so, si);
+        auto part = run_muse_gated_gqa_ref(x.data(), sq.data(), sg.data(), sk.data(), sv.data(), s_o.data(), cfg.n_embd, cfg.n_head / 2, cfg.n_head_kv / 2, cfg.head_dim);
+        for (int i = 0; i < cfg.n_embd; ++i) gqa_tp2[i] += part[i];
+    }
+
+    auto wg = gen(static_cast<size_t>(cfg.n_ff) * cfg.n_embd, 0.05f, 0.25f);
+    auto wu = gen(static_cast<size_t>(cfg.n_ff) * cfg.n_embd, 0.09f, 0.25f);
+    auto wd = gen(static_cast<size_t>(cfg.n_embd) * cfg.n_ff, 0.13f, 0.25f);
+    auto ffn_ref = run_moe_swiglu_ref(x.data(), wg.data(), wu.data(), wd.data(), cfg.n_embd, cfg.n_ff);
+
+    std::vector<float> ffn_tp2(static_cast<size_t>(cfg.n_embd), 0.0f);
+    for (int r = 0; r < 2; ++r) {
+        MuseTp2Config rc = cfg;
+        rc.tp_rank = r;
+        int so = 0, si = 0;
+        auto sg = slice_muse_dense_f32(MUSE_SLOT_FFN_GATE, wg.data(), cfg.n_ff, cfg.n_embd, rc, so, si);
+        auto su = slice_muse_dense_f32(MUSE_SLOT_FFN_UP, wu.data(), cfg.n_ff, cfg.n_embd, rc, so, si);
+        auto sd = slice_muse_dense_f32(MUSE_SLOT_FFN_DOWN, wd.data(), cfg.n_embd, cfg.n_ff, rc, so, si);
+        auto part = run_moe_swiglu_ref(x.data(), sg.data(), su.data(), sd.data(), cfg.n_embd, cfg.n_ff / 2);
+        for (int i = 0; i < cfg.n_embd; ++i) ffn_tp2[i] += part[i];
+    }
+
+    auto w_lm = gen(static_cast<size_t>(cfg.vocab_size) * cfg.n_embd, 0.07f, 0.35f);
+    std::vector<float> logits_ref(static_cast<size_t>(cfg.vocab_size), 0.0f);
+    gemv_ref(w_lm.data(), x.data(), logits_ref.data(), cfg.vocab_size, cfg.n_embd);
+    auto ref_top = extract_top16(logits_ref.data(), cfg.vocab_size, 0);
+
+    std::vector<Top16Candidate> rank_tops[2];
+    for (int r = 0; r < 2; ++r) {
+        MuseTp2Config rc = cfg;
+        rc.tp_rank = r;
+        int v_start = 0, v_cnt = 0;
+        vocab_range_for_rank(cfg.vocab_size, r, 2, v_start, v_cnt);
+        int so = 0, si = 0;
+        auto s_lm = slice_muse_dense_f32(MUSE_SLOT_LM_HEAD, w_lm.data(), cfg.vocab_size, cfg.n_embd, rc, so, si);
+        std::vector<float> l_part(static_cast<size_t>(so), 0.0f);
+        gemv_ref(s_lm.data(), x.data(), l_part.data(), so, cfg.n_embd);
+        rank_tops[r] = extract_top16(l_part.data(), so, v_start);
+    }
+    auto merged_top = merge_top16(rank_tops[0], rank_tops[1]);
+
+    MuseTp2ParityReport rep{};
+    for (int i = 0; i < cfg.n_embd; ++i) {
+        rep.gqa_gated_max_err = std::max(rep.gqa_gated_max_err, std::fabs(gqa_ref[i] - gqa_tp2[i]));
+        rep.ffn_max_err = std::max(rep.ffn_max_err, std::fabs(ffn_ref[i] - ffn_tp2[i]));
+    }
+    for (size_t i = 0; i < std::min(ref_top.size(), merged_top.size()); ++i) {
+        rep.lm_head_max_err = std::max(rep.lm_head_max_err, std::fabs(ref_top[i].logit - merged_top[i].logit));
+    }
+    rep.ref_top1 = ref_top.empty() ? -1 : ref_top[0].token_id;
+    rep.tp2_top1 = merged_top.empty() ? -1 : merged_top[0].token_id;
+    rep.top1_match = (rep.ref_top1 == rep.tp2_top1) && (rep.ref_top1 >= 0);
+    rep.passed = rep.top1_match
+        && rep.gqa_gated_max_err < tol
+        && rep.ffn_max_err < tol
+        && rep.lm_head_max_err < tol;
+    return rep;
+}
+
+class Tp2MeshSession {
+    int dev0_ = 0;
+    int dev1_ = 1;
+    int tp_size_ = 1;
+    int ep_size_ = 1;
+    int active_lanes_ = 4;
+    bool fabric_active_ = false;
+    bool loopback_ = false;
+    int64_t mb_handle0_ = -1;
+    int64_t mb_handle1_ = -1;
+
+public:
+    Tp2MeshSession() = default;
+    ~Tp2MeshSession() {
+        shutdown();
+    }
+
+    Tp2MeshSession(const Tp2MeshSession&) = delete;
+    Tp2MeshSession& operator=(const Tp2MeshSession&) = delete;
+
+    bool init(int dev0 = 0, int dev1 = 1, int tp_size = 2, int ep_size = 1, bool enable_mailbox = true) {
+        shutdown();
+        dev0_ = dev0;
+        dev1_ = dev1;
+        tp_size_ = (tp_size >= 2) ? 2 : 1;
+        ep_size_ = (ep_size >= 2) ? 2 : 1;
+        loopback_ = loopback_env_enabled();
+        if (tp_size_ >= 2 && !loopback_) {
+            fabric_active_ = (rad_tt_mesh_init_tp2(dev0_, dev1_) == 0) && (rad_tt_mesh_is_tp2_active() != 0);
+        }
+        active_lanes_ = rad_tt_ccl_active_lanes();
+        if (enable_mailbox) {
+            mb_handle0_ = rad_tt_mailbox_create(dev0_);
+            if (fabric_active_) {
+                mb_handle1_ = rad_tt_mailbox_create(dev1_);
+            }
+        }
+        return fabric_active_ || loopback_ || tp_size_ == 1;
+    }
+
+    void shutdown() {
+        if (mb_handle0_ > 0) {
+            rad_tt_mailbox_destroy(mb_handle0_);
+            mb_handle0_ = -1;
+        }
+        if (mb_handle1_ > 0) {
+            rad_tt_mailbox_destroy(mb_handle1_);
+            mb_handle1_ = -1;
+        }
+        fabric_active_ = false;
+    }
+
+    bool is_fabric_active() const { return fabric_active_; }
+    bool is_loopback() const { return loopback_; }
+    int tp_size() const { return tp_size_; }
+    int ep_size() const { return ep_size_; }
+    int active_lanes() const { return active_lanes_; }
+    int64_t mailbox_handle(int rank = 0) const { return (rank == 1) ? mb_handle1_ : mb_handle0_; }
+
+    RadTtMailbox* mailbox_ptr(int rank = 0) const {
+        int64_t h = mailbox_handle(rank);
+        return (h > 0) ? rad_tt_mailbox_ptr(h) : nullptr;
+    }
+
+    bool mailbox_dma_addr(uint64_t& out_addr, int rank = 0) const {
+        int64_t h = mailbox_handle(rank);
+        if (h <= 0) {
+            out_addr = 0ULL;
+            return false;
+        }
+        return rad_tt_mailbox_dma_addr(h, &out_addr) == 1;
+    }
+
+    int mailbox_submit_and_wait(
+        uint32_t op_kind,
+        int batch_size,
+        const int32_t* tok_ids,
+        const int32_t* pos_ids,
+        int32_t* out_pred_toks,
+        uint64_t timeout_us = 5000000ULL,
+        int rank = 0
+    ) const {
+        int64_t h = mailbox_handle(rank);
+        if (h <= 0) return -1;
+        return rad_tt_mailbox_submit_and_wait(h, op_kind, batch_size, tok_ids, pos_ids, out_pred_toks, timeout_us);
+    }
+
+    int allreduce_decode(float* chip0, float* chip1, int count) const {
+        if (tp_size_ <= 1) return 0;
+        return rad_tt_tp2_allreduce_f32_dev(dev0_, dev1_, chip0, chip1, count);
+    }
+
+    int allreduce_prefill(float* chip0, float* chip1, int count) const {
+        if (tp_size_ <= 1) return 0;
+        return rad_tt_tp2_allreduce_f32_dev(dev0_, dev1_, chip0, chip1, count);
+    }
+
+    int ep2_all_to_all(const float* send0_for_r1, const float* send1_for_r0, float* recv0_from_r1, float* recv1_from_r0, int count) const {
+        if (!send0_for_r1 || !send1_for_r0 || !recv0_from_r1 || !recv1_from_r0 || count <= 0) return -1;
+        std::vector<float> gather0(static_cast<size_t>(count) * 2u);
+        std::vector<float> gather1(static_cast<size_t>(count) * 2u);
+        int rc = rad_tt_tp2_allgather_f32_dev(dev0_, dev1_, send0_for_r1, send1_for_r0, gather0.data(), gather1.data(), count);
+        if (rc != 0) return rc;
+        std::memcpy(recv0_from_r1, gather0.data() + count, static_cast<size_t>(count) * sizeof(float));
+        std::memcpy(recv1_from_r0, gather1.data(), static_cast<size_t>(count) * sizeof(float));
+        return 0;
+    }
+
+    int merge_lm_head_top16(
+        const Top16Candidate r0[16],
+        const Top16Candidate r1[16],
+        Top16Candidate out[16]
+    ) const {
+        float v0[16], v1[16], vo[16];
+        int32_t id0[16], id1[16], ido[16];
+        for (int i = 0; i < 16; ++i) {
+            v0[i] = r0[i].logit;
+            id0[i] = r0[i].token_id;
+            v1[i] = r1[i].logit;
+            id1[i] = r1[i].token_id;
+        }
+        int rc = rad_tt_tp2_top16_merge_dev(dev0_, dev1_, v0, id0, v1, id1, vo, ido);
+        if (rc != 0) return rc;
+        for (int i = 0; i < 16; ++i) {
+            out[i] = Top16Candidate{vo[i], ido[i]};
+        }
+        return 0;
+    }
+};
 
 }

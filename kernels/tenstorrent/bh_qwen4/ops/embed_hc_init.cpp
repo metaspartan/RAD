@@ -30,6 +30,7 @@ void kernel_main() {
     uint32_t m_tokens_override = get_arg_val<uint32_t>(6);
     uint32_t tm_start = get_arg_val<uint32_t>(7);
     uint32_t tm_cnt = get_arg_val<uint32_t>(8);
+    uint32_t vis_addr = get_arg_val<uint32_t>(9);
 
     constexpr auto s_ctrl_args = TensorAccessorArgs<0>();
     const auto s_ctrl = TensorAccessor(s_ctrl_args, ctrl_addr);
@@ -39,6 +40,8 @@ void kernel_main() {
     const auto s_cur = TensorAccessor(s_cur_args, cur_addr);
     constexpr auto s_streams_args = TensorAccessorArgs<s_cur_args.next_compile_time_args_offset()>();
     const auto s_streams = TensorAccessor(s_streams_args, streams_addr);
+    constexpr auto s_vis_args = TensorAccessorArgs<s_streams_args.next_compile_time_args_offset()>();
+    const auto s_vis = TensorAccessor(s_vis_args, vis_addr);
 
     constexpr tt::CBIndex cb_ctrl = tt::CBIndex::c_0;
     constexpr tt::CBIndex cb_row = tt::CBIndex::c_1;
@@ -92,8 +95,12 @@ void kernel_main() {
             }
             for (uint32_t bi = 0; bi < cur; ++bi) {
                 int32_t tok = hdr->tok_ids[base_t + r0 + bi];
-                uint32_t tok_id = (tok < 0) ? 0u : static_cast<uint32_t>(tok);
-                noc_async_read_page(tok_id, s_embd, l1_row + bi * row_bytes);
+                if (tok < 0) {
+                    uint32_t v_idx = static_cast<uint32_t>(-(tok + 1));
+                    noc_async_read_page(v_idx, s_vis, l1_row + bi * row_bytes);
+                } else {
+                    noc_async_read_page(static_cast<uint32_t>(tok), s_embd, l1_row + bi * row_bytes);
+                }
             }
             noc_async_read_barrier();
             invalidate_l1_cache();

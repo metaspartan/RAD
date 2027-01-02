@@ -152,10 +152,17 @@ int rad_mtl_has_tp_q4(void);
 int rad_mtl_is_tp_q4(const void* w);
 void rad_mtl_invalidate_xf16(const void* xq);
 void rad_mtl_set_flux_i8(int v);
+void rad_mtl_set_flux_f16_tag(const void* ptr);
 int rad_mtl_get_flux_i8(void);
 int rad_mtl_alloc_xf16_i8_slot(const void* xq, int k, int b, void** out_xi8, void** out_sx);
 
 int rad_llm_embed_lookup(hipStream_t s, const uint8_t* embd, const int* d_toks, float* out, int n_embd, int b, int fmt, float scale) {
+    rad_mtl_set_flux_i8(-1);
+    rad_mtl_set_flux_f16_tag(nullptr);
+    g_adaln_base = nullptr;
+    g_adaln_rows = 0;
+    g_adaln_f32_base = nullptr;
+    g_adaln_f32_rows = 0;
     const void* bufs[3] = {embd, d_toks, out};
     RadLlmEmbedParams p{n_embd, b, fmt, scale};
     rad_mtl_dispatch(s, "mtl_rad_llm_embed_lookup", (uint32_t)b, 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
@@ -1161,20 +1168,20 @@ static inline int flux_i8_pref(int seq_len) {
     static int env_v = -2;
     if (env_v == -2) {
         const char* e = getenv("RAD_FLUX_I8");
-        env_v = (e == nullptr) ? 0 : ((strcmp(e, "1") == 0) ? 1 : 0);
+        env_v = (e == nullptr) ? 1 : ((strcmp(e, "0") == 0) ? 0 : 1);
     }
     if (env_v <= 0) return 0;
-    return (rad_mtl_has_nax() && seq_len >= 1024) ? 1 : 0;
+    return (rad_mtl_has_nax() && seq_len >= 256) ? 1 : 0;
 }
 
 static inline int flux_sage2_pref(int seq_len) {
     static int env_v = -2;
     if (env_v == -2) {
         const char* e = getenv("RAD_FLUX_SAGE2");
-        env_v = (e == nullptr) ? 0 : ((strcmp(e, "1") == 0) ? 1 : 0);
+        env_v = (e == nullptr) ? 1 : ((strcmp(e, "0") == 0) ? 0 : 1);
     }
     if (env_v <= 0) return 0;
-    return (rad_mtl_has_nax() && seq_len >= 1024) ? 1 : 0;
+    return (rad_mtl_has_nax() && seq_len >= 256) ? 1 : 0;
 }
 
 int rad_flux_adaln_mod(hipStream_t s, const float* x, const float* mod_vec, float* y, int dim, int seq_len, float eps, int mode) {
@@ -2223,12 +2230,15 @@ int rad_mtl_moe_dn_b1_tp_sp2(hipStream_t s, const uint8_t* w, const float* scale
 
 extern "C" void rad_mtl_q2u_lm_clear();
 extern "C" void rad_bridge_evict_ptr(const void* ptr);
+extern "C" void rad_mtl_vis_evict_ptr(const void* ptr);
+extern "C" void rad_mtl_vis_cache_clear();
 
 void rad_mtl_evict_ptr_caches(const void* ptr) {
     static thread_local bool in_evict = false;
     if (!ptr || in_evict) return;
     in_evict = true;
     rad_bridge_evict_ptr(ptr);
+    rad_mtl_vis_evict_ptr(ptr);
     if (g_vae_amax_tag == ptr) g_vae_amax_tag = nullptr;
     if (g_nonnax_xh_tag == ptr) g_nonnax_xh_tag = nullptr;
     auto it_vw = g_vae_wf16_cache.find(ptr);
@@ -2287,6 +2297,7 @@ void rad_mtl_evict_ptr_caches(const void* ptr) {
 int rad_cache_clear() {
     rad_bridge_cache_clear();
     rad_mtl_q2u_lm_clear();
+    rad_mtl_vis_cache_clear();
     for (auto& kv : g_moe_w8_cache) { if (kv.second.wi8) hipFree(kv.second.wi8); if (kv.second.sw) hipFree(kv.second.sw); }
     g_moe_w8_cache.clear(); g_moe_w8_bytes = 0;
     for (auto& kv : g_vae_wf16_cache) if (kv.second) hipFree(kv.second);
@@ -2401,6 +2412,187 @@ int rad_ace_bn_add_transpose(hipStream_t s, const float* h2, const float* sc, fl
         const void* bufs[3] = {h2, sc, out};
         RadAceBnTransParams p{t_frames, c_2d, f_dim};
         rad_mtl_dispatch(s, "mtl_rad_ace_bn_add_transpose", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    }
+    return 0;
+}
+
+struct AudioTCParamsHost { int t; int c; int p0; int p1; };
+struct AudioIm2ColParamsHost { int t; int c_in; int k; int dilation; };
+struct AudioRopeParamsHost { int t; int n_head; int dh; float theta; };
+struct AudioSwaParamsHost { int t; int n_head; int dh; int window; };
+struct AudioConvOutParamsHost { int t; int c; int k; float bias; };
+struct AudioHaruConvParamsHost { int c_in; int t_in; int c_out; int t_out; int k; int stride; };
+
+int rad_mtl_audio_snake_beta(hipStream_t s, const float* x, const float* a, const float* ib, float* y, int t, int c) {
+    size_t tot = (size_t)t * (size_t)c;
+    if (tot > 0) {
+        const void* bufs[4] = {x, a, ib, y};
+        AudioTCParamsHost p{t, c, 0, 0};
+        rad_mtl_dispatch(s, "mtl_audio_snake_beta", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_causal_im2col(hipStream_t s, const float* x, float* col, int t, int c_in, int k, int dilation) {
+    size_t tot = (size_t)t * (size_t)k * (size_t)c_in;
+    if (tot > 0) {
+        const void* bufs[2] = {x, col};
+        AudioIm2ColParamsHost p{t, c_in, k, dilation};
+        rad_mtl_dispatch(s, "mtl_audio_causal_im2col", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_bias_add(hipStream_t s, float* x, const float* bias, int t, int c, int act_mode) {
+    size_t tot = (size_t)t * (size_t)c;
+    if (tot > 0) {
+        const void* bufs[2] = {x, bias ? bias : x};
+        AudioTCParamsHost p{t, c, bias != nullptr ? 1 : 0, act_mode};
+        rad_mtl_dispatch(s, "mtl_audio_bias_add", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_res_scale_add(hipStream_t s, float* dst, const float* src, const float* scale, int t, int c) {
+    size_t tot = (size_t)t * (size_t)c;
+    if (tot > 0) {
+        const void* bufs[3] = {dst, src, scale ? scale : src};
+        AudioTCParamsHost p{t, c, scale != nullptr ? 1 : 0, 0};
+        rad_mtl_dispatch(s, "mtl_audio_res_scale_add", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_swiglu(hipStream_t s, const float* gu, float* act, int t, int d) {
+    size_t tot = (size_t)t * (size_t)d;
+    if (tot > 0) {
+        const void* bufs[2] = {gu, act};
+        AudioTCParamsHost p{t, d, 0, 0};
+        rad_mtl_dispatch(s, "mtl_audio_swiglu", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_qkv_rope_split(hipStream_t s, const float* qkv, float* q, float* k, float* v, int t, int n_head, int dh, float theta) {
+    size_t tot = (size_t)t * (size_t)n_head * (size_t)(dh >> 1);
+    if (tot > 0) {
+        const void* bufs[4] = {qkv, q, k, v};
+        AudioRopeParamsHost p{t, n_head, dh, theta};
+        rad_mtl_dispatch(s, "mtl_audio_qkv_rope_split", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_causal_swa_attn(hipStream_t s, const float* q, const float* k, const float* v, float* out, int t, int n_head, int dh, int window) {
+    if (t > 0 && n_head > 0 && dh > 0 && dh <= 256) {
+        uint32_t tpg = (uint32_t)(((dh + 31) / 32) * 32);
+        const void* bufs[4] = {q, k, v, out};
+        AudioSwaParamsHost p{t, n_head, dh, window};
+        rad_mtl_dispatch(s, "mtl_audio_causal_swa_attn", (uint32_t)n_head, (uint32_t)t, 1, tpg, 1, 1, bufs, 4, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_causal_dw_conv1d(hipStream_t s, const float* x, const float* w_kc, const float* b, float* out, int t, int c, int k) {
+    size_t tot = (size_t)t * (size_t)c;
+    if (tot > 0) {
+        const void* bufs[4] = {x, w_kc, b, out};
+        AudioTCParamsHost p{t, c, k, 0};
+        rad_mtl_dispatch(s, "mtl_audio_causal_dw_conv1d", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_up_overlap_add(hipStream_t s, const float* ya, const float* yb, float* out, int t_in, int rc) {
+    size_t tot = (size_t)t_in * (size_t)rc;
+    if (tot > 0) {
+        const void* bufs[3] = {ya, yb, out};
+        AudioTCParamsHost p{t_in, rc, 0, 0};
+        rad_mtl_dispatch(s, "mtl_audio_up_overlap_add", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_conv_out_tanh(hipStream_t s, const float* x, const float* w_ck, float bias, float* wav, int t, int c, int k) {
+    if (t > 0) {
+        const void* bufs[3] = {x, w_ck, wav};
+        AudioConvOutParamsHost p{t, c, k, bias};
+        rad_mtl_dispatch(s, "mtl_audio_conv_out_tanh", (uint32_t)((t + 255) / 256), 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_haru_conv1d_ct(hipStream_t s, const float* x, const float* w, const float* b, float* out, int c_in, int t_in, int c_out, int k, int stride) {
+    int t_out = (t_in + stride - 1) / stride;
+    size_t tot = (size_t)c_out * (size_t)t_out;
+    if (tot > 0) {
+        const void* bufs[4] = {x, w, b, out};
+        AudioHaruConvParamsHost p{c_in, t_in, c_out, t_out, k, stride};
+        rad_mtl_dispatch(s, "mtl_audio_haru_conv1d_ct", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_haru_conv_tr1d_ct(hipStream_t s, const float* x, const float* w, const float* b, float* out, int c_in, int t_in, int c_out, int k, int stride) {
+    int t_out = t_in * stride;
+    size_t tot = (size_t)c_out * (size_t)t_out;
+    if (tot > 0) {
+        const void* bufs[4] = {x, w, b, out};
+        AudioHaruConvParamsHost p{c_in, t_in, c_out, t_out, k, stride};
+        rad_mtl_dispatch(s, "mtl_audio_haru_conv_tr1d_ct", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_haru_convnext_dw_ct(hipStream_t s, const float* x, float* inv_rms, const float* norm_w, const float* conv_w, const float* conv_b, const float* gamma, float* out, int c, int len, int k) {
+    if (c > 0 && len > 0) {
+        const void* rbufs[2] = {x, inv_rms};
+        AudioTCParamsHost rp{len, c, 0, 0};
+        rad_mtl_dispatch(s, "mtl_audio_haru_inv_rms_ct", (uint32_t)len, 1, 1, 256, 1, 1, rbufs, 2, &rp, sizeof(rp));
+        size_t tot = (size_t)c * (size_t)len;
+        const void* dbufs[7] = {x, inv_rms, norm_w, conv_w, conv_b, gamma, out};
+        AudioTCParamsHost dp{len, c, k, 0};
+        rad_mtl_dispatch(s, "mtl_audio_haru_convnext_dw_ct", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, dbufs, 7, &dp, sizeof(dp));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_haru_ct_rmsnorm_to_tc(hipStream_t s, const float* x_ct, const float* norm_w, float* out_tc, int c, int len) {
+    if (c > 0 && len > 0) {
+        const void* bufs[3] = {x_ct, norm_w, out_tc};
+        AudioTCParamsHost p{len, c, 0, 0};
+        rad_mtl_dispatch(s, "mtl_audio_haru_ct_rmsnorm_to_tc", (uint32_t)len, 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_haru_tc_scale_add_to_ct(hipStream_t s, float* x_ct, const float* h_tc, const float* gamma, int c, int len) {
+    size_t tot = (size_t)c * (size_t)len;
+    if (tot > 0) {
+        const void* bufs[3] = {x_ct, h_tc, gamma};
+        AudioTCParamsHost p{len, c, 0, 0};
+        rad_mtl_dispatch(s, "mtl_audio_haru_tc_scale_add_to_ct", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_haru_ct_to_tc(hipStream_t s, const float* x_ct, float* out_tc, int c, int len) {
+    size_t tot = (size_t)c * (size_t)len;
+    if (tot > 0) {
+        const void* bufs[2] = {x_ct, out_tc};
+        AudioTCParamsHost p{len, c, 0, 0};
+        rad_mtl_dispatch(s, "mtl_audio_haru_ct_to_tc", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 2, &p, sizeof(p));
+    }
+    return 0;
+}
+
+int rad_mtl_audio_haru_up_col_to_ct(hipStream_t s, const float* cols, const float* b, float* out_ct, int t_in, int c_out, int k, int stride) {
+    int t_out = t_in * stride;
+    size_t tot = (size_t)c_out * (size_t)t_out;
+    if (tot > 0) {
+        const void* bufs[3] = {cols, b, out_ct};
+        AudioHaruConvParamsHost p{0, t_in, c_out, t_out, k, stride};
+        rad_mtl_dispatch(s, "mtl_audio_haru_up_col_to_ct", (uint32_t)((tot + 255u) / 256u), 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p));
     }
     return 0;
 }

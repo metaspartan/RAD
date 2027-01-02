@@ -759,6 +759,60 @@ impl SuffixIndex {
         self.match_local(max_len)
     }
 
+    pub fn match_local_into(&self, max_len: usize, out: &mut [i32]) -> Option<(usize, usize)> {
+        let cap = max_len.min(out.len());
+        let n = self.tokens.len();
+        if n < 3 || cap == 0 {
+            return None;
+        }
+        let (h2, h4) = hash_tail(&self.tokens, n);
+        let mut best_len = 0usize;
+        let mut best_pos = 0usize;
+        let eval_pos = |pos: usize, best_len: &mut usize, best_pos: &mut usize| {
+            if pos == 0 || pos >= n {
+                return;
+            }
+            let end_limit = if pos < self.prompt_len { self.prompt_len } else { n };
+            if pos >= end_limit {
+                return;
+            }
+            let max_d = self.max_depth.min(pos).min(n - 1);
+            let mut mlen = 0usize;
+            while mlen < max_d && self.tokens[pos - 1 - mlen] == self.tokens[n - 1 - mlen] {
+                mlen += 1;
+            }
+            if mlen > *best_len || (mlen == *best_len && mlen > 0 && pos > *best_pos) {
+                *best_len = mlen;
+                *best_pos = pos;
+            }
+        };
+        if n >= 4 {
+            if let Some(positions) = self.map4.get(&h4) {
+                for &p in positions.iter().rev() {
+                    eval_pos(p, &mut best_len, &mut best_pos);
+                }
+            }
+        }
+        if best_len < 4 {
+            if let Some(positions) = self.map2.get(&h2) {
+                for &p in positions.iter().rev() {
+                    eval_pos(p, &mut best_len, &mut best_pos);
+                }
+            }
+        }
+        if best_len < 2 {
+            return None;
+        }
+        let eff_len = self.carried_match_len(best_len, best_pos, n);
+        let end_limit = if best_pos < self.prompt_len { self.prompt_len } else { n };
+        let avail = (end_limit - best_pos).min(cap);
+        if avail == 0 {
+            return None;
+        }
+        out[..avail].copy_from_slice(&self.tokens[best_pos..best_pos + avail]);
+        Some((eff_len, avail))
+    }
+
     pub fn observe_short_verdict(&mut self, accepted: usize) {
         if accepted == 0 {
             self.short_misses += 1;

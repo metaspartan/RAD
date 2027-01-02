@@ -1809,3 +1809,154 @@ kernel void mtl_nax_gu_act_q4_tp_b4(
         act_h[ulong(t0 + int(wid)) * ulong(p.n_ff) + ulong(row_base + int(lane))] = half(yv);
     }
 }
+
+kernel void mtl_nax_gemm_q4_0_tp_i8_pf(
+    const device uchar* W [[buffer(0)]],
+    const device int8_t* Xi8 [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    const device float* sx [[buffer(3)]],
+    constant GemmParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    uint gx = uint((p.n + 63) >> 6);
+    uint gy = uint((p.B + 63) >> 6);
+    uint at = tgid.y * 16u + tgid.x;
+    if (at >= gx * gy) return;
+    uint2 tile = nax_f16_band2(at, gx, gy);
+    int m_sg = int(sg >> 1);
+    int n_sg = int(sg & 1);
+    int m0 = int(tile.y) * 64 + m_sg * 32;
+    int n_tile = int(tile.x) * 2 + n_sg;
+    int row_base = n_tile * 32;
+    if (m0 >= p.B || row_base >= p.n) return;
+
+    int nblk = p.k >> 5;
+    ulong tile_bytes = ulong(nblk) * 576ul;
+    const device uchar* tbase = W + ulong(n_tile) * tile_bytes;
+    short2 sc = nax_coord(lane);
+    int cy = int(sc.y);
+    int r_d = int(sc.x) & 4;
+    int q_lo = int(sc.x) >> 3;
+    int q_hi = q_lo + 2;
+    bool has_second = (m0 + 16 < p.B);
+
+    int m00 = min(m0 + cy, p.B - 1);
+    int m01 = min(m0 + cy + 8, p.B - 1);
+    int m10 = min(m0 + 16 + cy, p.B - 1);
+    int m11 = min(m0 + 16 + cy + 8, p.B - 1);
+    float s00 = sx[m00];
+    float s01 = sx[m01];
+    float s10 = has_second ? sx[m10] : 0.0f;
+    float s11 = has_second ? sx[m11] : 0.0f;
+    ulong off00 = ulong(m00) * ulong(p.k) + ulong(sc.x);
+    ulong off01 = ulong(m01) * ulong(p.k) + ulong(sc.x);
+    ulong off10 = ulong(m10) * ulong(p.k) + ulong(sc.x);
+    ulong off11 = ulong(m11) * ulong(p.k) + ulong(sc.x);
+
+    constexpr auto desc_set = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_acc = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_set, execution_simdgroup> op_set;
+    matmul2d<desc_acc, execution_simdgroup> op_acc;
+    auto ct_a = op_acc.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_b = op_acc.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto t0 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
+    auto t1 = op_acc.template get_destination_cooperative_tensor<nax_unqual_t<decltype(ct_a)>, nax_unqual_t<decltype(ct_b)>, int32_t>();
+
+    float cf0[16], cf1[16];
+    #pragma unroll
+    for (int e = 0; e < 16; ++e) { cf0[e] = 0.0f; cf1[e] = 0.0f; }
+
+    uint4 wv_cur = (nblk > 0) ? reinterpret_cast<const device uint4*>(tbase)[lane] : uint4(0u);
+    for (int b = 0; b < nblk; ++b) {
+        uint4 cw = wv_cur;
+        if (b + 1 < nblk) {
+            wv_cur = reinterpret_cast<const device uint4*>(tbase + ulong(b + 1) * 576ul)[lane];
+        }
+        uint w[4] = {cw.x, cw.y, cw.z, cw.w};
+        ulong k0 = ulong(b) * 32ul;
+
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            char4 lo = char4(as_type<uchar4>(w[q] & 0x0f0f0f0fu)) - char4(8);
+            ct_b[q * 4 + 0] = lo.x; ct_b[q * 4 + 1] = lo.y; ct_b[q * 4 + 2] = lo.z; ct_b[q * 4 + 3] = lo.w;
+        }
+        {
+            char4 a0 = *reinterpret_cast<const device char4*>(Xi8 + off00 + k0);
+            char4 a1 = *reinterpret_cast<const device char4*>(Xi8 + off01 + k0);
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_set.run(ct_a, ct_b, t0);
+        }
+        if (has_second) {
+            char4 a0 = *reinterpret_cast<const device char4*>(Xi8 + off10 + k0);
+            char4 a1 = *reinterpret_cast<const device char4*>(Xi8 + off11 + k0);
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_set.run(ct_a, ct_b, t1);
+        }
+
+        ulong k1 = k0 + 16ul;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            char4 hi = char4(as_type<uchar4>((w[q] >> 4) & 0x0f0f0f0fu)) - char4(8);
+            ct_b[q * 4 + 0] = hi.x; ct_b[q * 4 + 1] = hi.y; ct_b[q * 4 + 2] = hi.z; ct_b[q * 4 + 3] = hi.w;
+        }
+        {
+            char4 a0 = *reinterpret_cast<const device char4*>(Xi8 + off00 + k1);
+            char4 a1 = *reinterpret_cast<const device char4*>(Xi8 + off01 + k1);
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_acc.run(ct_a, ct_b, t0);
+        }
+        if (has_second) {
+            char4 a0 = *reinterpret_cast<const device char4*>(Xi8 + off10 + k1);
+            char4 a1 = *reinterpret_cast<const device char4*>(Xi8 + off11 + k1);
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;
+            op_acc.run(ct_a, ct_b, t1);
+        }
+
+        const device half* dp = reinterpret_cast<const device half*>(tbase + ulong(b) * 576ul + 512ul);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float dlo = float(dp[(r_d + j) * 4 + q_lo]);
+            float dhi = float(dp[(r_d + j) * 4 + q_hi]);
+            cf0[j] = fma(dlo, float(t0[j]), cf0[j]);
+            cf0[4 + j] = fma(dlo, float(t0[4 + j]), cf0[4 + j]);
+            cf0[8 + j] = fma(dhi, float(t0[8 + j]), cf0[8 + j]);
+            cf0[12 + j] = fma(dhi, float(t0[12 + j]), cf0[12 + j]);
+            if (has_second) {
+                cf1[j] = fma(dlo, float(t1[j]), cf1[j]);
+                cf1[4 + j] = fma(dlo, float(t1[4 + j]), cf1[4 + j]);
+                cf1[8 + j] = fma(dhi, float(t1[8 + j]), cf1[8 + j]);
+                cf1[12 + j] = fma(dhi, float(t1[12 + j]), cf1[12 + j]);
+            }
+        }
+    }
+
+    auto store_row = [&](int gm, float sv, float v0, float v1, float v2, float v3, float v8, float v9, float v10, float v11) {
+        if (gm >= p.B) return;
+        int c0 = row_base + int(sc.x);
+        int c1 = row_base + 16 + int(sc.x);
+        if (c0 + 4 <= p.n) {
+            *reinterpret_cast<device float4*>(Y + ulong(gm) * ulong(p.n) + ulong(c0)) = float4(v0, v1, v2, v3) * sv;
+        } else {
+            float arr[4] = {v0 * sv, v1 * sv, v2 * sv, v3 * sv};
+            for (int j = 0; j < 4; ++j) if (c0 + j < p.n) Y[ulong(gm) * ulong(p.n) + ulong(c0 + j)] = arr[j];
+        }
+        if (c1 + 4 <= p.n) {
+            *reinterpret_cast<device float4*>(Y + ulong(gm) * ulong(p.n) + ulong(c1)) = float4(v8, v9, v10, v11) * sv;
+        } else {
+            float arr[4] = {v8 * sv, v9 * sv, v10 * sv, v11 * sv};
+            for (int j = 0; j < 4; ++j) if (c1 + j < p.n) Y[ulong(gm) * ulong(p.n) + ulong(c1 + j)] = arr[j];
+        }
+    };
+    store_row(m0 + cy, s00, cf0[0], cf0[1], cf0[2], cf0[3], cf0[8], cf0[9], cf0[10], cf0[11]);
+    store_row(m0 + cy + 8, s01, cf0[4], cf0[5], cf0[6], cf0[7], cf0[12], cf0[13], cf0[14], cf0[15]);
+    if (has_second) {
+        store_row(m0 + 16 + cy, s10, cf1[0], cf1[1], cf1[2], cf1[3], cf1[8], cf1[9], cf1[10], cf1[11]);
+        store_row(m0 + 16 + cy + 8, s11, cf1[4], cf1[5], cf1[6], cf1[7], cf1[12], cf1[13], cf1[14], cf1[15]);
+    }
+}

@@ -8,6 +8,28 @@ FORCE_INLINE void l1_fence_r(uint32_t addr) {
     asm volatile("addi zero, %0, 0" :: "r"(v) : "memory");
 }
 
+FORCE_INLINE void bh_mcast_write(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t dests) {
+    uint32_t off = 0u;
+    while (off < bytes) {
+        uint32_t chk = bytes - off;
+        if (chk > NOC_MAX_BURST_SIZE) {
+            chk = NOC_MAX_BURST_SIZE;
+        }
+        ncrisc_noc_fast_write_any_len<noc_mode>(
+            noc_index, write_cmd_buf, src + off, dst + off, chk,
+            NOC_MULTICAST_WRITE_VC, true, false, dests, false
+        );
+        off += chk;
+    }
+}
+
+FORCE_INLINE void bh_mcast_flag(uint32_t src, uint64_t dst, uint32_t dests) {
+    ncrisc_noc_fast_write_any_len<noc_mode>(
+        noc_index, write_reg_cmd_buf, src, dst, 4u,
+        NOC_MULTICAST_WRITE_VC, true, false, dests, false
+    );
+}
+
 FORCE_INLINE void read_bf16_32_to_8(uint64_t src_noc, uint32_t dst_512) {
     noc_async_read_one_packet(src_noc, dst_512, 256u);
     noc_async_read_one_packet(src_noc + 512u, dst_512 + 256u, 256u);
@@ -124,14 +146,14 @@ static inline void run_mm_bank8(
                     noc_semaphore_wait(sender_sem_ptr, n_dests);
                     noc_semaphore_set(sender_sem_ptr, 0u);
                     l1_fence_r(sender_sem_addr);
-                    noc_async_write_multicast(
+                    bh_mcast_write(
                         l1_a_base,
                         get_noc_multicast_addr(mx0, my0, mx1, my1, l1_a_base),
                         kt << 9,
                         n_dests);
                     noc_async_write_barrier();
-                    noc_semaphore_set_multicast(valid_sem_addr, recv_sem_mcast, n_dests);
-                    noc_async_write_barrier();
+                    bh_mcast_flag(valid_sem_addr, recv_sem_mcast, n_dests);
+                    noc_async_writes_flushed();
                 }
             }
         }
@@ -275,14 +297,14 @@ static inline void run_mm_bank8(
                             noc_semaphore_wait(sender_sem_ptr, n_dests);
                             noc_semaphore_set(sender_sem_ptr, 0u);
                             l1_fence_r(sender_sem_addr);
-                            noc_async_write_multicast(
+                            bh_mcast_write(
                                 l1_a_base,
                                 get_noc_multicast_addr(mx0, my0, mx1, my1, l1_a_base),
                                 cur_k << 9,
                                 n_dests);
                             noc_async_write_barrier();
-                            noc_semaphore_set_multicast(valid_sem_addr, recv_sem_mcast, n_dests);
-                            noc_async_write_barrier();
+                            bh_mcast_flag(valid_sem_addr, recv_sem_mcast, n_dests);
+                            noc_async_writes_flushed();
                         }
                     }
                 }

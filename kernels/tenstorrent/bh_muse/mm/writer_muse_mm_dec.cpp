@@ -15,6 +15,14 @@ FORCE_INLINE void write_bf16_tall_direct(uint32_t src, uint64_t dst_noc) {
     }
 }
 
+FORCE_INLINE void issue_dram_read_mdec_w(uint64_t src_noc, uint32_t dst, uint32_t bytes) {
+    if (bytes <= 8192u) {
+        noc_async_read_one_packet(src_noc, dst, bytes);
+    } else {
+        noc_async_read(src_noc, dst, bytes);
+    }
+}
+
 template <uint32_t ACT_MODE, uint32_t CB_W_SLOTS, uint32_t TALL, typename Acc0, typename Acc1, typename Acc2, typename Acc3>
 static inline void run_writer_muse_mm_dec_core(
     const Acc0& acc0,
@@ -121,7 +129,7 @@ static inline void run_writer_muse_mm_dec_core(
             uint32_t dst = w_base + slot * slot_bytes;
             uint64_t b_noc = get_noc_addr_from_bank_id<true>(bank_id, b_addr + blk_boff + k0 * row_bytes);
             noc_async_read_set_trid(1u + (started % 12u));
-            noc_async_read(b_noc, dst, cur_k * row_bytes);
+            issue_dram_read_mdec_w(b_noc, dst, cur_k * row_bytes);
             slot = (slot + 1u) & SLOT_MASK;
             ++started;
         }
