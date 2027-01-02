@@ -1893,9 +1893,12 @@ int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind, hipStream_
             bool stage_full = false;
             {
                 std::lock_guard<std::recursive_mutex> slk(st->mtx);
-                bool has_pending = g_use_mtl4
-                    ? (st->m4_recording || (st->m4_event != nil && st->m4_event.signaledValue < st->m4_last_submitted))
-                    : (st->cmd != nil || st->last_committed != nil);
+                bool has_pending = (st->cmd != nil || st->last_committed != nil);
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+                if (g_use_mtl4) {
+                    has_pending = (st->m4_recording || (st->m4_event != nil && st->m4_event.signaledValue < st->m4_last_submitted));
+                }
+#endif
                 if (!st->capturing && has_pending) {
                     size_t aligned = (size + 15u) & ~(size_t)15u;
                     size_t so = 0;
@@ -1953,9 +1956,12 @@ int hipMemcpyAsync(void* dst, const void* src, size_t size, int kind, hipStream_
         NSUInteger src_off = 0;
         if (try_resolve_ptr(dst, dst_buf, dst_off) && try_resolve_ptr(src, src_buf, src_off)) {
             std::lock_guard<std::recursive_mutex> slk(st->mtx);
-            bool has_pending = g_use_mtl4
-                ? (st->m4_recording || (st->m4_event != nil && st->m4_event.signaledValue < st->m4_last_submitted))
-                : (st->cmd != nil || st->last_committed != nil);
+            bool has_pending = (st->cmd != nil || st->last_committed != nil);
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+            if (g_use_mtl4) {
+                has_pending = (st->m4_recording || (st->m4_event != nil && st->m4_event.signaledValue < st->m4_last_submitted));
+            }
+#endif
             if (!st->capturing && has_pending) {
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
                 if (g_use_mtl4 && g_profile != 1) {
